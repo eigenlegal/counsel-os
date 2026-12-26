@@ -1,0 +1,16 @@
+{
+  "name": "@counsel-os/engine",
+  "version": "2.0.0-alpha.0",
+  "private": true,
+  "type": "module",
+  "exports": { ".": "./src/index.ts" },
+  "scripts": { "typecheck": "tsc --noEmit -p tsconfig.json" },
+  "dependencies": {
+    "@counsel-os/contracts": "workspace:*",
+    "@counsel-os/storage": "workspace:*",
+    "@counsel-os/documents": "workspace:*",
+    "@counsel-os/methodology": "workspace:*",
+    "@counsel-os/providers": "workspace:*",
+    "@counsel-os/connectors": "workspace:*"
+  }
+}

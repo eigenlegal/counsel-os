@@ -1,0 +1,48 @@
+import { z } from 'zod';
+
+export const RPC_METHODS = [
+  'workspace.info',
+  'matters.list',
+  'matters.get',
+  'matters.create',
+  'matters.updatePolicy',
+  'threads.list',
+  'threads.get',
+  'threads.create',
+  'runs.start',
+  'runs.cancel',
+  'approvals.list',
+  'approvals.decide',
+  'providers.probe',
+  'providers.configure',
+  'connectors.list',
+  'connectors.toggle',
+  'documents.extract',
+  'documents.redline',
+  'documents.compare',
+  'documents.diffRounds',
+  'documents.check',
+  'docket.sweep',
+] as const;
+
+export const RpcMethod = z.enum(RPC_METHODS);
+export type RpcMethod = z.infer<typeof RpcMethod>;
+
+export const RpcRequest = z.object({
+  id: z.string(),
+  method: RpcMethod,
+  params: z.unknown().optional(),
+});
+export type RpcRequest = z.infer<typeof RpcRequest>;
+
+export const RpcResponse = z.discriminatedUnion('ok', [
+  z.object({ id: z.string(), ok: z.literal(true), result: z.unknown() }),
+  z.object({ id: z.string(), ok: z.literal(false), code: z.string(), message: z.string() }),
+]);
+export type RpcResponse = z.infer<typeof RpcResponse>;
+
+export const RpcNotification = z.object({
+  event: z.string(),
+  payload: z.unknown(),
+});
+export type RpcNotification = z.infer<typeof RpcNotification>;

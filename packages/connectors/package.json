@@ -1,0 +1,21 @@
+{
+  "name": "@counsel-os/connectors",
+  "version": "2.0.0-alpha.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit -p tsconfig.json",
+    "test": "bun test src"
+  },
+  "dependencies": {
+    "@counsel-os/contracts": "workspace:*",
+    "@counsel-os/documents": "workspace:*",
+    "@xmldom/xmldom": "0.9.12",
+    "parse5": "8.0.1",
+    "playwright": "^1.50.0",
+    "zod": "^4.4.3"
+  }
+}

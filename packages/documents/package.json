@@ -1,0 +1,19 @@
+{
+  "name": "@counsel-os/documents",
+  "version": "2.0.0-alpha.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit -p tsconfig.json",
+    "test": "bun test src"
+  },
+  "dependencies": {
+    "@counsel-os/contracts": "workspace:*",
+    "@xmldom/xmldom": "0.9.12",
+    "fflate": "0.8.3",
+    "pdfjs-dist": "6.3.289"
+  }
+}

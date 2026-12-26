@@ -1,0 +1,8 @@
+{
+  "name": "@counsel-os/desktop",
+  "version": "2.0.0-alpha.0",
+  "private": true,
+  "type": "module",
+  "scripts": { "typecheck": "tsc --noEmit -p tsconfig.json" },
+  "dependencies": { "@counsel-os/contracts": "workspace:*" }
+}

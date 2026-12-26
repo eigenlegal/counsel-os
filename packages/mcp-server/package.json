@@ -1,0 +1,12 @@
+{
+  "name": "@counsel-os/mcp-server",
+  "version": "2.0.0-alpha.0",
+  "private": true,
+  "type": "module",
+  "exports": { ".": "./src/index.ts" },
+  "scripts": { "typecheck": "tsc --noEmit -p tsconfig.json" },
+  "dependencies": {
+    "@counsel-os/contracts": "workspace:*",
+    "@counsel-os/engine": "workspace:*"
+  }
+}
