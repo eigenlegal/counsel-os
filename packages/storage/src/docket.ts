@@ -1,5 +1,5 @@
 import type { WorkspaceStore } from './workspace';
-import { LEDGER_FILENAME, readMatterLedger } from './ledger';
+import { isTopLevelLedgerPath, readLedgerAtPath } from './ledger';
 
 export interface DocketEntry {
   matterPath: string;
@@ -153,13 +153,15 @@ export function sweepDocket(
     const id = matterId ?? file.path;
     if (excludedFolded.has(id.normalize('NFKC').toLowerCase())) continue;
 
-    // 1. Executed Contract & Obligation Ledger (`matters/<id>/obligations.json`)
-    if (file.path.endsWith(`/${LEDGER_FILENAME}`) && matterId) {
-      const { ledger, parseError } = readMatterLedger(workspace, matterId);
+    // 1. Executed Contract & Obligation Ledger (ONLY top-level `matters/<id>/obligations.json` — M6, M7, H1)
+    if (isTopLevelLedgerPath(file.path)) {
+      const rawMatterId = file.path.split('/')[1]!;
+      if (excludedFolded.has(rawMatterId.normalize('NFKC').toLowerCase())) continue;
+      const { ledger, parseError } = readLedgerAtPath(workspace, file.path);
       if (parseError) {
         malformed.push({
           matterPath: file.path,
-          matterId,
+          matterId: rawMatterId,
           date: '',
           action: parseError,
           type: 'ledger',
@@ -168,19 +170,27 @@ export function sweepDocket(
         continue;
       }
       for (const contract of ledger.contracts) {
+        // H1: Count ALL renewal obligations (open, completed, OR waived) as covered so completing/waiving
+        // a renewal obligation never resurrects a duplicate auto-generated alert!
         const coveredRenewalDates = new Set<string>();
+        const coveredExpirationDates = new Set<string>();
         for (const ob of contract.obligations) {
+          if (ob.dueDate && ob.category === 'renewal') coveredRenewalDates.add(ob.dueDate);
+          if (ob.dueDate && contract.expirationDate && ob.dueDate === contract.expirationDate) {
+            coveredExpirationDates.add(ob.dueDate);
+          }
           if (ob.status !== 'open' || !ob.dueDate) continue;
-          if (ob.category === 'renewal') coveredRenewalDates.add(ob.dueDate);
           pushDatedEntry({
             matterPath: file.path,
-            matterId,
+            matterId: rawMatterId,
             date: ob.dueDate,
             action: `${contract.title}: ${ob.description}`,
             type: ob.category,
             source: contract.counterparty,
           });
         }
+        // H1: Only generate synthetic renewal/expiration alerts while contract is `active`!
+        if (contract.status !== 'active') continue;
         if (
           contract.autoRenew &&
           contract.renewalNoticeDeadline &&
@@ -188,17 +198,17 @@ export function sweepDocket(
         ) {
           pushDatedEntry({
             matterPath: file.path,
-            matterId,
+            matterId: rawMatterId,
             date: contract.renewalNoticeDeadline,
             action: `${contract.title}: Auto-renewal opt-out notice deadline (${contract.renewalNoticeDays ?? 'notice'} days before expiration)`,
             type: 'renewal',
             source: contract.counterparty,
           });
         }
-        if (contract.expirationDate) {
+        if (contract.expirationDate && !coveredExpirationDates.has(contract.expirationDate)) {
           pushDatedEntry({
             matterPath: file.path,
-            matterId,
+            matterId: rawMatterId,
             date: contract.expirationDate,
             action: `${contract.title}: Agreement expiration date${contract.autoRenew ? ' (auto-renews)' : ''}`,
             type: 'expiration',

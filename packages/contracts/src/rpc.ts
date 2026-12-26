@@ -54,6 +54,7 @@ export const RPC_METHODS = [
   'ledger.list',
   'ledger.record',
   'ledger.updateObligation',
+  'ledger.updateContractStatus',
   'ledger.query',
   'docket.sweep',
 ] as const;

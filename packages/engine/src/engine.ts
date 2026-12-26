@@ -433,6 +433,9 @@ export class CounselEngine {
         onCard: card => {
           synthesizedEvents.push({ type: 'card', ...card });
         },
+        onLedgerUpdated: info => {
+          this.emit('ledger.updated', info);
+        },
       });
 
       const system = assembleSystemPrompt({

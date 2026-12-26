@@ -1,9 +1,11 @@
 import { randomUUID } from 'node:crypto';
+import { statSync } from 'node:fs';
 import { z } from 'zod';
 import { localIsoDate } from './docket';
-import type { WorkspaceStore } from './workspace';
+import { WorkspaceConflictError, type WorkspaceStore } from './workspace';
 
 export const LEDGER_FILENAME = 'obligations.json';
+const TOP_LEVEL_LEDGER_RE = /^matters\/[^/]+\/obligations\.json$/;
 
 const ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 
@@ -30,6 +32,25 @@ export function subtractDaysFromIsoDate(isoDate: string, days: number): string |
   return `${y}-${m}-${d}`;
 }
 
+/**
+ * Advances a `YYYY-MM-DD` date by 1 month, 3 months, or 1 year, clamping end-of-month
+ * cleanly (e.g. Jan 31 + 1 month -> Feb 28/29; Feb 29 + 1 year -> Feb 28) (H3).
+ */
+export function advanceIsoDateByRecurrence(
+  isoDate: string,
+  recurring: 'one_time' | 'monthly' | 'quarterly' | 'annually',
+): string | undefined {
+  if (recurring === 'one_time' || !isValidIsoDate(isoDate)) return undefined;
+  const [y, m, d] = isoDate.split('-').map(Number) as [number, number, number];
+  const addMonths = recurring === 'monthly' ? 1 : recurring === 'quarterly' ? 3 : 12;
+  const totalMonths = y * 12 + (m - 1) + addMonths;
+  const nextY = Math.floor(totalMonths / 12);
+  const nextM = (totalMonths % 12) + 1;
+  const daysInNextMonth = new Date(Date.UTC(nextY, nextM, 0)).getUTCDate();
+  const nextD = Math.min(d, daysInNextMonth);
+  return `${String(nextY).padStart(4, '0')}-${String(nextM).padStart(2, '0')}-${String(nextD).padStart(2, '0')}`;
+}
+
 export const ObligationCategory = z.enum([
   'renewal',
   'payment',
@@ -46,6 +67,9 @@ export type ObligationStatus = z.infer<typeof ObligationStatus>;
 
 export const ObligationOwner = z.enum(['us', 'counterparty', 'mutual']);
 export type ObligationOwner = z.infer<typeof ObligationOwner>;
+
+export const ContractStatus = z.enum(['active', 'renewed', 'terminated', 'expired']);
+export type ContractStatus = z.infer<typeof ContractStatus>;
 
 export const ContractDocumentType = z.enum([
   'MSA',
@@ -68,6 +92,8 @@ export const ContractObligation = z.object({
   category: ObligationCategory.default('other'),
   status: ObligationStatus.default('open'),
   clauseRef: z.string().max(120).optional(),
+  lastCompletedAt: z.string().optional(),
+  completedCount: z.number().int().nonnegative().optional(),
 });
 export type ContractObligation = z.infer<typeof ContractObligation>;
 
@@ -77,6 +103,7 @@ export const ExecutedContractRecord = z.object({
   title: z.string().min(1).max(200),
   counterparty: z.string().min(1).max(200),
   documentType: ContractDocumentType.default('Other'),
+  status: ContractStatus.default('active'),
   executedPath: z.string().max(400).optional(),
   effectiveDate: z.string().optional(),
   expirationDate: z.string().optional(),
@@ -105,6 +132,7 @@ export interface RecordExecutedContractInput {
   title: string;
   counterparty: string;
   documentType?: ContractDocumentType;
+  status?: ContractStatus;
   executedPath?: string;
   effectiveDate?: string;
   expirationDate?: string;
@@ -136,6 +164,10 @@ function assertSafeMatterId(matterId: string): string {
   return trimmed;
 }
 
+export function isTopLevelLedgerPath(relPath: string): boolean {
+  return TOP_LEVEL_LEDGER_RE.test(relPath);
+}
+
 export function ledgerPathForMatter(matterId: string): string {
   return `matters/${assertSafeMatterId(matterId)}/${LEDGER_FILENAME}`;
 }
@@ -149,110 +181,232 @@ function validateOptionalDate(label: string, val?: string): string | undefined {
   return trimmed;
 }
 
-export function readMatterLedger(
+/** Reads a ledger directly from its exact workspace path (preserves non-folded/Unicode folder names, M7). */
+export function readLedgerAtPath(
   workspace: WorkspaceStore,
-  matterId: string,
-): { ledger: MatterLedgerFile; parseError?: string } {
-  const path = ledgerPathForMatter(matterId);
-  if (!workspace.exists(path)) {
-    return { ledger: { version: 1, contracts: [] } };
+  relPath: string,
+): { ledger: MatterLedgerFile; version: string | null; parseError?: string } {
+  if (!workspace.exists(relPath)) {
+    return { ledger: { version: 1, contracts: [] }, version: null };
   }
   try {
-    const raw = JSON.parse(workspace.readText(path)) as unknown;
+    const version = workspace.version(relPath);
+    const raw = JSON.parse(workspace.readText(relPath)) as unknown;
     const parsed = MatterLedgerFile.parse(raw);
-    return { ledger: parsed };
+    return { ledger: parsed, version };
   } catch (err) {
     return {
       ledger: { version: 1, contracts: [] },
-      parseError: `Malformed ledger (${path}): ${err instanceof Error ? err.message : String(err)}`,
+      version: null,
+      parseError: `Malformed ledger (${relPath}): ${err instanceof Error ? err.message : String(err)}`,
     };
   }
+}
+
+export function readMatterLedger(
+  workspace: WorkspaceStore,
+  matterId: string,
+): { ledger: MatterLedgerFile; version: string | null; parseError?: string } {
+  return readLedgerAtPath(workspace, ledgerPathForMatter(matterId));
+}
+
+function mutateLedgerWithRetry<T>(
+  workspace: WorkspaceStore,
+  path: string,
+  mutator: (ledger: MatterLedgerFile) => { nextLedger: MatterLedgerFile; result: T },
+): T {
+  const MAX_RETRIES = 8;
+  for (let attempt = 0; attempt < MAX_RETRIES; attempt++) {
+    const { ledger, version, parseError } = readLedgerAtPath(workspace, path);
+    if (parseError) {
+      throw new Error(`Refusing to overwrite corrupted ledger: ${parseError}`);
+    }
+    const { nextLedger, result } = mutator(ledger);
+    try {
+      workspace.writeText(path, `${JSON.stringify(nextLedger, null, 2)}\n`, { expectedVersion: version });
+      return result;
+    } catch (err) {
+      if (err instanceof WorkspaceConflictError && attempt < MAX_RETRIES - 1) {
+        continue;
+      }
+      throw err;
+    }
+  }
+  throw new Error(`Failed to update ledger "${path}" after ${MAX_RETRIES} concurrent write retries.`);
 }
 
 export function recordExecutedContract(
   workspace: WorkspaceStore,
   matterId: string,
   input: RecordExecutedContractInput,
-): { record: ExecutedContractRecord; path: string } {
+): { record: ExecutedContractRecord; path: string; warnings: string[]; updatedExisting: boolean } {
   const safeMatterId = assertSafeMatterId(matterId);
   const path = ledgerPathForMatter(safeMatterId);
 
   let verifiedExecutedPath: string | undefined;
   if (input.executedPath && input.executedPath.trim()) {
-    const { normalized } = workspace.resolveSafe(input.executedPath.trim());
+    const { abs, normalized } = workspace.resolveSafe(input.executedPath.trim());
     const info = workspace.classifyPath(normalized);
-    if (info.kind !== 'matter' || !info.matterId || info.matterId.normalize('NFKC').toLowerCase() !== safeMatterId.normalize('NFKC').toLowerCase()) {
-      throw new Error(
-        `Executed document "${input.executedPath}" must belong to matter "${safeMatterId}".`,
-      );
+    if (
+      info.kind !== 'matter' ||
+      !info.matterId ||
+      info.matterId.normalize('NFKC').toLowerCase() !== safeMatterId.normalize('NFKC').toLowerCase()
+    ) {
+      throw new Error(`Executed document "${input.executedPath}" must belong to matter "${safeMatterId}".`);
     }
     if (!workspace.exists(normalized)) {
       throw new Error(`Executed document does not exist: "${normalized}".`);
     }
+    // L2: Reject directories!
+    let isRegularFile = false;
+    try {
+      isRegularFile = statSync(abs).isFile();
+    } catch {
+      isRegularFile = false;
+    }
+    if (!isRegularFile) {
+      throw new Error(`Executed document "${normalized}" is a directory, not a file.`);
+    }
     verifiedExecutedPath = normalized;
   }
 
-  const effectiveDate = validateOptionalDate('effectiveDate', input.effectiveDate);
-  const expirationDate = validateOptionalDate('expirationDate', input.expirationDate);
-  const explicitRenewalDeadline = validateOptionalDate('renewalNoticeDeadline', input.renewalNoticeDeadline);
-  const autoRenew = Boolean(input.autoRenew);
-  const renewalNoticeDays =
-    typeof input.renewalNoticeDays === 'number' && Number.isFinite(input.renewalNoticeDays)
-      ? Math.max(0, Math.min(730, Math.round(input.renewalNoticeDays)))
-      : undefined;
-  const computedRenewalDeadline =
-    explicitRenewalDeadline ??
-    (autoRenew && expirationDate && renewalNoticeDays !== undefined
-      ? subtractDaysFromIsoDate(expirationDate, renewalNoticeDays)
-      : undefined);
+  const inputEffectiveDate = validateOptionalDate('effectiveDate', input.effectiveDate);
+  const inputExpirationDate = validateOptionalDate('expirationDate', input.expirationDate);
+  const inputRenewalDeadline = validateOptionalDate('renewalNoticeDeadline', input.renewalNoticeDeadline);
 
-  const normalizedObligations: ContractObligation[] = (input.obligations ?? []).map(ob => ({
-    id: ob.id?.trim() || `ob-${randomUUID().slice(0, 8)}`,
-    description: ob.description.trim(),
-    ...(ob.dueDate ? { dueDate: validateOptionalDate('obligation dueDate', ob.dueDate) } : {}),
-    recurring: ob.recurring ?? 'one_time',
-    owner: ob.owner ?? 'mutual',
-    category: ob.category ?? 'other',
-    status: ob.status ?? 'open',
-    ...(ob.clauseRef?.trim() ? { clauseRef: ob.clauseRef.trim() } : {}),
-  }));
-
-  const existingRead = readMatterLedger(workspace, safeMatterId);
-  if (existingRead.parseError) {
-    throw new Error(`Refusing to overwrite corrupted ledger: ${existingRead.parseError}`);
+  // M8: Reject duplicate obligation IDs upfront
+  if (input.obligations) {
+    const seenObIds = new Set<string>();
+    for (const ob of input.obligations) {
+      const id = ob.id?.trim();
+      if (id) {
+        if (seenObIds.has(id)) {
+          throw new Error(`Duplicate obligation ID "${id}" in contract "${input.title}".`);
+        }
+        seenObIds.add(id);
+      }
+    }
   }
 
-  const now = new Date().toISOString();
-  const targetId = input.id?.trim() || `ctr-${randomUUID().slice(0, 8)}`;
-  const prev = existingRead.ledger.contracts.find(c => c.id === targetId);
+  return mutateLedgerWithRetry(workspace, path, existingLedger => {
+    // H2: Match existing contract by explicit id, OR by executedPath, OR by normalized (title, counterparty)
+    const normTitle = input.title.trim().toLowerCase();
+    const normCp = input.counterparty.trim().toLowerCase();
+    const prev =
+      (input.id?.trim() ? existingLedger.contracts.find(c => c.id === input.id!.trim()) : undefined) ??
+      (verifiedExecutedPath ? existingLedger.contracts.find(c => c.executedPath === verifiedExecutedPath) : undefined) ??
+      existingLedger.contracts.find(
+        c => c.title.trim().toLowerCase() === normTitle && c.counterparty.trim().toLowerCase() === normCp,
+      );
 
-  const record: ExecutedContractRecord = ExecutedContractRecord.parse({
-    id: targetId,
-    matterId: safeMatterId,
-    title: input.title.trim(),
-    counterparty: input.counterparty.trim(),
-    documentType: input.documentType ?? 'Other',
-    ...(verifiedExecutedPath ? { executedPath: verifiedExecutedPath } : {}),
-    ...(effectiveDate ? { effectiveDate } : {}),
-    ...(expirationDate ? { expirationDate } : {}),
-    autoRenew,
-    ...(renewalNoticeDays !== undefined ? { renewalNoticeDays } : {}),
-    ...(computedRenewalDeadline ? { renewalNoticeDeadline: computedRenewalDeadline } : {}),
-    ...(input.liabilityCap?.trim() ? { liabilityCap: input.liabilityCap.trim() } : {}),
-    ...(input.governingLaw?.trim() ? { governingLaw: input.governingLaw.trim() } : {}),
-    ...(input.indemnitySummary?.trim() ? { indemnitySummary: input.indemnitySummary.trim() } : {}),
-    ...(input.paymentTerms?.trim() ? { paymentTerms: input.paymentTerms.trim() } : {}),
-    specialCommitments: (input.specialCommitments ?? []).map(s => s.trim()).filter(Boolean),
-    obligations: normalizedObligations,
-    recordedAt: prev?.recordedAt ?? now,
-    updatedAt: now,
+    const effectiveDate = inputEffectiveDate ?? prev?.effectiveDate;
+    const expirationDate = inputExpirationDate ?? prev?.expirationDate;
+    // M9: Validate date ordering
+    if (effectiveDate && expirationDate) {
+      const effDay = parseIsoDateToDay(effectiveDate)!;
+      const expDay = parseIsoDateToDay(expirationDate)!;
+      if (expDay < effDay) {
+        throw new Error(
+          `expirationDate (${expirationDate}) cannot be earlier than effectiveDate (${effectiveDate}).`,
+        );
+      }
+    }
+
+    const autoRenew = input.autoRenew !== undefined ? Boolean(input.autoRenew) : (prev?.autoRenew ?? false);
+    const renewalNoticeDays =
+      typeof input.renewalNoticeDays === 'number' && Number.isFinite(input.renewalNoticeDays)
+        ? Math.max(0, Math.min(730, Math.round(input.renewalNoticeDays)))
+        : prev?.renewalNoticeDays;
+
+    const computedRenewalDeadline =
+      inputRenewalDeadline ??
+      (autoRenew && expirationDate && renewalNoticeDays !== undefined
+        ? subtractDaysFromIsoDate(expirationDate, renewalNoticeDays)
+        : prev?.renewalNoticeDeadline);
+
+    const warnings: string[] = [];
+    if (autoRenew && !computedRenewalDeadline && !expirationDate) {
+      warnings.push(
+        'autoRenew is enabled without an expirationDate or renewalNoticeDeadline; no renewal docket alert can be scheduled until a date is added.',
+      );
+    }
+
+    // H2: Preserve existing obligations & their statuses when caller omits `obligations`, or merge statuses by ID
+    let mergedObligations: ContractObligation[];
+    if (input.obligations === undefined) {
+      mergedObligations = prev?.obligations ?? [];
+    } else {
+      const prevById = new Map((prev?.obligations ?? []).map(o => [o.id, o]));
+      mergedObligations = input.obligations.map(ob => {
+        const id = ob.id?.trim() || `ob-${randomUUID().slice(0, 8)}`;
+        const existingOb = prevById.get(id);
+        return {
+          id,
+          description: ob.description.trim(),
+          ...(ob.dueDate !== undefined
+            ? { dueDate: validateOptionalDate('obligation dueDate', ob.dueDate) }
+            : existingOb?.dueDate
+              ? { dueDate: existingOb.dueDate }
+              : {}),
+          recurring: ob.recurring ?? existingOb?.recurring ?? 'one_time',
+          owner: ob.owner ?? existingOb?.owner ?? 'mutual',
+          category: ob.category ?? existingOb?.category ?? 'other',
+          status: ob.status ?? existingOb?.status ?? 'open',
+          ...(ob.clauseRef?.trim()
+            ? { clauseRef: ob.clauseRef.trim() }
+            : existingOb?.clauseRef
+              ? { clauseRef: existingOb.clauseRef }
+              : {}),
+          ...(existingOb?.lastCompletedAt ? { lastCompletedAt: existingOb.lastCompletedAt } : {}),
+          ...(existingOb?.completedCount !== undefined ? { completedCount: existingOb.completedCount } : {}),
+        };
+      });
+    }
+
+    const now = new Date().toISOString();
+    const targetId = prev?.id ?? (input.id?.trim() || `ctr-${randomUUID().slice(0, 8)}`);
+
+    const record: ExecutedContractRecord = ExecutedContractRecord.parse({
+      id: targetId,
+      matterId: safeMatterId,
+      title: input.title.trim(),
+      counterparty: input.counterparty.trim(),
+      documentType: input.documentType ?? prev?.documentType ?? 'Other',
+      status: input.status ?? prev?.status ?? 'active',
+      ...(verifiedExecutedPath ?? prev?.executedPath ? { executedPath: verifiedExecutedPath ?? prev?.executedPath } : {}),
+      ...(effectiveDate ? { effectiveDate } : {}),
+      ...(expirationDate ? { expirationDate } : {}),
+      autoRenew,
+      ...(renewalNoticeDays !== undefined ? { renewalNoticeDays } : {}),
+      ...(computedRenewalDeadline ? { renewalNoticeDeadline: computedRenewalDeadline } : {}),
+      ...(input.liabilityCap?.trim() ?? prev?.liabilityCap
+        ? { liabilityCap: (input.liabilityCap?.trim() || prev?.liabilityCap)! }
+        : {}),
+      ...(input.governingLaw?.trim() ?? prev?.governingLaw
+        ? { governingLaw: (input.governingLaw?.trim() || prev?.governingLaw)! }
+        : {}),
+      ...(input.indemnitySummary?.trim() ?? prev?.indemnitySummary
+        ? { indemnitySummary: (input.indemnitySummary?.trim() || prev?.indemnitySummary)! }
+        : {}),
+      ...(input.paymentTerms?.trim() ?? prev?.paymentTerms
+        ? { paymentTerms: (input.paymentTerms?.trim() || prev?.paymentTerms)! }
+        : {}),
+      specialCommitments:
+        input.specialCommitments !== undefined
+          ? input.specialCommitments.map(s => s.trim()).filter(Boolean)
+          : (prev?.specialCommitments ?? []),
+      obligations: mergedObligations,
+      recordedAt: prev?.recordedAt ?? now,
+      updatedAt: now,
+    });
+
+    const nextContracts = existingLedger.contracts.filter(c => c.id !== record.id);
+    nextContracts.push(record);
+    return {
+      nextLedger: { version: 1, contracts: nextContracts },
+      result: { record, path, warnings, updatedExisting: Boolean(prev) },
+    };
   });
-
-  const nextContracts = existingRead.ledger.contracts.filter(c => c.id !== record.id);
-  nextContracts.push(record);
-  const nextLedger: MatterLedgerFile = { version: 1, contracts: nextContracts };
-  workspace.writeText(path, `${JSON.stringify(nextLedger, null, 2)}\n`);
-  return { record, path };
 }
 
 export function updateObligationStatus(
@@ -261,22 +415,64 @@ export function updateObligationStatus(
   contractId: string,
   obligationId: string,
   status: ObligationStatus,
+): { contract: ExecutedContractRecord; rolledForwardTo?: string } {
+  const safeMatterId = assertSafeMatterId(matterId);
+  const path = ledgerPathForMatter(safeMatterId);
+
+  return mutateLedgerWithRetry(workspace, path, ledger => {
+    const contract = ledger.contracts.find(c => c.id === contractId);
+    if (!contract) throw new Error(`Contract "${contractId}" not found in matter "${safeMatterId}".`);
+
+    const ob = contract.obligations.find(o => o.id === obligationId);
+    if (!ob) throw new Error(`Obligation "${obligationId}" not found in contract "${contractId}".`);
+
+    const now = new Date().toISOString();
+    let rolledForwardTo: string | undefined;
+
+    // H3: Completing a recurring obligation advances its dueDate to the next occurrence instead of ending it forever!
+    if (status === 'completed' && ob.recurring !== 'one_time' && ob.dueDate) {
+      const nextDue = advanceIsoDateByRecurrence(ob.dueDate, ob.recurring);
+      if (nextDue) {
+        ob.dueDate = nextDue;
+        ob.status = 'open';
+        ob.lastCompletedAt = now;
+        ob.completedCount = (ob.completedCount ?? 0) + 1;
+        rolledForwardTo = nextDue;
+      } else {
+        ob.status = status;
+        ob.lastCompletedAt = now;
+      }
+    } else {
+      ob.status = status;
+      if (status === 'completed') {
+        ob.lastCompletedAt = now;
+        ob.completedCount = (ob.completedCount ?? 0) + 1;
+      }
+    }
+    contract.updatedAt = now;
+    return {
+      nextLedger: ledger,
+      result: { contract, ...(rolledForwardTo ? { rolledForwardTo } : {}) },
+    };
+  });
+}
+
+export function updateContractStatus(
+  workspace: WorkspaceStore,
+  matterId: string,
+  contractId: string,
+  status: ContractStatus,
 ): ExecutedContractRecord {
   const safeMatterId = assertSafeMatterId(matterId);
   const path = ledgerPathForMatter(safeMatterId);
-  const { ledger, parseError } = readMatterLedger(workspace, safeMatterId);
-  if (parseError) throw new Error(parseError);
 
-  const contract = ledger.contracts.find(c => c.id === contractId);
-  if (!contract) throw new Error(`Contract "${contractId}" not found in matter "${safeMatterId}".`);
-
-  const ob = contract.obligations.find(o => o.id === obligationId);
-  if (!ob) throw new Error(`Obligation "${obligationId}" not found in contract "${contractId}".`);
-
-  ob.status = status;
-  contract.updatedAt = new Date().toISOString();
-  workspace.writeText(path, `${JSON.stringify(ledger, null, 2)}\n`);
-  return contract;
+  return mutateLedgerWithRetry(workspace, path, ledger => {
+    const contract = ledger.contracts.find(c => c.id === contractId);
+    if (!contract) throw new Error(`Contract "${contractId}" not found in matter "${safeMatterId}".`);
+    contract.status = status;
+    contract.updatedAt = new Date().toISOString();
+    return { nextLedger: ledger, result: contract };
+  });
 }
 
 export interface PortfolioQueryOptions {
@@ -331,23 +527,23 @@ export function queryPortfolio(
   const malformedLedgers: Array<{ matterId: string; path: string; error: string }> = [];
 
   for (const file of workspace.walkFiles('matters')) {
-    if (!file.path.endsWith(`/${LEDGER_FILENAME}`)) continue;
-    const info = workspace.classifyPath(file.path);
-    if (info.kind !== 'matter' || !info.matterId) continue;
-    const folded = info.matterId.normalize('NFKC').toLowerCase();
+    // M6: Only accept top-level `matters/<id>/obligations.json` (never nested backups!)
+    if (!isTopLevelLedgerPath(file.path)) continue;
+    const rawMatterId = file.path.split('/')[1]!;
+    const folded = rawMatterId.normalize('NFKC').toLowerCase();
     if (excludedSet.has(folded)) {
       excludedSeen.add(folded);
       continue;
     }
 
-    const { ledger, parseError } = readMatterLedger(workspace, info.matterId);
+    // M7: Read directly from `file.path` so Unicode / case-sensitive matter folders are never lost!
+    const { ledger, parseError } = readLedgerAtPath(workspace, file.path);
     if (parseError) {
-      malformedLedgers.push({ matterId: info.matterId, path: file.path, error: parseError });
+      malformedLedgers.push({ matterId: rawMatterId, path: file.path, error: parseError });
       continue;
     }
     for (const c of ledger.contracts) {
-      // Normalize matterId to canonical on-disk matter folder ID so callers cannot spoof it in JSON
-      allPermittedContracts.push({ ...c, matterId: info.matterId });
+      allPermittedContracts.push({ ...c, matterId: rawMatterId });
     }
   }
 
@@ -355,7 +551,7 @@ export function queryPortfolio(
   const lawFilter = opts.governingLaw?.trim().toLowerCase();
   const kwFilter = opts.keyword?.trim().toLowerCase();
 
-  const matchedContracts = allPermittedContracts.filter(c => {
+  let matchedContracts = allPermittedContracts.filter(c => {
     if (cpFilter && !c.counterparty.toLowerCase().includes(cpFilter)) return false;
     if (opts.documentType && c.documentType !== opts.documentType) return false;
     if (typeof opts.autoRenew === 'boolean' && c.autoRenew !== opts.autoRenew) return false;
@@ -379,10 +575,22 @@ export function queryPortfolio(
     return true;
   });
 
+  // M4: When querying `dueWithinDays`, default to open obligations, include active renewal/expiration dates,
+  // and filter matchedContracts to only contracts with matching items!
+  const effectiveObStatus: ObligationStatus | undefined =
+    opts.obligationStatus ?? (typeof opts.dueWithinDays === 'number' ? 'open' : undefined);
+
   const matchingObligations: PortfolioObligationMatch[] = [];
+  const contractsWithMatchingObs = new Set<string>();
+
   for (const c of matchedContracts) {
+    const coveredRenewalDates = new Set<string>();
+    const coveredExpDates = new Set<string>();
+
     for (const ob of c.obligations) {
-      if (opts.obligationStatus && ob.status !== opts.obligationStatus) continue;
+      if (ob.dueDate && ob.category === 'renewal') coveredRenewalDates.add(ob.dueDate);
+      if (ob.dueDate && c.expirationDate && ob.dueDate === c.expirationDate) coveredExpDates.add(ob.dueDate);
+      if (effectiveObStatus && ob.status !== effectiveObStatus) continue;
       let daysUntil: number | undefined;
       if (ob.dueDate) {
         const d = parseIsoDateToDay(ob.dueDate);
@@ -391,6 +599,7 @@ export function queryPortfolio(
       if (typeof opts.dueWithinDays === 'number') {
         if (daysUntil === undefined || daysUntil > opts.dueWithinDays) continue;
       }
+      contractsWithMatchingObs.add(`${c.matterId}::${c.id}`);
       matchingObligations.push({
         matterId: c.matterId,
         contractId: c.id,
@@ -400,6 +609,64 @@ export function queryPortfolio(
         ...(daysUntil !== undefined ? { daysUntil } : {}),
       });
     }
+
+    // M4: Include active contract renewal notice & expiration dates when querying open/due items
+    if (c.status === 'active' && (!effectiveObStatus || effectiveObStatus === 'open')) {
+      if (c.autoRenew && c.renewalNoticeDeadline && !coveredRenewalDates.has(c.renewalNoticeDeadline)) {
+        const d = parseIsoDateToDay(c.renewalNoticeDeadline);
+        if (d !== null) {
+          const daysUntil = d - todayDay;
+          if (typeof opts.dueWithinDays !== 'number' || daysUntil <= opts.dueWithinDays) {
+            contractsWithMatchingObs.add(`${c.matterId}::${c.id}`);
+            matchingObligations.push({
+              matterId: c.matterId,
+              contractId: c.id,
+              contractTitle: c.title,
+              counterparty: c.counterparty,
+              obligation: {
+                id: `${c.id}-renewal-notice`,
+                description: `Auto-renewal opt-out notice deadline (${c.renewalNoticeDays ?? 'notice'} days prior)`,
+                dueDate: c.renewalNoticeDeadline,
+                recurring: 'one_time',
+                owner: 'us',
+                category: 'renewal',
+                status: 'open',
+              },
+              daysUntil,
+            });
+          }
+        }
+      }
+      if (c.expirationDate && !coveredExpDates.has(c.expirationDate)) {
+        const d = parseIsoDateToDay(c.expirationDate);
+        if (d !== null) {
+          const daysUntil = d - todayDay;
+          if (typeof opts.dueWithinDays !== 'number' || daysUntil <= opts.dueWithinDays) {
+            contractsWithMatchingObs.add(`${c.matterId}::${c.id}`);
+            matchingObligations.push({
+              matterId: c.matterId,
+              contractId: c.id,
+              contractTitle: c.title,
+              counterparty: c.counterparty,
+              obligation: {
+                id: `${c.id}-expiration`,
+                description: `Agreement expiration date${c.autoRenew ? ' (auto-renews)' : ''}`,
+                dueDate: c.expirationDate,
+                recurring: 'one_time',
+                owner: 'mutual',
+                category: 'renewal',
+                status: 'open',
+              },
+              daysUntil,
+            });
+          }
+        }
+      }
+    }
+  }
+
+  if (typeof opts.dueWithinDays === 'number') {
+    matchedContracts = matchedContracts.filter(c => contractsWithMatchingObs.has(`${c.matterId}::${c.id}`));
   }
 
   matchingObligations.sort((a, b) => (a.daysUntil ?? 99_999) - (b.daysUntil ?? 99_999));

@@ -85,14 +85,17 @@ import {
 } from '@counsel-os/providers';
 import {
   ContractDocumentType,
+  ContractStatus,
   ObligationCategory,
   ObligationOwner,
   ObligationStatus,
   WorkspaceConflictError,
   WorkspaceStore,
+  ledgerPathForMatter,
   queryPortfolio,
   readMatterLedger,
   recordExecutedContract,
+  updateContractStatus,
   updateObligationStatus,
 } from '@counsel-os/storage';
 
@@ -1550,11 +1553,12 @@ export async function dispatchRpc(
             id: z.string().optional(),
             title: z.string().min(1).max(200),
             counterparty: z.string().min(1).max(200),
-            documentType: ContractDocumentType.default('Other'),
+            documentType: ContractDocumentType.optional(),
+            status: ContractStatus.optional(),
             executedPath: z.string().optional(),
             effectiveDate: z.string().optional(),
             expirationDate: z.string().optional(),
-            autoRenew: z.boolean().default(false),
+            autoRenew: z.boolean().optional(),
             renewalNoticeDays: z.number().int().min(0).max(730).optional(),
             renewalNoticeDeadline: z.string().optional(),
             liabilityCap: z.string().max(400).optional(),
@@ -1568,10 +1572,10 @@ export async function dispatchRpc(
                   id: z.string().optional(),
                   description: z.string().min(1).max(600),
                   dueDate: z.string().optional(),
-                  recurring: z.enum(['one_time', 'monthly', 'quarterly', 'annually']).default('one_time'),
-                  owner: ObligationOwner.default('mutual'),
-                  category: ObligationCategory.default('other'),
-                  status: ObligationStatus.default('open'),
+                  recurring: z.enum(['one_time', 'monthly', 'quarterly', 'annually']).optional(),
+                  owner: ObligationOwner.optional(),
+                  category: ObligationCategory.optional(),
+                  status: ObligationStatus.optional(),
                   clauseRef: z.string().max(120).optional(),
                 }),
               )
@@ -1583,10 +1587,10 @@ export async function dispatchRpc(
           return fail('not_found', `Matter not found: ${input.matterId}`);
         }
         const { matterId, ...contractInput } = input;
-        const { record, path } = recordExecutedContract(engine.workspace, matterId, contractInput);
+        const { record, path, warnings, updatedExisting } = recordExecutedContract(engine.workspace, matterId, contractInput);
         await engine.db.indexFile(engine.workspace, path).catch(() => {});
         broadcast({ event: 'ledger.updated', payload: { matterId } });
-        return ok({ record, path });
+        return ok({ record, path, warnings, updatedExisting });
       }
 
       case 'ledger.updateObligation': {
@@ -1598,15 +1602,31 @@ export async function dispatchRpc(
             status: ObligationStatus,
           })
           .parse(req.params);
-        const updated = updateObligationStatus(
+        const { contract, rolledForwardTo } = updateObligationStatus(
           engine.workspace,
           input.matterId,
           input.contractId,
           input.obligationId,
           input.status,
         );
+        // L3: Reindex ledger file so workspace_search reflects updated obligation status immediately!
+        await engine.db.indexFile(engine.workspace, ledgerPathForMatter(input.matterId)).catch(() => {});
         broadcast({ event: 'ledger.updated', payload: { matterId: input.matterId } });
-        return ok({ contract: updated });
+        return ok({ contract, ...(rolledForwardTo ? { rolledForwardTo } : {}) });
+      }
+
+      case 'ledger.updateContractStatus': {
+        const input = z
+          .object({
+            matterId: z.string().min(1),
+            contractId: z.string().min(1),
+            status: ContractStatus,
+          })
+          .parse(req.params);
+        const contract = updateContractStatus(engine.workspace, input.matterId, input.contractId, input.status);
+        await engine.db.indexFile(engine.workspace, ledgerPathForMatter(input.matterId)).catch(() => {});
+        broadcast({ event: 'ledger.updated', payload: { matterId: input.matterId } });
+        return ok({ contract });
       }
 
       case 'documents.redline': {

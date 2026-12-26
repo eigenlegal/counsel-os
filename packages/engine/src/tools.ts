@@ -51,6 +51,7 @@ import { getPrimitive, listPrimitiveNames } from '@counsel-os/methodology';
 import { isProviderAllowedByLocality, type ProviderDriver, type ToolDef } from '@counsel-os/providers';
 import {
   ContractDocumentType,
+  ContractStatus,
   ObligationCategory,
   ObligationOwner,
   ObligationStatus,
@@ -108,6 +109,7 @@ export interface ToolAssemblyContext {
     summary: string;
     data: Record<string, unknown>;
   }) => void;
+  onLedgerUpdated?: (info: { matterId: string }) => void;
 }
 
 const PROTECTED_TEXT_EXTS = new Set(['.md', '.txt']);
@@ -1282,16 +1284,17 @@ export function buildEngineTools(ctx: ToolAssemblyContext): ToolDef[] {
       mutating: true,
       enterpriseApproved: true,
       description:
-        'Record a signed/executed agreement and its key commercial terms (liability cap, governing law, auto-renewal notice window, special commitments, and ongoing obligations) into the active matter ledger so deadlines automatically appear in Deadlines & Docket and cross-portfolio queries.',
+        'Record or update a signed/executed agreement and its key commercial terms (liability cap, governing law, auto-renewal notice window, status, special commitments, and ongoing obligations) in the active matter ledger so deadlines automatically appear in Deadlines & Docket and portfolio queries. Pass `id` (or matching `executedPath` / `title` + `counterparty`) to safely update an existing record without erasing omitted fields or obligation statuses.',
       inputSchema: z.object({
         id: z.string().optional(),
         title: z.string().min(1).max(200),
         counterparty: z.string().min(1).max(200),
-        documentType: ContractDocumentType.default('Other'),
+        documentType: ContractDocumentType.optional(),
+        status: ContractStatus.optional(),
         executedPath: z.string().optional(),
         effectiveDate: z.string().optional(),
         expirationDate: z.string().optional(),
-        autoRenew: z.boolean().default(false),
+        autoRenew: z.boolean().optional(),
         renewalNoticeDays: z.number().int().min(0).max(730).optional(),
         renewalNoticeDeadline: z.string().optional(),
         liabilityCap: z.string().max(400).optional(),
@@ -1305,10 +1308,10 @@ export function buildEngineTools(ctx: ToolAssemblyContext): ToolDef[] {
               id: z.string().optional(),
               description: z.string().min(1).max(600),
               dueDate: z.string().optional(),
-              recurring: z.enum(['one_time', 'monthly', 'quarterly', 'annually']).default('one_time'),
-              owner: ObligationOwner.default('mutual'),
-              category: ObligationCategory.default('other'),
-              status: ObligationStatus.default('open'),
+              recurring: z.enum(['one_time', 'monthly', 'quarterly', 'annually']).optional(),
+              owner: ObligationOwner.optional(),
+              category: ObligationCategory.optional(),
+              status: ObligationStatus.optional(),
               clauseRef: z.string().max(120).optional(),
             }),
           )
@@ -1319,11 +1322,12 @@ export function buildEngineTools(ctx: ToolAssemblyContext): ToolDef[] {
         id?: string;
         title: string;
         counterparty: string;
-        documentType: z.infer<typeof ContractDocumentType>;
+        documentType?: z.infer<typeof ContractDocumentType>;
+        status?: z.infer<typeof ContractStatus>;
         executedPath?: string;
         effectiveDate?: string;
         expirationDate?: string;
-        autoRenew: boolean;
+        autoRenew?: boolean;
         renewalNoticeDays?: number;
         renewalNoticeDeadline?: string;
         liabilityCap?: string;
@@ -1335,10 +1339,10 @@ export function buildEngineTools(ctx: ToolAssemblyContext): ToolDef[] {
           id?: string;
           description: string;
           dueDate?: string;
-          recurring: 'one_time' | 'monthly' | 'quarterly' | 'annually';
-          owner: z.infer<typeof ObligationOwner>;
-          category: z.infer<typeof ObligationCategory>;
-          status: z.infer<typeof ObligationStatus>;
+          recurring?: 'one_time' | 'monthly' | 'quarterly' | 'annually';
+          owner?: z.infer<typeof ObligationOwner>;
+          category?: z.infer<typeof ObligationCategory>;
+          status?: z.infer<typeof ObligationStatus>;
           clauseRef?: string;
         }>;
       }) => {
@@ -1354,23 +1358,26 @@ export function buildEngineTools(ctx: ToolAssemblyContext): ToolDef[] {
         }
         assertTargetMatterWritable(ctx, targetLedgerPath, sourcePaths, disallowed);
 
-        const { record, path } = recordExecutedContract(ctx.workspace, ctx.activeMatterId, input);
+        const { record, path, warnings, updatedExisting } = recordExecutedContract(ctx.workspace, ctx.activeMatterId, input);
         await ctx.db.indexFile(ctx.workspace, path).catch(() => {});
+        // M2: Broadcast live ledger update so open Deadlines & Portfolio views refresh immediately!
+        ctx.onLedgerUpdated?.({ matterId: ctx.activeMatterId });
 
         const openObs = record.obligations.filter(o => o.status === 'open');
         ctx.onCard?.({
           cardKind: 'obligation_ledger',
-          title: `Executed Contract Logged · ${record.title}`,
+          title: `${updatedExisting ? 'Executed Contract Updated' : 'Executed Contract Logged'} · ${record.title}`,
           summary:
-            `Recorded ${record.documentType} with ${record.counterparty}` +
+            `${updatedExisting ? 'Updated' : 'Recorded'} ${record.documentType} with ${record.counterparty}` +
             (record.renewalNoticeDeadline ? ` · Renewal notice due ${record.renewalNoticeDeadline}` : '') +
             ` · ${openObs.length} open obligation${openObs.length === 1 ? '' : 's'} synced to Deadlines & Docket.`,
           data: {
             contract: record,
             ledgerPath: path,
+            ...(warnings.length > 0 ? { warnings } : {}),
           },
         });
-        return { recorded: true, path, contract: record };
+        return { recorded: true, updatedExisting, path, contract: record, warnings };
       },
     },
     {
@@ -1423,12 +1430,19 @@ export function buildEngineTools(ctx: ToolAssemblyContext): ToolDef[] {
             (res.excludedMattersCount > 0
               ? ` (${res.excludedMattersCount} stricter-privacy matter${res.excludedMattersCount === 1 ? '' : 's'} omitted)`
               : '') +
+            (res.malformedLedgers.length > 0
+              ? ` · ${res.malformedLedgers.length} unreadable ledger${res.malformedLedgers.length === 1 ? '' : 's'}`
+              : '') +
             '.',
           data: {
             contracts: res.contracts.slice(0, 25),
+            totalMatchedContracts: res.contracts.length,
             matchingObligations: res.matchingObligations.slice(0, 25),
+            totalMatchedObligations: res.matchingObligations.length,
             totalPermittedContracts: res.totalPermittedContracts,
             excludedMattersCount: res.excludedMattersCount,
+            malformedLedgers: res.malformedLedgers,
+            driverLocality: ctx.driver.capabilities.locality,
           },
         });
         return res;

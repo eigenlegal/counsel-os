@@ -542,6 +542,7 @@ describe('Milestone A: Bracket Scanner, Restraint Check, Round Intelligence & Cl
     );
 
     const cards: Array<{ cardKind: string; title: string; data: Record<string, unknown> }> = [];
+    const ledgerUpdatedMatters: string[] = [];
     const cloudTools = buildEngineTools({
       workspace,
       db,
@@ -551,9 +552,10 @@ describe('Milestone A: Bracket Scanner, Restraint Check, Round Intelligence & Cl
       threadId: 't-std',
       runId: 'r-std',
       onCard: c => cards.push({ cardKind: c.cardKind, title: c.title, data: c.data }),
+      onLedgerUpdated: info => ledgerUpdatedMatters.push(info.matterId),
     });
 
-    // 1. record_executed_contract logs standard contract and emits obligation_ledger card
+    // 1. record_executed_contract logs standard contract, emits obligation_ledger card, and broadcasts ledger.updated (M2)
     const recRes = (await cloudTools.find(t => t.name === 'record_executed_contract')!.execute(
       {
         title: 'Acme Services MSA',
@@ -574,6 +576,7 @@ describe('Milestone A: Bracket Scanner, Restraint Check, Round Intelligence & Cl
     expect(recRes.recorded).toBe(true);
     expect(recRes.contract.renewalNoticeDeadline).toBe('2027-05-01');
     expect(cards.some(c => c.cardKind === 'obligation_ledger')).toBe(true);
+    expect(ledgerUpdatedMatters).toEqual([stdMatter.id]);
 
     // 2. portfolio_query on cloud driver MUST exclude local_only Cobalt contract!
     const portRes = (await cloudTools.find(t => t.name === 'portfolio_query')!.execute(

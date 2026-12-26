@@ -270,7 +270,7 @@ function ClientBriefCard({
         )}
 
         {exportErr && (
-          <div className="muted" style={{ color: 'var(--crimson)', fontSize: 12.5 }}>
+          <div className="muted" style={{ color: 'var(--danger)', fontSize: 12.5 }}>
             {exportErr}
           </div>
         )}
@@ -304,7 +304,13 @@ function ClientBriefCard({
         <div className="slip-actions">
           <CopyButton label="Copy Client Brief" text={copyText} onCopyText={onCopyText} variant="primary" />
           {onExportBriefPdf && (
-            <Button size="sm" variant="secondary" disabled={exporting} onClick={() => void handleExportPdf()}>
+            <Button
+              size="sm"
+              variant="secondary"
+              disabled={exporting || !matterId}
+              title={!matterId ? 'Open a matter to save an exported PDF brief into its folder' : 'Save a formatted PDF brief into this matter folder'}
+              onClick={() => void handleExportPdf()}
+            >
               <Download size={12} /> {exporting ? 'Exporting PDF…' : exported ? 'Export New PDF Copy' : 'Export PDF Brief'}
             </Button>
           )}
@@ -480,6 +486,20 @@ export function InlineLegalCard({
       liabilityCap?: string;
       governingLaw?: string;
     }>;
+    const totalMatchedContracts = asNumber(data['totalMatchedContracts'], contracts.length);
+    const matchingObligations = (Array.isArray(data['matchingObligations']) ? data['matchingObligations'] : []) as Array<{
+      matterId: string;
+      contractTitle: string;
+      counterparty: string;
+      daysUntil?: number;
+      obligation: { id: string; description: string; dueDate?: string; category: string; status: string };
+    }>;
+    const totalMatchedObligations = asNumber(data['totalMatchedObligations'], matchingObligations.length);
+    const malformedLedgers = (Array.isArray(data['malformedLedgers']) ? data['malformedLedgers'] : []) as Array<{
+      matterId: string;
+      path: string;
+      error: string;
+    }>;
     const excludedCount = asNumber(data['excludedMattersCount']);
 
     return (
@@ -490,7 +510,7 @@ export function InlineLegalCard({
             {title}
           </span>
           <Badge tone="neutral">
-            {contracts.length} {contracts.length === 1 ? 'contract' : 'contracts'}
+            {totalMatchedContracts} {totalMatchedContracts === 1 ? 'contract' : 'contracts'}
           </Badge>
         </div>
         <div className="action-card-body">
@@ -498,7 +518,13 @@ export function InlineLegalCard({
 
           {excludedCount > 0 && (
             <div className="muted" style={{ fontSize: 12.5 }}>
-              Privacy notice: {excludedCount} stricter-privacy {excludedCount === 1 ? 'matter was' : 'matters were'} excluded from this cloud query.
+              Privacy notice: {excludedCount} stricter-privacy {excludedCount === 1 ? 'matter was' : 'matters were'} excluded by the active matter/model privacy policy.
+            </div>
+          )}
+
+          {malformedLedgers.length > 0 && (
+            <div style={{ fontSize: 12.5, color: 'var(--danger)' }}>
+              Warning: {malformedLedgers.length} unreadable ledger {malformedLedgers.length === 1 ? 'file' : 'files'} ({malformedLedgers.map(m => m.matterId).join(', ')}) — inspect in Deadlines &amp; Portfolio.
             </div>
           )}
 
@@ -536,6 +562,36 @@ export function InlineLegalCard({
                   ))}
                 </tbody>
               </table>
+              {totalMatchedContracts > contracts.length && (
+                <div className="muted" style={{ fontSize: 12, marginTop: 6 }}>
+                  Showing first {contracts.length} of {totalMatchedContracts} matching contracts.
+                </div>
+              )}
+            </div>
+          )}
+
+          {matchingObligations.length > 0 && (
+            <div style={{ paddingTop: 6, borderTop: '1px solid var(--border)' }}>
+              <div className="muted" style={{ fontWeight: 600, fontSize: 12.5, marginBottom: 6 }}>
+                Matching Obligations &amp; Deadlines ({totalMatchedObligations})
+              </div>
+              <ul className="inline-detail-list">
+                {matchingObligations.slice(0, 12).map((m, idx) => (
+                  <li key={`${m.matterId}-${m.obligation.id}-${idx}`}>
+                    <CalendarClock size={13} style={{ color: 'var(--forest)', flexShrink: 0, marginTop: 2 }} />
+                    <span>
+                      {m.obligation.dueDate ? <strong>{m.obligation.dueDate} — </strong> : null}
+                      <strong>{m.contractTitle}:</strong> {m.obligation.description}{' '}
+                      <span className="muted">({m.counterparty} · {m.obligation.status})</span>
+                    </span>
+                  </li>
+                ))}
+              </ul>
+              {totalMatchedObligations > Math.min(12, matchingObligations.length) && (
+                <div className="muted" style={{ fontSize: 12, marginTop: 4 }}>
+                  Showing first {Math.min(12, matchingObligations.length)} of {totalMatchedObligations} matching obligations.
+                </div>
+              )}
             </div>
           )}
         </div>
@@ -842,7 +898,7 @@ export function InlineLegalCard({
               <strong>{applied}</strong> {applied === 1 ? 'edit' : 'edits'} applied
             </span>
             {skippedCount > 0 && (
-              <span className="inline-stat" style={{ color: 'var(--crimson)', borderColor: 'var(--crimson-border)', background: 'var(--crimson-soft)' }}>
+              <span className="inline-stat" style={{ color: 'var(--danger)', borderColor: 'var(--danger-border)', background: 'var(--danger-soft)' }}>
                 <strong>{skippedCount}</strong> skipped
               </span>
             )}
@@ -865,13 +921,13 @@ export function InlineLegalCard({
 
           {skipped.length > 0 && (
             <div className="outbound-checklist">
-              <div style={{ fontWeight: 600, fontSize: 12.5, color: 'var(--crimson)', marginBottom: 4 }}>
+              <div style={{ fontWeight: 600, fontSize: 12.5, color: 'var(--danger)', marginBottom: 4 }}>
                 {skippedCount} {skippedCount === 1 ? 'edit was' : 'edits were'} NOT applied — review before sending
               </div>
               <ul className="inline-detail-list">
                 {skipped.map((s, idx) => (
                   <li key={idx}>
-                    <AlertCircle size={13} style={{ color: 'var(--crimson)', flexShrink: 0, marginTop: 2 }} />
+                    <AlertCircle size={13} style={{ color: 'var(--danger)', flexShrink: 0, marginTop: 2 }} />
                     <span>
                       <strong>{s.reason ?? 'unmatched'}:</strong>{' '}
                       {s.current ? `“${s.current.slice(0, 120)}”` : `Edit #${(s.index ?? idx) + 1}`}

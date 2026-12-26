@@ -114,6 +114,7 @@ interface ExecutedContractSummary {
   title: string;
   counterparty: string;
   documentType: string;
+  status?: 'active' | 'renewed' | 'terminated' | 'expired';
   executedPath?: string;
   effectiveDate?: string;
   expirationDate?: string;
@@ -439,8 +440,11 @@ export function App({ client }: { client: CounselClient }) {
   const [batchSummaryByMatter, setBatchSummaryByMatter] = useState<Record<string, string>>({});
   const [docket, setDocket] = useState<DocketReport | null>(null);
   const [docketError, setDocketError] = useState<string>('');
+  const [docketNotice, setDocketNotice] = useState<string>('');
   const [docketTab, setDocketTab] = useState<'deadlines' | 'portfolio'>('deadlines');
   const [portfolioContracts, setPortfolioContracts] = useState<ExecutedContractSummary[]>([]);
+  const [malformedLedgers, setMalformedLedgers] = useState<Array<{ matterId: string; path: string; error: string }>>([]);
+  const [updatingObligationKey, setUpdatingObligationKey] = useState<string | null>(null);
   const [portfolioSearch, setPortfolioSearch] = useState('');
   const [portfolioAutoRenewOnly, setPortfolioAutoRenewOnly] = useState(false);
 
@@ -892,11 +896,16 @@ export function App({ client }: { client: CounselClient }) {
         void client.call<MatterSummary[]>('matters.list').then(list => setMatters(dedupeMatters(list)));
       } else if (notif.event === 'ledger.updated') {
         if (surfaceRef.current === 'docket') {
-          void client.call<DocketReport>('docket.sweep', { windowDays: 60 }).then(setDocket).catch(() => {});
+          void client.call<DocketReport>('docket.sweep', { windowDays: 60 }).then(setDocket).catch(err =>
+            setDocketError(err instanceof Error ? err.message : 'Could not refresh deadlines.'),
+          );
           void client
-            .call<{ contracts: ExecutedContractSummary[] }>('ledger.list')
-            .then(r => setPortfolioContracts(r.contracts ?? []))
-            .catch(() => {});
+            .call<{ contracts: ExecutedContractSummary[]; malformedLedgers?: Array<{ matterId: string; path: string; error: string }> }>('ledger.list')
+            .then(r => {
+              setPortfolioContracts(r.contracts ?? []);
+              setMalformedLedgers(r.malformedLedgers ?? []);
+            })
+            .catch(err => setDocketError(err instanceof Error ? err.message : 'Could not refresh portfolio.'));
         }
       } else if (notif.event === 'connector.updated') {
         setConnectors(notif.payload as ConnectorStatus[]);
@@ -1094,14 +1103,18 @@ export function App({ client }: { client: CounselClient }) {
       }
     } else if (surface === 'docket') {
       setDocketError('');
+      setDocketNotice('');
       void client
         .call<DocketReport>('docket.sweep', { windowDays: 60 })
         .then(setDocket)
         .catch(err => setDocketError(err instanceof Error ? err.message : 'Could not load deadlines.'));
       void client
-        .call<{ contracts: ExecutedContractSummary[] }>('ledger.list')
-        .then(r => setPortfolioContracts(r.contracts ?? []))
-        .catch(() => {});
+        .call<{ contracts: ExecutedContractSummary[]; malformedLedgers?: Array<{ matterId: string; path: string; error: string }> }>('ledger.list')
+        .then(r => {
+          setPortfolioContracts(r.contracts ?? []);
+          setMalformedLedgers(r.malformedLedgers ?? []);
+        })
+        .catch(err => setDocketError(err instanceof Error ? err.message : 'Could not load executed contracts portfolio.'));
     } else if (surface === 'models') {
       void client.call<ProviderCapabilityReport[]>('providers.probe').then(setProbeReports).catch(() => {});
       void client
@@ -1265,9 +1278,14 @@ export function App({ client }: { client: CounselClient }) {
     obligationId: string,
     currentStatus: 'open' | 'completed' | 'waived',
   ) {
+    const key = `${matterId}::${contractId}::${obligationId}`;
+    if (updatingObligationKey === key) return;
+    setUpdatingObligationKey(key);
+    setDocketError('');
+    setDocketNotice('');
     const nextStatus = currentStatus === 'open' ? 'completed' : 'open';
     try {
-      await client.call('ledger.updateObligation', {
+      const updated = await client.call<{ rolledForwardTo?: string }>('ledger.updateObligation', {
         matterId,
         contractId,
         obligationId,
@@ -1275,12 +1293,39 @@ export function App({ client }: { client: CounselClient }) {
       });
       const [dRes, lRes] = await Promise.all([
         client.call<DocketReport>('docket.sweep', { windowDays: 60 }),
-        client.call<{ contracts: ExecutedContractSummary[] }>('ledger.list'),
+        client.call<{ contracts: ExecutedContractSummary[]; malformedLedgers?: Array<{ matterId: string; path: string; error: string }> }>('ledger.list'),
       ]);
       setDocket(dRes);
       setPortfolioContracts(lRes.contracts ?? []);
+      setMalformedLedgers(lRes.malformedLedgers ?? []);
+      if (updated.rolledForwardTo) {
+        setDocketNotice(`Recurring obligation completed — automatically rolled forward to ${updated.rolledForwardTo}.`);
+      }
     } catch (err) {
       setDocketError(err instanceof Error ? err.message : 'Could not update obligation status.');
+    } finally {
+      setUpdatingObligationKey(null);
+    }
+  }
+
+  async function handleUpdateContractStatus(
+    matterId: string,
+    contractId: string,
+    status: 'active' | 'renewed' | 'terminated' | 'expired',
+  ) {
+    setDocketError('');
+    setDocketNotice('');
+    try {
+      await client.call('ledger.updateContractStatus', { matterId, contractId, status });
+      const [dRes, lRes] = await Promise.all([
+        client.call<DocketReport>('docket.sweep', { windowDays: 60 }),
+        client.call<{ contracts: ExecutedContractSummary[]; malformedLedgers?: Array<{ matterId: string; path: string; error: string }> }>('ledger.list'),
+      ]);
+      setDocket(dRes);
+      setPortfolioContracts(lRes.contracts ?? []);
+      setMalformedLedgers(lRes.malformedLedgers ?? []);
+    } catch (err) {
+      setDocketError(err instanceof Error ? err.message : 'Could not update contract status.');
     }
   }
 
@@ -2358,7 +2403,7 @@ export function App({ client }: { client: CounselClient }) {
                       }}
                     />
                     {voiceError && (
-                      <div className="muted" style={{ color: 'var(--crimson)', fontSize: 12, padding: '2px 2px 4px' }}>
+                      <div className="muted" style={{ color: 'var(--danger)', fontSize: 12, padding: '2px 2px 4px' }}>
                         {voiceError}
                       </div>
                     )}
@@ -2592,6 +2637,11 @@ export function App({ client }: { client: CounselClient }) {
                     <div style={{ color: 'var(--danger)', fontSize: 13.5 }}>{docketError}</div>
                   </Card>
                 )}
+                {docketNotice && (
+                  <Card tone="subtle">
+                    <div style={{ fontSize: 13, color: 'var(--forest)' }}>{docketNotice}</div>
+                  </Card>
+                )}
 
                 <Tabs value={docketTab} onValueChange={v => setDocketTab(v as 'deadlines' | 'portfolio')}>
                   <TabsList>
@@ -2638,6 +2688,20 @@ export function App({ client }: { client: CounselClient }) {
 
                   <TabsContent value="portfolio" style={{ marginTop: 14 }}>
                     <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
+                      {malformedLedgers.length > 0 && (
+                        <Card tone="danger">
+                          <strong style={{ color: 'var(--danger)', fontSize: 13.5 }}>
+                            {malformedLedgers.length} unreadable ledger {malformedLedgers.length === 1 ? 'file' : 'files'}
+                          </strong>
+                          <ul style={{ margin: '6px 0 0', paddingLeft: 18, fontSize: 12.5 }}>
+                            {malformedLedgers.map((m, idx) => (
+                              <li key={idx}>
+                                <strong>{m.path}:</strong> {m.error}
+                              </li>
+                            ))}
+                          </ul>
+                        </Card>
+                      )}
                       <Card style={{ display: 'flex', gap: 12, alignItems: 'center', flexWrap: 'wrap', padding: 12 }}>
                         <input
                           aria-label="Filter executed contracts"
@@ -2664,43 +2728,71 @@ export function App({ client }: { client: CounselClient }) {
                             In any matter chat, ask Counsel OS to record the signed agreement and obligations (for example: “Log this executed MSA and track its auto-renewal window and SOC 2 obligation”).
                           </div>
                         </Card>
-                      ) : (
-                        portfolioContracts
-                          .filter(c => {
-                            if (portfolioAutoRenewOnly && !c.autoRenew) return false;
-                            const q = portfolioSearch.trim().toLowerCase();
-                            if (!q) return true;
-                            return [
-                              c.title,
-                              c.counterparty,
-                              c.documentType,
-                              c.liabilityCap ?? '',
-                              c.governingLaw ?? '',
-                              ...c.specialCommitments,
-                              ...c.obligations.map(o => o.description),
-                            ]
-                              .join(' ')
-                              .toLowerCase()
-                              .includes(q);
-                          })
-                          .map(c => (
-                            <Card key={`${c.matterId}-${c.id}`} style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-                              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: 10, flexWrap: 'wrap' }}>
-                                <div>
-                                  <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-                                    <strong style={{ fontSize: 15 }}>{c.title}</strong>
-                                    <Badge tone="neutral">{c.documentType}</Badge>
-                                    {c.autoRenew && <Badge tone="warning">Auto-Renew</Badge>}
-                                  </div>
-                                  <div className="muted" style={{ marginTop: 2, fontSize: 12.5 }}>
-                                    {c.counterparty} ·{' '}
-                                    <button className="link-btn" onClick={() => selectMatter(c.matterId, 'matter')}>
-                                      Open Matter ({matterTitleById.get(c.matterId) ?? c.matterId})
-                                    </button>
-                                  </div>
+                      ) : (() => {
+                        const filtered = portfolioContracts.filter(c => {
+                          if (portfolioAutoRenewOnly && !c.autoRenew) return false;
+                          const q = portfolioSearch.trim().toLowerCase();
+                          if (!q) return true;
+                          return [
+                            c.title,
+                            c.counterparty,
+                            c.documentType,
+                            c.liabilityCap ?? '',
+                            c.governingLaw ?? '',
+                            ...c.specialCommitments,
+                            ...c.obligations.map(o => o.description),
+                          ]
+                            .join(' ')
+                            .toLowerCase()
+                            .includes(q);
+                        });
+                        if (filtered.length === 0) {
+                          return (
+                            <Card tone="subtle">
+                              <strong>No contracts match your filter</strong>
+                              <div className="muted" style={{ marginTop: 4 }}>
+                                Clear the search query or auto-renew filter to view all {portfolioContracts.length} executed contracts.
+                              </div>
+                            </Card>
+                          );
+                        }
+                        return filtered.map(c => (
+                          <Card key={`${c.matterId}-${c.id}`} style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+                            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: 10, flexWrap: 'wrap' }}>
+                              <div>
+                                <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                                  <strong style={{ fontSize: 15 }}>{c.title}</strong>
+                                  <Badge tone="neutral">{c.documentType}</Badge>
+                                  {c.status && c.status !== 'active' && <Badge tone="neutral">{c.status}</Badge>}
+                                  {c.autoRenew && (c.status ?? 'active') === 'active' && <Badge tone="warning">Auto-Renew</Badge>}
                                 </div>
+                                <div className="muted" style={{ marginTop: 2, fontSize: 12.5 }}>
+                                  {c.counterparty} ·{' '}
+                                  <button className="link-btn" onClick={() => selectMatter(c.matterId, 'matter')}>
+                                    Open Matter ({matterTitleById.get(c.matterId) ?? c.matterId})
+                                  </button>
+                                </div>
+                              </div>
+                              <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' }}>
+                                <SelectField
+                                  aria-label={`Status for ${c.title}`}
+                                  value={c.status ?? 'active'}
+                                  onValueChange={v =>
+                                    void handleUpdateContractStatus(
+                                      c.matterId,
+                                      c.id,
+                                      v as 'active' | 'renewed' | 'terminated' | 'expired',
+                                    )
+                                  }
+                                  options={[
+                                    { value: 'active', label: 'Active' },
+                                    { value: 'renewed', label: 'Renewed' },
+                                    { value: 'terminated', label: 'Terminated' },
+                                    { value: 'expired', label: 'Expired' },
+                                  ]}
+                                />
                                 {c.executedPath && (
-                                  <div style={{ display: 'flex', gap: 6 }}>
+                                  <>
                                     <Button size="sm" variant="secondary" onClick={() => void handleOpenOrDownload(c.executedPath!)}>
                                       Open Executed Copy
                                     </Button>
@@ -2709,35 +2801,39 @@ export function App({ client }: { client: CounselClient }) {
                                         <FolderOpen size={12} /> Reveal
                                       </Button>
                                     )}
-                                  </div>
+                                  </>
                                 )}
                               </div>
+                            </div>
 
-                              <div className="ledger-kv-grid">
-                                <div className="ledger-kv-cell">
-                                  <div className="muted" style={{ fontSize: 11.5 }}>Liability Cap</div>
-                                  <div style={{ fontSize: 13, marginTop: 2 }}>{c.liabilityCap || '—'}</div>
-                                </div>
-                                <div className="ledger-kv-cell">
-                                  <div className="muted" style={{ fontSize: 11.5 }}>Governing Law</div>
-                                  <div style={{ fontSize: 13, marginTop: 2 }}>{c.governingLaw || '—'}</div>
-                                </div>
-                                <div className="ledger-kv-cell">
-                                  <div className="muted" style={{ fontSize: 11.5 }}>Renewal Notice Cutoff</div>
-                                  <div style={{ fontSize: 13, marginTop: 2 }}>{c.renewalNoticeDeadline || (c.autoRenew ? 'Auto-renew' : 'None')}</div>
-                                </div>
-                                <div className="ledger-kv-cell">
-                                  <div className="muted" style={{ fontSize: 11.5 }}>Expiration</div>
-                                  <div style={{ fontSize: 13, marginTop: 2 }}>{c.expirationDate || '—'}</div>
-                                </div>
+                            <div className="ledger-kv-grid">
+                              <div className="ledger-kv-cell">
+                                <div className="muted" style={{ fontSize: 11.5 }}>Liability Cap</div>
+                                <div style={{ fontSize: 13, marginTop: 2 }}>{c.liabilityCap || '—'}</div>
                               </div>
+                              <div className="ledger-kv-cell">
+                                <div className="muted" style={{ fontSize: 11.5 }}>Governing Law</div>
+                                <div style={{ fontSize: 13, marginTop: 2 }}>{c.governingLaw || '—'}</div>
+                              </div>
+                              <div className="ledger-kv-cell">
+                                <div className="muted" style={{ fontSize: 11.5 }}>Renewal Notice Cutoff</div>
+                                <div style={{ fontSize: 13, marginTop: 2 }}>{c.renewalNoticeDeadline || (c.autoRenew ? 'Auto-renew' : 'None')}</div>
+                              </div>
+                              <div className="ledger-kv-cell">
+                                <div className="muted" style={{ fontSize: 11.5 }}>Expiration</div>
+                                <div style={{ fontSize: 13, marginTop: 2 }}>{c.expirationDate || '—'}</div>
+                              </div>
+                            </div>
 
-                              {c.obligations.length > 0 && (
-                                <div style={{ display: 'flex', flexDirection: 'column', gap: 6, paddingTop: 6, borderTop: '1px solid var(--border)' }}>
-                                  <div className="muted" style={{ fontWeight: 600, fontSize: 12 }}>
-                                    Obligations ({c.obligations.filter(o => o.status === 'open').length} open / {c.obligations.length} total)
-                                  </div>
-                                  {c.obligations.map(ob => (
+                            {c.obligations.length > 0 && (
+                              <div style={{ display: 'flex', flexDirection: 'column', gap: 6, paddingTop: 6, borderTop: '1px solid var(--border)' }}>
+                                <div className="muted" style={{ fontWeight: 600, fontSize: 12 }}>
+                                  Obligations ({c.obligations.filter(o => o.status === 'open').length} open / {c.obligations.length} total)
+                                </div>
+                                {c.obligations.map(ob => {
+                                  const obKey = `${c.matterId}::${c.id}::${ob.id}`;
+                                  const busy = updatingObligationKey === obKey;
+                                  return (
                                     <div key={ob.id} className="exec-file-row">
                                       <div style={{ flex: 1 }}>
                                         <span style={{ fontSize: 13, textDecoration: ob.status !== 'open' ? 'line-through' : 'none', opacity: ob.status !== 'open' ? 0.65 : 1 }}>
@@ -2745,23 +2841,33 @@ export function App({ client }: { client: CounselClient }) {
                                           {ob.description}
                                         </span>
                                         <div className="muted" style={{ fontSize: 11.5 }}>
-                                          {ob.owner} · {ob.category}{ob.clauseRef ? ` · ${ob.clauseRef}` : ''}
+                                          {ob.owner} · {ob.category}
+                                          {ob.recurring !== 'one_time' ? ` · ${ob.recurring}` : ''}
+                                          {ob.clauseRef ? ` · ${ob.clauseRef}` : ''}
                                         </div>
                                       </div>
                                       <Button
                                         size="sm"
                                         variant={ob.status === 'open' ? 'secondary' : 'ghost'}
+                                        disabled={busy}
                                         onClick={() => void handleToggleObligationStatus(c.matterId, c.id, ob.id, ob.status)}
                                       >
-                                        {ob.status === 'open' ? 'Mark Done' : 'Reopen'}
+                                        {busy
+                                          ? 'Updating…'
+                                          : ob.status === 'open'
+                                            ? ob.recurring !== 'one_time'
+                                              ? 'Complete Cycle'
+                                              : 'Mark Done'
+                                            : 'Reopen'}
                                       </Button>
                                     </div>
-                                  ))}
-                                </div>
-                              )}
-                            </Card>
-                          ))
-                      )}
+                                  );
+                                })}
+                              </div>
+                            )}
+                          </Card>
+                        ));
+                      })()}
                     </div>
                   </TabsContent>
                 </Tabs>

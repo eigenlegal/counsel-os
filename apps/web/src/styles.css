@@ -1594,7 +1594,7 @@ body,
   flex-shrink: 0;
 }
 .voice-btn-active {
-  box-shadow: 0 0 0 2px var(--crimson-soft);
+  box-shadow: 0 0 0 2px var(--danger-soft);
 }
 
 /* ── Executed Contract Ledger, Portfolio Table & Client Brief (Milestone C) ── */
@@ -1634,7 +1634,7 @@ body,
 .portfolio-table th {
   font-size: 11.5px;
   font-weight: 600;
-  color: var(--ink-muted);
+  color: var(--muted);
   text-transform: uppercase;
   letter-spacing: 0.03em;
   background: var(--surface-subtle);
