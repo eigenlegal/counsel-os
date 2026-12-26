@@ -588,6 +588,10 @@ body,
   margin: 0 auto;
 }
 
+.messages > * {
+  flex-shrink: 0;
+}
+
 .msg {
   padding: 13px 16px;
   border-radius: var(--radius-md);
@@ -628,6 +632,7 @@ body,
 
 /* Artifact & Review Slip cards — refined full-border editorial cards (NO colored left border) */
 .action-card {
+  flex-shrink: 0;
   background: var(--surface);
   border: 1px solid var(--border);
   border-radius: var(--radius-md);

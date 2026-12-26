@@ -215,9 +215,8 @@ function eventsToChatItems(
 
 export function App({ client }: { client: CounselClient }) {
   const [connStatus, setConnStatus] = useState<ConnectionStatus>(client.getStatus());
-  const [initialLoaded, setInitialLoaded] = useState(false);
-  const [onboardingDismissed, setOnboardingDismissed] = useState(false);
-  const [forceOnboarding, setForceOnboarding] = useState(false);
+  const [onboardingOpen, setOnboardingOpen] = useState(false);
+  const onboardingCheckedRef = useRef(false);
 
   const [workspaceRoot, setWorkspaceRoot] = useState<string>(client.conn.workspaceRoot ?? '');
   const [surface, setSurface] = useState<ActiveSurface>('matter');
@@ -347,8 +346,7 @@ export function App({ client }: { client: CounselClient }) {
     [probeReports],
   );
 
-  const showOnboardingWizard =
-    initialLoaded && (forceOnboarding || (providers.length === 0 && !onboardingDismissed));
+  const showOnboardingWizard = onboardingOpen;
 
   function selectMatter(nextMatterId: string | null, nextSurface: ActiveSurface = 'matter') {
     if (nextMatterId === activeMatterIdRef.current && nextSurface === surfaceRef.current) {
@@ -413,7 +411,12 @@ export function App({ client }: { client: CounselClient }) {
         /* ignore */
       }
     }
-    setInitialLoaded(true);
+    if (!onboardingCheckedRef.current) {
+      onboardingCheckedRef.current = true;
+      if (info.providers.length === 0) {
+        setOnboardingOpen(true);
+      }
+    }
   }
 
   async function refreshMatterFilesOnly(matterId: string) {
@@ -1222,8 +1225,7 @@ export function App({ client }: { client: CounselClient }) {
             setPracticeLoaded(true);
           }}
           onMatterReady={async (matterId, opts) => {
-            setOnboardingDismissed(true);
-            setForceOnboarding(false);
+            setOnboardingOpen(false);
             await refreshAll();
             selectMatter(matterId, 'matter');
             await loadMatterDetail(matterId);
@@ -1232,8 +1234,7 @@ export function App({ client }: { client: CounselClient }) {
             }
           }}
           onSkip={() => {
-            setOnboardingDismissed(true);
-            setForceOnboarding(false);
+            setOnboardingOpen(false);
           }}
         />
       ) : (
@@ -1464,7 +1465,7 @@ export function App({ client }: { client: CounselClient }) {
                           Connect OpenAI, Anthropic, Google Gemini, or a private local model in under a minute.
                         </div>
                       </div>
-                      <Button variant="forest" onClick={() => setForceOnboarding(true)}>
+                      <Button variant="forest" onClick={() => setOnboardingOpen(true)}>
                         Open Guided Setup
                       </Button>
                     </Card>
@@ -2263,7 +2264,7 @@ export function App({ client }: { client: CounselClient }) {
                       Connect any cloud, enterprise, or private local AI model. Keys are stored encrypted in your OS Keychain.
                     </div>
                   </div>
-                  <Button variant="secondary" size="sm" onClick={() => setForceOnboarding(true)}>
+                  <Button variant="secondary" size="sm" onClick={() => setOnboardingOpen(true)}>
                     <Sparkles size={13} /> Guided Setup Wizard
                   </Button>
                 </div>
