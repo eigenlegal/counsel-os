@@ -4,8 +4,11 @@ export interface DesktopBridge {
   platform?: string;
   getConnection(): Promise<{ url: string; wsUrl: string; token: string; workspaceRoot: string }>;
   openFile(relPath: string): Promise<{ ok: boolean; error?: string }>;
+  revealInFolder?: (relPath: string) => Promise<{ ok: boolean; error?: string }>;
   chooseWorkspace(): Promise<{ path: string | null }>;
   switchWorkspace(): Promise<{ ok: boolean; canceled?: boolean; workspaceRoot?: string; error?: string }>;
+  consumePendingExternalFile?: () => Promise<{ name: string; base64: string } | null>;
+  onOpenExternalFile?: (cb: (payload: { name: string; base64: string }) => void) => () => void;
 }
 
 declare global {

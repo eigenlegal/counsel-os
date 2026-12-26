@@ -430,6 +430,9 @@ export class CounselEngine {
         onCitation: citation => {
           synthesizedEvents.push({ type: 'citation', ...citation });
         },
+        onCard: card => {
+          synthesizedEvents.push({ type: 'card', ...card });
+        },
       });
 
       const system = assembleSystemPrompt({

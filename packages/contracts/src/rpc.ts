@@ -7,6 +7,8 @@ export const RPC_METHODS = [
   'matters.create',
   'matters.createSample',
   'matters.updatePolicy',
+  'matters.rounds',
+  'matters.learnFromEdit',
   'threads.list',
   'threads.get',
   'threads.create',
@@ -27,6 +29,7 @@ export const RPC_METHODS = [
   'evals.run',
   'evals.cancel',
   'evals.lastRun',
+  'evals.addCustomCase',
   'connectors.list',
   'connectors.toggle',
   'connectors.setSecret',
@@ -44,6 +47,8 @@ export const RPC_METHODS = [
   'documents.compare',
   'documents.diffRounds',
   'documents.check',
+  'documents.brackets',
+  'documents.restraint',
   'docket.sweep',
 ] as const;
 

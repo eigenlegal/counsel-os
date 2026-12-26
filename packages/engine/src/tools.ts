@@ -7,6 +7,7 @@ import {
   type ApprovalRequest,
   type ArtifactKind,
   type ArtifactSummary,
+  type InlineCardKind,
   type MatterPolicy,
 } from '@counsel-os/contracts';
 import {
@@ -27,6 +28,7 @@ import {
   searchEdgar,
 } from '@counsel-os/connectors';
 import {
+  analyzeRedlineRestraint,
   applyRedlines,
   checkDocx,
   checkText,
@@ -39,6 +41,8 @@ import {
   extractRedlines,
   openDocx,
   redlineOutputName,
+  scanDocxBrackets,
+  scanTextBrackets,
 } from '@counsel-os/documents';
 import { getPrimitive, listPrimitiveNames } from '@counsel-os/methodology';
 import { isProviderAllowedByLocality, type ProviderDriver, type ToolDef } from '@counsel-os/providers';
@@ -53,6 +57,13 @@ import {
   stricterLocality,
   sweepDocket,
 } from '@counsel-os/storage';
+import {
+  acknowledgeWordEditSnapshot,
+  addCustomEvalCase,
+  analyzeMatterRounds,
+  analyzeSentDocDelta,
+  recordGeneratedRedlineSnapshot,
+} from './rounds';
 
 export interface PolicyScopedTool extends ToolDef {
   /** Whether this tool sends data off the user's machine. */
@@ -81,6 +92,12 @@ export interface ToolAssemblyContext {
   onApprovalRequested?: (approval: ApprovalRequest) => void;
   onArtifactProduced?: (artifact: { id: string; path: string; kind: ArtifactKind; summary: ArtifactSummary }) => void;
   onCitation?: (citation: { sourceId: string; title: string; url?: string; sourceKind?: string }) => void;
+  onCard?: (card: {
+    cardKind: InlineCardKind;
+    title: string;
+    summary: string;
+    data: Record<string, unknown>;
+  }) => void;
 }
 
 const PROTECTED_TEXT_EXTS = new Set(['.md', '.txt']);
@@ -602,7 +619,19 @@ export function buildEngineTools(ctx: ToolAssemblyContext): ToolDef[] {
         const disallowed = freshDisallowed();
         assertPathReadableByDriver(ctx.workspace, original, disallowed);
         const target = output ?? redlineOutputName(original, new Date());
-        const { normalized } = assertTargetMatterWritable(ctx, target, [original], disallowed);
+        const { normalized, targetMatterId } = assertTargetMatterWritable(ctx, target, [original], disallowed);
+
+        // Base-lock check: warn cleanly if a newer counterparty return exists in this matter!
+        const roundsBefore = analyzeMatterRounds(ctx.workspace, targetMatterId);
+        const normalizedOrig = ctx.workspace.resolveSafe(original).normalized;
+        let baseWarning: string | undefined;
+        if (
+          roundsBefore.recommendedBasePath &&
+          roundsBefore.recommendedBasePath !== normalizedOrig &&
+          roundsBefore.docs.some(d => d.path === roundsBefore.recommendedBasePath && d.role === 'counterparty_return')
+        ) {
+          baseWarning = `Note: "${roundsBefore.recommendedBasePath}" is a newer counterparty return in this matter than "${normalizedOrig}". Verify you intended to redline "${normalizedOrig}".`;
+        }
 
         const pkg = openDocx(ctx.workspace.readBytes(original));
         const result = applyRedlines(pkg, items, { track, defaultAuthor: author });
@@ -614,6 +643,13 @@ export function buildEngineTools(ctx: ToolAssemblyContext): ToolDef[] {
         const bytes = pkg.save();
         const finalPath = pickUniquePath(ctx.workspace, normalized);
         ctx.workspace.writeBytesExclusive(finalPath, bytes);
+        if (track) {
+          // Record immutable pre-edit snapshot in .counsel/snapshots/ so Word Cmd+S edits are detected automatically
+          recordGeneratedRedlineSnapshot(ctx.workspace, finalPath, bytes, {
+            matterId: targetMatterId,
+            basePath: normalizedOrig,
+          });
+        }
         await ctx.db.indexFile(ctx.workspace, finalPath);
         const kind: ArtifactKind = track ? 'docx-redline' : 'docx-clean';
         const summary: ArtifactSummary = {
@@ -625,7 +661,237 @@ export function buildEngineTools(ctx: ToolAssemblyContext): ToolDef[] {
           bytes: bytes.byteLength,
         };
         ctx.onArtifactProduced?.({ id: randomUUID(), path: finalPath, kind, summary });
-        return { output: finalPath, kind, summary, applied: result.applied.length, skipped: result.skipped };
+        return {
+          output: finalPath,
+          kind,
+          summary,
+          applied: result.applied.length,
+          skipped: result.skipped.length,
+          ...(baseWarning ? { baseWarning } : {}),
+        };
+      },
+    },
+    {
+      name: 'docx_scan_brackets',
+      locality: 'local',
+      mutating: false,
+      enterpriseApproved: true,
+      description:
+        'Deterministically scan a Word .docx or Markdown draft for unresolved [bracketed] placeholders before sending.',
+      inputSchema: z.object({ path: z.string() }),
+      execute: async ({ path }: { path: string }) => {
+        const disallowed = freshDisallowed();
+        assertPathReadableByDriver(ctx.workspace, path, disallowed);
+        const { normalized } = ctx.workspace.resolveSafe(path);
+        const lower = normalized.toLowerCase();
+        const report = lower.endsWith('.docx')
+          ? scanDocxBrackets(openDocx(ctx.workspace.readBytes(normalized)), normalized)
+          : scanTextBrackets(ctx.workspace.readText(normalized), normalized, lower.endsWith('.md'));
+        ctx.onCard?.({
+          cardKind: 'brackets',
+          title: report.count === 0 ? 'No Open Brackets Found' : `${report.count} Open Bracket${report.count === 1 ? '' : 's'} Remaining`,
+          summary:
+            report.count === 0
+              ? `${normalized.split('/').pop()} has zero unresolved [bracketed] placeholders.`
+              : `Found ${report.count} unresolved placeholder${report.count === 1 ? '' : 's'} in ${normalized.split('/').pop()}.`,
+          data: {
+            path: report.path,
+            count: report.count,
+            items: report.items.slice(0, 15),
+          },
+        });
+        return report;
+      },
+    },
+    {
+      name: 'matter_round_triage',
+      locality: 'local',
+      mutating: false,
+      enterpriseApproved: true,
+      description:
+        'Analyze all .docx rounds in the active (or specified) matter: identify the locked redline base, detect in-place Word edits, count open brackets, and compute 3-way convergence (Accepted / Reverted / Modified / New).',
+      inputSchema: z.object({ matterId: z.string().optional() }),
+      execute: async ({ matterId }: { matterId?: string }) => {
+        const targetId = matterId ?? ctx.activeMatterId;
+        if (!targetId) throw new Error('matter_round_triage requires an active matter or explicit matterId.');
+        const disallowed = freshDisallowed();
+        if (disallowed.has(foldSegment(targetId))) {
+          throw new PrivacyViolationError(`Access denied: matter "${targetId}" cannot be inspected by this provider.`);
+        }
+        const report = analyzeMatterRounds(ctx.workspace, targetId);
+        ctx.onCard?.({
+          cardKind: 'round_convergence',
+          title: report.convergence
+            ? `Round Convergence · ${report.convergence.status.charAt(0).toUpperCase() + report.convergence.status.slice(1)}`
+            : `Matter Round Timeline (${report.roundCount} Word ${report.roundCount === 1 ? 'file' : 'files'})`,
+          summary:
+            report.convergence?.headline ??
+            (report.recommendedBasePath
+              ? `Locked base for next redline: ${report.recommendedBasePath.split('/').pop()}`
+              : 'No Word documents uploaded to this matter yet.'),
+          data: {
+            matterId: report.matterId,
+            roundCount: report.roundCount,
+            recommendedBasePath: report.recommendedBasePath,
+            totalOpenBrackets: report.totalOpenBrackets,
+            editedInWordPaths: report.editedInWordPaths,
+            docs: report.docs.map(d => ({
+              path: d.path,
+              name: d.name,
+              role: d.role,
+              bracketCount: d.bracketCount,
+              editedInWord: d.editedInWord,
+            })),
+            convergence: report.convergence,
+          },
+        });
+        return report;
+      },
+    },
+    {
+      name: 'docx_restraint_check',
+      locality: 'local',
+      mutating: false,
+      enterpriseApproved: true,
+      description:
+        'Check a redline .docx for over-redlining, heavy paragraph rewrites, or cosmetic/unnecessary edits so markups stay surgical and commercial.',
+      inputSchema: z.object({ path: z.string() }),
+      execute: async ({ path }: { path: string }) => {
+        const disallowed = freshDisallowed();
+        assertPathReadableByDriver(ctx.workspace, path, disallowed);
+        const { normalized } = ctx.workspace.resolveSafe(path);
+        const report = analyzeRedlineRestraint(openDocx(ctx.workspace.readBytes(normalized)), normalized);
+        ctx.onCard?.({
+          cardKind: 'restraint_check',
+          title: `Markup Restraint · ${report.posture.charAt(0).toUpperCase() + report.posture.slice(1)}`,
+          summary: report.summary,
+          data: {
+            path: report.path,
+            posture: report.posture,
+            touchedParagraphs: report.touchedParagraphs,
+            totalParagraphs: report.totalParagraphs,
+            editRatio: report.editRatio,
+            heavyRewrites: report.heavyRewrites,
+            cosmeticCandidates: report.cosmeticCandidates.slice(0, 8),
+          },
+        });
+        return report;
+      },
+    },
+    {
+      name: 'learn_from_sent_doc',
+      locality: 'local',
+      mutating: true,
+      enterpriseApproved: true,
+      description:
+        'Compare a Counsel OS draft redline (automatic snapshot or explicit aiDraftPath) against the lawyer\'s edited/sent final .docx. Extracts the lawyer\'s real overrides, creates a Review Slip to update Your Practice, and optionally adds a privacy-scoped Golden Benchmark case.',
+      inputSchema: z.object({
+        lawyerFinalPath: z.string(),
+        aiDraftPath: z.string().optional(),
+        basePath: z.string().optional(),
+        proposePracticeUpdate: z.boolean().default(true),
+        saveToBenchmarks: z.boolean().default(false),
+      }),
+      execute: async ({
+        lawyerFinalPath,
+        aiDraftPath,
+        basePath,
+        proposePracticeUpdate,
+        saveToBenchmarks,
+      }: {
+        lawyerFinalPath: string;
+        aiDraftPath?: string;
+        basePath?: string;
+        proposePracticeUpdate: boolean;
+        saveToBenchmarks: boolean;
+      }) => {
+        const disallowed = freshDisallowed();
+        assertPathReadableByDriver(ctx.workspace, lawyerFinalPath, disallowed);
+        if (aiDraftPath) assertPathReadableByDriver(ctx.workspace, aiDraftPath, disallowed);
+        if (basePath) assertPathReadableByDriver(ctx.workspace, basePath, disallowed);
+
+        const { normalized } = ctx.workspace.resolveSafe(lawyerFinalPath);
+        const info = ctx.workspace.classifyPath(normalized);
+        const matterId = info.matterId ?? ctx.activeMatterId;
+        if (!matterId) throw new Error('learn_from_sent_doc requires a file inside matters/<id>/.');
+
+        const report = analyzeSentDocDelta({
+          workspace: ctx.workspace,
+          db: ctx.db,
+          matterId,
+          lawyerFinalPath: normalized,
+          aiDraftPath,
+          basePath: basePath ?? null,
+          workspaceLocality: ctx.workspaceLocality ?? 'standard',
+        });
+
+        let approvalId: string | null = null;
+        if (proposePracticeUpdate && report.overrideCount > 0) {
+          const existingPractice = ctx.workspace.exists('practice/practice.md')
+            ? ctx.workspace.readText('practice/practice.md')
+            : '# Your Practice\n';
+          const expectedVersion = ctx.workspace.version('practice/practice.md');
+          const proposedContent = `${existingPractice.trimEnd()}\n\n${report.practiceBulletSuggestion}\n`;
+          const approval = ctx.db.createApproval({
+            threadId: ctx.threadId,
+            runId: ctx.runId,
+            kind: 'practice_update',
+            targetPath: 'practice/practice.md',
+            rationale: `Learn ${report.overrideCount} manual override${report.overrideCount === 1 ? '' : 's'} from ${normalized.split('/').pop()} into Your Practice.`,
+            proposedContent,
+            expectedVersion,
+          });
+          approvalId = approval.id;
+          ctx.onApprovalRequested?.(approval);
+        }
+
+        let benchmarkSaved = false;
+        if (saveToBenchmarks && report.goldenEvalCase) {
+          await addCustomEvalCase({
+            workspace: ctx.workspace,
+            db: ctx.db,
+            workspaceLocality: ctx.workspaceLocality ?? 'standard',
+            evalCase: report.goldenEvalCase,
+          });
+          benchmarkSaved = true;
+        }
+
+        if (!aiDraftPath) {
+          acknowledgeWordEditSnapshot(ctx.workspace, normalized);
+        }
+
+        ctx.onCard?.({
+          cardKind: 'learned_override',
+          title:
+            report.overrideCount === 0
+              ? 'No Manual Overrides Detected'
+              : `Captured ${report.overrideCount} Lawyer Override${report.overrideCount === 1 ? '' : 's'}`,
+          summary:
+            report.overrideCount === 0
+              ? `${normalized.split('/').pop()} matches the AI draft with no manual edits.`
+              : `Extracted ${report.overrideCount} edit${report.overrideCount === 1 ? '' : 's'} from ${normalized.split('/').pop()}` +
+                (approvalId ? ' · Review Slip created for Your Practice' : '') +
+                (benchmarkSaved ? ' · Added Golden Benchmark case' : '') +
+                '.',
+          data: {
+            matterId,
+            locality: report.locality,
+            lawyerFinalPath: normalized,
+            overrideCount: report.overrideCount,
+            overrides: report.overrides.slice(0, 6),
+            approvalId,
+            benchmarkSaved,
+            goldenEvalCase: report.goldenEvalCase,
+          },
+        });
+
+        return {
+          overrideCount: report.overrideCount,
+          overrides: report.overrides,
+          approvalId,
+          benchmarkSaved,
+          locality: report.locality,
+        };
       },
     },
     {

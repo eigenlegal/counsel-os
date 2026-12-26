@@ -1,9 +1,10 @@
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
-import { existsSync, readFileSync, realpathSync, rmSync, statSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync, statSync, watch, type FSWatcher } from 'node:fs';
 import { dirname, extname, join, resolve, sep } from 'node:path';
 import type { ServerWebSocket } from 'bun';
 import { z } from 'zod';
 import {
+  EvalCase,
   InteractionMode,
   MatterLocality,
   RpcRequest,
@@ -28,6 +29,7 @@ import {
   type OAuthTokens,
 } from '@counsel-os/connectors';
 import {
+  analyzeRedlineRestraint,
   applyRedlines,
   checkDocx,
   checkText,
@@ -41,12 +43,20 @@ import {
   isImageName,
   openDocx,
   redlineOutputName,
+  scanDocxBrackets,
+  scanTextBrackets,
 } from '@counsel-os/documents';
 import {
+  acknowledgeWordEditSnapshot,
+  addCustomEvalCase,
+  analyzeMatterRounds,
+  analyzeSentDocDelta,
   CounselEngine,
+  detectWordEdits,
   generateEvalSuite,
   loadEvalSuite,
   loadLastEvalRun,
+  recordGeneratedRedlineSnapshot,
   resolveMatterPolicyLive,
   runEvalSuite,
 } from '@counsel-os/engine';
@@ -407,7 +417,12 @@ export async function dispatchRpc(
             { track: true, defaultAuthor: 'Northstar Counsel' },
           );
           redlinePath = `matters/${matter.id}/Sample-Mutual-NDA-redline-demo.docx`;
-          engine.workspace.writeBytesExclusive(redlinePath, pkg.save());
+          const redlineBytes = pkg.save();
+          engine.workspace.writeBytesExclusive(redlinePath, redlineBytes);
+          recordGeneratedRedlineSnapshot(engine.workspace, redlinePath, redlineBytes, {
+            matterId: matter.id,
+            basePath: docxPath,
+          });
           await engine.db.indexFile(engine.workspace, redlinePath).catch(() => {});
           engine.db.appendEvent(thread.id, 'user', {
             content: 'Review Sample-Mutual-NDA.docx for Northstar Technologies and prepare a tracked-changes redline.',
@@ -444,6 +459,85 @@ export async function dispatchRpc(
           })
           .parse(req.params);
         return ok(engine.updateMatterPolicy(input.id, input));
+      }
+
+      case 'matters.rounds': {
+        const { matterId } = z.object({ matterId: z.string().min(1) }).parse(req.params);
+        return ok(analyzeMatterRounds(engine.workspace, matterId));
+      }
+
+      case 'matters.learnFromEdit': {
+        const input = z
+          .object({
+            matterId: z.string().min(1),
+            lawyerFinalPath: z.string().min(1),
+            aiDraftPath: z.string().optional(),
+            basePath: z.string().nullable().optional(),
+            threadId: z.string().optional(),
+            proposePracticeUpdate: z.boolean().default(true),
+            saveToBenchmarks: z.boolean().default(true),
+            dismissOnly: z.boolean().optional(),
+          })
+          .parse(req.params);
+
+        if (input.dismissOnly) {
+          acknowledgeWordEditSnapshot(engine.workspace, input.lawyerFinalPath);
+          return ok({ dismissed: true });
+        }
+
+        const report = analyzeSentDocDelta({
+          workspace: engine.workspace,
+          db: engine.db,
+          matterId: input.matterId,
+          lawyerFinalPath: input.lawyerFinalPath,
+          aiDraftPath: input.aiDraftPath,
+          basePath: input.basePath ?? null,
+          workspaceLocality: engine.getWorkspaceLocality(),
+        });
+
+        let approval = null;
+        if (input.proposePracticeUpdate && report.overrideCount > 0) {
+          const existingPractice = engine.workspace.exists('practice/practice.md')
+            ? engine.workspace.readText('practice/practice.md')
+            : '# Your Practice\n';
+          const expectedVersion = engine.workspace.version('practice/practice.md');
+          const proposedContent = `${existingPractice.trimEnd()}\n\n${report.practiceBulletSuggestion}\n`;
+          const targetThreadId =
+            input.threadId ??
+            engine.db.listThreads(input.matterId)[0]?.id ??
+            engine.createThread({ matterId: input.matterId, title: 'Learned Word Edits' }).id;
+          approval = engine.db.createApproval({
+            threadId: targetThreadId,
+            kind: 'practice_update',
+            targetPath: 'practice/practice.md',
+            rationale: `Learn ${report.overrideCount} manual Word edit${report.overrideCount === 1 ? '' : 's'} from ${input.lawyerFinalPath.split('/').pop()} into Your Practice.`,
+            proposedContent,
+            expectedVersion,
+          });
+          broadcast({ event: 'approval.created', payload: approval });
+        }
+
+        let benchmarkSaved = false;
+        if (input.saveToBenchmarks && report.goldenEvalCase) {
+          const updatedSuite = await addCustomEvalCase({
+            workspace: engine.workspace,
+            db: engine.db,
+            workspaceLocality: engine.getWorkspaceLocality(),
+            evalCase: report.goldenEvalCase,
+          });
+          benchmarkSaved = true;
+          broadcast({ event: 'eval.suite.updated', payload: { suite: updatedSuite } });
+        }
+
+        if (!input.aiDraftPath) {
+          acknowledgeWordEditSnapshot(engine.workspace, input.lawyerFinalPath);
+        }
+
+        return ok({
+          report,
+          approval,
+          benchmarkSaved,
+        });
       }
 
       case 'threads.list': {
@@ -825,6 +919,18 @@ export async function dispatchRpc(
         if (!ac) return ok({ cancelled: false });
         ac.abort(new Error('benchmark cancelled by user'));
         return ok({ cancelled: true });
+      }
+
+      case 'evals.addCustomCase': {
+        const { evalCase } = z.object({ evalCase: EvalCase }).parse(req.params);
+        const suite = await addCustomEvalCase({
+          workspace: engine.workspace,
+          db: engine.db,
+          workspaceLocality: engine.getWorkspaceLocality(),
+          evalCase,
+        });
+        broadcast({ event: 'eval.suite.updated', payload: { suite } });
+        return ok({ suite });
       }
 
       case 'approvals.list': {
@@ -1247,6 +1353,25 @@ export async function dispatchRpc(
         return ok(report);
       }
 
+      case 'documents.brackets': {
+        const { path } = z.object({ path: z.string() }).parse(req.params);
+        const { normalized } = engine.workspace.resolveSafe(path);
+        const lower = normalized.toLowerCase();
+        if (lower.endsWith('.docx')) {
+          return ok(scanDocxBrackets(openDocx(engine.workspace.readBytes(normalized)), normalized));
+        }
+        if (WorkspaceStore.isTextFile(normalized)) {
+          return ok(scanTextBrackets(engine.workspace.readText(normalized), normalized, lower.endsWith('.md')));
+        }
+        return ok({ path: normalized, count: 0, items: [] });
+      }
+
+      case 'documents.restraint': {
+        const { path } = z.object({ path: z.string() }).parse(req.params);
+        const { normalized } = engine.workspace.resolveSafe(path);
+        return ok(analyzeRedlineRestraint(openDocx(engine.workspace.readBytes(normalized)), normalized));
+      }
+
       case 'documents.redline': {
         const input = z
           .object({
@@ -1271,7 +1396,17 @@ export async function dispatchRpc(
         if (engine.workspace.exists(finalPath)) {
           finalPath = `${dirname(finalPath)}/${randomUUID().slice(0, 6)}-${finalPath.split('/').pop()}`;
         }
-        engine.workspace.writeBytesExclusive(finalPath, pkg.save());
+        const outBytes = pkg.save();
+        engine.workspace.writeBytesExclusive(finalPath, outBytes);
+        if (input.track) {
+          const info = engine.workspace.classifyPath(finalPath);
+          if (info.matterId) {
+            recordGeneratedRedlineSnapshot(engine.workspace, finalPath, outBytes, {
+              matterId: info.matterId,
+              basePath: engine.workspace.resolveSafe(input.original).normalized,
+            });
+          }
+        }
         await engine.db.indexFile(engine.workspace, finalPath);
         return ok({ output: finalPath, applied: res.applied.length, skipped: res.skipped.length });
       }
@@ -1686,6 +1821,37 @@ export async function startDaemon(opts: DaemonOptions): Promise<RunningDaemon> {
   void engine.reindex().catch(() => {});
   void mcpManager.connectAllEnabled().catch(() => {});
 
+  // Live Word Cmd+S file watcher: notices when the lawyer edits a Counsel OS redline in Word and broadcasts `matter.wordEdited`.
+  let mattersWatcher: FSWatcher | null = null;
+  let watchTimer: ReturnType<typeof setTimeout> | null = null;
+  const notifiedWordHashes = new Map<string, string>();
+  const mattersAbsDir = join(engine.workspace.root, 'matters');
+  try {
+    mkdirSync(mattersAbsDir, { recursive: true, mode: 0o700 });
+    mattersWatcher = watch(mattersAbsDir, { recursive: process.platform !== 'linux' }, (_ev, filename) => {
+      if (filename && !String(filename).toLowerCase().endsWith('.docx')) return;
+      if (watchTimer) clearTimeout(watchTimer);
+      watchTimer = setTimeout(() => {
+        try {
+          const edits = detectWordEdits(engine.workspace);
+          for (const edit of edits) {
+            if (notifiedWordHashes.get(edit.path) !== edit.currentSha256) {
+              notifiedWordHashes.set(edit.path, edit.currentSha256);
+              broadcast({ event: 'matter.wordEdited', payload: edit });
+            }
+          }
+        } catch {
+          /* non-fatal watcher scan */
+        }
+      }, 650);
+    });
+    mattersWatcher.on('error', () => {
+      /* ignore transient watcher error */
+    });
+  } catch {
+    mattersWatcher = null;
+  }
+
   const port = server.port ?? 0;
   const statePath = daemonStatePath(engine.workspace.root, env);
   if (opts.writeStateFile) {
@@ -1710,6 +1876,15 @@ export async function startDaemon(opts: DaemonOptions): Promise<RunningDaemon> {
     mcpManager,
     async stop() {
       unsubscribe();
+      if (watchTimer) clearTimeout(watchTimer);
+      if (mattersWatcher) {
+        try {
+          mattersWatcher.close();
+        } catch {
+          /* ignore */
+        }
+        mattersWatcher = null;
+      }
       for (const ac of activeBatches.values()) ac.abort(new Error('daemon stopping'));
       activeBatches.clear();
       for (const ac of activeEvalRuns.values()) ac.abort(new Error('daemon stopping'));

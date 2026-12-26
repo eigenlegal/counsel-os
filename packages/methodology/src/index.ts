@@ -31,6 +31,7 @@ Load detailed instructions on demand via \`read_primitive { name }\`:
 - Prioritize issues by tier: **Tier 1** (must-fix / legal constraint), **Tier 2** (strong preference), **Tier 3** (nice-to-have).
 - Provide concrete counter-language for every Tier 1 and Tier 2 issue, not just abstract flags.
 - Clearly distinguish between verified primary authority (with source link) and general legal knowledge when live lookup is unavailable (e.g., on a \`local_only\` matter).
+- For multi-round markups, call \`matter_round_triage\` to lock onto the latest counterparty return and check convergence before redlining; call \`docx_scan_brackets\` before finalizing drafts to surface unresolved \`[brackets]\`; call \`docx_restraint_check\` when asked to keep markups targeted; and call \`learn_from_sent_doc\` when the lawyer wants Counsel OS to learn from edits they made in Word.
 `;
 
 export const PRIMITIVES: Readonly<Record<PrimitiveName, string>> = {

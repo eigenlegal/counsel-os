@@ -1,8 +1,8 @@
 import { spawn, type ChildProcess } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, readFileSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { basename, extname, join, resolve } from 'node:path';
 import { app, BrowserWindow, dialog, ipcMain, session, shell, type IpcMainInvokeEvent } from 'electron';
 import { counselHome, writeFileAtomic } from '@counsel-os/platform';
 import { isAllowedAppOrigin, isSafeExternalUrl, resolveSafeDesktopOpenPath } from './security';
@@ -12,6 +12,23 @@ let daemonProc: ChildProcess | null = null;
 let intentionallyStoppingDaemon = false;
 let isQuitting = false;
 const daemonLogs: string[] = [];
+let pendingExternalFile: { name: string; base64: string } | null = null;
+
+const ALLOWED_EXTERNAL_OPEN_EXTS = new Set(['.docx', '.pdf', '.md', '.txt']);
+const MAX_EXTERNAL_OPEN_BYTES = 25 * 1024 * 1024;
+
+function readExternalDropFile(absPath: string): { name: string; base64: string } | null {
+  try {
+    const ext = extname(absPath).toLowerCase();
+    if (!ALLOWED_EXTERNAL_OPEN_EXTS.has(ext)) return null;
+    const st = statSync(absPath);
+    if (!st.isFile() || st.size <= 0 || st.size > MAX_EXTERNAL_OPEN_BYTES) return null;
+    const buf = readFileSync(absPath);
+    return { name: basename(absPath), base64: buf.toString('base64') };
+  } catch {
+    return null;
+  }
+}
 
 interface DaemonConnection {
   url: string;
@@ -389,6 +406,27 @@ ipcMain.handle('counsel:openFile', async (event, relPath: unknown) => {
   }
 });
 
+ipcMain.handle('counsel:revealInFolder', async (event, relPath: unknown) => {
+  assertAuthorizedSender(event);
+  if (!activeConn || typeof relPath !== 'string') {
+    return { ok: false, error: 'Invalid path' };
+  }
+  try {
+    const abs = resolveSafeDesktopOpenPath(activeConn.workspaceRoot, relPath);
+    shell.showItemInFolder(abs);
+    return { ok: true };
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : String(err) };
+  }
+});
+
+ipcMain.handle('counsel:consumePendingExternalFile', event => {
+  assertAuthorizedSender(event);
+  const next = pendingExternalFile;
+  pendingExternalFile = null;
+  return next;
+});
+
 ipcMain.handle('counsel:chooseWorkspace', async event => {
   assertAuthorizedSender(event);
   if (!mainWindow) return { path: null };
@@ -456,6 +494,19 @@ if (!singleInstance) {
       console.error('[counsel-desktop] startup failed:', msg);
       dialog.showErrorBox('Counsel OS Failed to Start', msg);
       app.quit();
+    }
+  });
+
+  app.on('open-file', (event, filePath) => {
+    event.preventDefault();
+    const payload = readExternalDropFile(filePath);
+    if (!payload) return;
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.show();
+      mainWindow.focus();
+      mainWindow.webContents.send('counsel:externalFile', payload);
+    } else {
+      pendingExternalFile = payload;
     }
   });
 

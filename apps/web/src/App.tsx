@@ -24,6 +24,7 @@ import {
 import type {
   ApprovalRequest,
   ConnectorStatus,
+  InlineCardKind,
   InteractionMode,
   MatterLocality,
   ProviderCapabilityReport,
@@ -44,6 +45,7 @@ import {
   TabsTrigger,
 } from './components/ui/primitives';
 import { MarkdownContent, RedlinePreview } from './components/RichText';
+import { InlineLegalCard } from './components/InlineCards';
 import { ModelBenchmarks } from './components/ModelBenchmarks';
 import { OnboardingWizard } from './components/OnboardingWizard';
 import { buildPracticeMarkdown, PRACTICE_TEMPLATES, type PracticeTemplate } from './components/practiceTemplates';
@@ -72,9 +74,21 @@ interface WorkspaceFile {
 
 interface ChatItem {
   id: string;
-  role: 'user' | 'assistant' | 'error' | 'artifact' | 'citation' | 'tool';
+  role: 'user' | 'assistant' | 'error' | 'artifact' | 'citation' | 'tool' | 'card';
   text: string;
   meta?: Record<string, unknown>;
+}
+
+interface MatterRoundsSummary {
+  matterId: string;
+  roundCount: number;
+  recommendedBasePath: string | null;
+  totalOpenBrackets: number;
+  editedInWordPaths: string[];
+  convergence: {
+    status: 'converging' | 'mixed' | 'diverging' | 'initial';
+    headline: string;
+  } | null;
 }
 
 interface DocketReport {
@@ -169,6 +183,10 @@ const TOOL_FRIENDLY_LABELS: Record<string, string> = {
   docx_compare: 'Comparing Word drafts',
   docx_diff_rounds: 'Comparing negotiation rounds',
   docx_check: 'Checking definitions & cross-references',
+  docx_scan_brackets: 'Scanning for open [brackets]',
+  matter_round_triage: 'Analyzing negotiation rounds & convergence',
+  docx_restraint_check: 'Reviewing markup restraint',
+  learn_from_sent_doc: 'Learning from your final Word edits',
   docket_sweep: 'Checking matter deadlines',
   ecfr_lookup: 'Checking eCFR regulations',
   uscode_lookup: 'Checking U.S. Code',
@@ -289,6 +307,13 @@ function eventsToChatItems(
         text: String(ev.payload['title'] ?? ''),
         meta: ev.payload,
       });
+    } else if (ev.type === 'card') {
+      items.push({
+        id: `card-${ev.seq}`,
+        role: 'card',
+        text: String(ev.payload['title'] ?? ''),
+        meta: ev.payload,
+      });
     }
   }
   return items;
@@ -321,6 +346,10 @@ export function App({ client }: { client: CounselClient }) {
   const [selectedDocPath, setSelectedDocPath] = useState<string | null>(null);
   const [docPreview, setDocPreview] = useState<string>('');
   const [qaSummary, setQaSummary] = useState<string>('');
+  const [matterRounds, setMatterRounds] = useState<MatterRoundsSummary | null>(null);
+  const [wordEditedBanner, setWordEditedBanner] = useState<{ matterId: string; path: string } | null>(null);
+  const [learningWordEdit, setLearningWordEdit] = useState(false);
+  const [studioNotice, setStudioNotice] = useState<string | null>(null);
   const [chatItems, setChatItems] = useState<ChatItem[]>([]);
   const [draft, setDraft] = useState('');
   const [runningByThread, setRunningByThread] = useState<Record<string, string>>({});
@@ -500,6 +529,9 @@ export function App({ client }: { client: CounselClient }) {
     setSelectedDocPath(null);
     setDocPreview('');
     setQaSummary('');
+    setMatterRounds(null);
+    setWordEditedBanner(null);
+    setStudioNotice(null);
     setActionError(null);
     setPendingPolicyConfirm(null);
   }
@@ -559,9 +591,18 @@ export function App({ client }: { client: CounselClient }) {
 
   async function refreshMatterFilesOnly(matterId: string) {
     try {
-      const detail = await client.call<{ files: WorkspaceFile[] }>('matters.get', { id: matterId });
+      const [detail, rounds] = await Promise.all([
+        client.call<{ files: WorkspaceFile[] }>('matters.get', { id: matterId }),
+        client.call<MatterRoundsSummary>('matters.rounds', { matterId }).catch(() => null),
+      ]);
       if (activeMatterIdRef.current === matterId) {
         setMatterFiles(detail.files);
+        if (rounds) {
+          setMatterRounds(rounds);
+          if (rounds.editedInWordPaths.length > 0) {
+            setWordEditedBanner({ matterId, path: rounds.editedInWordPaths[0]! });
+          }
+        }
       }
     } catch {
       /* ignore transient refresh failure */
@@ -581,14 +622,23 @@ export function App({ client }: { client: CounselClient }) {
 
   async function loadMatterDetail(matterId: string) {
     const seq = ++matterLoadSeqRef.current;
-    const detail = await client.call<{
-      matter: MatterSummary;
-      files: WorkspaceFile[];
-      threads: ThreadSummary[];
-    }>('matters.get', { id: matterId });
+    const [detail, rounds] = await Promise.all([
+      client.call<{
+        matter: MatterSummary;
+        files: WorkspaceFile[];
+        threads: ThreadSummary[];
+      }>('matters.get', { id: matterId }),
+      client.call<MatterRoundsSummary>('matters.rounds', { matterId }).catch(() => null),
+    ]);
     if (seq !== matterLoadSeqRef.current || activeMatterIdRef.current !== matterId) return;
     setMatterFiles(detail.files);
     setThreads(detail.threads);
+    setMatterRounds(rounds);
+    setWordEditedBanner(
+      rounds && rounds.editedInWordPaths.length > 0
+        ? { matterId, path: rounds.editedInWordPaths[0]! }
+        : null,
+    );
     const nextThread = detail.threads[0]?.id ?? null;
     activeThreadIdRef.current = nextThread;
     setActiveThreadId(nextThread);
@@ -690,6 +740,13 @@ export function App({ client }: { client: CounselClient }) {
             text: ev.title ?? '',
             meta: ev as Record<string, unknown>,
           });
+        } else if (ev.type === 'card') {
+          buf.items.push({
+            id: `card-${p.runId}-${buf.items.length}`,
+            role: 'card',
+            text: ev.title ?? '',
+            meta: ev as Record<string, unknown>,
+          });
         }
 
         if (p.threadId === activeThreadIdRef.current) {
@@ -702,7 +759,8 @@ export function App({ client }: { client: CounselClient }) {
                 !item.id.startsWith(`toolr-${p.runId}-`) &&
                 !item.id.startsWith(`err-${p.runId}-`) &&
                 !item.id.startsWith(`art-${p.runId}-`) &&
-                !item.id.startsWith(`cit-${p.runId}-`),
+                !item.id.startsWith(`cit-${p.runId}-`) &&
+                !item.id.startsWith(`card-${p.runId}-`),
             );
             return [...withoutOldStream, ...snapshot];
           });
@@ -743,6 +801,12 @@ export function App({ client }: { client: CounselClient }) {
         if (pu?.defaultProviderId) {
           setDefaultProviderId(pu.defaultProviderId);
           setSelectedProvider(pu.defaultProviderId);
+        }
+      } else if (notif.event === 'matter.wordEdited') {
+        const we = notif.payload as { matterId?: string; path?: string };
+        if (we?.matterId && we?.path && activeMatterIdRef.current === we.matterId) {
+          setWordEditedBanner({ matterId: we.matterId, path: we.path });
+          void refreshMatterFilesOnly(we.matterId);
         }
       } else if (notif.event === 'batch.progress') {
         const bp = notif.payload as {
@@ -800,12 +864,47 @@ export function App({ client }: { client: CounselClient }) {
       }
     });
 
+    const handleExternalDrop = async (payload: { name: string; base64: string }) => {
+      if (!mounted) return;
+      try {
+        const bin = atob(payload.base64);
+        const bytes = new Uint8Array(bin.length);
+        for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+        const file = new File([bytes], payload.name);
+        let targetMatterId = activeMatterIdRef.current;
+        if (!targetMatterId) {
+          const title = payload.name.replace(/\.[^.]+$/, '').replace(/[_-]+/g, ' ').trim() || 'Imported Document';
+          const created = await client.call<MatterSummary>('matters.create', { title });
+          targetMatterId = created.id;
+          setMatters(prev => dedupeMatters([created, ...prev]));
+          selectMatter(created.id, 'matter');
+        }
+        const uploaded = await client.uploadFile(targetMatterId, file);
+        setOnboardingOpen(false);
+        await loadMatterDetail(targetMatterId);
+        setStudioOpen(true);
+        await loadDocumentPreview(uploaded.path);
+      } catch (err) {
+        setActionError(err instanceof Error ? err.message : 'Failed to open document from Finder.');
+      }
+    };
+
+    const unsubExternalFile = window.counselDesktop?.onOpenExternalFile?.(payload => {
+      void handleExternalDrop(payload);
+    });
+
     client
       .connect()
       .then(() => {
         if (!mounted) return;
         setConnStatus('connected');
         return refreshAll();
+      })
+      .then(() => {
+        if (!mounted) return;
+        void window.counselDesktop?.consumePendingExternalFile?.().then(pending => {
+          if (pending) void handleExternalDrop(pending);
+        });
       })
       .catch(() => {
         if (mounted) setConnStatus(client.getStatus());
@@ -815,6 +914,7 @@ export function App({ client }: { client: CounselClient }) {
       mounted = false;
       unsubStatus();
       unsubNotif();
+      unsubExternalFile?.();
     };
   }, [client]);
 
@@ -1837,6 +1937,24 @@ export function App({ client }: { client: CounselClient }) {
                             </div>
                           </div>
                         </div>
+                      );
+                    }
+                    if (item.role === 'card') {
+                      const cardKind = (item.meta?.['cardKind'] as InlineCardKind) ?? 'round_convergence';
+                      const summary = String(item.meta?.['summary'] ?? '');
+                      const data = (item.meta?.['data'] as Record<string, unknown>) ?? {};
+                      return (
+                        <InlineLegalCard
+                          key={item.id}
+                          cardKind={cardKind}
+                          title={item.text}
+                          summary={summary}
+                          data={data}
+                          onPreviewPath={p => {
+                            setStudioOpen(true);
+                            void loadDocumentPreview(p);
+                          }}
+                        />
                       );
                     }
                     if (item.role === 'citation') {
@@ -2966,6 +3084,19 @@ export function App({ client }: { client: CounselClient }) {
               <div className="pane-header">
                 <h2>Document Studio</h2>
                 <div style={{ display: 'flex', gap: 6 }}>
+                  {selectedDocPath && window.counselDesktop?.revealInFolder && (
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      title="Reveal in Finder"
+                      onClick={async () => {
+                        const res = await window.counselDesktop?.revealInFolder?.(selectedDocPath);
+                        if (res && !res.ok && res.error) setActionError(res.error);
+                      }}
+                    >
+                      <FolderOpen size={13} />
+                    </Button>
+                  )}
                   {selectedDocPath && (
                     <Button size="sm" onClick={() => void handleOpenOrDownload(selectedDocPath)}>
                       {window.counselDesktop ? (selectedIsWord ? 'Open in Word' : 'Open') : 'Download'}
@@ -2977,6 +3108,105 @@ export function App({ client }: { client: CounselClient }) {
                 </div>
               </div>
               <div className="studio-body">
+                {/* Ambient Round & Word Edit Signals — only shown when relevant (zero clutter!) */}
+                {wordEditedBanner && wordEditedBanner.matterId === activeMatterId && (
+                  <Card tone="forest" className="studio-signal-card">
+                    <div style={{ fontSize: 13, fontWeight: 600 }}>Edits saved in Word</div>
+                    <div className="muted" style={{ marginTop: 2 }}>
+                      Detected changes in <strong>{wordEditedBanner.path.split('/').pop()}</strong>. Learn your edits into Your Practice &amp; Benchmarks?
+                    </div>
+                    <div style={{ display: 'flex', gap: 6, marginTop: 8, flexWrap: 'wrap' }}>
+                      <Button
+                        size="sm"
+                        variant="primary"
+                        disabled={learningWordEdit}
+                        onClick={async () => {
+                          setLearningWordEdit(true);
+                          setStudioNotice(null);
+                          try {
+                            const res = await client.call<{
+                              report: { overrideCount: number };
+                              approval: ApprovalRequest | null;
+                              benchmarkSaved: boolean;
+                            }>('matters.learnFromEdit', {
+                              matterId: wordEditedBanner.matterId,
+                              lawyerFinalPath: wordEditedBanner.path,
+                              ...(activeThreadId ? { threadId: activeThreadId } : {}),
+                              proposePracticeUpdate: true,
+                              saveToBenchmarks: true,
+                            });
+                            setWordEditedBanner(null);
+                            if (res.report.overrideCount === 0) {
+                              setStudioNotice('No substantive text overrides detected.');
+                            } else {
+                              setStudioNotice(
+                                `Captured ${res.report.overrideCount} edit${res.report.overrideCount === 1 ? '' : 's'}` +
+                                  (res.approval ? ' · Review Slip ready' : '') +
+                                  (res.benchmarkSaved ? ' · Added to Model Benchmarks' : '') +
+                                  '.',
+                              );
+                            }
+                            if (activeMatterId) void refreshMatterFilesOnly(activeMatterId);
+                          } catch (err) {
+                            setActionError(err instanceof Error ? err.message : String(err));
+                          } finally {
+                            setLearningWordEdit(false);
+                          }
+                        }}
+                      >
+                        {learningWordEdit ? 'Learning…' : 'Review & Learn'}
+                      </Button>
+                      <Button
+                        size="sm"
+                        variant="ghost"
+                        disabled={learningWordEdit}
+                        onClick={async () => {
+                          await client
+                            .call('matters.learnFromEdit', {
+                              matterId: wordEditedBanner.matterId,
+                              lawyerFinalPath: wordEditedBanner.path,
+                              dismissOnly: true,
+                            })
+                            .catch(() => {});
+                          setWordEditedBanner(null);
+                        }}
+                      >
+                        Dismiss
+                      </Button>
+                    </div>
+                  </Card>
+                )}
+
+                {studioNotice && (
+                  <Card tone="subtle" style={{ padding: '9px 12px', fontSize: 12.5 }}>
+                    {studioNotice}
+                  </Card>
+                )}
+
+                {matterRounds && (matterRounds.convergence || matterRounds.totalOpenBrackets > 0) && (
+                  <Card tone="subtle" className="studio-signal-card">
+                    <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, alignItems: 'center' }}>
+                      {matterRounds.convergence && (
+                        <Badge
+                          tone={
+                            matterRounds.convergence.status === 'converging'
+                              ? 'local'
+                              : matterRounds.convergence.status === 'diverging'
+                                ? 'danger'
+                                : 'warning'
+                          }
+                        >
+                          {matterRounds.convergence.headline}
+                        </Badge>
+                      )}
+                      {matterRounds.totalOpenBrackets > 0 && (
+                        <Badge tone="warning">
+                          {matterRounds.totalOpenBrackets} open [bracket{matterRounds.totalOpenBrackets === 1 ? '' : 's'}]
+                        </Badge>
+                      )}
+                    </div>
+                  </Card>
+                )}
                 <div>
                   <div className="rail-section-title" style={{ padding: 0 }}>
                     <span>Matter Documents</span>

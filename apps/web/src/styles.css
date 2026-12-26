@@ -1500,3 +1500,47 @@ body,
   border: 1px solid var(--border);
   border-radius: var(--radius-sm);
 }
+
+/* ── Inline Editorial Cards & Studio Signals (Milestone A) ───────────────── */
+
+.inline-stat-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.inline-stat {
+  font-size: 12.5px;
+  color: var(--ink-secondary);
+  background: var(--surface-subtle);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  padding: 4px 9px;
+}
+.inline-detail-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  font-size: 13px;
+  line-height: 1.45;
+}
+.inline-detail-list li {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+}
+.inline-bracket-chip {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: var(--brass-soft);
+  border: 1px solid var(--brass-border);
+  color: var(--brass);
+  flex-shrink: 0;
+}
+.studio-signal-card {
+  padding: 11px 13px;
+}

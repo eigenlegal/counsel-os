@@ -449,6 +449,26 @@ describe('@counsel-os/daemon', () => {
       const lastRunRes = await rpc('evals.lastRun');
       expect(lastRunRes.ok).toBe(true);
       expect((lastRunRes.result as { report: { completedSteps: number } }).report.completedSteps).toBe(1);
+
+      // Milestone A RPCs: matters.rounds, documents.brackets, documents.restraint, matters.learnFromEdit
+      const roundsRes = await rpc('matters.rounds', { matterId: sampleRes.matter.id });
+      expect(roundsRes.ok).toBe(true);
+      expect((roundsRes.result as { roundCount: number }).roundCount).toBe(2);
+
+      const bracketsRes = await rpc('documents.brackets', { path: sampleRes.samplePath });
+      expect(bracketsRes.ok).toBe(true);
+      expect((bracketsRes.result as { count: number }).count).toBe(0);
+
+      const restraintRes = await rpc('documents.restraint', { path: sampleRes.redlinePath! });
+      expect(restraintRes.ok).toBe(true);
+      expect((restraintRes.result as { touchedParagraphs: number }).touchedParagraphs).toBe(3);
+
+      const dismissLearn = await rpc('matters.learnFromEdit', {
+        matterId: sampleRes.matter.id,
+        lawyerFinalPath: sampleRes.redlinePath!,
+        dismissOnly: true,
+      });
+      expect(dismissLearn.ok).toBe(true);
     } finally {
       await d.stop();
       rmSync(homeDir, { recursive: true, force: true });

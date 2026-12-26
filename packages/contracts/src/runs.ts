@@ -55,6 +55,14 @@ export const Usage = z.object({
 });
 export type Usage = z.infer<typeof Usage>;
 
+export const InlineCardKind = z.enum([
+  'round_convergence',
+  'brackets',
+  'restraint_check',
+  'learned_override',
+]);
+export type InlineCardKind = z.infer<typeof InlineCardKind>;
+
 export const RunEvent = z.discriminatedUnion('type', [
   z.object({ type: z.literal('text'), text: z.string() }),
   z.object({ type: z.literal('thinking'), text: z.string() }),
@@ -80,6 +88,13 @@ export const RunEvent = z.discriminatedUnion('type', [
     title: z.string(),
     url: z.string().optional(),
     sourceKind: z.string().optional(),
+  }),
+  z.object({
+    type: z.literal('card'),
+    cardKind: InlineCardKind,
+    title: z.string(),
+    summary: z.string(),
+    data: z.record(z.string(), z.unknown()),
   }),
   z.object({ type: z.literal('warning'), message: z.string() }),
   z.object({ type: z.literal('done'), output: z.unknown(), usage: Usage }),
