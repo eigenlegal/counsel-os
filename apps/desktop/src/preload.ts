@@ -7,7 +7,7 @@ contextBridge.exposeInMainWorld('counselDesktop', {
   revealInFolder: (relPath: string) => ipcRenderer.invoke('counsel:revealInFolder', relPath),
   chooseWorkspace: () => ipcRenderer.invoke('counsel:chooseWorkspace'),
   switchWorkspace: () => ipcRenderer.invoke('counsel:switchWorkspace'),
-  consumePendingExternalFile: () => ipcRenderer.invoke('counsel:consumePendingExternalFile'),
+  consumePendingExternalFiles: () => ipcRenderer.invoke('counsel:consumePendingExternalFiles'),
   onOpenExternalFile: (callback: (payload: { name: string; base64: string }) => void) => {
     const listener = (_event: unknown, payload: { name: string; base64: string }) => callback(payload);
     ipcRenderer.on('counsel:externalFile', listener);

@@ -7,7 +7,7 @@ export interface DesktopBridge {
   revealInFolder?: (relPath: string) => Promise<{ ok: boolean; error?: string }>;
   chooseWorkspace(): Promise<{ path: string | null }>;
   switchWorkspace(): Promise<{ ok: boolean; canceled?: boolean; workspaceRoot?: string; error?: string }>;
-  consumePendingExternalFile?: () => Promise<{ name: string; base64: string } | null>;
+  consumePendingExternalFiles?: () => Promise<Array<{ name: string; base64: string }>>;
   onOpenExternalFile?: (cb: (payload: { name: string; base64: string }) => void) => () => void;
 }
 

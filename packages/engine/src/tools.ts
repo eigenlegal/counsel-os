@@ -58,10 +58,10 @@ import {
   sweepDocket,
 } from '@counsel-os/storage';
 import {
-  acknowledgeWordEditSnapshot,
   addCustomEvalCase,
   analyzeMatterRounds,
   analyzeSentDocDelta,
+  assertCanonicalMatterId,
   recordGeneratedRedlineSnapshot,
 } from './rounds';
 
@@ -644,11 +644,15 @@ export function buildEngineTools(ctx: ToolAssemblyContext): ToolDef[] {
         const finalPath = pickUniquePath(ctx.workspace, normalized);
         ctx.workspace.writeBytesExclusive(finalPath, bytes);
         if (track) {
-          // Record immutable pre-edit snapshot in .counsel/snapshots/ so Word Cmd+S edits are detected automatically
-          recordGeneratedRedlineSnapshot(ctx.workspace, finalPath, bytes, {
-            matterId: targetMatterId,
-            basePath: normalizedOrig,
-          });
+          // Record immutable pre-edit snapshot in .counsel/snapshots/ (non-fatal if snapshot write fails — L4)
+          try {
+            recordGeneratedRedlineSnapshot(ctx.workspace, finalPath, bytes, {
+              matterId: targetMatterId,
+              basePath: normalizedOrig,
+            });
+          } catch {
+            /* redline file is already saved; never report failure due to snapshot write */
+          }
         }
         await ctx.db.indexFile(ctx.workspace, finalPath);
         const kind: ArtifactKind = track ? 'docx-redline' : 'docx-clean';
@@ -666,7 +670,9 @@ export function buildEngineTools(ctx: ToolAssemblyContext): ToolDef[] {
           kind,
           summary,
           applied: result.applied.length,
-          skipped: result.skipped.length,
+          // M3: preserve skipped item details so the model can tell the lawyer which edits did not match!
+          skipped: result.skipped,
+          skippedCount: result.skipped.length,
           ...(baseWarning ? { baseWarning } : {}),
         };
       },
@@ -712,13 +718,15 @@ export function buildEngineTools(ctx: ToolAssemblyContext): ToolDef[] {
         'Analyze all .docx rounds in the active (or specified) matter: identify the locked redline base, detect in-place Word edits, count open brackets, and compute 3-way convergence (Accepted / Reverted / Modified / New).',
       inputSchema: z.object({ matterId: z.string().optional() }),
       execute: async ({ matterId }: { matterId?: string }) => {
-        const targetId = matterId ?? ctx.activeMatterId;
-        if (!targetId) throw new Error('matter_round_triage requires an active matter or explicit matterId.');
+        const rawTargetId = matterId ?? ctx.activeMatterId;
+        if (!rawTargetId) throw new Error('matter_round_triage requires an active matter or explicit matterId.');
+        // C1: Canonicalize to a single safe matter segment BEFORE checking the privacy block list!
+        const canonicalId = assertCanonicalMatterId(ctx.workspace, rawTargetId);
         const disallowed = freshDisallowed();
-        if (disallowed.has(foldSegment(targetId))) {
-          throw new PrivacyViolationError(`Access denied: matter "${targetId}" cannot be inspected by this provider.`);
+        if (disallowed.has(foldSegment(canonicalId))) {
+          throw new PrivacyViolationError(`Access denied: matter "${canonicalId}" cannot be inspected by this provider.`);
         }
-        const report = analyzeMatterRounds(ctx.workspace, targetId);
+        const report = analyzeMatterRounds(ctx.workspace, canonicalId);
         ctx.onCard?.({
           cardKind: 'round_convergence',
           title: report.convergence
@@ -826,7 +834,8 @@ export function buildEngineTools(ctx: ToolAssemblyContext): ToolDef[] {
         });
 
         let approvalId: string | null = null;
-        if (proposePracticeUpdate && report.overrideCount > 0) {
+        // C2: Refuse proposing Practice updates from stricter-locality matters (prevents local_only -> cloud leak!)
+        if (proposePracticeUpdate && report.overrideCount > 0 && report.canProposePracticeUpdate) {
           const existingPractice = ctx.workspace.exists('practice/practice.md')
             ? ctx.workspace.readText('practice/practice.md')
             : '# Your Practice\n';
@@ -837,7 +846,7 @@ export function buildEngineTools(ctx: ToolAssemblyContext): ToolDef[] {
             runId: ctx.runId,
             kind: 'practice_update',
             targetPath: 'practice/practice.md',
-            rationale: `Learn ${report.overrideCount} manual override${report.overrideCount === 1 ? '' : 's'} from ${normalized.split('/').pop()} into Your Practice.`,
+            rationale: `Learn ${report.overrideCount} manual override${report.overrideCount === 1 ? '' : 's'} into Your Practice.`,
             proposedContent,
             expectedVersion,
           });
@@ -856,9 +865,7 @@ export function buildEngineTools(ctx: ToolAssemblyContext): ToolDef[] {
           benchmarkSaved = true;
         }
 
-        if (!aiDraftPath) {
-          acknowledgeWordEditSnapshot(ctx.workspace, normalized);
-        }
+        // M2: Do NOT overwrite the snapshot baseline before approval — keep baseline intact if slip is rejected!
 
         ctx.onCard?.({
           cardKind: 'learned_override',
@@ -871,16 +878,18 @@ export function buildEngineTools(ctx: ToolAssemblyContext): ToolDef[] {
               ? `${normalized.split('/').pop()} matches the AI draft with no manual edits.`
               : `Extracted ${report.overrideCount} edit${report.overrideCount === 1 ? '' : 's'} from ${normalized.split('/').pop()}` +
                 (approvalId ? ' · Review Slip created for Your Practice' : '') +
+                (report.practiceBlockedReason ? ' · Kept off standard Practice (stricter locality)' : '') +
                 (benchmarkSaved ? ' · Added Golden Benchmark case' : '') +
                 '.',
           data: {
-            matterId,
+            matterId: report.matterId,
             locality: report.locality,
             lawyerFinalPath: normalized,
             overrideCount: report.overrideCount,
             overrides: report.overrides.slice(0, 6),
             approvalId,
             benchmarkSaved,
+            ...(report.practiceBlockedReason ? { practiceBlockedReason: report.practiceBlockedReason } : {}),
             goldenEvalCase: report.goldenEvalCase,
           },
         });
@@ -891,6 +900,8 @@ export function buildEngineTools(ctx: ToolAssemblyContext): ToolDef[] {
           approvalId,
           benchmarkSaved,
           locality: report.locality,
+          canProposePracticeUpdate: report.canProposePracticeUpdate,
+          ...(report.practiceBlockedReason ? { practiceBlockedReason: report.practiceBlockedReason } : {}),
         };
       },
     },

@@ -31,24 +31,13 @@ function normalizeWords(s: string): string[] {
     .filter(Boolean);
 }
 
-function hasSubstantiveNumberOrTermChange(a: string, b: string): boolean {
-  const numsA = (a.match(/\$?\d[\d,.]*%?/g) ?? []).join('|');
-  const numsB = (b.match(/\$?\d[\d,.]*%?/g) ?? []).join('|');
-  if (numsA !== numsB) return true;
-  const negA = (a.match(/\b(not|no|never|without|except|solely|only|unlimited|uncapped|mutual|reasonable)\b/gi) ?? [])
-    .map(x => x.toLowerCase())
-    .sort()
-    .join('|');
-  const negB = (b.match(/\b(not|no|never|without|except|solely|only|unlimited|uncapped|mutual|reasonable)\b/gi) ?? [])
-    .map(x => x.toLowerCase())
-    .sort()
-    .join('|');
-  return negA !== negB;
-}
-
 /**
  * Evaluates whether a tracked-changes `.docx` redline is surgical and commercial
- * or over-marked with heavy rewrites and cosmetic tweaks.
+ * or over-marked with heavy rewrites and formatting-only noise.
+ *
+ * Strictly flags ONLY punctuation/capitalization/whitespace-only edits as cosmetic —
+ * never assumes single-word legal changes (`shall` -> `may`, `and` -> `or`,
+ * `sixty` -> `ninety`, `Customer` -> `Supplier`) are cosmetic (H4).
  */
 export function analyzeRedlineRestraint(pkg: DocxPackage, path = ''): RestraintReport {
   const views = paragraphViews(pkg);
@@ -67,7 +56,7 @@ export function analyzeRedlineRestraint(pkg: DocxPackage, path = ''): RestraintR
     const wordsRev = normalizeWords(rev);
 
     if (orig && rev) {
-      // Pure punctuation / capitalization / spacing tweak
+      // ONLY pure punctuation, capitalization, or whitespace changes are safely cosmetic (H4)
       if (wordsOrig.join(' ') === wordsRev.join(' ')) {
         cosmeticCandidates.push({
           paragraphIndex: ch.paragraph_index,
@@ -79,7 +68,6 @@ export function analyzeRedlineRestraint(pkg: DocxPackage, path = ''): RestraintR
         continue;
       }
 
-      // Compute word overlap to detect heavy paragraph rewrites vs tiny stylistic tweaks
       const origSet = new Set(wordsOrig);
       const revSet = new Set(wordsRev);
       let shared = 0;
@@ -89,18 +77,6 @@ export function analyzeRedlineRestraint(pkg: DocxPackage, path = ''): RestraintR
 
       if (overlap < 0.35 && Math.max(wordsOrig.length, wordsRev.length) >= 12) {
         heavyRewrites += 1;
-      } else if (
-        Math.abs(wordsOrig.length - wordsRev.length) <= 2 &&
-        overlap >= 0.85 &&
-        !hasSubstantiveNumberOrTermChange(orig, rev)
-      ) {
-        cosmeticCandidates.push({
-          paragraphIndex: ch.paragraph_index,
-          section: ch.section_context,
-          original: orig.slice(0, 180),
-          revised: rev.slice(0, 180),
-          reason: 'Minor wording tweak with no change to numbers, negations, or scope',
-        });
       }
     }
   }
@@ -122,7 +98,7 @@ export function analyzeRedlineRestraint(pkg: DocxPackage, path = ''): RestraintR
       : `${touchedParagraphs} of ${totalParagraphs} paragraphs edited (${Math.round(editRatio * 100)}%) — ${posture} markup` +
         (heavyRewrites > 0 ? `, ${heavyRewrites} heavy rewrite${heavyRewrites === 1 ? '' : 's'}` : '') +
         (cosmeticCandidates.length > 0
-          ? `, ${cosmeticCandidates.length} potentially cosmetic edit${cosmeticCandidates.length === 1 ? '' : 's'}`
+          ? `, ${cosmeticCandidates.length} punctuation/casing-only edit${cosmeticCandidates.length === 1 ? '' : 's'}`
           : '') +
         '.';
 

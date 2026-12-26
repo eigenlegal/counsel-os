@@ -38,6 +38,8 @@ export const EvalCase = z.object({
   sourceLabel: z.string().min(1),
   /** Optional workspace-relative source file (e.g. counterparties/acme.md) for live locality re-resolution at run time. */
   sourcePath: z.string().optional(),
+  /** Optional source matter IDs for custom/learned cases so live locality re-resolution tracks post-save policy tightenings (C3). */
+  sourceMatterIds: z.array(z.string().min(1)).optional(),
   /** Privacy boundary inherited from source data. Enforced strictly before calling any provider. */
   locality: MatterLocality.default('standard'),
   prompt: z.string().min(1),

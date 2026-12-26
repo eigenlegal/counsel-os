@@ -21,6 +21,18 @@
       "filter": ["**/*"]
     }
   ],
+  "fileAssociations": [
+    {
+      "ext": "docx",
+      "name": "Word Document",
+      "role": "Editor"
+    },
+    {
+      "ext": "pdf",
+      "name": "PDF Document",
+      "role": "Viewer"
+    }
+  ],
   "mac": {
     "category": "public.app-category.productivity",
     "target": [

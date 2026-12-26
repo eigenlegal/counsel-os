@@ -1,6 +1,6 @@
 import { spawn, type ChildProcess } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { existsSync, readFileSync, statSync } from 'node:fs';
+import { existsSync, lstatSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, extname, join, resolve } from 'node:path';
 import { app, BrowserWindow, dialog, ipcMain, session, shell, type IpcMainInvokeEvent } from 'electron';
@@ -8,11 +8,12 @@ import { counselHome, writeFileAtomic } from '@counsel-os/platform';
 import { isAllowedAppOrigin, isSafeExternalUrl, resolveSafeDesktopOpenPath } from './security';
 
 let mainWindow: BrowserWindow | null = null;
+let windowPageLoaded = false;
 let daemonProc: ChildProcess | null = null;
 let intentionallyStoppingDaemon = false;
 let isQuitting = false;
 const daemonLogs: string[] = [];
-let pendingExternalFile: { name: string; base64: string } | null = null;
+const pendingExternalFiles: Array<{ name: string; base64: string }> = [];
 
 const ALLOWED_EXTERNAL_OPEN_EXTS = new Set(['.docx', '.pdf', '.md', '.txt']);
 const MAX_EXTERNAL_OPEN_BYTES = 25 * 1024 * 1024;
@@ -21,9 +22,11 @@ function readExternalDropFile(absPath: string): { name: string; base64: string }
   try {
     const ext = extname(absPath).toLowerCase();
     if (!ALLOWED_EXTERNAL_OPEN_EXTS.has(ext)) return null;
-    const st = statSync(absPath);
+    // Use lstatSync to avoid silently following symlinks (L5)
+    const st = lstatSync(absPath);
     if (!st.isFile() || st.size <= 0 || st.size > MAX_EXTERNAL_OPEN_BYTES) return null;
     const buf = readFileSync(absPath);
+    if (buf.byteLength <= 0 || buf.byteLength > MAX_EXTERNAL_OPEN_BYTES) return null;
     return { name: basename(absPath), base64: buf.toString('base64') };
   } catch {
     return null;
@@ -363,8 +366,13 @@ async function createMainWindow(conn: DaemonConnection): Promise<void> {
   mainWindow.webContents.on('will-redirect', guardNavigation);
 
   const loadTarget = !app.isPackaged && process.env['COUNSEL_DESKTOP_DEV_URL'] ? process.env['COUNSEL_DESKTOP_DEV_URL'] : conn.url;
+  windowPageLoaded = false;
+  mainWindow.webContents.on('did-finish-load', () => {
+    windowPageLoaded = true;
+  });
   await mainWindow.loadURL(loadTarget);
   mainWindow.on('closed', () => {
+    windowPageLoaded = false;
     mainWindow = null;
   });
 
@@ -420,11 +428,9 @@ ipcMain.handle('counsel:revealInFolder', async (event, relPath: unknown) => {
   }
 });
 
-ipcMain.handle('counsel:consumePendingExternalFile', event => {
+ipcMain.handle('counsel:consumePendingExternalFiles', event => {
   assertAuthorizedSender(event);
-  const next = pendingExternalFile;
-  pendingExternalFile = null;
-  return next;
+  return pendingExternalFiles.splice(0, pendingExternalFiles.length);
 });
 
 ipcMain.handle('counsel:chooseWorkspace', async event => {
@@ -501,12 +507,15 @@ if (!singleInstance) {
     event.preventDefault();
     const payload = readExternalDropFile(filePath);
     if (!payload) return;
-    if (mainWindow && !mainWindow.isDestroyed()) {
+    if (mainWindow && !mainWindow.isDestroyed() && windowPageLoaded) {
       mainWindow.show();
       mainWindow.focus();
       mainWindow.webContents.send('counsel:externalFile', payload);
     } else {
-      pendingExternalFile = payload;
+      pendingExternalFiles.push(payload);
+      if (!mainWindow && activeConn) {
+        void createMainWindow(activeConn);
+      }
     }
   });
 

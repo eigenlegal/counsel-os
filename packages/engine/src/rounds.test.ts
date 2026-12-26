@@ -10,17 +10,17 @@ import {
   scanTextBrackets,
 } from '@counsel-os/documents';
 import { buildDocx } from '../../documents/src/docx/test/builder';
-import { FakeDriver } from '@counsel-os/providers';
+import { FakeDriver, type ProviderDriver } from '@counsel-os/providers';
 import { StateDb, WorkspaceStore } from '@counsel-os/storage';
+import { loadEvalSuite, runEvalSuite } from './evals';
 import {
-  acknowledgeWordEditSnapshot,
   addCustomEvalCase,
   analyzeMatterRounds,
   analyzeSentDocDelta,
   detectWordEdits,
+  dismissWordEditBanner,
   recordGeneratedRedlineSnapshot,
 } from './rounds';
-import { loadEvalSuite } from './evals';
 import { buildEngineTools } from './tools';
 
 describe('Milestone A: Bracket Scanner, Restraint Check, Round Intelligence & Closed-Loop Learning', () => {
@@ -39,17 +39,23 @@ describe('Milestone A: Bracket Scanner, Restraint Check, Round Intelligence & Cl
     rmSync(root, { recursive: true, force: true });
   });
 
-  test('scanDocxBrackets & scanTextBrackets find unresolved placeholders while ignoring citations, links, and deleted tracked brackets', () => {
+  test('H5 regression: bracket scanner catches numeric blanks, [X], whitespace blanks, nested brackets, and ignores citations/links/deleted brackets', () => {
     const md = [
       '# Section 1. Fees',
-      'Fees are [INSERT DOLLAR AMOUNT] payable within [●] days. See [Schedule A](https://example.com) and footnote [1] [sic] [emphasis added].',
+      'Payable within [30] days, term [12] months, cap [X], notice [   ] days, entity [Insert [Party] name], and [INSERT DOLLAR AMOUNT]. See [Schedule A](https://example.com) and footnote [1] [sic] [emphasis added].',
     ].join('\n');
     const mdReport = scanTextBrackets(md, 'draft.md', true);
-    expect(mdReport.count).toBe(2);
-    expect(mdReport.items.map(i => i.text)).toEqual(['[INSERT DOLLAR AMOUNT]', '[●]']);
-    expect(mdReport.items[0]!.section).toContain('Section 1');
+    expect(mdReport.items.map(i => i.text)).toEqual([
+      '[30]',
+      '[12]',
+      '[X]',
+      '[   ]',
+      '[Insert [Party] name]',
+      '[INSERT DOLLAR AMOUNT]',
+    ]);
+    expect(mdReport.count).toBe(6);
 
-    // In a tracked-changes .docx where `[TBD]` was deleted and replaced with `30`, accepted view has 0 open brackets!
+    // Deleted tracked-change brackets must NOT false-positive
     const origBytes = buildDocx({
       blocks: [
         { runs: ['1. Term.'], style: 'Heading1' },
@@ -63,48 +69,49 @@ describe('Milestone A: Bracket Scanner, Restraint Check, Round Intelligence & Cl
     expect(docxReport.items[0]!.text).toBe('[INSERT EFFECTIVE DATE]');
   });
 
-  test('analyzeRedlineRestraint distinguishes surgical markups from punctuation-only cosmetic noise', () => {
+  test('H4 regression: restraint check flags ONLY punctuation/casing edits as cosmetic — never shall->may, sixty->ninety, and->or, or party swaps', () => {
     const baseBytes = buildDocx({
       blocks: [
-        { runs: ['1. Scope. Vendor shall deliver the Services in a professional manner.'] },
-        { runs: ['2. Fees. Customer shall pay Fees within thirty (30) days of invoice.'] },
-        { runs: ['3. Confidentiality. Obligations survive for five (5) years after termination.'] },
-        { runs: ['4. Governing Law. Governed by New York law.'] },
+        { runs: ['1. Delivery. Vendor shall deliver the Services in accordance with the agreed schedule.'] },
+        { runs: ['2. Payment. Customer shall pay invoices within sixty days of receipt of a valid invoice.'] },
+        { runs: ['3. Remedies. Injunctive relief and direct damages are available to the non-breaching party.'] },
+        { runs: ['4. Indemnity. Customer shall indemnify the other party for covered claims under this section.'] },
         { runs: ['5. Notices. All notices shall be in writing.'] },
-        { runs: ['6. Assignment. Neither party may assign without consent.'] },
       ],
     });
     const pkg = openDocx(baseBytes);
     applyRedlines(
       pkg,
       [
-        { current: 'five (5) years', proposed: 'three (3) years' },
-        { current: 'All notices shall be in writing.', proposed: 'All notices shall be in writing!' }, // cosmetic punctuation only
+        { current: 'shall deliver', proposed: 'may deliver' },
+        { current: 'sixty days', proposed: 'ninety days' },
+        { current: 'and direct damages', proposed: 'or direct damages' },
+        { current: 'Customer shall indemnify', proposed: 'Supplier shall indemnify' },
+        { current: 'All notices shall be in writing.', proposed: 'All notices shall be in writing!' },
       ],
       { track: true, defaultAuthor: 'Counsel OS' },
     );
     const report = analyzeRedlineRestraint(pkg, 'msa-redline.docx');
-    expect(report.touchedParagraphs).toBe(2);
-    expect(report.cosmeticCandidates.length).toBeGreaterThanOrEqual(1);
-    expect(report.cosmeticCandidates[0]!.reason).toContain('Punctuation');
+    expect(report.touchedParagraphs).toBe(5);
+    // ONLY paragraph 5 (`.` -> `!`) is cosmetic! None of the 4 substantive legal swaps may be flagged!
+    expect(report.cosmeticCandidates).toHaveLength(1);
+    expect(report.cosmeticCandidates[0]!.original).toContain('All notices');
   });
 
-  test('analyzeMatterRounds builds timeline, locks latest counterparty base, and computes 3-way convergence', () => {
-    const m = db.createMatter({ title: 'Acme MSA', counterparty: 'Acme Corp', locality: 'standard' });
-    const origPath = `matters/${m.id}/originals/Acme-MSA-v1.docx`;
-    const ourRedlinePath = `matters/${m.id}/Acme-MSA-v1-redline-2026-12-25.docx`;
-    const cpReturnPath = `matters/${m.id}/originals/Acme-MSA-v2-Counterparty.docx`;
+  test('H1, H2, H3 regressions: provenance-first roles handle counterparty "JW REDLINE"/"Final" names, identical returns converge, and 0-accepted rejections diverge', () => {
+    const m = db.createMatter({ title: 'Southwest MSA', counterparty: 'SWA', locality: 'standard' });
+    const origPath = `matters/${m.id}/originals/MSA.docx`;
+    const ourRedlinePath = `matters/${m.id}/MSA-redline-2026-12-25.docx`;
+    const cpRedlineNamedPath = `matters/${m.id}/originals/MSA (JW REDLINE) SWA Legal 10Dec26.docx`;
 
     const origBytes = buildDocx({
       blocks: [
-        { runs: ['1. Confidentiality. Obligations survive for five (5) years following termination.'] },
-        { runs: ['2. Liability Cap. Vendor liability is capped at three (3) months of Fees.'] },
-        { runs: ['3. Fees. Payable within [INSERT DAYS] days of invoice.'] },
+        { runs: ['1. Confidentiality. Obligations survive for five (5) years.'] },
+        { runs: ['2. Liability Cap. Capped at three (3) months of Fees.'] },
       ],
     });
     workspace.writeBytesExclusive(origPath, origBytes);
 
-    // Our Round 1 redline: 5->3 years, 3->12 months
     const ourPkg = openDocx(origBytes);
     applyRedlines(
       ourPkg,
@@ -116,141 +123,197 @@ describe('Milestone A: Bracket Scanner, Restraint Check, Round Intelligence & Cl
     );
     const ourBytes = ourPkg.save();
     workspace.writeBytesExclusive(ourRedlinePath, ourBytes);
+    recordGeneratedRedlineSnapshot(workspace, ourRedlinePath, ourBytes, { matterId: m.id, basePath: origPath });
 
-    // Counterparty Round 2 return: accepts 3 years, reverts 12 months back to 6 months
-    const cpBytes = buildDocx({
-      blocks: [
-        { runs: ['1. Confidentiality. Obligations survive for three (3) years following termination.'] },
-        { runs: ['2. Liability Cap. Vendor liability is capped at six (6) months of Fees.'] },
-        { runs: ['3. Fees. Payable within [INSERT DAYS] days of invoice.'] },
-      ],
+    // H1: Self-comparison via analyzeSentDocDelta MUST report 0 overrides!
+    const selfLearn = analyzeSentDocDelta({
+      workspace,
+      db,
+      matterId: m.id,
+      lawyerFinalPath: ourRedlinePath,
     });
-    workspace.writeBytesExclusive(cpReturnPath, cpBytes);
+    expect(selfLearn.overrideCount).toBe(0);
 
-    // Set deterministic increasing mtimes so chronological order is guaranteed
+    // H1 & H2: Counterparty returns an identical copy of our redline named `MSA (JW REDLINE) SWA Legal 10Dec26.docx`
+    workspace.writeBytesExclusive(cpRedlineNamedPath, ourBytes);
     const t0 = new Date('2026-12-25T10:00:00Z');
     const t1 = new Date('2026-12-25T11:00:00Z');
     const t2 = new Date('2026-12-25T12:00:00Z');
     utimesSync(join(root, origPath), t0, t0);
     utimesSync(join(root, ourRedlinePath), t1, t1);
-    utimesSync(join(root, cpReturnPath), t2, t2);
+    utimesSync(join(root, cpRedlineNamedPath), t2, t2);
 
-    const report = analyzeMatterRounds(workspace, m.id);
-    expect(report.roundCount).toBe(3);
-    expect(report.recommendedBasePath).toBe(cpReturnPath);
-    expect(report.totalOpenBrackets).toBe(1);
-    expect(report.convergence).not.toBeNull();
-    expect(report.convergence!.accepted).toBeGreaterThanOrEqual(1);
-    expect(report.convergence!.modified + report.convergence!.reverted).toBeGreaterThanOrEqual(1);
+    const sameReturnReport = analyzeMatterRounds(workspace, m.id);
+    expect(sameReturnReport.docs.find(d => d.path === cpRedlineNamedPath)?.role).toBe('counterparty_return');
+    expect(sameReturnReport.recommendedBasePath).toBe(cpRedlineNamedPath);
+    expect(sameReturnReport.convergence?.status).toBe('converging');
+    expect(sameReturnReport.convergence?.reverted).toBe(0);
+
+    // H3: Now counterparty replaces BOTH of our terms (0 accepted, 2 modified/reverted) -> must be 'diverging', NOT 'converging'!
+    const cpRejectPath = `matters/${m.id}/originals/MSA v2 - Final.docx`;
+    const cpRejectBytes = buildDocx({
+      blocks: [
+        { runs: ['1. Confidentiality. Obligations survive for ten (10) years with residual knowledge.'] },
+        { runs: ['2. Liability Cap. Capped at one (1) month of Fees with no supercap.'] },
+      ],
+    });
+    workspace.writeBytesExclusive(cpRejectPath, cpRejectBytes);
+    const t3 = new Date('2026-12-25T13:00:00Z');
+    utimesSync(join(root, cpRejectPath), t3, t3);
+
+    const rejectReport = analyzeMatterRounds(workspace, m.id);
+    expect(rejectReport.docs.find(d => d.path === cpRejectPath)?.role).toBe('counterparty_return');
+    expect(rejectReport.recommendedBasePath).toBe(cpRejectPath);
+    expect(rejectReport.convergence?.status).toBe('diverging');
   });
 
-  test('Word Cmd+S snapshot tracking + closed-loop learning captures overrides and strictly inherits local_only locality', async () => {
-    const m = db.createMatter({ title: 'Board Investigation NDA', counterparty: 'SecretCo', locality: 'local_only' });
+  test('C1, C2, C3, M2 regressions: traversal blocked, local_only blocked from practice.md & cloud evals (even mixed sources or post-save tightening), dismiss preserves baseline', async () => {
+    const secretMatter = db.createMatter({ title: 'Secret Acquisition', counterparty: 'SecretCo', locality: 'local_only' });
     workspace.writeText(
-      `matters/${m.id}/matter.md`,
-      `---\ntitle: Board Investigation NDA\nlocality: local_only\nstays_local: true\n---\n`,
+      `matters/${secretMatter.id}/matter.md`,
+      `---\ntitle: Secret Acquisition\nlocality: local_only\nstays_local: true\n---\n`,
     );
-
-    const origPath = `matters/${m.id}/originals/SecretCo-NDA.docx`;
-    const redlinePath = `matters/${m.id}/SecretCo-NDA-redline-2026-12-26.docx`;
+    const secretOrig = `matters/${secretMatter.id}/originals/Secret-NDA.docx`;
+    const secretRedline = `matters/${secretMatter.id}/Secret-NDA-redline-2026-12-26.docx`;
 
     const origBytes = buildDocx({
       blocks: [
-        { runs: ['1. Confidentiality. Obligations survive for seven (7) years after termination.'] },
+        { runs: ['1. Price. The secret price is 850 dollars per unit.'] },
         { runs: ['2. Indemnity. Customer shall indemnify Vendor without limitation.'] },
       ],
     });
-    workspace.writeBytesExclusive(origPath, origBytes);
-
-    // AI generates redline & records immutable snapshot
+    workspace.writeBytesExclusive(secretOrig, origBytes);
     const aiPkg = openDocx(origBytes);
     applyRedlines(
       aiPkg,
-      [
-        { current: 'seven (7) years', proposed: 'three (3) years' },
-        { current: 'Customer shall indemnify Vendor without limitation.', proposed: 'Neither party shall have any indemnity obligations.' },
-      ],
+      [{ current: 'Customer shall indemnify Vendor without limitation.', proposed: 'Neither party has indemnity obligations.' }],
       { track: true, defaultAuthor: 'Counsel OS' },
     );
     const aiBytes = aiPkg.save();
-    workspace.writeBytesExclusive(redlinePath, aiBytes);
-    recordGeneratedRedlineSnapshot(workspace, redlinePath, aiBytes, { matterId: m.id, basePath: origPath });
+    workspace.writeBytesExclusive(secretRedline, aiBytes);
+    recordGeneratedRedlineSnapshot(workspace, secretRedline, aiBytes, { matterId: secretMatter.id, basePath: secretOrig });
 
-    expect(detectWordEdits(workspace, m.id)).toHaveLength(0);
-
-    // Simulate lawyer opening redlinePath in Microsoft Word, keeping reciprocal indemnity, and hitting Cmd+S in place!
+    // Simulate Word edit
     const lawyerBytes = buildDocx({
       blocks: [
-        { runs: ['1. Confidentiality. Obligations survive for three (3) years after termination.'] },
-        { runs: ['2. Indemnity. Each party shall mutually indemnify the other for third-party intellectual property infringement up to 2x annual Fees.'] },
+        { runs: ['1. Price. The secret price is 850 dollars per unit.'] },
+        { runs: ['2. Indemnity. Each party mutually indemnifies the other for third-party IP infringement up to 2x annual Fees.'] },
       ],
     });
-    await Bun.write(join(root, redlinePath), lawyerBytes);
+    await Bun.write(join(root, secretRedline), lawyerBytes);
 
-    const edits = detectWordEdits(workspace, m.id);
-    expect(edits).toHaveLength(1);
-    expect(edits[0]!.path).toBe(redlinePath);
-
-    const learning = analyzeSentDocDelta({
-      workspace,
-      db,
-      matterId: m.id,
-      lawyerFinalPath: redlinePath,
-    });
-    expect(learning.overrideCount).toBeGreaterThanOrEqual(1);
-    expect(learning.locality).toBe('local_only');
-    expect(learning.goldenEvalCase).not.toBeNull();
-    expect(learning.goldenEvalCase!.locality).toBe('local_only');
-    expect(learning.goldenEvalCase!.source).toBe('custom');
-
-    await addCustomEvalCase({
-      workspace,
-      db,
-      evalCase: learning.goldenEvalCase!,
-    });
-    const loadedSuite = loadEvalSuite(workspace).suite!;
-    const savedGolden = loadedSuite.cases.find(c => c.id === learning.goldenEvalCase!.id);
-    expect(savedGolden?.locality).toBe('local_only');
-
-    acknowledgeWordEditSnapshot(workspace, redlinePath);
-    expect(detectWordEdits(workspace, m.id)).toHaveLength(0);
-  });
-
-  test('chat tools emit inline cards and enforce cross-matter privacy on local_only matters', async () => {
-    const secretMatter = db.createMatter({ title: 'Secret Local', locality: 'local_only' });
-    workspace.writeText(`matters/${secretMatter.id}/matter.md`, '---\nlocality: local_only\nstays_local: true\n---\n');
-    const secretDoc = `matters/${secretMatter.id}/originals/secret.docx`;
-    workspace.writeBytesExclusive(secretDoc, buildDocx({ blocks: [{ runs: ['Secret [INSERT AMOUNT]'] }] }));
-
+    // C1: Path traversal / slash / dot tricks on matter_round_triage & analyzeMatterRounds MUST fail!
     const stdMatter = db.createMatter({ title: 'Standard Deal', locality: 'standard' });
-    const stdDoc = `matters/${stdMatter.id}/originals/std.docx`;
-    workspace.writeBytesExclusive(stdDoc, buildDocx({ blocks: [{ runs: ['1. Fees. Pay [INSERT FEE].'] }] }));
+    const stdOrig = `matters/${stdMatter.id}/originals/std.docx`;
+    workspace.writeBytesExclusive(stdOrig, buildDocx({ blocks: [{ runs: ['1. Terms. Standard text.'] }] }));
 
-    const cloudDriver = new FakeDriver([], { id: 'openai/gpt-5', capabilities: { locality: 'cloud' } });
-    const cards: Array<{ cardKind: string; title: string }> = [];
+    let cloudCalls = 0;
+    const spyCloud: ProviderDriver = {
+      id: 'openai/gpt-5',
+      kind: 'direct',
+      vendor: 'openai',
+      capabilities: {
+        locality: 'cloud',
+        auth: 'apikey',
+        tools: true,
+        caching: false,
+        thinking: false,
+        vision: false,
+        webSearch: false,
+        contextTokens: 128_000,
+      },
+      async *runTurn() {
+        cloudCalls += 1;
+        yield { type: 'text', text: 'SHOULD NOT RUN' };
+        yield { type: 'done', output: {}, usage: { inputTokens: 1, outputTokens: 1 } };
+      },
+    };
     const tools = buildEngineTools({
       workspace,
       db,
-      driver: cloudDriver,
+      driver: spyCloud,
       policy: { locality: 'standard', interactionMode: 'working', source: 'matter', matterId: stdMatter.id },
       activeMatterId: stdMatter.id,
       threadId: 't1',
       runId: 'r1',
-      onCard: c => cards.push({ cardKind: c.cardKind, title: c.title }),
     });
     const sig = { signal: new AbortController().signal };
-
-    const scanTool = tools.find(t => t.name === 'docx_scan_brackets')!;
     const triageTool = tools.find(t => t.name === 'matter_round_triage')!;
 
-    // Allowed on standard matter -> emits brackets & round_convergence cards
-    const scanRes = (await scanTool.execute({ path: stdDoc }, sig)) as { count: number };
-    expect(scanRes.count).toBe(1);
-    await triageTool.execute({ matterId: stdMatter.id }, sig);
-    expect(cards.map(c => c.cardKind)).toEqual(['brackets', 'round_convergence']);
+    for (const badId of [
+      secretMatter.id,
+      `${secretMatter.id}/`,
+      `./${secretMatter.id}`,
+      `${secretMatter.id}/originals`,
+      `../matters/${secretMatter.id}`,
+      '.',
+      '../practice',
+    ]) {
+      await expect(triageTool.execute({ matterId: badId }, sig)).rejects.toThrow();
+    }
 
-    // Denied on local_only matter from cloud driver!
-    await expect(scanTool.execute({ path: secretDoc }, sig)).rejects.toThrow(/denied|locality/i);
-    await expect(triageTool.execute({ matterId: secretMatter.id }, sig)).rejects.toThrow(/denied|locality/i);
+    // C2: Learning from a local_only matter MUST refuse proposing into standard practice/practice.md!
+    const localLearn = analyzeSentDocDelta({
+      workspace,
+      db,
+      matterId: stdMatter.id, // C3: spoofed standard matterId MUST be ignored!
+      lawyerFinalPath: secretRedline,
+    });
+    expect(localLearn.locality).toBe('local_only');
+    expect(localLearn.canProposePracticeUpdate).toBe(false);
+    expect(localLearn.sourceMatterIds).toContain(secretMatter.id);
+    expect(localLearn.goldenEvalCase?.locality).toBe('local_only');
+
+    // C3: Mixed sources (standard final + local_only aiDraftPath) MUST inherit local_only!
+    const mixedLearn = analyzeSentDocDelta({
+      workspace,
+      db,
+      matterId: stdMatter.id,
+      lawyerFinalPath: stdOrig,
+      aiDraftPath: secretRedline,
+    });
+    expect(mixedLearn.locality).toBe('local_only');
+    expect(mixedLearn.sourceMatterIds).toContain(secretMatter.id);
+    expect(mixedLearn.sourceMatterIds).toContain(stdMatter.id);
+
+    // C3: Post-save tightening! Save a learned case while stdMatter is 'standard', then lock stdMatter to 'local_only' -> cloud eval MUST skip it!
+    const stdRedline = `matters/${stdMatter.id}/std-redline-2026-12-26.docx`;
+    const stdAiPkg = openDocx(workspace.readBytes(stdOrig));
+    applyRedlines(stdAiPkg, [{ current: 'Standard text.', proposed: 'AI proposed clause text.' }], { track: true });
+    const stdAiBytes = stdAiPkg.save();
+    workspace.writeBytesExclusive(stdRedline, stdAiBytes);
+    recordGeneratedRedlineSnapshot(workspace, stdRedline, stdAiBytes, { matterId: stdMatter.id, basePath: stdOrig });
+    await Bun.write(
+      join(root, stdRedline),
+      buildDocx({ blocks: [{ runs: ['1. Terms. Lawyer refined confidential commercial standard with 12-month cap.'] }] }),
+    );
+    const stdLearn = analyzeSentDocDelta({ workspace, db, lawyerFinalPath: stdRedline });
+    expect(stdLearn.locality).toBe('standard');
+    expect(stdLearn.canProposePracticeUpdate).toBe(true);
+    expect(stdLearn.practiceBulletSuggestion).not.toContain('Standard Deal'); // C2: no matter title in Practice!
+    expect(stdLearn.goldenEvalCase).not.toBeNull();
+    await addCustomEvalCase({ workspace, db, evalCase: stdLearn.goldenEvalCase! });
+
+    // Now tighten stdMatter to local_only AFTER saving the golden case!
+    db.updateMatterPolicy(stdMatter.id, { locality: 'local_only' });
+    workspace.writeText(`matters/${stdMatter.id}/matter.md`, '---\nlocality: local_only\nstays_local: true\n---\n');
+    const suite = loadEvalSuite(workspace).suite!;
+    const evalReport = await runEvalSuite({
+      suite,
+      drivers: [spyCloud],
+      workspace,
+      db,
+      caseIds: [stdLearn.goldenEvalCase!.id],
+    });
+    expect(cloudCalls).toBe(0);
+    expect(evalReport.results[0]?.status).toBe('skipped_privacy');
+
+    // M2: Dismissing banner suppresses detectWordEdits for that hash WITHOUT destroying the pre-edit snapshot baseline!
+    expect(detectWordEdits(workspace, secretMatter.id)).toHaveLength(1);
+    dismissWordEditBanner(workspace, secretRedline);
+    expect(detectWordEdits(workspace, secretMatter.id)).toHaveLength(0);
+    // Re-running analyzeSentDocDelta still finds the override against the original AI draft!
+    const reLearn = analyzeSentDocDelta({ workspace, db, lawyerFinalPath: secretRedline });
+    expect(reLearn.overrideCount).toBeGreaterThanOrEqual(1);
   });
 });

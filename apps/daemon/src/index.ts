@@ -47,12 +47,12 @@ import {
   scanTextBrackets,
 } from '@counsel-os/documents';
 import {
-  acknowledgeWordEditSnapshot,
   addCustomEvalCase,
   analyzeMatterRounds,
   analyzeSentDocDelta,
   CounselEngine,
   detectWordEdits,
+  dismissWordEditBanner,
   generateEvalSuite,
   loadEvalSuite,
   loadLastEvalRun,
@@ -481,7 +481,8 @@ export async function dispatchRpc(
           .parse(req.params);
 
         if (input.dismissOnly) {
-          acknowledgeWordEditSnapshot(engine.workspace, input.lawyerFinalPath);
+          // M2: Dismiss banner for this hash WITHOUT destroying the original pre-edit snapshot baseline!
+          dismissWordEditBanner(engine.workspace, input.lawyerFinalPath);
           return ok({ dismissed: true });
         }
 
@@ -496,21 +497,23 @@ export async function dispatchRpc(
         });
 
         let approval = null;
-        if (input.proposePracticeUpdate && report.overrideCount > 0) {
+        // C2: Never propose stricter-locality edits (e.g. local_only) into standard practice/practice.md!
+        if (input.proposePracticeUpdate && report.overrideCount > 0 && report.canProposePracticeUpdate) {
           const existingPractice = engine.workspace.exists('practice/practice.md')
             ? engine.workspace.readText('practice/practice.md')
             : '# Your Practice\n';
           const expectedVersion = engine.workspace.version('practice/practice.md');
           const proposedContent = `${existingPractice.trimEnd()}\n\n${report.practiceBulletSuggestion}\n`;
+          const targetMatter = report.matterId || input.matterId;
           const targetThreadId =
             input.threadId ??
-            engine.db.listThreads(input.matterId)[0]?.id ??
-            engine.createThread({ matterId: input.matterId, title: 'Learned Word Edits' }).id;
+            engine.db.listThreads(targetMatter)[0]?.id ??
+            engine.createThread({ matterId: targetMatter, title: 'Learned Word Edits' }).id;
           approval = engine.db.createApproval({
             threadId: targetThreadId,
             kind: 'practice_update',
             targetPath: 'practice/practice.md',
-            rationale: `Learn ${report.overrideCount} manual Word edit${report.overrideCount === 1 ? '' : 's'} from ${input.lawyerFinalPath.split('/').pop()} into Your Practice.`,
+            rationale: `Learn ${report.overrideCount} manual Word edit${report.overrideCount === 1 ? '' : 's'} into Your Practice.`,
             proposedContent,
             expectedVersion,
           });
@@ -530,7 +533,8 @@ export async function dispatchRpc(
         }
 
         if (!input.aiDraftPath) {
-          acknowledgeWordEditSnapshot(engine.workspace, input.lawyerFinalPath);
+          // M2: Suppress repeated banner for this hash while keeping original snapshot intact if slip is rejected
+          dismissWordEditBanner(engine.workspace, input.lawyerFinalPath);
         }
 
         return ok({
@@ -1828,8 +1832,9 @@ export async function startDaemon(opts: DaemonOptions): Promise<RunningDaemon> {
   const mattersAbsDir = join(engine.workspace.root, 'matters');
   try {
     mkdirSync(mattersAbsDir, { recursive: true, mode: 0o700 });
-    mattersWatcher = watch(mattersAbsDir, { recursive: process.platform !== 'linux' }, (_ev, filename) => {
-      if (filename && !String(filename).toLowerCase().endsWith('.docx')) return;
+    // M1: Do NOT filter by `.docx` filename because Word saves via atomic temp-file rename (`~WRD.tmp` -> `A.docx`)
+    // and macOS fs.watch reports only the temp filename. Rely on debounce + SHA-256 comparison instead!
+    mattersWatcher = watch(mattersAbsDir, { recursive: process.platform !== 'linux' }, () => {
       if (watchTimer) clearTimeout(watchTimer);
       watchTimer = setTimeout(() => {
         try {

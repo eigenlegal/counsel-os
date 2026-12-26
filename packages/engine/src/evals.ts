@@ -1273,6 +1273,17 @@ function resolveLiveCaseLocality(
   if (evalCase.source === 'practice' || evalCase.source === 'model_generated') {
     loc = stricterLocality(loc, resolvePracticeLocality(workspace, wsLocality));
   }
+  // C3: Re-resolve live locality of EVERY matter that contributed to a custom/learned eval case!
+  // If any source matter was later upgraded to local_only (or removed/unreadable), fail closed.
+  if (evalCase.sourceMatterIds && evalCase.sourceMatterIds.length > 0) {
+    for (const mid of evalCase.sourceMatterIds) {
+      const live = resolveMatterPolicyLive(db, workspace, mid, wsLocality);
+      loc = stricterLocality(loc, live.locality);
+    }
+  } else if (evalCase.source === 'custom' && evalCase.id.startsWith('learned-')) {
+    // Legacy learned case without sourceMatterIds -> fail closed to local_only (C3)
+    return 'local_only';
+  }
   return loc;
 }
 

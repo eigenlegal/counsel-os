@@ -347,9 +347,13 @@ export function App({ client }: { client: CounselClient }) {
   const [docPreview, setDocPreview] = useState<string>('');
   const [qaSummary, setQaSummary] = useState<string>('');
   const [matterRounds, setMatterRounds] = useState<MatterRoundsSummary | null>(null);
-  const [wordEditedBanner, setWordEditedBanner] = useState<{ matterId: string; path: string } | null>(null);
-  const [learningWordEdit, setLearningWordEdit] = useState(false);
+  const [wordEditedBanners, setWordEditedBanners] = useState<Array<{ matterId: string; path: string }>>([]);
+  const [learningWordEdit, setLearningWordEdit] = useState<string | null>(null);
   const [studioNotice, setStudioNotice] = useState<string | null>(null);
+  const [pendingFinderFiles, setPendingFinderFiles] = useState<Array<{ name: string; base64: string }>>([]);
+  const [finderTargetMatterId, setFinderTargetMatterId] = useState<string>('__new__');
+  const [importingFinderFile, setImportingFinderFile] = useState(false);
+  const dismissedWordBannerKeysRef = useRef<Set<string>>(new Set());
   const [chatItems, setChatItems] = useState<ChatItem[]>([]);
   const [draft, setDraft] = useState('');
   const [runningByThread, setRunningByThread] = useState<Record<string, string>>({});
@@ -530,7 +534,7 @@ export function App({ client }: { client: CounselClient }) {
     setDocPreview('');
     setQaSummary('');
     setMatterRounds(null);
-    setWordEditedBanner(null);
+    setWordEditedBanners([]);
     setStudioNotice(null);
     setActionError(null);
     setPendingPolicyConfirm(null);
@@ -599,9 +603,10 @@ export function App({ client }: { client: CounselClient }) {
         setMatterFiles(detail.files);
         if (rounds) {
           setMatterRounds(rounds);
-          if (rounds.editedInWordPaths.length > 0) {
-            setWordEditedBanner({ matterId, path: rounds.editedInWordPaths[0]! });
-          }
+          const filtered = rounds.editedInWordPaths
+            .filter(p => !dismissedWordBannerKeysRef.current.has(`${matterId}::${p}`))
+            .map(p => ({ matterId, path: p }));
+          setWordEditedBanners(filtered);
         }
       }
     } catch {
@@ -617,7 +622,20 @@ export function App({ client }: { client: CounselClient }) {
     if (seq !== threadLoadSeqRef.current || activeThreadIdRef.current !== threadId) return;
     const persisted = eventsToChatItems(res.events);
     const liveStream = activeStreamsRef.current.get(threadId);
-    setChatItems(liveStream ? [...persisted, ...liveStream.items] : persisted);
+    if (!liveStream) {
+      setChatItems(persisted);
+      return;
+    }
+    // M9: Deduplicate cards, artifacts, and citations already persisted mid-run when returning to a running thread
+    const persistedKeys = new Set(
+      persisted
+        .filter(i => i.role === 'card' || i.role === 'artifact' || i.role === 'citation')
+        .map(i => `${i.role}::${i.text}::${String(i.meta?.['cardKind'] ?? '')}`),
+    );
+    const remainingLive = liveStream.items.filter(
+      i => !persistedKeys.has(`${i.role}::${i.text}::${String(i.meta?.['cardKind'] ?? '')}`),
+    );
+    setChatItems([...persisted, ...remainingLive]);
   }
 
   async function loadMatterDetail(matterId: string) {
@@ -634,10 +652,12 @@ export function App({ client }: { client: CounselClient }) {
     setMatterFiles(detail.files);
     setThreads(detail.threads);
     setMatterRounds(rounds);
-    setWordEditedBanner(
-      rounds && rounds.editedInWordPaths.length > 0
-        ? { matterId, path: rounds.editedInWordPaths[0]! }
-        : null,
+    setWordEditedBanners(
+      rounds
+        ? rounds.editedInWordPaths
+            .filter(p => !dismissedWordBannerKeysRef.current.has(`${matterId}::${p}`))
+            .map(p => ({ matterId, path: p }))
+        : [],
     );
     const nextThread = detail.threads[0]?.id ?? null;
     activeThreadIdRef.current = nextThread;
@@ -804,9 +824,17 @@ export function App({ client }: { client: CounselClient }) {
         }
       } else if (notif.event === 'matter.wordEdited') {
         const we = notif.payload as { matterId?: string; path?: string };
-        if (we?.matterId && we?.path && activeMatterIdRef.current === we.matterId) {
-          setWordEditedBanner({ matterId: we.matterId, path: we.path });
-          void refreshMatterFilesOnly(we.matterId);
+        if (we?.matterId && we?.path) {
+          // New edit hash arrived -> clear any prior local dismiss for this path
+          dismissedWordBannerKeysRef.current.delete(`${we.matterId}::${we.path}`);
+          if (activeMatterIdRef.current === we.matterId) {
+            setWordEditedBanners(prev =>
+              prev.some(b => b.matterId === we.matterId && b.path === we.path)
+                ? prev
+                : [...prev, { matterId: we.matterId!, path: we.path! }],
+            );
+            void refreshMatterFilesOnly(we.matterId);
+          }
         }
       } else if (notif.event === 'batch.progress') {
         const bp = notif.payload as {
@@ -864,33 +892,15 @@ export function App({ client }: { client: CounselClient }) {
       }
     });
 
-    const handleExternalDrop = async (payload: { name: string; base64: string }) => {
+    // H6: Queue Finder-opened files and let the lawyer confirm target matter instead of silently uploading!
+    const enqueueExternalDrop = (payload: { name: string; base64: string }) => {
       if (!mounted) return;
-      try {
-        const bin = atob(payload.base64);
-        const bytes = new Uint8Array(bin.length);
-        for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
-        const file = new File([bytes], payload.name);
-        let targetMatterId = activeMatterIdRef.current;
-        if (!targetMatterId) {
-          const title = payload.name.replace(/\.[^.]+$/, '').replace(/[_-]+/g, ' ').trim() || 'Imported Document';
-          const created = await client.call<MatterSummary>('matters.create', { title });
-          targetMatterId = created.id;
-          setMatters(prev => dedupeMatters([created, ...prev]));
-          selectMatter(created.id, 'matter');
-        }
-        const uploaded = await client.uploadFile(targetMatterId, file);
-        setOnboardingOpen(false);
-        await loadMatterDetail(targetMatterId);
-        setStudioOpen(true);
-        await loadDocumentPreview(uploaded.path);
-      } catch (err) {
-        setActionError(err instanceof Error ? err.message : 'Failed to open document from Finder.');
-      }
+      setPendingFinderFiles(prev => [...prev, payload]);
+      setFinderTargetMatterId(activeMatterIdRef.current ?? '__new__');
     };
 
     const unsubExternalFile = window.counselDesktop?.onOpenExternalFile?.(payload => {
-      void handleExternalDrop(payload);
+      enqueueExternalDrop(payload);
     });
 
     client
@@ -902,8 +912,11 @@ export function App({ client }: { client: CounselClient }) {
       })
       .then(() => {
         if (!mounted) return;
-        void window.counselDesktop?.consumePendingExternalFile?.().then(pending => {
-          if (pending) void handleExternalDrop(pending);
+        void window.counselDesktop?.consumePendingExternalFiles?.().then(list => {
+          if (mounted && Array.isArray(list) && list.length > 0) {
+            setPendingFinderFiles(prev => [...prev, ...list]);
+            setFinderTargetMatterId(activeMatterIdRef.current ?? '__new__');
+          }
         });
       })
       .catch(() => {
@@ -3109,73 +3122,91 @@ export function App({ client }: { client: CounselClient }) {
               </div>
               <div className="studio-body">
                 {/* Ambient Round & Word Edit Signals — only shown when relevant (zero clutter!) */}
-                {wordEditedBanner && wordEditedBanner.matterId === activeMatterId && (
-                  <Card tone="forest" className="studio-signal-card">
-                    <div style={{ fontSize: 13, fontWeight: 600 }}>Edits saved in Word</div>
-                    <div className="muted" style={{ marginTop: 2 }}>
-                      Detected changes in <strong>{wordEditedBanner.path.split('/').pop()}</strong>. Learn your edits into Your Practice &amp; Benchmarks?
-                    </div>
-                    <div style={{ display: 'flex', gap: 6, marginTop: 8, flexWrap: 'wrap' }}>
-                      <Button
-                        size="sm"
-                        variant="primary"
-                        disabled={learningWordEdit}
-                        onClick={async () => {
-                          setLearningWordEdit(true);
-                          setStudioNotice(null);
-                          try {
-                            const res = await client.call<{
-                              report: { overrideCount: number };
-                              approval: ApprovalRequest | null;
-                              benchmarkSaved: boolean;
-                            }>('matters.learnFromEdit', {
-                              matterId: wordEditedBanner.matterId,
-                              lawyerFinalPath: wordEditedBanner.path,
-                              ...(activeThreadId ? { threadId: activeThreadId } : {}),
-                              proposePracticeUpdate: true,
-                              saveToBenchmarks: true,
-                            });
-                            setWordEditedBanner(null);
-                            if (res.report.overrideCount === 0) {
-                              setStudioNotice('No substantive text overrides detected.');
-                            } else {
-                              setStudioNotice(
-                                `Captured ${res.report.overrideCount} edit${res.report.overrideCount === 1 ? '' : 's'}` +
-                                  (res.approval ? ' · Review Slip ready' : '') +
-                                  (res.benchmarkSaved ? ' · Added to Model Benchmarks' : '') +
-                                  '.',
-                              );
+                {wordEditedBanners
+                  .filter(b => b.matterId === activeMatterId)
+                  .map(banner => (
+                    <Card key={`${banner.matterId}::${banner.path}`} tone="forest" className="studio-signal-card">
+                      <div style={{ fontSize: 13, fontWeight: 600 }}>Edits saved in Word</div>
+                      <div className="muted" style={{ marginTop: 2 }}>
+                        Detected changes in <strong>{banner.path.split('/').pop()}</strong>. Learn your edits into Your Practice &amp; Benchmarks?
+                      </div>
+                      <div style={{ display: 'flex', gap: 6, marginTop: 8, flexWrap: 'wrap' }}>
+                        <Button
+                          size="sm"
+                          variant="primary"
+                          disabled={learningWordEdit === banner.path}
+                          onClick={async () => {
+                            const targetMatter = banner.matterId;
+                            const targetPath = banner.path;
+                            setLearningWordEdit(targetPath);
+                            setStudioNotice(null);
+                            try {
+                              const res = await client.call<{
+                                report: { overrideCount: number; practiceBlockedReason?: string };
+                                approval: ApprovalRequest | null;
+                                benchmarkSaved: boolean;
+                              }>('matters.learnFromEdit', {
+                                matterId: targetMatter,
+                                lawyerFinalPath: targetPath,
+                                ...(activeThreadIdRef.current ? { threadId: activeThreadIdRef.current } : {}),
+                                proposePracticeUpdate: true,
+                                saveToBenchmarks: true,
+                              });
+                              dismissedWordBannerKeysRef.current.add(`${targetMatter}::${targetPath}`);
+                              if (activeMatterIdRef.current !== targetMatter) return;
+                              setWordEditedBanners(prev => prev.filter(x => !(x.matterId === targetMatter && x.path === targetPath)));
+                              if (res.report.overrideCount === 0) {
+                                setStudioNotice('No substantive text overrides detected.');
+                              } else {
+                                setStudioNotice(
+                                  `Captured ${res.report.overrideCount} edit${res.report.overrideCount === 1 ? '' : 's'}` +
+                                    (res.approval ? ' · Review Slip ready' : '') +
+                                    (res.report.practiceBlockedReason ? ' · Kept off standard Practice (Local Only)' : '') +
+                                    (res.benchmarkSaved ? ' · Added to Model Benchmarks' : '') +
+                                    '.',
+                                );
+                              }
+                              void refreshMatterFilesOnly(targetMatter);
+                            } catch (err) {
+                              if (activeMatterIdRef.current === targetMatter) {
+                                setActionError(err instanceof Error ? err.message : String(err));
+                              }
+                            } finally {
+                              setLearningWordEdit(cur => (cur === targetPath ? null : cur));
                             }
-                            if (activeMatterId) void refreshMatterFilesOnly(activeMatterId);
-                          } catch (err) {
-                            setActionError(err instanceof Error ? err.message : String(err));
-                          } finally {
-                            setLearningWordEdit(false);
-                          }
-                        }}
-                      >
-                        {learningWordEdit ? 'Learning…' : 'Review & Learn'}
-                      </Button>
-                      <Button
-                        size="sm"
-                        variant="ghost"
-                        disabled={learningWordEdit}
-                        onClick={async () => {
-                          await client
-                            .call('matters.learnFromEdit', {
-                              matterId: wordEditedBanner.matterId,
-                              lawyerFinalPath: wordEditedBanner.path,
-                              dismissOnly: true,
-                            })
-                            .catch(() => {});
-                          setWordEditedBanner(null);
-                        }}
-                      >
-                        Dismiss
-                      </Button>
-                    </div>
-                  </Card>
-                )}
+                          }}
+                        >
+                          {learningWordEdit === banner.path ? 'Learning…' : 'Review & Learn'}
+                        </Button>
+                        <Button
+                          size="sm"
+                          variant="ghost"
+                          disabled={learningWordEdit === banner.path}
+                          onClick={async () => {
+                            const targetMatter = banner.matterId;
+                            const targetPath = banner.path;
+                            try {
+                              await client.call('matters.learnFromEdit', {
+                                matterId: targetMatter,
+                                lawyerFinalPath: targetPath,
+                                dismissOnly: true,
+                              });
+                              dismissedWordBannerKeysRef.current.add(`${targetMatter}::${targetPath}`);
+                              if (activeMatterIdRef.current === targetMatter) {
+                                setWordEditedBanners(prev => prev.filter(x => !(x.matterId === targetMatter && x.path === targetPath)));
+                              }
+                            } catch (err) {
+                              if (activeMatterIdRef.current === targetMatter) {
+                                setActionError(err instanceof Error ? err.message : 'Failed to dismiss Word edit notice.');
+                              }
+                            }
+                          }}
+                        >
+                          Dismiss
+                        </Button>
+                      </div>
+                    </Card>
+                  ))}
 
                 {studioNotice && (
                   <Card tone="subtle" style={{ padding: '9px 12px', fontSize: 12.5 }}>
@@ -3315,6 +3346,75 @@ export function App({ client }: { client: CounselClient }) {
           )}
         </div>
       )}
+
+      {/* Accessible Radix Dialog for confirming target matter when opening a file from Finder (H6) */}
+      <ConfirmDialog
+        open={pendingFinderFiles.length > 0}
+        onOpenChange={open => {
+          if (!open && !importingFinderFile) {
+            setPendingFinderFiles(prev => prev.slice(1));
+          }
+        }}
+        title={
+          pendingFinderFiles[0]
+            ? `Import "${pendingFinderFiles[0].name}"`
+            : 'Import Document'
+        }
+        description={
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+            <span>
+              Choose which matter should receive this file so confidential documents never land in the wrong matter:
+            </span>
+            <SelectField
+              aria-label="Destination matter"
+              value={finderTargetMatterId}
+              onValueChange={setFinderTargetMatterId}
+              options={[
+                { value: '__new__', label: 'Create a new matter from filename' },
+                ...matters.map(m => ({
+                  value: m.id,
+                  label: `${m.title}${m.locality === 'local_only' ? ' (Local Only)' : m.locality === 'enterprise_only' ? ' (Enterprise)' : ''}`,
+                })),
+              ]}
+            />
+          </div>
+        }
+        confirmLabel={importingFinderFile ? 'Importing…' : 'Import File'}
+        onConfirm={async () => {
+          const item = pendingFinderFiles[0];
+          if (!item || importingFinderFile) return;
+          setImportingFinderFile(true);
+          try {
+            const bin = atob(item.base64);
+            const bytes = new Uint8Array(bin.length);
+            for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+            const file = new File([bytes], item.name);
+
+            let targetId = finderTargetMatterId;
+            if (targetId === '__new__') {
+              const title = item.name.replace(/\.[^.]+$/, '').replace(/[_-]+/g, ' ').trim() || 'Imported Document';
+              const created = await client.call<MatterSummary>('matters.create', { title });
+              targetId = created.id;
+              setMatters(prev => dedupeMatters([created, ...prev]));
+            }
+            selectMatter(targetId, 'matter');
+            const uploaded = await client.uploadFile(targetId, file);
+            setOnboardingOpen(false);
+            if (activeMatterIdRef.current === targetId) {
+              await loadMatterDetail(targetId);
+              if (activeMatterIdRef.current === targetId) {
+                setStudioOpen(true);
+                await loadDocumentPreview(uploaded.path);
+              }
+            }
+          } catch (err) {
+            setActionError(err instanceof Error ? err.message : 'Failed to import document from Finder.');
+          } finally {
+            setImportingFinderFile(false);
+            setPendingFinderFiles(prev => prev.slice(1));
+          }
+        }}
+      />
 
       {/* Accessible Radix Dialog for lowering Local Only matter policy */}
       <ConfirmDialog
