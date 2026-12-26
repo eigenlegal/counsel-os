@@ -106,4 +106,47 @@ describe('@counsel-os/daemon', () => {
       messages.some(m => m.event === 'run.event' && (m.payload as { event?: { text?: string } }).event?.text === 'Reviewed NDA cleanly.'),
     ).toBe(true);
   });
+
+  test('H4, H5, H7 regressions: persisted providers survive restart and connectors.toggle persists', async () => {
+    const homeDir = mkdtempSync(join(tmpdir(), 'counsel-v2-home-'));
+    const env = { COUNSEL_OS_HOME: homeDir };
+    const secrets = memoryStore();
+    const d1 = await startDaemon({ workspaceRoot: root, secrets, env });
+    try {
+      const headers = { Authorization: `Bearer ${d1.token}`, 'Content-Type': 'application/json' };
+      const cfgRes = (await (
+        await fetch(`${d1.url}/rpc`, {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({
+            id: 'p1',
+            method: 'providers.configure',
+            params: { id: 'openai/gpt-5', apiKey: 'sk-test-123', makeDefault: true },
+          }),
+        })
+      ).json()) as { ok: boolean };
+      expect(cfgRes.ok).toBe(true);
+
+      const togRes = (await (
+        await fetch(`${d1.url}/rpc`, {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({ id: 'c1', method: 'connectors.toggle', params: { id: 'edgar', enabled: false } }),
+        })
+      ).json()) as { ok: boolean };
+      expect(togRes.ok).toBe(true);
+    } finally {
+      await d1.stop();
+    }
+
+    // Restart daemon against same COUNSEL_OS_HOME — provider and connector toggle survive!
+    const d2 = await startDaemon({ workspaceRoot: root, secrets, env });
+    try {
+      expect(d2.engine.router.get('openai/gpt-5')).toBeDefined();
+      expect(d2.connectors.isEnabled('edgar')).toBe(false);
+    } finally {
+      await d2.stop();
+      rmSync(homeDir, { recursive: true, force: true });
+    }
+  });
 });

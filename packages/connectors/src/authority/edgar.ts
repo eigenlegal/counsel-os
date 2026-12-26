@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { readBoundedResponse } from './courtlistener';
 import { withPublisherLimit } from './ecfr';
 
 const EFTS_HOST = 'https://efts.sec.gov';
@@ -36,38 +37,28 @@ export const EDGAR_LIMITS = [
   'SEC EDGAR filings and material contract exhibits (e.g., Exhibit 10.x) are public precedent examples, not legal advice or house standards. Verify redactions, amendments, and governing law before relying on any clause.',
 ];
 
-const RawEftsResponse = z.object({
-  hits: z
+const RawHitRow = z.object({
+  _id: z.string().nullish(),
+  _source: z
     .object({
-      hits: z
-        .array(
-          z.object({
-            _id: z.string().optional(),
-            _source: z
-              .object({
-                display_names: z.array(z.string()).optional(),
-                form: z.string().optional(),
-                file_date: z.string().optional(),
-                adsh: z.string().optional(),
-                ciks: z.array(z.string()).optional(),
-                file_description: z.string().optional(),
-                file_num: z.array(z.string()).optional(),
-              })
-              .optional(),
-          }),
-        )
-        .default([]),
+      display_names: z.array(z.string()).nullish(),
+      form: z.string().nullish(),
+      file_date: z.string().nullish(),
+      adsh: z.string().nullish(),
+      ciks: z.array(z.string()).nullish(),
+      file_description: z.string().nullish(),
     })
-    .optional(),
+    .nullish(),
 });
 
 export async function searchEdgar(
   raw: EdgarQuery,
   signal: AbortSignal,
-  opts: { transport?: typeof fetch; userAgent?: string; now?: () => Date } = {},
+  opts: { transport?: typeof fetch; userAgent?: string; env?: NodeJS.ProcessEnv; now?: () => Date } = {},
 ): Promise<EdgarSearchResult> {
   const input = EdgarQuery.parse(raw);
   const transport = opts.transport ?? fetch;
+  const env = opts.env ?? process.env;
   const now = opts.now ?? (() => new Date());
 
   return withPublisherLimit(signal, async combined => {
@@ -79,6 +70,9 @@ export async function searchEdgar(
       if (input.endDate) params.set('enddt', input.endDate);
     }
 
+    const userAgent =
+      opts.userAgent ?? env['COUNSEL_OS_EDGAR_USER_AGENT'] ?? 'Counsel-OS/2.0 (self-hosted desktop client)';
+
     const res = await transport(`${EFTS_HOST}/LATEST/search-index?${params.toString()}`, {
       method: 'GET',
       signal: combined,
@@ -86,8 +80,7 @@ export async function searchEdgar(
       credentials: 'omit',
       headers: {
         Accept: 'application/json',
-        // SEC EDGAR requires a descriptive contact User-Agent.
-        'User-Agent': opts.userAgent ?? 'Counsel-OS/2.0 (legal-research@eigenlegal.com)',
+        'User-Agent': userAgent,
       },
     });
     if (!res.ok || res.redirected) {
@@ -99,31 +92,34 @@ export async function searchEdgar(
       throw new Error('Unexpected SEC EDGAR response origin.');
     }
 
-    const buf = Buffer.from(await res.arrayBuffer());
-    if (buf.byteLength > MAX_BYTES) throw new Error('SEC EDGAR response exceeded 2 MB safety limit.');
-    const parsed = RawEftsResponse.parse(JSON.parse(buf.toString('utf8')));
-    const items = parsed.hits?.hits ?? [];
+    const buf = await readBoundedResponse(res, MAX_BYTES, combined);
+    const json = JSON.parse(buf.toString('utf8')) as { hits?: { hits?: unknown[] } };
+    const rawItems = Array.isArray(json.hits?.hits) ? json.hits.hits : [];
 
-    const hits: EdgarFilingHit[] = items.slice(0, input.limit).map(item => {
-      const s = item._source ?? {};
+    const hits: EdgarFilingHit[] = [];
+    for (const item of rawItems) {
+      if (hits.length >= input.limit) break;
+      const parsed = RawHitRow.safeParse(item);
+      if (!parsed.success) continue;
+      const s = parsed.data._source ?? {};
       const adsh = s.adsh ?? '';
       const cikRaw = s.ciks?.[0] ?? '';
       const cikNum = cikRaw.replace(/^0+/, '');
       const adshNoDash = adsh.replace(/-/g, '');
-      const docPart = item._id?.includes(':') ? item._id.split(':')[1] : '';
+      const docPart = parsed.data._id?.includes(':') ? parsed.data._id.split(':')[1] : '';
       const url =
         cikNum && adshNoDash && docPart
           ? `${SEC_ARCHIVE}/${encodeURIComponent(cikNum)}/${encodeURIComponent(adshNoDash)}/${encodeURIComponent(docPart)}`
           : `https://www.sec.gov/edgar/search/#/q=${encodeURIComponent(input.query)}`;
-      return {
+      hits.push({
         entityName: s.display_names?.[0] ?? 'SEC Filer',
         form: s.form ?? 'Filing',
         filedAt: s.file_date ?? '',
         accessionNumber: adsh,
         fileDescription: s.file_description ?? '',
         url,
-      };
-    });
+      });
+    }
 
     return {
       query: input.query,

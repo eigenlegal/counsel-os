@@ -3,7 +3,9 @@ import { resolveWebSearchProvider, type WebSearchConfig } from './web/web-search
 
 export interface ConnectorRegistryOptions {
   webSearch?: WebSearchConfig;
+  initialEnabled?: Record<string, boolean>;
   env?: NodeJS.ProcessEnv;
+  courtListenerToken?: string;
 }
 
 /**
@@ -23,7 +25,15 @@ export class ConnectorRegistry {
     ['microsoft_365', false],
   ]);
 
-  constructor(private readonly opts: ConnectorRegistryOptions = {}) {}
+  constructor(private readonly opts: ConnectorRegistryOptions = {}) {
+    for (const [k, v] of Object.entries(opts.initialEnabled ?? {})) {
+      if (this.enabled.has(k)) this.enabled.set(k, v);
+    }
+  }
+
+  snapshot(): Record<string, boolean> {
+    return Object.fromEntries(this.enabled.entries());
+  }
 
   setEnabled(id: string, value: boolean): ConnectorStatus {
     if (!this.enabled.has(id)) throw new Error(`unknown connector: ${id}`);
@@ -36,7 +46,9 @@ export class ConnectorRegistry {
   }
 
   list(): ConnectorStatus[] {
-    const searchConfigured = resolveWebSearchProvider(this.opts.webSearch ?? {}, this.opts.env) !== null;
+    const env = this.opts.env ?? process.env;
+    const searchConfigured = resolveWebSearchProvider(this.opts.webSearch ?? {}, env) !== null;
+    const courtListenerConfigured = Boolean(this.opts.courtListenerToken ?? env['COURTLISTENER_API_TOKEN']);
     const rows: Array<Omit<ConnectorStatus, 'enabled'>> = [
       {
         id: 'ecfr',
@@ -61,9 +73,11 @@ export class ConnectorRegistry {
         kind: 'courtlistener',
         name: 'CourtListener (Case Law)',
         locality: 'cloud',
-        connected: true,
-        requiresAuth: false,
-        description: 'Free Law Project opinion search across federal and state courts.',
+        connected: courtListenerConfigured,
+        requiresAuth: true,
+        description: courtListenerConfigured
+          ? 'Connected to Free Law Project v4 opinion search.'
+          : 'Free Law Project opinion search (add free COURTLISTENER_API_TOKEN to connect).',
       },
       {
         id: 'edgar',

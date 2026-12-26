@@ -23,6 +23,7 @@
         "@counsel-os/mcp-server": "workspace:*",
         "@counsel-os/platform": "workspace:*",
         "@counsel-os/providers": "workspace:*",
+        "@modelcontextprotocol/sdk": "^1.30.0",
       },
     },
     "apps/daemon": {

@@ -1,6 +1,6 @@
-import { randomBytes, timingSafeEqual } from 'node:crypto';
-import { existsSync, rmSync, statSync } from 'node:fs';
-import { extname, join, resolve } from 'node:path';
+import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
+import { existsSync, readFileSync, realpathSync, rmSync, statSync } from 'node:fs';
+import { dirname, extname, join, resolve, sep } from 'node:path';
 import type { ServerWebSocket } from 'bun';
 import { z } from 'zod';
 import {
@@ -11,10 +11,33 @@ import {
   type RpcResponse,
 } from '@counsel-os/contracts';
 import { ConnectorRegistry } from '@counsel-os/connectors';
-import { extractDocument, extractImage, isImageName } from '@counsel-os/documents';
+import {
+  applyRedlines,
+  checkDocx,
+  checkText,
+  compareDocuments,
+  compareOutputName,
+  detectFormat,
+  diffRounds,
+  extractDocument,
+  extractImage,
+  isImageName,
+  openDocx,
+  redlineOutputName,
+} from '@counsel-os/documents';
 import { CounselEngine } from '@counsel-os/engine';
-import { counselHome, openSecretStore, writeFileAtomic, type SecretStore } from '@counsel-os/platform';
+import {
+  counselHome,
+  keyIdFor,
+  loadCounselConfig,
+  openSecretStore,
+  readKey,
+  saveCounselConfig,
+  writeFileAtomic,
+  type SecretStore,
+} from '@counsel-os/platform';
 import { createDirectDriver, probeProviders, type ProviderDriver } from '@counsel-os/providers';
+import { WorkspaceConflictError } from '@counsel-os/storage';
 
 export const DAEMON_VERSION = '2.0.0-alpha.0';
 const MAX_UPLOAD_BYTES = 25_000_000;
@@ -29,6 +52,7 @@ export interface DaemonOptions {
   connectors?: ConnectorRegistry;
   webDistDir?: string;
   writeStateFile?: boolean;
+  allowNullOrigin?: boolean;
   env?: NodeJS.ProcessEnv;
 }
 
@@ -44,6 +68,43 @@ export interface RunningDaemon {
 
 interface WsData {
   authenticated: boolean;
+  authTimer?: ReturnType<typeof setTimeout>;
+}
+
+/** Loads persisted providers and connectors from `<counselHome>/config.json` + secret store (H4, H5, H7). */
+export function loadPersistedRuntimeConfig(
+  secrets: SecretStore,
+  env: NodeJS.ProcessEnv = process.env,
+): { drivers: ProviderDriver[]; defaultProviderId?: string; connectors: ConnectorRegistry } {
+  const cfg = loadCounselConfig(env);
+  const drivers: ProviderDriver[] = [];
+  for (const entry of cfg.providers) {
+    try {
+      const apiKey = readKey(secrets, entry.id, { baseURL: entry.baseURL }) ?? undefined;
+      drivers.push(
+        createDirectDriver(entry.id, {
+          apiKey,
+          baseURL: entry.baseURL,
+          extra: entry.extra,
+          env,
+        }),
+      );
+    } catch {
+      /* skip broken entry rather than bricking startup */
+    }
+  }
+  const connectors = new ConnectorRegistry({
+    env,
+    initialEnabled: cfg.connectors,
+    courtListenerToken: secrets.get('courtlistener') ?? undefined,
+  });
+  return {
+    drivers,
+    ...(cfg.defaultProvider && drivers.some(d => d.id === cfg.defaultProvider)
+      ? { defaultProviderId: cfg.defaultProvider }
+      : {}),
+    connectors,
+  };
 }
 
 function safeEqual(a: string, b: string): boolean {
@@ -53,9 +114,22 @@ function safeEqual(a: string, b: string): boolean {
   return timingSafeEqual(ab, bb);
 }
 
-function isAllowedOrigin(origin: string | null): boolean {
+function isLoopbackHostHeader(host: string | null): boolean {
+  if (!host) return true;
+  const h = host.toLowerCase();
+  return (
+    h === '127.0.0.1' ||
+    h.startsWith('127.0.0.1:') ||
+    h === 'localhost' ||
+    h.startsWith('localhost:') ||
+    h === '[::1]' ||
+    h.startsWith('[::1]:')
+  );
+}
+
+function isAllowedOrigin(origin: string | null, allowNullOrigin: boolean): boolean {
   if (!origin) return true;
-  if (origin === 'null') return true; // Electron file:// / custom scheme
+  if (origin === 'null') return allowNullOrigin;
   try {
     const u = new URL(origin);
     return u.hostname === '127.0.0.1' || u.hostname === 'localhost' || u.hostname === '[::1]';
@@ -64,8 +138,8 @@ function isAllowedOrigin(origin: string | null): boolean {
   }
 }
 
-function corsHeaders(origin: string | null): Record<string, string> {
-  if (!origin || !isAllowedOrigin(origin)) return {};
+function corsHeaders(origin: string | null, allowNullOrigin: boolean): Record<string, string> {
+  if (!origin || !isAllowedOrigin(origin, allowNullOrigin)) return {};
   return {
     'Access-Control-Allow-Origin': origin,
     'Access-Control-Allow-Headers': 'Authorization, Content-Type',
@@ -88,10 +162,25 @@ function mimeForExt(ext: string): string {
   }
 }
 
+/** Preserves Unicode letters/digits while preventing path separators, control chars, and overly long filenames (M8). */
 function sanitizeFilename(raw: string): string {
   const base = raw.split(/[/\\]/).pop() ?? 'document.bin';
-  const cleaned = base.replace(/[^a-zA-Z0-9._ -]/g, '_').replace(/^[. ]+|[. ]+$/g, '');
+  const cleaned = base
+    .normalize('NFC')
+    .replace(/[\u0000-\u001f\u007f<>:"|?*]/g, '_')
+    .replace(/^[. ]+|[. ]+$/g, '')
+    .slice(0, 140);
   return cleaned || 'document.bin';
+}
+
+function contentDispositionHeader(name: string): string {
+  const asciiFallback = name.replace(/[^\x20-\x7e]/g, '_').replace(/["\\]/g, '_');
+  return `attachment; filename="${asciiFallback}"; filename*=UTF-8''${encodeURIComponent(name)}`;
+}
+
+function daemonStatePath(workspaceRoot: string, env: NodeJS.ProcessEnv): string {
+  const slug = createHash('sha256').update(workspaceRoot).digest('hex').slice(0, 12);
+  return join(counselHome(env), `daemon-${slug}.json`);
 }
 
 export async function dispatchRpc(
@@ -162,7 +251,9 @@ export async function dispatchRpc(
       }
 
       case 'threads.get': {
-        const { id, afterSeq } = z.object({ id: z.string(), afterSeq: z.number().int().nonnegative().optional() }).parse(req.params);
+        const { id, afterSeq } = z
+          .object({ id: z.string(), afterSeq: z.number().int().nonnegative().optional() })
+          .parse(req.params);
         const thread = engine.db.getThread(id);
         if (!thread) return fail('not_found', `unknown thread: ${id}`);
         return ok({ thread, events: engine.db.listEvents(id, afterSeq ?? 0) });
@@ -184,23 +275,52 @@ export async function dispatchRpc(
             task: TaskId.optional(),
           })
           .parse(req.params);
-        // Kick off run in background; live events stream over WS notifications.
-        const iterator = engine.runTurn(input)[Symbol.asyncIterator]();
-        const first = await iterator.next();
-        const runId = first.done ? '' : first.value.runId;
-        if (!first.done && first.value.type === 'error' && !engine.db.getRun(runId)) {
-          return fail('run_rejected', first.value.message);
-        }
-        // Drain remaining events asynchronously in background.
+
+        // Validate thread + pre-dispatch policy synchronously so we return runId IMMEDIATELY without waiting for the first model token (M1).
+        const thread = engine.db.getThread(input.threadId);
+        if (!thread) return fail('not_found', `unknown thread: ${input.threadId}`);
+        const policy = engine.db.policyForMatter(thread.matterId, engine.getWorkspaceLocality(), engine.workspace);
+        // Verify provider routing up front so policy errors fail synchronously.
+        engine.router.route({ requestedId: input.providerId, task: input.task, locality: policy.locality });
+
+        let resolvedRunId: string | null = null;
+        const onStarted = (notif: { event: string; payload: unknown }) => {
+          if (notif.event === 'run.started' && !resolvedRunId) {
+            const p = notif.payload as { id?: string; threadId?: string };
+            if (p.threadId === input.threadId && p.id) resolvedRunId = p.id;
+          }
+        };
+        const unsub = engine.subscribe(onStarted);
+        const runIdPromise = new Promise<string>(resolveId => {
+          const check = engine.subscribe(notif => {
+            if (notif.event === 'run.started') {
+              const p = notif.payload as { id?: string; threadId?: string };
+              if (p.threadId === input.threadId && p.id) {
+                check();
+                resolveId(p.id);
+              }
+            }
+          });
+          setTimeout(() => {
+            check();
+            resolveId(resolvedRunId ?? '');
+          }, 500);
+        });
+
+        // Drain full run in background without blocking RPC response.
         void (async () => {
           try {
-            while (!(await iterator.next()).done) {
+            for await (const _ev of engine.runTurn(input)) {
               /* events broadcast via engine.subscribe */
             }
-          } catch {
-            /* handled inside engine */
+          } catch (err) {
+            console.error('[daemon] background run error:', err instanceof Error ? err.message : String(err));
+          } finally {
+            unsub();
           }
         })();
+
+        const runId = await runIdPromise;
         return ok({ runId });
       }
 
@@ -230,20 +350,43 @@ export async function dispatchRpc(
             id: z.string(),
             apiKey: z.string().optional(),
             baseURL: z.string().optional(),
+            extra: z.record(z.string(), z.string()).optional(),
             makeDefault: z.boolean().optional(),
           })
           .parse(req.params);
-        if (input.apiKey) {
-          const vendor = input.id.split('/')[0]!;
-          secrets.set(vendor, input.apiKey);
-        }
+
+        // Use exact keyIdFor scoping & validate/build driver BEFORE persisting key or config (H4, H5).
+        const existingKey = readKey(secrets, input.id, { baseURL: input.baseURL }) ?? undefined;
+        const effectiveKey = input.apiKey ?? existingKey;
         const driver = createDirectDriver(input.id, {
-          apiKey: input.apiKey ?? secrets.get(input.id.split('/')[0]!) ?? undefined,
+          apiKey: effectiveKey,
           baseURL: input.baseURL,
+          extra: input.extra,
           env,
         });
+
+        if (input.apiKey) {
+          secrets.set(keyIdFor(input.id, { baseURL: input.baseURL }), input.apiKey);
+        }
         engine.router.register(driver);
         if (input.makeDefault) engine.router.setDefault(driver.id);
+
+        // Persist non-secret provider config to <counselHome>/config.json so it survives restarts (H5).
+        const cfg = loadCounselConfig(env);
+        const nextProviders = cfg.providers.filter(p => p.id !== input.id);
+        nextProviders.push({
+          id: input.id,
+          ...(input.baseURL ? { baseURL: input.baseURL } : {}),
+          ...(input.extra ? { extra: input.extra } : {}),
+        });
+        saveCounselConfig(
+          {
+            ...cfg,
+            providers: nextProviders,
+            ...(input.makeDefault || !cfg.defaultProvider ? { defaultProvider: driver.id } : {}),
+          },
+          env,
+        );
         return ok({ id: driver.id, locality: driver.capabilities.locality });
       }
 
@@ -252,7 +395,10 @@ export async function dispatchRpc(
 
       case 'connectors.toggle': {
         const { id, enabled } = z.object({ id: z.string(), enabled: z.boolean() }).parse(req.params);
-        return ok(connectors.setEnabled(id, enabled));
+        const updated = connectors.setEnabled(id, enabled);
+        const cfg = loadCounselConfig(env);
+        saveCounselConfig({ ...cfg, connectors: connectors.snapshot() }, env);
+        return ok(updated);
       }
 
       case 'docket.sweep': {
@@ -268,6 +414,74 @@ export async function dispatchRpc(
         return ok(await extractDocument(bytes, ext));
       }
 
+      case 'documents.check': {
+        const { path } = z.object({ path: z.string() }).parse(req.params);
+        const fmt = detectFormat(path);
+        const bytes = engine.workspace.readBytes(path);
+        const report =
+          fmt === 'docx'
+            ? checkDocx(openDocx(bytes), path)
+            : checkText(new TextDecoder('utf-8').decode(bytes), fmt, path);
+        return ok(report);
+      }
+
+      case 'documents.redline': {
+        const input = z
+          .object({
+            original: z.string(),
+            items: z.array(
+              z.object({
+                current: z.string(),
+                proposed: z.string(),
+                comment: z.string().nullable().optional(),
+                author: z.string().optional(),
+              }),
+            ),
+            track: z.boolean().default(true),
+            author: z.string().default('Counsel OS'),
+          })
+          .parse(req.params);
+        const pkg = openDocx(engine.workspace.readBytes(input.original));
+        const res = applyRedlines(pkg, input.items, { track: input.track, defaultAuthor: input.author });
+        if (res.applied.length === 0) return fail('no_edits', `No edits applied (${res.skipped.length} skipped).`);
+        const baseOut = redlineOutputName(input.original, new Date());
+        let finalPath = baseOut;
+        if (engine.workspace.exists(finalPath)) {
+          finalPath = `${dirname(finalPath)}/${randomUUID().slice(0, 6)}-${finalPath.split('/').pop()}`;
+        }
+        engine.workspace.writeBytesExclusive(finalPath, pkg.save());
+        await engine.db.indexFile(engine.workspace, finalPath);
+        return ok({ output: finalPath, applied: res.applied.length, skipped: res.skipped.length });
+      }
+
+      case 'documents.compare': {
+        const input = z
+          .object({ original: z.string(), revised: z.string(), author: z.string().default('Counsel OS') })
+          .parse(req.params);
+        const pkg = openDocx(engine.workspace.readBytes(input.original));
+        const res = compareDocuments(pkg, openDocx(engine.workspace.readBytes(input.revised)), { author: input.author });
+        const baseOut = compareOutputName(input.original, new Date());
+        let finalPath = baseOut;
+        if (engine.workspace.exists(finalPath)) {
+          finalPath = `${dirname(finalPath)}/${randomUUID().slice(0, 6)}-${finalPath.split('/').pop()}`;
+        }
+        engine.workspace.writeBytesExclusive(finalPath, pkg.save());
+        await engine.db.indexFile(engine.workspace, finalPath);
+        return ok({ output: finalPath, paragraphs: res.paragraphs });
+      }
+
+      case 'documents.diffRounds': {
+        const input = z.object({ ours: z.string(), theirs: z.string(), base: z.string().optional() }).parse(req.params);
+        return ok(
+          diffRounds({
+            ours: openDocx(engine.workspace.readBytes(input.ours)),
+            theirs: openDocx(engine.workspace.readBytes(input.theirs)),
+            base: input.base ? openDocx(engine.workspace.readBytes(input.base)) : null,
+            names: { ours: input.ours, theirs: input.theirs, base: input.base ?? null },
+          }),
+        );
+      }
+
       default:
         return fail('not_implemented', `RPC method not implemented: ${req.method}`);
     }
@@ -280,11 +494,17 @@ export async function startDaemon(opts: DaemonOptions): Promise<RunningDaemon> {
   const env = opts.env ?? process.env;
   const token = opts.token ?? randomBytes(32).toString('hex');
   const secrets = opts.secrets ?? openSecretStore({ env });
-  const connectors = opts.connectors ?? new ConnectorRegistry({ env });
+  const persisted = loadPersistedRuntimeConfig(secrets, env);
+  const connectors = opts.connectors ?? persisted.connectors;
+  const allowNullOrigin = opts.allowNullOrigin === true;
+
+  // Bind engine WITHOUT reconciling runs yet until the port bind succeeds (H6).
   const engine = new CounselEngine({
     workspaceRoot: opts.workspaceRoot,
-    drivers: opts.drivers,
-    defaultProviderId: opts.defaultProviderId,
+    drivers: opts.drivers ?? persisted.drivers,
+    defaultProviderId: opts.defaultProviderId ?? persisted.defaultProviderId,
+    connectors,
+    skipReconcileOnStart: true,
   });
 
   const sockets = new Set<ServerWebSocket<WsData>>();
@@ -307,185 +527,234 @@ export async function startDaemon(opts: DaemonOptions): Promise<RunningDaemon> {
     return safeEqual(header.slice(7), token);
   };
 
-  const server = Bun.serve<WsData>({
-    hostname: '127.0.0.1',
-    port: opts.port ?? 0,
-    async fetch(req, srv) {
-      const url = new URL(req.url);
-      const origin = req.headers.get('origin');
-      if (!isAllowedOrigin(origin)) {
-        return new Response('Forbidden origin', { status: 403 });
-      }
-      const cors = corsHeaders(origin);
-      if (req.method === 'OPTIONS') {
-        return new Response(null, { status: 204, headers: cors });
-      }
-
-      if (url.pathname === '/health' && req.method === 'GET') {
-        return Response.json({ ok: true, version: DAEMON_VERSION }, { headers: cors });
-      }
-
-      // WebSocket RPC upgrade
-      if (url.pathname === '/ws') {
-        const authenticated = authOk(req);
-        if (srv.upgrade(req, { data: { authenticated } })) return undefined;
-        return new Response('WebSocket upgrade failed', { status: 400, headers: cors });
-      }
-
-      // Authenticated API routes
-      if (url.pathname === '/rpc' && req.method === 'POST') {
-        if (!authOk(req)) return Response.json({ error: 'unauthorized' }, { status: 401, headers: cors });
-        const body = RpcRequest.safeParse(await req.json().catch(() => null));
-        if (!body.success) {
-          return Response.json({ ok: false, code: 'bad_request', message: body.error.message }, { status: 400, headers: cors });
-        }
-        const resp = await dispatchRpc(body.data, { engine, connectors, secrets, env });
-        return Response.json(resp, { headers: cors });
-      }
-
-      if (url.pathname === '/practice' && req.method === 'GET') {
-        if (!authOk(req)) return Response.json({ error: 'unauthorized' }, { status: 401, headers: cors });
-        const content = engine.workspace.exists('practice/practice.md')
-          ? engine.workspace.readText('practice/practice.md')
-          : '';
-        return Response.json(
-          { content, version: engine.workspace.version('practice/practice.md') },
-          { headers: cors },
-        );
-      }
-
-      if (url.pathname === '/practice' && req.method === 'PUT') {
-        if (!authOk(req)) return Response.json({ error: 'unauthorized' }, { status: 401, headers: cors });
-        const body = z
-          .object({ content: z.string(), expectedVersion: z.string().nullable().optional() })
-          .safeParse(await req.json().catch(() => null));
-        if (!body.success) return Response.json({ error: body.error.message }, { status: 400, headers: cors });
-        try {
-          const version = engine.workspace.writeText('practice/practice.md', body.data.content, {
-            expectedVersion: body.data.expectedVersion,
-          });
-          await engine.reindex();
-          return Response.json({ version }, { headers: cors });
-        } catch (err) {
-          return Response.json({ error: err instanceof Error ? err.message : String(err) }, { status: 409, headers: cors });
-        }
-      }
-
-      if (url.pathname === '/files/upload' && req.method === 'POST') {
-        if (!authOk(req)) return Response.json({ error: 'unauthorized' }, { status: 401, headers: cors });
-        const matterId = url.searchParams.get('matterId');
-        const rawName = url.searchParams.get('name') ?? 'upload.docx';
-        if (!matterId || !engine.db.getMatter(matterId)) {
-          return Response.json({ error: 'valid matterId is required' }, { status: 400, headers: cors });
-        }
-        const buf = new Uint8Array(await req.arrayBuffer());
-        if (buf.byteLength === 0 || buf.byteLength > MAX_UPLOAD_BYTES) {
-          return Response.json({ error: 'file must be between 1 byte and 25 MB' }, { status: 400, headers: cors });
-        }
-        const safeName = sanitizeFilename(rawName);
-        let relPath = `matters/${matterId}/originals/${safeName}`;
-        if (engine.workspace.exists(relPath)) {
-          relPath = `matters/${matterId}/originals/${Date.now()}-${safeName}`;
-        }
-        engine.workspace.writeBytesExclusive(relPath, buf);
-        await engine.reindex();
-        return Response.json({ path: relPath, bytes: buf.byteLength }, { headers: cors });
-      }
-
-      if (url.pathname === '/files/download' && req.method === 'GET') {
-        if (!authOk(req)) return Response.json({ error: 'unauthorized' }, { status: 401, headers: cors });
-        const path = url.searchParams.get('path');
-        if (!path) return Response.json({ error: 'path required' }, { status: 400, headers: cors });
-        try {
-          const bytes = engine.workspace.readBytes(path);
-          const name = sanitizeFilename(path);
-          return new Response(bytes, {
-            headers: {
-              ...cors,
-              'Content-Type': mimeForExt(extname(name)),
-              'Content-Disposition': `attachment; filename="${name}"`,
-              'X-Content-Type-Options': 'nosniff',
-            },
-          });
-        } catch (err) {
-          return Response.json({ error: err instanceof Error ? err.message : String(err) }, { status: 404, headers: cors });
-        }
-      }
-
-      // Optional built Web UI static serving
-      if (opts.webDistDir && req.method === 'GET') {
-        const distRoot = resolve(opts.webDistDir);
-        const rel = url.pathname === '/' ? 'index.html' : url.pathname.replace(/^\/+/, '');
-        const candidate = resolve(distRoot, rel);
-        if (candidate.startsWith(distRoot) && existsSync(candidate) && statSync(candidate).isFile()) {
-          return new Response(Bun.file(candidate), {
-            headers: { 'Content-Type': mimeForExt(extname(candidate)), 'X-Content-Type-Options': 'nosniff' },
-          });
-        }
-        const fallback = join(distRoot, 'index.html');
-        if (existsSync(fallback)) {
-          return new Response(Bun.file(fallback), {
-            headers: { 'Content-Type': 'text/html; charset=utf-8' },
-          });
-        }
-      }
-
-      return Response.json({ error: 'not found' }, { status: 404, headers: cors });
-    },
-    websocket: {
-      open(ws) {
-        sockets.add(ws);
+  let server: ReturnType<typeof Bun.serve<WsData>>;
+  try {
+    server = Bun.serve<WsData>({
+      hostname: '127.0.0.1',
+      port: opts.port ?? 0,
+      development: false,
+      maxRequestBodySize: MAX_UPLOAD_BYTES,
+      error(err) {
+        console.error('[daemon] unhandled error:', err.message);
+        return Response.json({ error: 'internal server error' }, { status: 500 });
       },
-      close(ws) {
-        sockets.delete(ws);
-      },
-      async message(ws, raw) {
-        const text = typeof raw === 'string' ? raw : new TextDecoder().decode(raw);
-        let parsed: unknown;
-        try {
-          parsed = JSON.parse(text);
-        } catch {
-          ws.send(JSON.stringify({ id: '', ok: false, code: 'bad_json', message: 'invalid JSON' }));
-          return;
+      async fetch(req, srv) {
+        if (!isLoopbackHostHeader(req.headers.get('host'))) {
+          return new Response('Forbidden host', { status: 403 });
         }
-        // First-frame auth message for browser WebSocket clients that cannot set Authorization header.
-        if (
-          !ws.data.authenticated &&
-          parsed &&
-          typeof parsed === 'object' &&
-          (parsed as { type?: unknown }).type === 'auth'
-        ) {
-          const candidate = String((parsed as { token?: unknown }).token ?? '');
-          if (safeEqual(candidate, token)) {
-            ws.data.authenticated = true;
-            ws.send(JSON.stringify({ event: 'auth.ok', payload: { version: DAEMON_VERSION } }));
-          } else {
-            ws.send(JSON.stringify({ event: 'auth.error', payload: { message: 'invalid token' } }));
-            ws.close(1008, 'unauthorized');
+        const url = new URL(req.url);
+        const origin = req.headers.get('origin');
+        if (!isAllowedOrigin(origin, allowNullOrigin)) {
+          return new Response('Forbidden origin', { status: 403 });
+        }
+        const cors = corsHeaders(origin, allowNullOrigin);
+        if (req.method === 'OPTIONS') {
+          return new Response(null, { status: 204, headers: cors });
+        }
+
+        if (url.pathname === '/health' && req.method === 'GET') {
+          return Response.json({ ok: true, version: DAEMON_VERSION }, { headers: cors });
+        }
+
+        if (url.pathname === '/ws') {
+          if (sockets.size >= 64) {
+            return new Response('Too many connections', { status: 429, headers: cors });
           }
-          return;
+          const authenticated = authOk(req);
+          if (srv.upgrade(req, { data: { authenticated } })) return undefined;
+          return new Response('WebSocket upgrade failed', { status: 400, headers: cors });
         }
-        if (!ws.data.authenticated) {
-          ws.send(JSON.stringify({ id: '', ok: false, code: 'unauthorized', message: 'authenticate first' }));
-          return;
+
+        if (url.pathname === '/rpc' && req.method === 'POST') {
+          if (!authOk(req)) return Response.json({ error: 'unauthorized' }, { status: 401, headers: cors });
+          const body = RpcRequest.safeParse(await req.json().catch(() => null));
+          if (!body.success) {
+            return Response.json(
+              { ok: false, code: 'bad_request', message: body.error.message },
+              { status: 400, headers: cors },
+            );
+          }
+          const resp = await dispatchRpc(body.data, { engine, connectors, secrets, env });
+          return Response.json(resp, { headers: cors });
         }
-        const req = RpcRequest.safeParse(parsed);
-        if (!req.success) {
-          ws.send(JSON.stringify({ id: '', ok: false, code: 'bad_request', message: req.error.message }));
-          return;
+
+        if (url.pathname === '/practice' && req.method === 'GET') {
+          if (!authOk(req)) return Response.json({ error: 'unauthorized' }, { status: 401, headers: cors });
+          const content = engine.workspace.exists('practice/practice.md')
+            ? engine.workspace.readText('practice/practice.md')
+            : '';
+          return Response.json(
+            { content, version: engine.workspace.version('practice/practice.md') },
+            { headers: cors },
+          );
         }
-        const resp = await dispatchRpc(req.data, { engine, connectors, secrets, env });
-        ws.send(JSON.stringify(resp));
+
+        if (url.pathname === '/practice' && req.method === 'PUT') {
+          if (!authOk(req)) return Response.json({ error: 'unauthorized' }, { status: 401, headers: cors });
+          // Require expectedVersion (or null) to prevent silent overwrites (M2).
+          const body = z
+            .object({ content: z.string(), expectedVersion: z.string().nullable() })
+            .safeParse(await req.json().catch(() => null));
+          if (!body.success) return Response.json({ error: body.error.message }, { status: 400, headers: cors });
+          let version: string;
+          try {
+            version = engine.workspace.writeText('practice/practice.md', body.data.content, {
+              expectedVersion: body.data.expectedVersion,
+            });
+          } catch (err) {
+            if (err instanceof WorkspaceConflictError) {
+              return Response.json({ error: err.message }, { status: 409, headers: cors });
+            }
+            return Response.json({ error: 'failed to write practice document' }, { status: 500, headers: cors });
+          }
+          try {
+            await engine.db.indexFile(engine.workspace, 'practice/practice.md');
+          } catch {
+            /* write succeeded; indexing will retry */
+          }
+          return Response.json({ version }, { headers: cors });
+        }
+
+        if (url.pathname === '/files/upload' && req.method === 'POST') {
+          if (!authOk(req)) return Response.json({ error: 'unauthorized' }, { status: 401, headers: cors });
+          const matterId = url.searchParams.get('matterId');
+          const rawName = url.searchParams.get('name') ?? 'upload.docx';
+          if (!matterId || !engine.db.getMatter(matterId)) {
+            return Response.json({ error: 'valid matterId is required' }, { status: 400, headers: cors });
+          }
+          const buf = new Uint8Array(await req.arrayBuffer());
+          if (buf.byteLength === 0 || buf.byteLength > MAX_UPLOAD_BYTES) {
+            return Response.json({ error: 'file must be between 1 byte and 25 MB' }, { status: 400, headers: cors });
+          }
+          const safeName = sanitizeFilename(rawName);
+          let relPath = `matters/${matterId}/originals/${safeName}`;
+          if (engine.workspace.exists(relPath)) {
+            relPath = `matters/${matterId}/originals/${Date.now()}-${safeName}`;
+          }
+          engine.workspace.writeBytesExclusive(relPath, buf);
+          await engine.db.indexFile(engine.workspace, relPath).catch(() => {});
+          return Response.json({ path: relPath, bytes: buf.byteLength }, { headers: cors });
+        }
+
+        if (url.pathname === '/files/download' && req.method === 'GET') {
+          if (!authOk(req)) return Response.json({ error: 'unauthorized' }, { status: 401, headers: cors });
+          const path = url.searchParams.get('path');
+          if (!path) return Response.json({ error: 'path required' }, { status: 400, headers: cors });
+          try {
+            const bytes = engine.workspace.readBytes(path);
+            const name = sanitizeFilename(path);
+            return new Response(bytes, {
+              headers: {
+                ...cors,
+                'Content-Type': mimeForExt(extname(name)),
+                'Content-Disposition': contentDispositionHeader(name),
+                'X-Content-Type-Options': 'nosniff',
+              },
+            });
+          } catch {
+            return Response.json({ error: 'file not found or access denied' }, { status: 404, headers: cors });
+          }
+        }
+
+        if (opts.webDistDir && req.method === 'GET') {
+          const distRoot = realpathSync(resolve(opts.webDistDir));
+          const rel = url.pathname === '/' ? 'index.html' : url.pathname.replace(/^\/+/, '');
+          const candidate = resolve(distRoot, rel);
+          if (
+            (candidate === distRoot || candidate.startsWith(`${distRoot}${sep}`)) &&
+            existsSync(candidate) &&
+            statSync(candidate).isFile()
+          ) {
+            const realCandidate = realpathSync(candidate);
+            if (realCandidate === distRoot || realCandidate.startsWith(`${distRoot}${sep}`)) {
+              return new Response(Bun.file(realCandidate), {
+                headers: { 'Content-Type': mimeForExt(extname(realCandidate)), 'X-Content-Type-Options': 'nosniff' },
+              });
+            }
+          }
+          const fallback = join(distRoot, 'index.html');
+          if (existsSync(fallback)) {
+            return new Response(Bun.file(fallback), {
+              headers: { 'Content-Type': 'text/html; charset=utf-8' },
+            });
+          }
+        }
+
+        return Response.json({ error: 'not found' }, { status: 404, headers: cors });
       },
-    },
-  });
+      websocket: {
+        maxPayloadLength: 1_048_576,
+        open(ws) {
+          sockets.add(ws);
+          if (!ws.data.authenticated) {
+            ws.data.authTimer = setTimeout(() => {
+              if (!ws.data.authenticated) ws.close(1008, 'auth timeout');
+            }, 10_000);
+          }
+        },
+        close(ws) {
+          if (ws.data.authTimer) clearTimeout(ws.data.authTimer);
+          sockets.delete(ws);
+        },
+        async message(ws, raw) {
+          const text = typeof raw === 'string' ? raw : new TextDecoder().decode(raw);
+          let parsed: unknown;
+          try {
+            parsed = JSON.parse(text);
+          } catch {
+            ws.send(JSON.stringify({ id: '', ok: false, code: 'bad_json', message: 'invalid JSON' }));
+            return;
+          }
+          if (
+            !ws.data.authenticated &&
+            parsed &&
+            typeof parsed === 'object' &&
+            (parsed as { type?: unknown }).type === 'auth'
+          ) {
+            const candidate = String((parsed as { token?: unknown }).token ?? '');
+            if (safeEqual(candidate, token)) {
+              ws.data.authenticated = true;
+              if (ws.data.authTimer) clearTimeout(ws.data.authTimer);
+              ws.send(JSON.stringify({ event: 'auth.ok', payload: { version: DAEMON_VERSION } }));
+            } else {
+              ws.send(JSON.stringify({ event: 'auth.error', payload: { message: 'invalid token' } }));
+              ws.close(1008, 'unauthorized');
+            }
+            return;
+          }
+          if (!ws.data.authenticated) {
+            ws.send(JSON.stringify({ id: '', ok: false, code: 'unauthorized', message: 'authenticate first' }));
+            return;
+          }
+          const req = RpcRequest.safeParse(parsed);
+          if (!req.success) {
+            ws.send(JSON.stringify({ id: '', ok: false, code: 'bad_request', message: req.error.message }));
+            return;
+          }
+          const resp = await dispatchRpc(req.data, { engine, connectors, secrets, env });
+          ws.send(JSON.stringify(resp));
+        },
+      },
+    });
+  } catch (err) {
+    engine.close();
+    throw err;
+  }
+
+  // Port bind succeeded — now safely reconcile stale dead-PID runs and warm FTS5 index (H6, H10).
+  engine.db.reconcileStaleRuns();
+  void engine.reindex().catch(() => {});
 
   const port = server.port ?? 0;
-  const statePath = join(counselHome(env), 'daemon.json');
+  const statePath = daemonStatePath(engine.workspace.root, env);
   if (opts.writeStateFile) {
     writeFileAtomic(
       statePath,
-      JSON.stringify({ port, token, workspaceRoot: engine.workspace.root, pid: process.pid, startedAt: new Date().toISOString() }, null, 2),
+      JSON.stringify(
+        { port, token, workspaceRoot: engine.workspace.root, pid: process.pid, startedAt: new Date().toISOString() },
+        null,
+        2,
+      ),
       { mode: 0o600, dirMode: 0o700 },
     );
   }
@@ -503,9 +772,13 @@ export async function startDaemon(opts: DaemonOptions): Promise<RunningDaemon> {
       sockets.clear();
       server.stop(true);
       engine.close();
-      if (opts.writeStateFile) {
+      // Delete per-workspace state file ONLY if our PID and token still match (M5).
+      if (opts.writeStateFile && existsSync(statePath)) {
         try {
-          rmSync(statePath, { force: true });
+          const cur = JSON.parse(readFileSync(statePath, 'utf8')) as { pid?: number; token?: string };
+          if (cur.pid === process.pid && cur.token === token) {
+            rmSync(statePath, { force: true });
+          }
         } catch {
           /* ignore */
         }

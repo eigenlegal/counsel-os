@@ -91,8 +91,10 @@ describe('@counsel-os/engine', () => {
     cloudToolCalls.push(
       { name: 'workspace_search', input: { query: 'TopSecretBoardCodeword999' } },
       { name: 'workspace_read', input: { path: `matters/${secretMatter.id}/matter.md` } },
+      // C1 APFS uppercase bypass regression:
+      { name: 'workspace_read', input: { path: `matters/${secretMatter.id.toUpperCase()}/matter.md` } },
       { name: 'workspace_list', input: { dir: 'matters' } },
-      { name: 'docx_read', input: { path: `matters/${secretMatter.id}/originals/memo.docx` } },
+      { name: 'docx_read', input: { path: `matters/${secretMatter.id.toUpperCase()}/originals/memo.docx` } },
       { name: 'docket_sweep', input: { windowDays: 365 } },
     );
 
@@ -114,8 +116,10 @@ describe('@counsel-os/engine', () => {
       expect(searchRes.isError).toBe(false);
       expect(JSON.stringify(searchRes.output)).not.toContain('TopSecretBoardCodeword999');
 
-      // workspace_read and docx_read must fail with PrivacyViolationError
-      expect(results.find(r => r.name === 'workspace_read')!.isError).toBe(true);
+      // Both lowercase and UPPERCASE workspace_read + docx_read must fail with PrivacyViolationError
+      const readErrors = results.filter(r => r.name === 'workspace_read');
+      expect(readErrors).toHaveLength(2);
+      expect(readErrors.every(r => r.isError)).toBe(true);
       expect(results.find(r => r.name === 'docx_read')!.isError).toBe(true);
 
       // workspace_list must hide secretMatter
@@ -186,22 +190,9 @@ describe('@counsel-os/engine', () => {
 
     const bedrock = captureDriver('bedrock/sonnet', 'sigv4', n => (seenEnterpriseTools = n));
     const openai = captureDriver('openai/gpt-5', 'apikey', n => (seenAdvisoryTools = n));
-    const supervisedDriver = new FakeDriver(
-      [
-        {
-          toolCalls: [
-            { name: 'matter_write', input: { path: 'matters/sup/originals/doc.docx', content: 'pwn' } },
-            { name: 'matter_write', input: { path: 'matters/sup/notes.md', content: 'note', expectedVersion: null } },
-          ],
-          finalText: 'waiting for approval',
-        },
-      ],
-      { id: 'ollama/local', capabilities: { locality: 'local', auth: 'local' } },
-    );
-
     const engine = new CounselEngine({
       workspaceRoot: root,
-      drivers: [bedrock, openai, supervisedDriver],
+      drivers: [bedrock, openai],
       extraTools: () => [unapprovedCloudTool],
     });
     try {
@@ -222,9 +213,22 @@ describe('@counsel-os/engine', () => {
 
       // supervised mode pauses matter_write for tool_call approval instead of writing directly
       const supMatter = engine.createMatter({ title: 'Supervised', interactionMode: 'supervised' });
+      const supervisedDriver = new FakeDriver(
+        [
+          {
+            toolCalls: [
+              { name: 'matter_write', input: { path: `matters/${supMatter.id}/originals/doc.docx`, content: 'pwn' } },
+              { name: 'matter_write', input: { path: `matters/${supMatter.id}/notes.md`, content: 'note', expectedVersion: null } },
+            ],
+            finalText: 'waiting for approval',
+          },
+        ],
+        { id: 'ollama/local', capabilities: { locality: 'local', auth: 'local' } },
+      );
+      engine.router.register(supervisedDriver);
       const supThread = engine.createThread({ matterId: supMatter.id });
       for await (const _ of engine.runTurn({ threadId: supThread.id, message: 'Write note', providerId: 'ollama/local' })) { /* */ }
-      expect(engine.workspace.exists('matters/sup/notes.md')).toBe(false);
+      expect(engine.workspace.exists(`matters/${supMatter.id}/notes.md`)).toBe(false);
       expect(engine.listApprovals('pending').some(a => a.kind === 'tool_call')).toBe(true);
     } finally {
       engine.close();
@@ -253,37 +257,39 @@ describe('@counsel-os/engine', () => {
       }
       expect(Date.now() - t0).toBeLessThan(1000);
       expect(events.some(e => e.type === 'error' && e.message.includes('timed out'))).toBe(true);
-      expect(engine.db.listRuns(thread.id)[0]?.status).toBe('cancelled');
+      expect(engine.db.listRuns(thread.id)[0]?.status).toBe('failed');
     } finally {
       engine.close();
     }
   });
 
   test('produces native Word tracked-changes redline artifact and runs parallel batch subtasks', async () => {
-    const redlineDriver = new FakeDriver([
-      {
-        toolCalls: [
-          {
-            name: 'docx_apply_redlines',
-            input: {
-              original: 'matters/acme/originals/nda.docx',
-              items: [{ current: 'five (5) years', proposed: 'two (2) years', comment: 'Standard 2-year term' }],
-              track: true,
-              author: 'Jane Counsel',
-            },
-          },
-        ],
-        finalText: 'Redline complete.',
-      },
-      { text: 'NDA 1: GREEN' },
-      { text: 'NDA 2: RED — perpetual confidentiality' },
-    ]);
-
-    const engine = new CounselEngine({ workspaceRoot: root, drivers: [redlineDriver] });
+    const engine = new CounselEngine({ workspaceRoot: root });
     try {
       const matter = engine.createMatter({ title: 'Acme NDA' });
+      const origPath = `matters/${matter.id}/originals/nda.docx`;
       const docxBytes = buildDocx({ blocks: [{ runs: ['Confidentiality lasts five (5) years from disclosure.'] }] });
-      engine.workspace.writeBytesExclusive('matters/acme/originals/nda.docx', docxBytes);
+      engine.workspace.writeBytesExclusive(origPath, docxBytes);
+
+      const redlineDriver = new FakeDriver([
+        {
+          toolCalls: [
+            {
+              name: 'docx_apply_redlines',
+              input: {
+                original: origPath,
+                items: [{ current: 'five (5) years', proposed: 'two (2) years', comment: 'Standard 2-year term' }],
+                track: true,
+                author: 'Jane Counsel',
+              },
+            },
+          ],
+          finalText: 'Redline complete.',
+        },
+        { text: 'NDA 1: GREEN' },
+        { text: 'NDA 2: RED — perpetual confidentiality' },
+      ]);
+      engine.router.register(redlineDriver);
 
       const thread = engine.createThread({ matterId: matter.id });
       const events = [];

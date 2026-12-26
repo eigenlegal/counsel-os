@@ -1,7 +1,8 @@
 import { randomUUID } from 'node:crypto';
-import { dirname, extname, join } from 'node:path';
+import { dirname, extname } from 'node:path';
 import { z } from 'zod';
 import {
+  MatterLocality,
   PrivacyViolationError,
   type ApprovalRequest,
   type ArtifactKind,
@@ -10,10 +11,13 @@ import {
 } from '@counsel-os/contracts';
 import {
   AuthorityLookup,
+  ConnectorRegistry,
   CourtListenerQuery,
   EdgarQuery,
   StatuteLookup,
   WebSearchQuery,
+  downloadWebPage,
+  extractWebHtml,
   fetchEcfrAuthority,
   fetchUscStatute,
   publisherHash,
@@ -40,8 +44,11 @@ import { isProviderAllowedByLocality, type ProviderDriver, type ToolDef } from '
 import {
   StateDb,
   WorkspaceStore,
+  foldSegment,
   isMatterPath,
   isProtectedKnowledgePath,
+  parseFrontmatter,
+  stricterLocality,
   sweepDocket,
 } from '@counsel-os/storage';
 
@@ -52,6 +59,8 @@ export interface PolicyScopedTool extends ToolDef {
   mutating: boolean;
   /** Required explicit flag: true if this cloud tool is approved for `enterprise_only` matters. */
   enterpriseApproved: boolean;
+  /** Optional connector id checked dynamically against ConnectorRegistry (H7). */
+  connectorId?: string;
 }
 
 export interface ToolAssemblyContext {
@@ -59,6 +68,8 @@ export interface ToolAssemblyContext {
   db: StateDb;
   driver: ProviderDriver;
   policy: MatterPolicy;
+  workspaceLocality?: MatterLocality;
+  connectors?: ConnectorRegistry;
   activeMatterId: string | null;
   threadId: string;
   runId: string;
@@ -69,23 +80,91 @@ export interface ToolAssemblyContext {
 }
 
 const PROTECTED_TEXT_EXTS = new Set(['.md', '.txt']);
+const LOCALITY_RANK: Readonly<Record<MatterLocality, number>> = {
+  standard: 0,
+  enterprise_only: 1,
+  local_only: 2,
+};
 
 /**
- * Computes every matter ID that the current `driver` is NOT allowed to read.
- * Prevents cross-matter privacy leaks (C1): a cloud run on a `standard` matter
- * can never read, list, search, docket-sweep, or inspect `.docx` files from a
- * `local_only` (or unpermitted `enterprise_only`) matter.
+ * Resolves the effective locality of ANY matter (folder or single-file, DB or disk)
+ * using fresh disk + DB state. Unknown/unregistered matters with unreadable or
+ * missing policy fail closed to `local_only` for cloud drivers (H1).
+ */
+export function resolveMatterPolicyLive(
+  db: StateDb,
+  workspace: WorkspaceStore,
+  matterId: string,
+  workspaceDefault: MatterLocality = 'standard',
+): MatterPolicy {
+  const folded = foldSegment(matterId);
+  const dbRow = db.getMatter(folded);
+  let locality: MatterLocality | null = dbRow ? stricterLocality(dbRow.locality, workspaceDefault) : null;
+  let interactionMode = dbRow?.interactionMode ?? 'working';
+
+  // Inspect both folder matter (`matters/<id>/matter.md`) and single-file matter (`matters/<id>.md`).
+  const candidates: string[] = [];
+  for (const entry of workspace.list('matters')) {
+    const entryId = foldSegment(entry.path.slice('matters/'.length).replace(/\.md$/i, ''));
+    if (entryId !== folded) continue;
+    if (entry.kind === 'dir' && workspace.exists(`${entry.path}/matter.md`)) {
+      candidates.push(`${entry.path}/matter.md`);
+    } else if (entry.kind === 'file' && entry.path.toLowerCase().endsWith('.md')) {
+      candidates.push(entry.path);
+    }
+  }
+
+  for (const mdPath of candidates) {
+    try {
+      const { frontmatter } = parseFrontmatter(workspace.readText(mdPath));
+      const parsedLoc = MatterLocality.safeParse(frontmatter['locality']);
+      const staysLocal =
+        frontmatter['stays_local'] === true || String(frontmatter['stays_local']).toLowerCase() === 'true';
+      const diskLoc: MatterLocality = staysLocal
+        ? 'local_only'
+        : parsedLoc.success
+          ? parsedLoc.data
+          : workspaceDefault;
+      locality = locality === null ? diskLoc : stricterLocality(locality, diskLoc);
+      const modeRaw = String(frontmatter['interaction_mode'] ?? frontmatter['interactionMode'] ?? '');
+      if (modeRaw === 'advisory') interactionMode = 'advisory';
+      else if (modeRaw === 'supervised' && interactionMode !== 'advisory') interactionMode = 'supervised';
+    } catch {
+      // Unreadable policy fails closed to local_only.
+      locality = 'local_only';
+    }
+  }
+
+  if (locality === null) {
+    // Unknown matter not in DB and without a readable policy file -> fail closed (H1).
+    return { locality: 'local_only', interactionMode: 'advisory', source: 'matter', matterId: folded };
+  }
+
+  return { locality, interactionMode, source: 'matter', matterId: folded };
+}
+
+/**
+ * Computes every folded matter ID that `driver` is NOT allowed to read, freshly
+ * scanning BOTH SQLite AND every entry under `matters/` on disk (C1, C2, H1, H3).
  */
 export function computeDisallowedMatters(
   db: StateDb,
   workspace: WorkspaceStore,
   driver: ProviderDriver,
+  workspaceDefault: MatterLocality = 'standard',
 ): Set<string> {
+  const allMatterIds = new Set<string>();
+  for (const m of db.listMatters()) allMatterIds.add(foldSegment(m.id));
+  for (const entry of workspace.list('matters')) {
+    const id = foldSegment(entry.path.slice('matters/'.length).replace(/\.md$/i, ''));
+    if (id) allMatterIds.add(id);
+  }
+
   const blocked = new Set<string>();
-  for (const matter of db.listMatters()) {
-    const effective = db.policyForMatter(matter.id, 'standard', workspace);
+  for (const id of allMatterIds) {
+    const effective = resolveMatterPolicyLive(db, workspace, id, workspaceDefault);
     if (!isProviderAllowedByLocality(driver, effective.locality)) {
-      blocked.add(matter.id);
+      blocked.add(id);
     }
   }
   return blocked;
@@ -98,11 +177,55 @@ function assertPathReadableByDriver(
 ): void {
   const { normalized } = workspace.resolveSafe(relPath);
   const { kind, matterId } = workspace.classifyPath(normalized);
-  if (kind === 'matter' && matterId && disallowedMatters.has(matterId)) {
+  if (kind === 'matter' && matterId && disallowedMatters.has(foldSegment(matterId))) {
     throw new PrivacyViolationError(
       `Access denied: matter "${matterId}" has stricter data locality than the active model.`,
     );
   }
+}
+
+function assertTargetMatterWritable(
+  ctx: ToolAssemblyContext,
+  targetPath: string,
+  sourcePaths: string[],
+  disallowed: ReadonlySet<string>,
+): { normalized: string; targetMatterId: string } {
+  const { normalized } = ctx.workspace.resolveSafe(targetPath);
+  if (!isMatterPath(normalized)) {
+    throw new Error(`Output must be saved inside matters/: got ${normalized}`);
+  }
+  const { matterId } = ctx.workspace.classifyPath(normalized);
+  if (!matterId) throw new Error(`Cannot determine target matter for ${normalized}`);
+  const foldedTarget = foldSegment(matterId);
+  if (disallowed.has(foldedTarget)) {
+    throw new PrivacyViolationError(`Access denied: matter "${foldedTarget}" is blocked for the active model.`);
+  }
+  if (ctx.activeMatterId && foldedTarget !== foldSegment(ctx.activeMatterId)) {
+    throw new Error(`Write is scoped to active matter "${ctx.activeMatterId}" (got "${foldedTarget}").`);
+  }
+  const targetPolicy = resolveMatterPolicyLive(ctx.db, ctx.workspace, foldedTarget, ctx.workspaceLocality ?? 'standard');
+  if (targetPolicy.interactionMode === 'advisory') {
+    throw new PrivacyViolationError(`Matter "${foldedTarget}" is in read-only advisory mode.`);
+  }
+
+  // Never allow writing derived output from a stricter-locality source into a weaker-locality matter (H2).
+  for (const src of sourcePaths) {
+    const srcInfo = ctx.workspace.classifyPath(src);
+    if (srcInfo.kind === 'matter' && srcInfo.matterId) {
+      const srcPolicy = resolveMatterPolicyLive(
+        ctx.db,
+        ctx.workspace,
+        srcInfo.matterId,
+        ctx.workspaceLocality ?? 'standard',
+      );
+      if (LOCALITY_RANK[targetPolicy.locality] < LOCALITY_RANK[srcPolicy.locality]) {
+        throw new PrivacyViolationError(
+          `Cannot write output from "${srcInfo.matterId}" (${srcPolicy.locality}) into "${foldedTarget}" (${targetPolicy.locality}).`,
+        );
+      }
+    }
+  }
+  return { normalized, targetMatterId: foldedTarget };
 }
 
 function pickUniquePath(workspace: WorkspaceStore, target: string): string {
@@ -116,7 +239,37 @@ function pickUniquePath(workspace: WorkspaceStore, target: string): string {
   throw new Error('Could not allocate a unique output filename.');
 }
 
-function isToolPermittedByPolicy(tool: PolicyScopedTool, policy: MatterPolicy): boolean {
+/** Preserves authoritative policy frontmatter keys on `matter.md` so model edits cannot strip `stays_local` (M9). */
+function preserveMatterPolicyFrontmatter(
+  existingText: string,
+  nextText: string,
+  authoritative: MatterPolicy,
+): string {
+  const existingFm = parseFrontmatter(existingText).frontmatter;
+  const { frontmatter: nextFm, body } = parseFrontmatter(nextText);
+  const merged: Record<string, unknown> = { ...nextFm };
+  const effectiveLoc = stricterLocality(
+    authoritative.locality,
+    MatterLocality.safeParse(existingFm['locality']).success
+      ? (existingFm['locality'] as MatterLocality)
+      : 'standard',
+  );
+  merged['locality'] = effectiveLoc;
+  merged['interaction_mode'] = authoritative.interactionMode;
+  if (effectiveLoc === 'local_only' || existingFm['stays_local'] === true) {
+    merged['locality'] = 'local_only';
+    merged['stays_local'] = true;
+  }
+  const yaml = Bun.YAML.stringify(merged).trimEnd();
+  return `---\n${yaml}\n---\n${body.startsWith('\n') ? body : `\n${body}`}`;
+}
+
+function isToolPermittedByPolicy(
+  tool: PolicyScopedTool,
+  policy: MatterPolicy,
+  connectors?: ConnectorRegistry,
+): boolean {
+  if (tool.connectorId && connectors && !connectors.isEnabled(tool.connectorId)) return false;
   if (policy.locality === 'local_only' && tool.locality !== 'local') return false;
   if (policy.locality === 'enterprise_only' && tool.locality !== 'local' && !tool.enterpriseApproved) return false;
   if (policy.interactionMode === 'advisory' && tool.mutating) return false;
@@ -124,16 +277,13 @@ function isToolPermittedByPolicy(tool: PolicyScopedTool, policy: MatterPolicy): 
 }
 
 /**
- * Builds the policy-filtered, matter-scoped toolset for a run:
- * - Cross-matter privacy isolation (C1): read/list/search/docx/docket refuse disallowed matters.
- * - `local_only` strips every cloud tool.
- * - `enterprise_only` strips cloud tools without `enterpriseApproved: true`.
- * - `advisory` strips all mutating tools (including `propose_update`).
- * - `supervised` gates mutating & cloud tools behind an explicit `tool_call` approval request.
- * - Re-checks policy at execution time (H7) against fresh policy state.
+ * Builds the policy-filtered, matter-scoped toolset for a run or MCP session.
+ * Every execution dynamically recomputes blocked matters from fresh disk + DB state
+ * and re-checks target-matter policy & connector toggles (C1, C2, H1, H2, H7).
  */
 export function buildEngineTools(ctx: ToolAssemblyContext): ToolDef[] {
-  const disallowed = computeDisallowedMatters(ctx.db, ctx.workspace, ctx.driver);
+  const wsDefault = ctx.workspaceLocality ?? 'standard';
+  const freshDisallowed = () => computeDisallowedMatters(ctx.db, ctx.workspace, ctx.driver, wsDefault);
 
   const all: PolicyScopedTool[] = [
     {
@@ -144,6 +294,7 @@ export function buildEngineTools(ctx: ToolAssemblyContext): ToolDef[] {
       description: 'Read a text/markdown file from the local workspace by workspace-relative path (e.g. practice/practice.md).',
       inputSchema: z.object({ path: z.string() }),
       execute: async ({ path }: { path: string }) => {
+        const disallowed = freshDisallowed();
         assertPathReadableByDriver(ctx.workspace, path, disallowed);
         return {
           path,
@@ -160,10 +311,11 @@ export function buildEngineTools(ctx: ToolAssemblyContext): ToolDef[] {
       description: 'List files and folders inside a workspace-relative directory (use "." for root).',
       inputSchema: z.object({ dir: z.string().default('.') }),
       execute: async ({ dir }: { dir: string }) => {
+        const disallowed = freshDisallowed();
         assertPathReadableByDriver(ctx.workspace, dir, disallowed);
         return ctx.workspace.list(dir).filter(entry => {
           const { kind, matterId } = ctx.workspace.classifyPath(entry.path);
-          return !(kind === 'matter' && matterId && disallowed.has(matterId));
+          return !(kind === 'matter' && matterId && disallowed.has(foldSegment(matterId)));
         });
       },
     },
@@ -180,8 +332,13 @@ export function buildEngineTools(ctx: ToolAssemblyContext): ToolDef[] {
         limit: z.number().int().min(1).max(50).optional(),
       }),
       execute: async ({ query, kind, matterId, limit }: { query: string; kind?: string; matterId?: string; limit?: number }) => {
-        if (matterId && disallowed.has(matterId)) {
+        const disallowed = freshDisallowed();
+        if (matterId && disallowed.has(foldSegment(matterId))) {
           throw new PrivacyViolationError(`Access denied: matter "${matterId}" cannot be searched from this provider.`);
+        }
+        // Ensure index is populated on first search if files exist on disk (H10).
+        if (!ctx.db.hasIndexedDocs()) {
+          await ctx.db.indexWorkspace(ctx.workspace);
         }
         return ctx.db.search(query, { kind, matterId, excludeMatterIds: disallowed, limit });
       },
@@ -205,7 +362,7 @@ export function buildEngineTools(ctx: ToolAssemblyContext): ToolDef[] {
       mutating: true,
       enterpriseApproved: true,
       description:
-        'Write or update a markdown (.md) note strictly inside the active matter (never originals/ or redlines/). ' +
+        'Write or update a markdown (.md) note strictly inside a matter (never originals/ or redlines/). ' +
         'Pass expectedVersion from workspace_read when updating an existing file (or null for a new file).',
       inputSchema: z.object({
         path: z.string(),
@@ -213,9 +370,10 @@ export function buildEngineTools(ctx: ToolAssemblyContext): ToolDef[] {
         expectedVersion: z.string().nullable().optional(),
       }),
       execute: async ({ path, content, expectedVersion }: { path: string; content: string; expectedVersion?: string | null }) => {
-        const { normalized } = ctx.workspace.resolveSafe(path);
+        const disallowed = freshDisallowed();
+        const { normalized, targetMatterId } = assertTargetMatterWritable(ctx, path, [], disallowed);
         const lower = normalized.toLowerCase();
-        if (!isMatterPath(normalized) || isProtectedKnowledgePath(normalized)) {
+        if (isProtectedKnowledgePath(normalized)) {
           throw new Error(`matter_write only writes inside matters/. Use propose_update for ${normalized}.`);
         }
         if (extname(lower) !== '.md') {
@@ -225,17 +383,21 @@ export function buildEngineTools(ctx: ToolAssemblyContext): ToolDef[] {
         if (parts.includes('originals') || parts.includes('redlines')) {
           throw new Error(`matter_write cannot modify originals/ or redlines/ (${normalized}).`);
         }
-        if (ctx.activeMatterId && parts[1] !== ctx.activeMatterId.toLowerCase()) {
-          throw new Error(`matter_write is scoped to the active matter "${ctx.activeMatterId}" (got ${normalized}).`);
-        }
-        assertPathReadableByDriver(ctx.workspace, normalized, disallowed);
         const exists = ctx.workspace.exists(normalized);
         if (exists && expectedVersion === undefined) {
           throw new Error(`expectedVersion is required when overwriting an existing file (${normalized}); read it first.`);
         }
-        const version = ctx.workspace.writeText(normalized, content, {
+        // Preserve authoritative policy frontmatter keys if editing matter.md (M9).
+        let finalContent = content;
+        if (parts.length === 3 && parts[2] === 'matter.md') {
+          const targetPolicy = resolveMatterPolicyLive(ctx.db, ctx.workspace, targetMatterId, wsDefault);
+          const prevText = exists ? ctx.workspace.readText(normalized) : '';
+          finalContent = preserveMatterPolicyFrontmatter(prevText, content, targetPolicy);
+        }
+        const version = ctx.workspace.writeText(normalized, finalContent, {
           expectedVersion: expectedVersion === undefined ? null : expectedVersion,
         });
+        await ctx.db.indexFile(ctx.workspace, normalized);
         return { path: normalized, version };
       },
     },
@@ -296,7 +458,7 @@ export function buildEngineTools(ctx: ToolAssemblyContext): ToolDef[] {
         changes: z.enum(['all', 'accept', 'reject']).default('all'),
       }),
       execute: async ({ path, changes }: { path: string; changes: 'all' | 'accept' | 'reject' }) => {
-        assertPathReadableByDriver(ctx.workspace, path, disallowed);
+        assertPathReadableByDriver(ctx.workspace, path, freshDisallowed());
         const pkg = openDocx(ctx.workspace.readBytes(path));
         return docxToMarkdown(pkg, { changes, comments: true });
       },
@@ -309,7 +471,7 @@ export function buildEngineTools(ctx: ToolAssemblyContext): ToolDef[] {
       description: 'Extract counterparty tracked changes and margin comments from a returned .docx.',
       inputSchema: z.object({ path: z.string() }),
       execute: async ({ path }: { path: string }) => {
-        assertPathReadableByDriver(ctx.workspace, path, disallowed);
+        assertPathReadableByDriver(ctx.workspace, path, freshDisallowed());
         const pkg = openDocx(ctx.workspace.readBytes(path));
         return extractRedlines(pkg, path);
       },
@@ -322,7 +484,7 @@ export function buildEngineTools(ctx: ToolAssemblyContext): ToolDef[] {
       description: 'Run deterministic mechanical QA (dangling cross-references, undefined terms, exhibits, party-name drift) on a .docx or .md.',
       inputSchema: z.object({ path: z.string() }),
       execute: async ({ path }: { path: string }) => {
-        assertPathReadableByDriver(ctx.workspace, path, disallowed);
+        assertPathReadableByDriver(ctx.workspace, path, freshDisallowed());
         const fmt = detectFormat(path);
         const bytes = ctx.workspace.readBytes(path);
         return fmt === 'docx'
@@ -342,6 +504,7 @@ export function buildEngineTools(ctx: ToolAssemblyContext): ToolDef[] {
         base: z.string().optional(),
       }),
       execute: async ({ ours, theirs, base }: { ours: string; theirs: string; base?: string }) => {
+        const disallowed = freshDisallowed();
         assertPathReadableByDriver(ctx.workspace, ours, disallowed);
         assertPathReadableByDriver(ctx.workspace, theirs, disallowed);
         if (base) assertPathReadableByDriver(ctx.workspace, base, disallowed);
@@ -387,7 +550,11 @@ export function buildEngineTools(ctx: ToolAssemblyContext): ToolDef[] {
         author: string;
         output?: string;
       }) => {
+        const disallowed = freshDisallowed();
         assertPathReadableByDriver(ctx.workspace, original, disallowed);
+        const target = output ?? redlineOutputName(original, new Date());
+        const { normalized } = assertTargetMatterWritable(ctx, target, [original], disallowed);
+
         const pkg = openDocx(ctx.workspace.readBytes(original));
         const result = applyRedlines(pkg, items, { track, defaultAuthor: author });
         if (result.applied.length === 0) {
@@ -396,14 +563,9 @@ export function buildEngineTools(ctx: ToolAssemblyContext): ToolDef[] {
           );
         }
         const bytes = pkg.save();
-        const target = output ?? redlineOutputName(original, new Date());
-        const { normalized } = ctx.workspace.resolveSafe(target);
-        if (!isMatterPath(normalized)) {
-          throw new Error(`Redlined documents must be saved inside matters/: got ${normalized}`);
-        }
-        assertPathReadableByDriver(ctx.workspace, normalized, disallowed);
         const finalPath = pickUniquePath(ctx.workspace, normalized);
         ctx.workspace.writeBytesExclusive(finalPath, bytes);
+        await ctx.db.indexFile(ctx.workspace, finalPath);
         const kind: ArtifactKind = track ? 'docx-redline' : 'docx-clean';
         const summary: ArtifactSummary = {
           changes: result.stats.regions,
@@ -430,17 +592,18 @@ export function buildEngineTools(ctx: ToolAssemblyContext): ToolDef[] {
         output: z.string().optional(),
       }),
       execute: async ({ original, revised, author, output }: { original: string; revised: string; author: string; output?: string }) => {
+        const disallowed = freshDisallowed();
         assertPathReadableByDriver(ctx.workspace, original, disallowed);
         assertPathReadableByDriver(ctx.workspace, revised, disallowed);
+        const target = output ?? compareOutputName(original, new Date());
+        const { normalized } = assertTargetMatterWritable(ctx, target, [original, revised], disallowed);
+
         const pkg = openDocx(ctx.workspace.readBytes(original));
         const result = compareDocuments(pkg, openDocx(ctx.workspace.readBytes(revised)), { author });
         const bytes = pkg.save();
-        const target = output ?? compareOutputName(original, new Date());
-        const { normalized } = ctx.workspace.resolveSafe(target);
-        if (!isMatterPath(normalized)) throw new Error(`Comparison output must be inside matters/: got ${normalized}`);
-        assertPathReadableByDriver(ctx.workspace, normalized, disallowed);
         const finalPath = pickUniquePath(ctx.workspace, normalized);
         ctx.workspace.writeBytesExclusive(finalPath, bytes);
+        await ctx.db.indexFile(ctx.workspace, finalPath);
         const summary: ArtifactSummary = {
           changes: result.stats.regions,
           comments: result.stats.comments,
@@ -461,13 +624,14 @@ export function buildEngineTools(ctx: ToolAssemblyContext): ToolDef[] {
       description: 'Sweep permitted matters for upcoming, overdue, and malformed deadlines.',
       inputSchema: z.object({ windowDays: z.number().int().min(1).max(365).default(60) }),
       execute: async ({ windowDays }: { windowDays: number }) =>
-        sweepDocket(ctx.workspace, { windowDays, excludeMatterIds: disallowed }),
+        sweepDocket(ctx.workspace, { windowDays, excludeMatterIds: freshDisallowed() }),
     },
     {
       name: 'ecfr_lookup',
       locality: 'cloud',
       mutating: false,
       enterpriseApproved: true,
+      connectorId: 'ecfr',
       description: 'Fetch exact current (or dated) U.S. federal regulation text from eCFR with verifiable citation metadata.',
       inputSchema: AuthorityLookup,
       execute: async (input: z.infer<typeof AuthorityLookup>, execCtx) => {
@@ -499,6 +663,7 @@ export function buildEngineTools(ctx: ToolAssemblyContext): ToolDef[] {
       locality: 'cloud',
       mutating: false,
       enterpriseApproved: true,
+      connectorId: 'uscode',
       description: 'Fetch exact U.S. Code federal statute text from uscode.house.gov with laws-in-effect metadata.',
       inputSchema: StatuteLookup,
       execute: async (input: z.infer<typeof StatuteLookup>, execCtx) => {
@@ -529,7 +694,8 @@ export function buildEngineTools(ctx: ToolAssemblyContext): ToolDef[] {
       name: 'courtlistener_search',
       locality: 'cloud',
       mutating: false,
-      enterpriseApproved: true,
+      enterpriseApproved: false,
+      connectorId: 'courtlistener',
       description: 'Search U.S. federal and state court opinions via Free Law Project / CourtListener.',
       inputSchema: CourtListenerQuery,
       execute: async (input: z.infer<typeof CourtListenerQuery>, execCtx) => {
@@ -544,15 +710,42 @@ export function buildEngineTools(ctx: ToolAssemblyContext): ToolDef[] {
       name: 'edgar_search',
       locality: 'cloud',
       mutating: false,
-      enterpriseApproved: true,
+      enterpriseApproved: false,
+      connectorId: 'edgar',
       description: 'Search public SEC EDGAR filings and Exhibit 10 material contracts for market precedent.',
       inputSchema: EdgarQuery,
       execute: async (input: z.infer<typeof EdgarQuery>, execCtx) => {
         const res = await searchEdgar(input, execCtx.signal);
         for (const hit of res.hits.slice(0, 3)) {
-          ctx.onCitation?.({ sourceId: `edgar:${hit.accessionNumber}`, title: `${hit.entityName} (${hit.form})`, url: hit.url });
+          ctx.onCitation?.({
+            sourceId: `edgar:${hit.accessionNumber}`,
+            title: `${hit.entityName} (${hit.form})`,
+            url: hit.url,
+          });
         }
         return res;
+      },
+    },
+    {
+      name: 'public_web_fetch',
+      locality: 'cloud',
+      mutating: false,
+      enterpriseApproved: false,
+      connectorId: 'public_web',
+      description: 'Fetch and extract readable text from a public HTTP/HTTPS webpage (SSRF-safe, no cookies/scripts).',
+      inputSchema: z.object({ url: z.string().url() }),
+      execute: async ({ url }: { url: string }, execCtx) => {
+        const fetched = await downloadWebPage(url, execCtx.signal);
+        const contentType = fetched.headers['content-type'] ?? 'text/html; charset=utf-8';
+        const extracted = extractWebHtml(fetched.bytes, fetched.url, contentType);
+        ctx.onCitation?.({ sourceId: `web:${fetched.url}`, title: extracted.title, url: fetched.url });
+        return {
+          url: fetched.url,
+          title: extracted.title,
+          text: extracted.extracted.body,
+          links: extracted.links.slice(0, 20),
+          notes: extracted.extracted.extraction.notes,
+        };
       },
     },
     {
@@ -560,16 +753,16 @@ export function buildEngineTools(ctx: ToolAssemblyContext): ToolDef[] {
       locality: 'cloud',
       mutating: false,
       enterpriseApproved: false,
-      description: 'Search the public web for current regulatory guidance or legal developments (requires configured search key or provider-native search).',
+      connectorId: 'web_search',
+      description: 'Search the public web for current regulatory guidance or legal developments.',
       inputSchema: WebSearchQuery,
       execute: async (input: z.infer<typeof WebSearchQuery>, execCtx) => runWebSearch(input, execCtx.signal),
     },
     ...(ctx.extraTools ?? []),
   ];
 
-  // Wrap every permitted tool with execution-time policy + supervised-mode enforcement.
   return all
-    .filter(t => isToolPermittedByPolicy(t, ctx.policy))
+    .filter(t => isToolPermittedByPolicy(t, ctx.policy, ctx.connectors))
     .map(tool => {
       const wrapped: ToolDef = {
         name: tool.name,
@@ -579,32 +772,57 @@ export function buildEngineTools(ctx: ToolAssemblyContext): ToolDef[] {
           if (execCtx.signal.aborted) {
             throw new Error('run cancelled');
           }
-          // Re-check policy at execution time against live matter state (H7 / M4).
-          const livePolicy = ctx.db.policyForMatter(ctx.activeMatterId, ctx.policy.locality, ctx.workspace);
-          if (!isToolPermittedByPolicy(tool, livePolicy)) {
+          // Re-check policy + connector toggles at execution time (H2, H7, M4).
+          const livePolicy = ctx.activeMatterId
+            ? resolveMatterPolicyLive(ctx.db, ctx.workspace, ctx.activeMatterId, wsDefault)
+            : ctx.policy;
+          if (!isToolPermittedByPolicy(tool, livePolicy, ctx.connectors)) {
             throw new PrivacyViolationError(
-              `Tool "${tool.name}" is blocked under current matter policy (${livePolicy.locality} / ${livePolicy.interactionMode}).`,
+              `Tool "${tool.name}" is disabled or blocked under current matter policy (${livePolicy.locality} / ${livePolicy.interactionMode}).`,
             );
           }
-          // In `supervised` mode, any mutating tool (other than `propose_update`) or cloud tool
-          // creates an explicit pending `tool_call` approval instead of executing silently (H6).
+
+          // Also check target matter's interactionMode when an MCP/unscoped session targets a matter path (H2).
+          let effectiveMode = livePolicy.interactionMode;
+          const targetPath =
+            input && typeof input === 'object'
+              ? (input as { path?: string; output?: string; original?: string }).path ??
+                (input as { output?: string }).output ??
+                (input as { original?: string }).original
+              : undefined;
+          if (tool.mutating && typeof targetPath === 'string' && isMatterPath(targetPath)) {
+            const targetInfo = ctx.workspace.classifyPath(targetPath);
+            if (targetInfo.matterId) {
+              const targetPol = resolveMatterPolicyLive(ctx.db, ctx.workspace, targetInfo.matterId, wsDefault);
+              if (targetPol.interactionMode === 'advisory') {
+                throw new PrivacyViolationError(`Matter "${targetInfo.matterId}" is in read-only advisory mode.`);
+              }
+              if (targetPol.interactionMode === 'supervised') effectiveMode = 'supervised';
+            }
+          }
+
+          // Supervised mode: check for a single-use approved tool_call grant; otherwise create pending approval (H6, M4).
           if (
-            livePolicy.interactionMode === 'supervised' &&
+            effectiveMode === 'supervised' &&
             tool.name !== 'propose_update' &&
             (tool.mutating || tool.locality === 'cloud')
           ) {
-            const approval = ctx.db.createApproval({
-              threadId: ctx.threadId,
-              runId: ctx.runId,
-              kind: 'tool_call',
-              rationale: `Supervised approval required before running ${tool.name}: ${JSON.stringify(input).slice(0, 400)}`,
-            });
-            ctx.onApprovalRequested?.(approval);
-            return {
-              status: 'approval_required',
-              approvalId: approval.id,
-              message: `Supervised mode paused "${tool.name}" pending lawyer approval (${approval.id}).`,
-            };
+            const signature = JSON.stringify({ tool: tool.name, input });
+            if (!ctx.db.consumeApprovedToolCall(ctx.threadId, signature)) {
+              const approval = ctx.db.createApproval({
+                threadId: ctx.threadId,
+                runId: ctx.runId,
+                kind: 'tool_call',
+                rationale: `Supervised approval required before running ${tool.name}`,
+                proposedContent: signature,
+              });
+              ctx.onApprovalRequested?.(approval);
+              return {
+                status: 'approval_required',
+                approvalId: approval.id,
+                message: `Supervised mode paused "${tool.name}" pending lawyer approval (${approval.id}).`,
+              };
+            }
           }
           return tool.execute(input, execCtx);
         },

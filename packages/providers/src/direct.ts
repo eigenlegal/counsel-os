@@ -146,8 +146,13 @@ export function createDirectDriver(
   validateProviderBaseURL(effectiveBaseURL);
 
   const env = opts.env ?? process.env;
+  // Never hand the vendor's env key to a custom/moved baseURL (H4).
+  const customEndpoint =
+    opts.baseURL !== undefined &&
+    opts.baseURL.trim() !== '' &&
+    opts.baseURL.trim().replace(/\/+$/, '') !== (vendor.defaultBaseURL ?? '').trim().replace(/\/+$/, '');
   const resolvedApiKey =
-    opts.apiKey ?? (vendor.keyEnv ? env[vendor.keyEnv] : undefined);
+    opts.apiKey ?? (!customEndpoint && vendor.keyEnv ? env[vendor.keyEnv] : undefined);
 
   const sdkModel = vendor.make({
     model,

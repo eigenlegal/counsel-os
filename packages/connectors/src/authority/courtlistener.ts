@@ -35,21 +35,44 @@ export const COURTLISTENER_LIMITS = [
   'Results come from Free Law Project / CourtListener public opinion search. Verify subsequent appellate history (Shepardizing / KeyCiting) and full opinion text before relying on any precedent.',
 ];
 
-const RawSearchResponse = z.object({
-  results: z
-    .array(
-      z.object({
-        caseName: z.string().optional(),
-        caseNameFull: z.string().optional(),
-        citation: z.array(z.string()).optional(),
-        court: z.string().optional(),
-        court_id: z.string().optional(),
-        dateFiled: z.string().nullable().optional(),
-        absolute_url: z.string().optional(),
-        snippet: z.string().optional(),
-      }),
-    )
-    .default([]),
+/** Streaming byte-bounded reader so oversized upstream payloads are aborted mid-stream (M6). */
+export async function readBoundedResponse(res: Response, maxBytes: number, signal: AbortSignal): Promise<Buffer> {
+  const reader = res.body?.getReader();
+  if (!reader) return Buffer.alloc(0);
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    while (true) {
+      signal.throwIfAborted();
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        throw new Error(`Upstream response exceeded ${Math.round(maxBytes / 1_000_000)} MB safety limit.`);
+      }
+      chunks.push(value);
+    }
+  } finally {
+    await reader.cancel().catch(() => {});
+    reader.releaseLock();
+  }
+  return Buffer.concat(chunks);
+}
+
+const RawOpinion = z.object({
+  snippet: z.string().nullish(),
+});
+
+const RawResultRow = z.object({
+  caseName: z.string().nullish(),
+  caseNameFull: z.string().nullish(),
+  citation: z.array(z.string()).nullish(),
+  court: z.string().nullish(),
+  court_id: z.string().nullish(),
+  dateFiled: z.string().nullish(),
+  absolute_url: z.string().nullish(),
+  snippet: z.string().nullish(),
+  opinions: z.array(RawOpinion).nullish(),
 });
 
 function stripHtmlTags(raw: string): string {
@@ -59,10 +82,12 @@ function stripHtmlTags(raw: string): string {
 export async function searchCourtListener(
   raw: CourtListenerQuery,
   signal: AbortSignal,
-  opts: { transport?: typeof fetch; apiToken?: string; now?: () => Date } = {},
+  opts: { transport?: typeof fetch; apiToken?: string; env?: NodeJS.ProcessEnv; now?: () => Date } = {},
 ): Promise<CourtListenerResult> {
   const input = CourtListenerQuery.parse(raw);
   const transport = opts.transport ?? fetch;
+  const env = opts.env ?? process.env;
+  const token = opts.apiToken ?? env['COURTLISTENER_API_TOKEN'];
   const now = opts.now ?? (() => new Date());
 
   return withPublisherLimit(signal, async combined => {
@@ -79,7 +104,7 @@ export async function searchCourtListener(
       Accept: 'application/json',
       'User-Agent': 'Counsel-OS/2.0 (legal case lookup)',
     };
-    if (opts.apiToken) headers['Authorization'] = `Token ${opts.apiToken}`;
+    if (token) headers['Authorization'] = `Token ${token}`;
 
     const res = await transport(`${HOST}/api/rest/v4/search/?${params.toString()}`, {
       method: 'GET',
@@ -88,6 +113,12 @@ export async function searchCourtListener(
       credentials: 'omit',
       headers,
     });
+    if (res.status === 401 || res.status === 403) {
+      await res.body?.cancel();
+      throw new Error(
+        'CourtListener v4 API requires a free API token. Add COURTLISTENER_API_TOKEN in Settings › Connectors (free account at courtlistener.com).',
+      );
+    }
     if (!res.ok || res.redirected) {
       await res.body?.cancel();
       throw new Error(`CourtListener search failed (${res.status}).`);
@@ -97,20 +128,32 @@ export async function searchCourtListener(
       throw new Error('Unexpected CourtListener response origin.');
     }
 
-    const buf = Buffer.from(await res.arrayBuffer());
-    if (buf.byteLength > MAX_BYTES) throw new Error('CourtListener response exceeded 2 MB safety limit.');
-    const parsed = RawSearchResponse.parse(JSON.parse(buf.toString('utf8')));
-    const hits: CaseLawHit[] = parsed.results.slice(0, input.limit).map(r => {
+    const buf = await readBoundedResponse(res, MAX_BYTES, combined);
+    const json = JSON.parse(buf.toString('utf8')) as { results?: unknown[] };
+    const rawItems = Array.isArray(json.results) ? json.results : [];
+
+    const hits: CaseLawHit[] = [];
+    for (const item of rawItems) {
+      if (hits.length >= input.limit) break;
+      const parsed = RawResultRow.safeParse(item);
+      if (!parsed.success) continue;
+      const r = parsed.data;
       const rel = r.absolute_url?.startsWith('/') ? r.absolute_url : '';
-      return {
+      // CourtListener v4 nests snippets under `opinions[].snippet`; accept top-level too for compatibility (H9).
+      const nestedSnippet = (r.opinions ?? [])
+        .map(o => o.snippet ?? '')
+        .filter(Boolean)
+        .join(' … ');
+      const rawSnippet = nestedSnippet || r.snippet || '';
+      hits.push({
         caseName: r.caseName ?? r.caseNameFull ?? 'Untitled Opinion',
         citation: r.citation ?? [],
         court: r.court ?? r.court_id ?? 'unknown',
         dateFiled: r.dateFiled ?? null,
         url: rel ? `${HOST}${rel}` : HOST,
-        snippet: stripHtmlTags(r.snippet ?? '').slice(0, 500),
-      };
-    });
+        snippet: stripHtmlTags(rawSnippet).slice(0, 500),
+      });
+    }
 
     return {
       query: input.query,

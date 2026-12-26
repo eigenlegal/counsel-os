@@ -6,6 +6,7 @@ import type {
   RunEvent,
   TaskId,
 } from '@counsel-os/contracts';
+import { ConnectorRegistry } from '@counsel-os/connectors';
 import { assembleSystemPrompt } from '@counsel-os/methodology';
 import {
   ProviderRouter,
@@ -37,8 +38,10 @@ export interface EngineOptions {
   workspaceRoot: string;
   drivers?: ProviderDriver[];
   defaultProviderId?: string;
+  connectors?: ConnectorRegistry;
   workspaceLocality?: MatterLocality;
   stepTimeoutMs?: number;
+  skipReconcileOnStart?: boolean;
   extraTools?: () => PolicyScopedTool[];
 }
 
@@ -131,6 +134,7 @@ export class CounselEngine {
   readonly workspace: WorkspaceStore;
   readonly db: StateDb;
   readonly router: ProviderRouter;
+  readonly connectors: ConnectorRegistry;
   private workspaceLocality: MatterLocality;
   private readonly defaultStepTimeoutMs: number;
   private readonly extraToolsProvider?: () => PolicyScopedTool[];
@@ -141,12 +145,19 @@ export class CounselEngine {
     this.workspace = new WorkspaceStore(opts.workspaceRoot);
     this.workspace.ensureLayout();
     this.db = StateDb.forWorkspace(this.workspace.root);
+    this.connectors = opts.connectors ?? new ConnectorRegistry();
     this.workspaceLocality = opts.workspaceLocality ?? 'standard';
-    this.db.reconcileStaleRuns();
+    if (!opts.skipReconcileOnStart) {
+      this.db.reconcileStaleRuns();
+    }
     this.db.syncMattersFromWorkspace(this.workspace, this.workspaceLocality);
     this.router = new ProviderRouter(opts.drivers ?? [], opts.defaultProviderId);
     this.defaultStepTimeoutMs = opts.stepTimeoutMs ?? 300_000;
     this.extraToolsProvider = opts.extraTools;
+  }
+
+  getWorkspaceLocality(): MatterLocality {
+    return this.workspaceLocality;
   }
 
   close(): void {
@@ -361,7 +372,11 @@ export class CounselEngine {
     }
     this.activeRuns.set(runId, { ac, matterId: thread.matterId });
     const timeoutMs = input.timeoutMs ?? this.defaultStepTimeoutMs;
-    const timer = setTimeout(() => ac.abort(new Error(`step timed out after ${timeoutMs}ms`)), timeoutMs);
+    let timedOut = false;
+    const timer = setTimeout(() => {
+      timedOut = true;
+      ac.abort(new Error(`step timed out after ${timeoutMs}ms`));
+    }, timeoutMs);
 
     let assistantText = '';
     let finalized = false;
@@ -395,6 +410,8 @@ export class CounselEngine {
         db: this.db,
         driver: routed.driver,
         policy,
+        workspaceLocality: this.workspaceLocality,
+        connectors: this.connectors,
         activeMatterId: thread.matterId,
         threadId: thread.id,
         runId,
@@ -523,7 +540,7 @@ export class CounselEngine {
         this.db.appendEvent(thread.id, 'assistant', { content: assistantText, partial: true }, runId);
       }
       const msg = err instanceof Error ? err.message : String(err);
-      const status = ac.signal.aborted ? 'cancelled' : 'failed';
+      const status = ac.signal.aborted && !timedOut ? 'cancelled' : 'failed';
       const errEv: RunEvent = { type: 'error', message: msg };
       this.db.appendRunEvent(thread.id, runId, errEv);
       const finished = this.db.updateRun(runId, { status, error: msg, finishedAt: new Date().toISOString() });

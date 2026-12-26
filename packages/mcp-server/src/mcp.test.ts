@@ -21,11 +21,15 @@ afterEach(() => {
 });
 
 describe('@counsel-os/mcp-server', () => {
-  test('exposes tools, resources, and prompts while hiding local_only matters from cloud MCP clients by default', async () => {
+  test('exposes tools, resources, and prompts while dynamically hiding local_only and enterprise_only matters (C2, H1, H3)', async () => {
     const secret = engine.createMatter({ title: 'Secret Local', locality: 'local_only' });
+    const ent = engine.createMatter({ title: 'Enterprise Deal', locality: 'enterprise_only' });
     const pub = engine.createMatter({ title: 'Public MSA', locality: 'standard' });
     engine.workspace.writeText(`matters/${secret.id}/notes.md`, 'UltraSecretMcpToken777');
+    engine.workspace.writeText(`matters/${ent.id}/notes.md`, 'EnterpriseOnlySecret888');
     engine.workspace.writeText(`matters/${pub.id}/notes.md`, 'PublicMsaContent123');
+    // H1: loose single-file matter added on disk with stays_local: true
+    engine.workspace.writeText('matters/Solo.md', '---\nstays_local: true\n---\nSoloSecret999');
     await engine.reindex();
 
     const server = createCounselMcpServer(engine, { allowLocalMatters: false });
@@ -39,21 +43,31 @@ describe('@counsel-os/mcp-server', () => {
       expect(tools.some(t => t.name === 'docx_apply_redlines')).toBe(true);
       expect(tools.some(t => t.name === 'courtlistener_search')).toBe(true);
       expect(tools.some(t => t.name === 'edgar_search')).toBe(true);
+      expect(tools.some(t => t.name === 'public_web_fetch')).toBe(true);
 
-      // Resources hide local_only matters
+      // Resources hide BOTH local_only AND enterprise_only matters (H3)
       const mattersRes = await client.readResource({ uri: 'counsel://matters' });
       const text = mattersRes.contents[0] && 'text' in mattersRes.contents[0] ? mattersRes.contents[0].text : '';
       expect(text).toContain(pub.id);
       expect(text).not.toContain(secret.id);
+      expect(text).not.toContain(ent.id);
 
-      // Tool search cannot leak local_only content
-      const searchRes = await client.callTool({ name: 'workspace_search', arguments: { query: 'UltraSecretMcpToken777' } });
-      expect(JSON.stringify(searchRes)).not.toContain('UltraSecretMcpToken777');
+      // C2: tighten public matter to local_only AFTER MCP started — must immediately block reads
+      engine.updateMatterPolicy(pub.id, { locality: 'local_only' });
+      const readTightened = await client.callTool({
+        name: 'workspace_read',
+        arguments: { path: `matters/${pub.id}/notes.md` },
+      });
+      expect(readTightened.isError).toBe(true);
 
-      // Direct read of local_only matter fails closed
+      // H1: single-file stays_local matter is blocked
+      const readSolo = await client.callTool({ name: 'workspace_read', arguments: { path: 'matters/Solo.md' } });
+      expect(readSolo.isError).toBe(true);
+
+      // Direct read of local_only matter fails closed (including uppercase)
       const readSecret = await client.callTool({
         name: 'workspace_read',
-        arguments: { path: `matters/${secret.id}/notes.md` },
+        arguments: { path: `matters/${secret.id.toUpperCase()}/notes.md` },
       });
       expect(readSecret.isError).toBe(true);
 

@@ -54,7 +54,7 @@ export function isReservedSegment(segment: string): boolean {
   return RESERVED_SEGMENTS.has(foldSegment(segment));
 }
 
-/** Rejects dangerous cross-platform path segments (Unicode NFKC collisions, Windows trailing dots/spaces, colons, 8.3 names). */
+/** Rejects dangerous cross-platform path segments while preserving valid Unicode names (like NFD "Société", "™", "…"). */
 export function assertSafeSegment(segment: string): void {
   if (segment === '' || segment === '.' || segment === '..') return;
   if (segment.includes('\0') || segment.includes(':')) {
@@ -66,11 +66,7 @@ export function assertSafeSegment(segment: string): void {
   if (WINDOWS_8_3_RE.test(segment)) {
     throw new Error(`short 8.3 filename segment not allowed: ${segment}`);
   }
-  // Reject non-ASCII characters whose NFKC folding changes ASCII lookalikes (e.g. long s `\u017f` -> `s`).
-  const nfkc = segment.normalize('NFKC');
-  if (nfkc.toLowerCase() !== segment.toLowerCase()) {
-    throw new Error(`ambiguous Unicode path segment rejected: ${segment}`);
-  }
+  // Block any segment that NFKC-case-folds to a reserved name (e.g. `.coun\u017fel` -> `.counsel`).
   if (isReservedSegment(segment)) {
     throw new Error(`access denied to reserved path segment: ${segment}`);
   }
@@ -295,7 +291,7 @@ export class WorkspaceStore {
     return out;
   }
 
-  /** Classifies a workspace path by top-level bucket. */
+  /** Classifies a workspace path by top-level bucket, canonicalizing matterId via on-disk realpath + NFKC folding so case-insensitive filesystems (APFS/NTFS) cannot bypass matter isolation. */
   classifyPath(relPath: string): { kind: 'practice' | 'counterparty' | 'matter' | 'other'; matterId?: string } {
     const normalized = normalizeWorkspacePath(relPath);
     const parts = normalized.split('/');
@@ -303,8 +299,22 @@ export class WorkspaceStore {
     if (top === 'practice') return { kind: 'practice' };
     if (top === 'counterparties') return { kind: 'counterparty' };
     if (top === 'matters') {
-      const matterId = parts.length >= 2 ? parts[1]!.replace(/\.md$/i, '') : undefined;
-      return matterId ? { kind: 'matter', matterId } : { kind: 'matter' };
+      if (parts.length < 2 || !parts[1]) return { kind: 'matter' };
+      let seg = parts[1]!;
+      const probe = join(this.root, 'matters', seg);
+      if (existsSync(probe)) {
+        try {
+          const native = realpathSync.native(probe);
+          const relNative = relative(join(this.root, 'matters'), native);
+          if (relNative && !relNative.startsWith('..') && !relNative.includes(sep)) {
+            seg = relNative;
+          }
+        } catch {
+          /* keep original segment */
+        }
+      }
+      const matterId = foldSegment(seg.replace(/\.md$/i, ''));
+      return { kind: 'matter', matterId };
     }
     return { kind: 'other' };
   }

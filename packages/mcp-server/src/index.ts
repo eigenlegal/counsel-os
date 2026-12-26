@@ -2,14 +2,15 @@ import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { z } from 'zod';
 import type { MatterPolicy } from '@counsel-os/contracts';
-import { buildEngineTools, type CounselEngine } from '@counsel-os/engine';
+import { buildEngineTools, computeDisallowedMatters, type CounselEngine } from '@counsel-os/engine';
 import type { ProviderDriver } from '@counsel-os/providers';
+import { foldSegment } from '@counsel-os/storage';
 
 export interface CounselMcpOptions {
   /**
    * External MCP clients (Cursor, Claude Code, Codex, etc.) generally send tool
-   * outputs to cloud LLMs. Therefore `local_only` matters are HIDDEN by default
-   * unless the operator explicitly passes `allowLocalMatters: true` for a local
+   * outputs to cloud LLMs. Therefore `local_only` and `enterprise_only` matters
+   * are HIDDEN by default unless `allowLocalMatters: true` is passed for a local
    * model host.
    */
   allowLocalMatters?: boolean;
@@ -44,22 +45,30 @@ function syntheticClientDriver(allowLocalMatters: boolean): ProviderDriver {
  * First-class public MCP server exposing Counsel OS Tools, Resources, and Prompts
  * to any external AI client (T3 Code, Cursor, Codex, Claude Code, Gemini CLI,
  * Claude Desktop). Backed by the exact same `CounselEngine`, approval queue, and
- * cross-matter privacy guards as the Electron desktop app.
+ * fresh cross-matter privacy guards as the Electron desktop app.
  */
 export function createCounselMcpServer(engine: CounselEngine, opts: CounselMcpOptions = {}): McpServer {
   const allowLocalMatters = opts.allowLocalMatters === true;
   const driver = syntheticClientDriver(allowLocalMatters);
+  const wsLocality = engine.getWorkspaceLocality();
   const policy: MatterPolicy = {
-    locality: allowLocalMatters ? 'standard' : 'standard',
+    locality: wsLocality,
     interactionMode: opts.readOnly ? 'advisory' : 'working',
-    source: 'default',
+    source: wsLocality === 'standard' ? 'default' : 'workspace',
+    ...(opts.matterId ? { matterId: opts.matterId } : {}),
   };
 
-  // Dedicated thread for MCP-originated proposals so they surface cleanly in the UI approval queue.
-  const mcpThread = engine.createThread({
-    title: 'MCP Client Session',
-    ...(opts.matterId ? { matterId: opts.matterId } : {}),
-  });
+  // Create an MCP thread lazily (not in read-only mode unless needed).
+  let mcpThreadId: string | null = null;
+  const ensureThreadId = (): string => {
+    if (!mcpThreadId) {
+      mcpThreadId = engine.createThread({
+        title: 'MCP Client Session',
+        ...(opts.matterId ? { matterId: opts.matterId } : {}),
+      }).id;
+    }
+    return mcpThreadId;
+  };
 
   const server = new McpServer({
     name: 'counsel-os',
@@ -71,15 +80,17 @@ export function createCounselMcpServer(engine: CounselEngine, opts: CounselMcpOp
     db: engine.db,
     driver,
     policy,
+    workspaceLocality: wsLocality,
+    connectors: engine.connectors,
     activeMatterId: opts.matterId ?? null,
-    threadId: mcpThread.id,
+    threadId: opts.readOnly ? 'mcp-readonly' : ensureThreadId(),
     runId: 'mcp-session',
   });
 
   for (const t of tools) {
     const shape =
       t.inputSchema instanceof z.ZodObject ? (t.inputSchema as z.ZodObject<z.ZodRawShape>).shape : {};
-    server.tool(t.name, t.description, shape, async (args: Record<string, unknown>) => {
+    server.tool(t.name, t.description, shape, async (args: Record<string, unknown>, extra) => {
       const parsed = t.inputSchema.safeParse(args);
       if (!parsed.success) {
         return {
@@ -88,7 +99,8 @@ export function createCounselMcpServer(engine: CounselEngine, opts: CounselMcpOp
         };
       }
       try {
-        const result = await t.execute(parsed.data, { signal: new AbortController().signal });
+        const signal = extra?.signal ?? new AbortController().signal;
+        const result = await t.execute(parsed.data, { signal });
         return {
           content: [
             {
@@ -106,7 +118,7 @@ export function createCounselMcpServer(engine: CounselEngine, opts: CounselMcpOp
     });
   }
 
-  // ── MCP Resources ────────────────────────────────────────────────────────
+  // ── MCP Resources (freshly filtered via computeDisallowedMatters on EVERY read — H3) ──
 
   server.resource('practice', 'counsel://practice', async uri => ({
     contents: [
@@ -121,9 +133,9 @@ export function createCounselMcpServer(engine: CounselEngine, opts: CounselMcpOp
   }));
 
   server.resource('matters', 'counsel://matters', async uri => {
-    const visible = engine.db
-      .listMatters()
-      .filter(m => allowLocalMatters || m.locality !== 'local_only');
+    const blocked = computeDisallowedMatters(engine.db, engine.workspace, driver, wsLocality);
+    engine.db.syncMattersFromWorkspace(engine.workspace, wsLocality);
+    const visible = engine.db.listMatters().filter(m => !blocked.has(foldSegment(m.id)));
     return {
       contents: [
         {
@@ -136,19 +148,14 @@ export function createCounselMcpServer(engine: CounselEngine, opts: CounselMcpOp
   });
 
   server.resource('docket', 'counsel://docket', async uri => {
-    const blocked = new Set(
-      engine.db
-        .listMatters()
-        .filter(m => !allowLocalMatters && m.locality === 'local_only')
-        .map(m => m.id),
-    );
+    const blocked = computeDisallowedMatters(engine.db, engine.workspace, driver, wsLocality);
     const report = engine.docket(60);
     const filtered = {
       ...report,
-      overdue: report.overdue.filter(e => !blocked.has(e.matterId)),
-      dueSoon: report.dueSoon.filter(e => !blocked.has(e.matterId)),
-      upcoming: report.upcoming.filter(e => !blocked.has(e.matterId)),
-      malformed: report.malformed.filter(e => !blocked.has(e.matterId)),
+      overdue: report.overdue.filter(e => !blocked.has(foldSegment(e.matterId))),
+      dueSoon: report.dueSoon.filter(e => !blocked.has(foldSegment(e.matterId))),
+      upcoming: report.upcoming.filter(e => !blocked.has(foldSegment(e.matterId))),
+      malformed: report.malformed.filter(e => !blocked.has(foldSegment(e.matterId))),
     };
     return {
       contents: [
@@ -177,7 +184,7 @@ export function createCounselMcpServer(engine: CounselEngine, opts: CounselMcpOp
               `Review the contract at "${path}" using Counsel OS:\n` +
               `1. Read the document with docx_read (or workspace_read) and read counsel://practice.\n` +
               `2. Search workspace_search for any prior history with the counterparty.\n` +
-              `3. Verify any regulatory issues via eCFR, U.S. Code, CourtListener, or SEC EDGAR.\n` +
+              `3. Verify any regulatory issues via eCFR, U.S. Code, CourtListener, SEC EDGAR, or public_web_fetch.\n` +
               `4. Deliver Green / Yellow / Red clause verdicts with concrete counter-language.\n` +
               `5. Propose any durable playbook/counterparty learnings via propose_update.`,
           },
@@ -224,7 +231,37 @@ export function createCounselMcpServer(engine: CounselEngine, opts: CounselMcpOp
   return server;
 }
 
+/**
+ * Runs the MCP server over stdio and stays alive until the transport closes,
+ * stdin ends, or SIGINT/SIGTERM arrives — then cleanly closes `engine` (C3).
+ */
 export async function runMcpStdio(engine: CounselEngine, opts: CounselMcpOptions = {}): Promise<void> {
   const server = createCounselMcpServer(engine, opts);
-  await server.connect(new StdioServerTransport());
+  const transport = new StdioServerTransport();
+
+  const done = new Promise<void>(resolve => {
+    let settled = false;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      process.off('SIGINT', finish);
+      process.off('SIGTERM', finish);
+      process.stdin.off('end', finish);
+      process.stdin.off('close', finish);
+      resolve();
+    };
+    transport.onclose = finish;
+    process.stdin.once('end', finish);
+    process.stdin.once('close', finish);
+    process.once('SIGINT', finish);
+    process.once('SIGTERM', finish);
+  });
+
+  await server.connect(transport);
+  try {
+    await done;
+  } finally {
+    await server.close().catch(() => {});
+    engine.close();
+  }
 }

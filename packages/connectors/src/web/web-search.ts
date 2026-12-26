@@ -1,5 +1,8 @@
 import { z } from 'zod';
+import { readBoundedResponse } from '../authority/courtlistener';
 import { withPublisherLimit } from '../authority/ecfr';
+
+const MAX_BYTES = 2_000_000;
 
 export const WebSearchQuery = z
   .object({
@@ -71,7 +74,9 @@ export async function runWebSearch(
         headers: { Accept: 'application/json', 'X-Subscription-Token': resolved.apiKey },
       });
       if (!res.ok) throw new Error(`Brave Search failed (${res.status}).`);
-      const data = (await res.json()) as { web?: { results?: Array<{ title?: string; url?: string; description?: string }> } };
+      const data = JSON.parse((await readBoundedResponse(res, MAX_BYTES, combined)).toString('utf8')) as {
+        web?: { results?: Array<{ title?: string; url?: string; description?: string }> };
+      };
       return {
         provider: 'brave',
         query: input.query,
@@ -94,7 +99,9 @@ export async function runWebSearch(
         body: JSON.stringify({ api_key: resolved.apiKey, query: input.query, max_results: input.limit }),
       });
       if (!res.ok) throw new Error(`Tavily Search failed (${res.status}).`);
-      const data = (await res.json()) as { results?: Array<{ title?: string; url?: string; content?: string }> };
+      const data = JSON.parse((await readBoundedResponse(res, MAX_BYTES, combined)).toString('utf8')) as {
+        results?: Array<{ title?: string; url?: string; content?: string }>;
+      };
       return {
         provider: 'tavily',
         query: input.query,
@@ -113,10 +120,12 @@ export async function runWebSearch(
       redirect: 'error',
       credentials: 'omit',
       headers: { 'Content-Type': 'application/json', 'x-api-key': resolved.apiKey },
-      body: JSON.stringify({ query: input.query, numResults: input.limit }),
+      body: JSON.stringify({ query: input.query, numResults: input.limit, contents: { text: true } }),
     });
     if (!res.ok) throw new Error(`Exa Search failed (${res.status}).`);
-    const data = (await res.json()) as { results?: Array<{ title?: string; url?: string; text?: string }> };
+    const data = JSON.parse((await readBoundedResponse(res, MAX_BYTES, combined)).toString('utf8')) as {
+      results?: Array<{ title?: string; url?: string; text?: string }>;
+    };
     return {
       provider: 'exa',
       query: input.query,

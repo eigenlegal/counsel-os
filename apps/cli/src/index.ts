@@ -1,8 +1,9 @@
 #!/usr/bin/env bun
+import { existsSync, realpathSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
-import { DAEMON_VERSION, startDaemon } from '@counsel-os/daemon';
+import { DAEMON_VERSION, loadPersistedRuntimeConfig, startDaemon } from '@counsel-os/daemon';
 import {
   applyRedlines,
   checkDocx,
@@ -19,15 +20,14 @@ import {
 } from '@counsel-os/documents';
 import { CounselEngine } from '@counsel-os/engine';
 import { runMcpStdio } from '@counsel-os/mcp-server';
-import { openSecretStore } from '@counsel-os/platform';
+import { openSecretStore, readKey } from '@counsel-os/platform';
 import { createDirectDriver, FakeDriver, probeProviders } from '@counsel-os/providers';
 
 function defaultWorkspaceDir(): string {
   return process.env['COUNSEL_OS_WORKSPACE'] ?? join(homedir(), 'Documents', 'Counsel OS');
 }
 
-function usage(): never {
-  console.error(`counsel-os ${DAEMON_VERSION}
+const HELP_TEXT = `counsel-os ${DAEMON_VERSION}
 
 Usage:
   counsel-os serve [--workspace <dir>] [--port <n>] [--fake]
@@ -36,34 +36,69 @@ Usage:
   counsel-os docket [--workspace <dir>] [--days <n>] [--json]
   counsel-os providers [--json]
   counsel-os docx read|extract|check|apply|compare|rounds ...
-  counsel-os version`);
-  process.exit(2);
+  counsel-os version`;
+
+function parsePositiveInt(raw: string, flag: string): number {
+  if (!/^\d+$/.test(raw)) throw new Error(`--${flag} must be a positive integer (got "${raw}")`);
+  const n = Number(raw);
+  if (!Number.isSafeInteger(n) || n <= 0) throw new Error(`--${flag} must be a positive integer (got "${raw}")`);
+  return n;
+}
+
+function nextFreeOutputPath(makeName: (n: number) => string): string {
+  for (let n = 1; n < 1000; n++) {
+    const candidate = makeName(n);
+    if (!existsSync(candidate)) return candidate;
+  }
+  throw new Error('Could not allocate a free output filename.');
+}
+
+function sameResolvedPath(a: string, b: string): boolean {
+  const ra = existsSync(a) ? realpathSync(a) : resolve(a);
+  const rb = existsSync(b) ? realpathSync(b) : resolve(b);
+  return ra === rb;
 }
 
 export async function runCli(argv: string[]): Promise<number> {
-  const { values, positionals } = parseArgs({
-    args: argv,
-    allowPositionals: true,
-    options: {
-      workspace: { type: 'string' },
-      port: { type: 'string' },
-      provider: { type: 'string' },
-      matter: { type: 'string' },
-      days: { type: 'string' },
-      json: { type: 'boolean' },
-      fake: { type: 'boolean' },
-      'allow-local-matters': { type: 'boolean' },
-      'read-only': { type: 'boolean' },
-      out: { type: 'string' },
-      author: { type: 'string' },
-      track: { type: 'boolean' },
-      ours: { type: 'string' },
-      theirs: { type: 'string' },
-      base: { type: 'string' },
-    },
-  });
+  let parsed;
+  try {
+    parsed = parseArgs({
+      args: argv,
+      allowPositionals: true,
+      allowNegative: true,
+      options: {
+        help: { type: 'boolean', short: 'h' },
+        workspace: { type: 'string' },
+        port: { type: 'string' },
+        provider: { type: 'string' },
+        matter: { type: 'string' },
+        days: { type: 'string' },
+        json: { type: 'boolean' },
+        fake: { type: 'boolean' },
+        'allow-local-matters': { type: 'boolean' },
+        'read-only': { type: 'boolean' },
+        out: { type: 'string' },
+        author: { type: 'string' },
+        track: { type: 'boolean', default: true },
+        ours: { type: 'string' },
+        theirs: { type: 'string' },
+        base: { type: 'string' },
+      },
+    });
+  } catch (err) {
+    console.error(err instanceof Error ? err.message : String(err));
+    console.error(HELP_TEXT);
+    return 2;
+  }
 
+  const { values, positionals } = parsed;
   const [cmd, ...rest] = positionals;
+
+  if (values.help || !cmd || cmd === 'help') {
+    console.log(HELP_TEXT);
+    return 0;
+  }
+
   const workspaceRoot = resolve(values.workspace ?? defaultWorkspaceDir());
 
   if (cmd === 'version') {
@@ -85,18 +120,28 @@ export async function runCli(argv: string[]): Promise<number> {
   }
 
   if (cmd === 'docket') {
+    if (values.workspace && !existsSync(workspaceRoot)) {
+      console.error(`Workspace not found: ${workspaceRoot}`);
+      return 1;
+    }
+    const days = values.days ? parsePositiveInt(values.days, 'days') : 60;
     const engine = new CounselEngine({ workspaceRoot });
     try {
-      const days = values.days ? Number(values.days) : 60;
-      const report = engine.docket(Number.isFinite(days) && days > 0 ? days : 60);
+      const report = engine.docket(days);
       if (values.json) {
         console.log(JSON.stringify(report, null, 2));
       } else {
         console.log(`Docket as of ${report.asOf} (${report.windowDays}-day window)`);
-        console.log(`  Overdue:   ${report.overdue.length}`);
-        console.log(`  Due soon:  ${report.dueSoon.length}`);
-        console.log(`  Upcoming:  ${report.upcoming.length}`);
-        console.log(`  Malformed: ${report.malformed.length}`);
+        const printGroup = (label: string, items: typeof report.overdue) => {
+          console.log(`  ${label}: ${items.length}`);
+          for (const item of items) {
+            console.log(`    - [${item.date || 'invalid'}] ${item.matterId}: ${item.action}`);
+          }
+        };
+        printGroup('Overdue', report.overdue);
+        printGroup('Due soon', report.dueSoon);
+        printGroup('Upcoming', report.upcoming);
+        printGroup('Malformed', report.malformed);
       }
       return 0;
     } finally {
@@ -105,16 +150,28 @@ export async function runCli(argv: string[]): Promise<number> {
   }
 
   if (cmd === 'mcp') {
-    const engine = new CounselEngine({ workspaceRoot });
+    const secrets = openSecretStore();
+    const persisted = loadPersistedRuntimeConfig(secrets);
+    const engine = new CounselEngine({
+      workspaceRoot,
+      drivers: persisted.drivers,
+      defaultProviderId: persisted.defaultProviderId,
+      connectors: persisted.connectors,
+    });
     await runMcpStdio(engine, {
       allowLocalMatters: values['allow-local-matters'] === true,
       readOnly: values['read-only'] === true,
+      matterId: values.matter ?? null,
     });
     return 0;
   }
 
   if (cmd === 'serve') {
-    const port = values.port ? Number(values.port) : 7431;
+    const port = values.port ? parsePositiveInt(values.port, 'port') : 7431;
+    if (port > 65535) {
+      console.error('--port must be between 1 and 65535');
+      return 2;
+    }
     const daemon = await startDaemon({
       workspaceRoot,
       port,
@@ -128,22 +185,36 @@ export async function runCli(argv: string[]): Promise<number> {
         await daemon.stop();
         resolveStop();
       };
-      process.on('SIGINT', shutdown);
-      process.on('SIGTERM', shutdown);
+      process.once('SIGINT', shutdown);
+      process.once('SIGTERM', shutdown);
     });
     return 0;
   }
 
   if (cmd === 'ask') {
     const prompt = rest.join(' ').trim();
-    if (!prompt) usage();
+    if (!prompt) {
+      console.error('ask requires a prompt.');
+      return 2;
+    }
     const secrets = openSecretStore();
-    const drivers = values.fake
-      ? [new FakeDriver([{ text: 'Fake CLI answer.' }])]
-      : values.provider
-        ? [createDirectDriver(values.provider, { apiKey: secrets.get(values.provider.split('/')[0]!) ?? undefined })]
-        : [];
-    const engine = new CounselEngine({ workspaceRoot, drivers });
+    const persisted = loadPersistedRuntimeConfig(secrets);
+    const drivers = [...persisted.drivers];
+    if (values.fake) {
+      drivers.unshift(new FakeDriver([{ text: 'Fake CLI answer.' }]));
+    } else if (values.provider && !drivers.some(d => d.id === values.provider)) {
+      drivers.push(
+        createDirectDriver(values.provider, {
+          apiKey: readKey(secrets, values.provider) ?? undefined,
+        }),
+      );
+    }
+    const engine = new CounselEngine({
+      workspaceRoot,
+      drivers,
+      defaultProviderId: values.fake ? 'fake/default' : values.provider ?? persisted.defaultProviderId,
+      connectors: persisted.connectors,
+    });
     try {
       const thread = engine.createThread({
         title: prompt.slice(0, 60),
@@ -167,7 +238,10 @@ export async function runCli(argv: string[]): Promise<number> {
   if (cmd === 'docx') {
     const [sub, file, second] = rest;
     if (sub === 'rounds') {
-      if (!values.ours || !values.theirs) usage();
+      if (!values.ours || !values.theirs) {
+        console.error('docx rounds requires --ours and --theirs');
+        return 2;
+      }
       const load = async (p: string) => openDocx(new Uint8Array(await Bun.file(p).arrayBuffer()));
       const data = diffRounds({
         ours: await load(values.ours),
@@ -178,7 +252,10 @@ export async function runCli(argv: string[]): Promise<number> {
       console.log(JSON.stringify(data, null, 2));
       return 0;
     }
-    if (!file) usage();
+    if (!file || !existsSync(file)) {
+      console.error(`File not found: ${file ?? '(missing)'}`);
+      return 1;
+    }
     const bytes = new Uint8Array(await Bun.file(file).arrayBuffer());
     if (sub === 'read') {
       console.log(docxToMarkdown(openDocx(bytes), { changes: 'all', comments: true }).markdown);
@@ -195,29 +272,64 @@ export async function runCli(argv: string[]): Promise<number> {
       return 0;
     }
     if (sub === 'apply' && second) {
-      const items = JSON.parse(await Bun.file(second).text());
+      if (!existsSync(second)) {
+        console.error(`Edits file not found: ${second}`);
+        return 1;
+      }
+      const rawJson: unknown = JSON.parse(await Bun.file(second).text());
+      if (!Array.isArray(rawJson)) {
+        console.error('Edits file must be a JSON array.');
+        return 2;
+      }
       const pkg = openDocx(bytes);
-      const result = applyRedlines(pkg, items, { track: values.track !== false, defaultAuthor: values.author ?? 'Counsel OS' });
-      const out = values.out ?? redlineOutputName(file, new Date());
-      await Bun.write(out, pkg.save());
+      const result = applyRedlines(pkg, rawJson, {
+        track: values.track !== false,
+        defaultAuthor: values.author ?? 'Counsel OS',
+      });
+      if (result.applied.length === 0) {
+        console.error(`No edits applied (${result.skipped.length} skipped). Nothing written.`);
+        return 2;
+      }
+      const out = values.out ?? nextFreeOutputPath(n => redlineOutputName(file, new Date(), n));
+      if (sameResolvedPath(out, file) || sameResolvedPath(out, second)) {
+        console.error('Refusing to overwrite an input file.');
+        return 2;
+      }
+      writeFileSync(out, pkg.save(), { flag: 'wx', mode: 0o600 });
       console.log(JSON.stringify({ output: out, applied: result.applied.length, skipped: result.skipped.length }, null, 2));
       return result.skipped.length > 0 ? 2 : 0;
     }
     if (sub === 'compare' && second) {
+      if (!existsSync(second)) {
+        console.error(`Revised file not found: ${second}`);
+        return 1;
+      }
       const pkg = openDocx(bytes);
       const rev = openDocx(new Uint8Array(await Bun.file(second).arrayBuffer()));
       const result = compareDocuments(pkg, rev, { author: values.author ?? 'Counsel OS' });
-      const out = values.out ?? compareOutputName(file, new Date());
-      await Bun.write(out, pkg.save());
+      const out = values.out ?? nextFreeOutputPath(n => compareOutputName(file, new Date(), n));
+      if (sameResolvedPath(out, file) || sameResolvedPath(out, second)) {
+        console.error('Refusing to overwrite an input file.');
+        return 2;
+      }
+      writeFileSync(out, pkg.save(), { flag: 'wx', mode: 0o600 });
       console.log(JSON.stringify({ output: out, paragraphs: result.paragraphs }, null, 2));
       return 0;
     }
-    usage();
+    console.error(`Unknown docx subcommand: ${sub ?? ''}`);
+    return 2;
   }
 
-  usage();
+  console.error(`Unknown command: ${cmd}`);
+  console.error(HELP_TEXT);
+  return 2;
 }
 
 if (import.meta.main) {
-  process.exit(await runCli(Bun.argv.slice(2)));
+  runCli(Bun.argv.slice(2))
+    .then(code => process.exit(code))
+    .catch(err => {
+      console.error(err instanceof Error ? err.message : String(err));
+      process.exit(1);
+    });
 }

@@ -118,11 +118,12 @@ export function sweepDocket(
   const upcoming: DocketEntry[] = [];
   const malformed: DocketEntry[] = [];
 
-  for (const file of workspace.walkFiles('matters')) {
+  const skipped: Array<{ path: string; reason: string }> = [];
+  for (const file of workspace.walkFiles('matters', (p, reason) => skipped.push({ path: p, reason }))) {
     if (!file.path.endsWith('.md')) continue;
     const { matterId } = workspace.classifyPath(file.path);
     const id = matterId ?? file.path;
-    if (opts.excludeMatterIds?.has(id)) continue;
+    if (opts.excludeMatterIds?.has(id.normalize('NFKC').toLowerCase())) continue;
 
     let content: string;
     try {
@@ -164,6 +165,17 @@ export function sweepDocket(
         upcoming.push({ matterPath: file.path, matterId: id, ...item, status: 'upcoming', daysUntil });
       }
     }
+  }
+
+  for (const s of skipped) {
+    malformed.push({
+      matterPath: s.path,
+      matterId: s.path,
+      date: '',
+      action: `Skipped unreadable path: ${s.reason}`,
+      type: 'path',
+      status: 'malformed',
+    });
   }
 
   const byDays = (a: DocketEntry, b: DocketEntry) => (a.daysUntil ?? 0) - (b.daysUntil ?? 0);

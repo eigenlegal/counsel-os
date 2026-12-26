@@ -14,7 +14,7 @@ import {
   type TaskId,
 } from '@counsel-os/contracts';
 import { extractDocument } from '@counsel-os/documents';
-import { parseFrontmatter, sha256Bytes, WorkspaceConflictError, WorkspaceStore } from './workspace';
+import { foldSegment, parseFrontmatter, sha256Bytes, WorkspaceConflictError, WorkspaceStore } from './workspace';
 
 export interface MatterRecord {
   id: string;
@@ -157,6 +157,7 @@ CREATE TABLE IF NOT EXISTS runs (
   id TEXT PRIMARY KEY,
   parent_run_id TEXT REFERENCES runs(id) ON DELETE SET NULL,
   thread_id TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+  owner_pid INTEGER,
   status TEXT NOT NULL,
   provider_id TEXT,
   task TEXT NOT NULL,
@@ -262,6 +263,16 @@ function median(values: number[]): number | null {
   return sorted.length % 2 === 1 ? sorted[mid]! : (sorted[mid - 1]! + sorted[mid]!) / 2;
 }
 
+function isPidAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException)?.code === 'EPERM';
+  }
+}
+
 export class StateDb {
   readonly db: Database;
   readonly dbPath: string;
@@ -279,6 +290,11 @@ export class StateDb {
     }
     this.db = new Database(dbPath);
     this.db.exec(SCHEMA_SQL);
+    // Additive migration if opening an older v2 db without owner_pid
+    const cols = this.db.query(`PRAGMA table_info(runs)`).all() as Array<{ name: string }>;
+    if (!cols.some(c => c.name === 'owner_pid')) {
+      this.db.exec(`ALTER TABLE runs ADD COLUMN owner_pid INTEGER`);
+    }
     this.db.query(`INSERT OR IGNORE INTO meta (key, value) VALUES ('schema_version', '2')`).run();
     if (dbPath !== ':memory:') {
       try {
@@ -297,12 +313,21 @@ export class StateDb {
     this.db.close();
   }
 
-  /** Marks any leftover `'running'` runs from a prior crash/shutdown as `'failed'`. */
+  /** Marks only runs whose owner PID is dead as `'failed'`, never touching live runs in sibling processes (H6). */
   reconcileStaleRuns(): number {
-    const res = this.db
-      .query(`UPDATE runs SET status = 'failed', error = 'interrupted by shutdown', finished_at = ? WHERE status = 'running'`)
-      .run(nowIso());
-    return Number(res.changes);
+    const running = this.db
+      .query(`SELECT id, owner_pid FROM runs WHERE status = 'running'`)
+      .all() as Array<{ id: string; owner_pid: number | null }>;
+    let reconciled = 0;
+    const now = nowIso();
+    for (const r of running) {
+      if (r.owner_pid !== null && isPidAlive(r.owner_pid)) continue;
+      this.db
+        .query(`UPDATE runs SET status = 'failed', error = 'interrupted by shutdown', finished_at = ? WHERE id = ? AND status = 'running'`)
+        .run(now, r.id);
+      reconciled++;
+    }
+    return reconciled;
   }
 
   // ── Matters ──────────────────────────────────────────────────────────────
@@ -335,17 +360,25 @@ export class StateDb {
   }
 
   /**
-   * Rebuilds/reconciles matters from plain `matters/<id>/matter.md` files on disk.
-   * When both DB and disk have policy fields, the STRICTER posture wins so a
-   * deleted/rebuilt DB can never weaken `local_only` or `advisory`!
+   * Rebuilds/reconciles matters from BOTH folder matters (`matters/<id>/matter.md`)
+   * and single-file matters (`matters/<id>.md`) on disk (H1).
+   * When both DB and disk have policy fields, the STRICTER posture wins.
    */
   syncMattersFromWorkspace(workspace: WorkspaceStore, workspaceDefault: MatterLocality = 'standard'): number {
     let synced = 0;
     for (const entry of workspace.list('matters')) {
-      if (entry.kind !== 'dir') continue;
-      const matterId = entry.path.slice('matters/'.length);
-      const mdPath = `${entry.path}/matter.md`;
-      if (!workspace.exists(mdPath)) continue;
+      let matterId: string;
+      let mdPath: string;
+      if (entry.kind === 'dir') {
+        matterId = foldSegment(entry.path.slice('matters/'.length));
+        mdPath = `${entry.path}/matter.md`;
+        if (!workspace.exists(mdPath)) continue;
+      } else if (entry.kind === 'file' && entry.path.toLowerCase().endsWith('.md')) {
+        matterId = foldSegment(entry.path.slice('matters/'.length).replace(/\.md$/i, ''));
+        mdPath = entry.path;
+      } else {
+        continue;
+      }
       let text: string;
       try {
         text = workspace.readText(mdPath);
@@ -393,7 +426,9 @@ export class StateDb {
   }
 
   getMatter(id: string): MatterRecord | null {
-    const row = this.db.query(`SELECT * FROM matters WHERE id = ?`).get(id) as Record<string, unknown> | null;
+    const folded = foldSegment(id);
+    const row = (this.db.query(`SELECT * FROM matters WHERE id = ?`).get(id) ??
+      this.db.query(`SELECT * FROM matters WHERE lower(id) = ?`).get(folded)) as Record<string, unknown> | null;
     if (!row) return null;
     return {
       id: String(row.id),
@@ -562,13 +597,14 @@ export class StateDb {
     const now = nowIso();
     this.db
       .query(
-        `INSERT INTO runs (id, parent_run_id, thread_id, status, provider_id, task, route_reason, policy_locality, started_at)
-         VALUES (?, ?, ?, 'running', ?, ?, ?, ?, ?)`,
+        `INSERT INTO runs (id, parent_run_id, thread_id, owner_pid, status, provider_id, task, route_reason, policy_locality, started_at)
+         VALUES (?, ?, ?, ?, 'running', ?, ?, ?, ?, ?)`,
       )
       .run(
         id,
         input.parentRunId ?? null,
         input.threadId,
+        process.pid,
         input.providerId ?? null,
         input.task,
         input.routeReason ?? null,
@@ -587,24 +623,27 @@ export class StateDb {
       inputTokens: number;
       outputTokens: number;
       costUsd: number;
-      error: string;
+      error: string | null;
       finishedAt: string;
     }>,
   ): RunRecord {
     const cur = this.getRun(id);
     if (!cur) throw new Error(`unknown run: ${id}`);
+    const nextStatus = patch.status ?? cur.status;
+    // Clear any stale error when a run transitions to completed (H6).
+    const nextError = patch.error !== undefined ? patch.error : nextStatus === 'completed' ? null : cur.error;
     this.db
       .query(
         `UPDATE runs SET status = ?, provider_id = ?, route_reason = ?, input_tokens = ?, output_tokens = ?, cost_usd = ?, error = ?, finished_at = ? WHERE id = ?`,
       )
       .run(
-        patch.status ?? cur.status,
+        nextStatus,
         patch.providerId ?? cur.providerId,
         patch.routeReason ?? cur.routeReason,
         patch.inputTokens ?? cur.inputTokens,
         patch.outputTokens ?? cur.outputTokens,
         patch.costUsd ?? cur.costUsd,
-        patch.error ?? cur.error,
+        nextError,
         patch.finishedAt ?? cur.finishedAt,
         id,
       );
@@ -859,6 +898,62 @@ export class StateDb {
     return out.sort((a, b) => b.meanScore - a.meanScore);
   }
 
+  /** Consumes a single-use approved `tool_call` approval matching `(threadId, toolSignature)` (M4). */
+  consumeApprovedToolCall(threadId: string, signature: string): boolean {
+    const row = this.db
+      .query(
+        `SELECT id FROM approvals WHERE thread_id = ? AND kind = 'tool_call' AND status = 'approved' AND proposed_content = ? ORDER BY decided_at DESC LIMIT 1`,
+      )
+      .get(threadId, signature) as { id: string } | null;
+    if (!row) return false;
+    const res = this.db
+      .query(`UPDATE approvals SET status = 'consumed' WHERE id = ? AND status = 'approved'`)
+      .run(row.id);
+    return Number(res.changes) === 1;
+  }
+
+  /** Fast single-file index update called after writes/uploads/redlines (H10). */
+  async indexFile(workspace: WorkspaceStore, relPath: string): Promise<boolean> {
+    const { normalized } = workspace.resolveSafe(relPath);
+    if (!workspace.exists(normalized)) return false;
+    const ext = extname(normalized).toLowerCase();
+    const isText = WorkspaceStore.isTextFile(normalized);
+    const isDocx = ext === '.docx';
+    const isPdf = ext === '.pdf';
+    if (!isText && !isDocx && !isPdf) return false;
+    const bytes = workspace.readBytes(normalized);
+    const hash = sha256Bytes(bytes);
+    let body = '';
+    if (isText) {
+      body = new TextDecoder('utf-8').decode(bytes);
+    } else {
+      try {
+        const extracted = await extractDocument(bytes, ext.slice(1));
+        body = extracted.body ?? '';
+      } catch {
+        return false;
+      }
+    }
+    const { kind, matterId } = workspace.classifyPath(normalized);
+    const title = deriveTitle(normalized, body);
+    this.db.transaction(() => {
+      this.db
+        .query(
+          `INSERT OR REPLACE INTO search_docs (path, kind, matter_id, title, body, sha256, mtime_ms)
+           VALUES (?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(normalized, kind, matterId ?? null, title, body, hash, Date.now());
+      this.db.query(`DELETE FROM search_fts WHERE path = ?`).run(normalized);
+      this.db.query(`INSERT INTO search_fts (path, title, body) VALUES (?, ?, ?)`).run(normalized, title, body);
+    })();
+    return true;
+  }
+
+  hasIndexedDocs(): boolean {
+    const row = this.db.query(`SELECT COUNT(*) AS n FROM search_docs`).get() as { n: number };
+    return row.n > 0;
+  }
+
   // ── Incremental SQLite FTS5 Search Index ─────────────────────────────────
 
   async indexWorkspace(workspace: WorkspaceStore): Promise<{ indexed: number; removed: number; failed: number }> {
@@ -946,13 +1041,13 @@ export class StateDb {
       params.push(opts.kind);
     }
     if (opts.matterId) {
-      clauses.push(`d.matter_id = ?`);
-      params.push(opts.matterId);
+      clauses.push(`lower(d.matter_id) = ?`);
+      params.push(foldSegment(opts.matterId));
     }
     if (opts.excludeMatterIds && opts.excludeMatterIds.size > 0) {
-      const excluded = [...opts.excludeMatterIds];
+      const excluded = [...opts.excludeMatterIds].map(foldSegment);
       const placeholders = excluded.map(() => '?').join(', ');
-      clauses.push(`(d.matter_id IS NULL OR d.matter_id NOT IN (${placeholders}))`);
+      clauses.push(`(d.matter_id IS NULL OR lower(d.matter_id) NOT IN (${placeholders}))`);
       params.push(...excluded);
     }
     params.push(limit);

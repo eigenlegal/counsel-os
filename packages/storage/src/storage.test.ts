@@ -108,7 +108,12 @@ describe('@counsel-os/storage', () => {
     expect(workspace.readText('practice/practice.md')).toContain('24 months');
   });
 
-  test('H8 regression: docket parses unindented YAML lists, inline arrays, and local dates', () => {
+  test('H8 & H11 regressions: docket parses unindented YAML, local dates, and NFD Unicode matter folders (Société)', () => {
+    const nfdName = 'Société'.normalize('NFD');
+    workspace.writeText(
+      `matters/${nfdName}/matter.md`,
+      ['---', 'title: Société Filing', 'deadlines:', '- date: 2026-10-10', '  action: ANSWER DUE', '  type: filing', '---'].join('\n'),
+    );
     workspace.writeText(
       'matters/unindented/matter.md',
       [
@@ -126,6 +131,7 @@ describe('@counsel-os/storage', () => {
       ['---', 'title: Broken', 'deadlines: "not-a-list"', '---'].join('\n'),
     );
     const report = sweepDocket(workspace, { asOfDate: '2026-10-10', windowDays: 30 });
+    expect(report.dueSoon.some(d => d.action === 'ANSWER DUE')).toBe(true);
     expect(report.dueSoon.some(d => d.action === 'Unindented item' && d.daysUntil === 0)).toBe(true);
     expect(report.malformed.some(d => d.matterId === 'broken')).toBe(true);
   });

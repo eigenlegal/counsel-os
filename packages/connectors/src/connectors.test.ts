@@ -19,7 +19,7 @@ describe('Phase 2 built-in connectors', () => {
             court: 'Supreme Court',
             dateFiled: '2014-06-19',
             absolute_url: '/opinion/2679558/alice-corp/',
-            snippet: 'Abstract <mark>ideas</mark> are not patent-eligible.',
+            opinions: [{ snippet: 'Abstract <mark>ideas</mark> are not patent-eligible.' }],
           },
         ],
       });
@@ -45,6 +45,17 @@ describe('Phase 2 built-in connectors', () => {
                 file_date: '2025-02-20',
                 adsh: '0001193125-25-001234',
                 ciks: ['0001234567'],
+                file_description: null,
+              },
+            },
+            {
+              _id: '0001193125-25-001234:ex10-1.htm',
+              _source: {
+                display_names: ['Acme Corp'],
+                form: '10-K',
+                file_date: '2025-02-20',
+                adsh: '0001193125-25-001234',
+                ciks: ['0001234567'],
                 file_description: 'Exhibit 10.1 Master Services Agreement',
               },
             },
@@ -53,8 +64,9 @@ describe('Phase 2 built-in connectors', () => {
       })) as unknown as typeof fetch;
 
     const res = await searchEdgar({ query: 'limitation of liability', forms: ['10-K'], limit: 5 }, signal(), { transport });
-    expect(res.hits[0]!.entityName).toBe('Acme Corp');
-    expect(res.hits[0]!.url).toBe('https://www.sec.gov/Archives/edgar/data/1234567/000119312525001234/ex10-1.htm');
+    expect(res.hits.length).toBe(2);
+    expect(res.hits[1]!.entityName).toBe('Acme Corp');
+    expect(res.hits[1]!.url).toBe('https://www.sec.gov/Archives/edgar/data/1234567/000119312525001234/ex10-1.htm');
   });
 
   test('Web search supports Brave/Tavily/Exa and gives clear guidance when unconfigured', async () => {
