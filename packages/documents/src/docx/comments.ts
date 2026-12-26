@@ -195,3 +195,94 @@ export function commentCount(pkg: DocxPackage): number {
   for (const c of descendants(root)) if (isW(c, 'comment')) n += 1;
   return n;
 }
+
+const COMMENT_PART_RE = /^word\/comments[^/]*\.xml$/i;
+const COMMENT_RELS_PART_RE = /^word\/_rels\/comments[^/]*\.xml\.rels$/i;
+const STORY_XML_RE = /^word\/(document|header\d*|footer\d*|footnotes|endnotes)\.xml$/i;
+
+/**
+ * Strips ALL Word margin comments, comment anchors (`commentRangeStart`,
+ * `commentRangeEnd`, `commentReference`), `word/comments*.xml` parts,
+ * relationships, and content-type overrides from a `.docx` package so a clean
+ * execution copy can never leak internal or privileged margin notes (C1).
+ */
+export function stripAllComments(pkg: DocxPackage): number {
+  const removedCount = commentCount(pkg);
+
+  // 1. Delete all comment XML parts and their rels parts
+  for (const name of pkg.partNames()) {
+    if (COMMENT_PART_RE.test(name) || COMMENT_RELS_PART_RE.test(name)) {
+      pkg.deletePart(name);
+    }
+  }
+
+  // 2. Remove comment overrides from [Content_Types].xml
+  if (pkg.hasPart(CONTENT_TYPES_PART)) {
+    const ctDoc = pkg.part(CONTENT_TYPES_PART);
+    const root = ctDoc.documentElement;
+    if (root) {
+      let changed = false;
+      for (const el of children(root)) {
+        if (el.localName !== 'Override') continue;
+        const partName = (el.getAttribute('PartName') ?? '').replace(/^\/+/, '');
+        if (COMMENT_PART_RE.test(partName)) {
+          root.removeChild(el);
+          changed = true;
+        }
+      }
+      if (changed) pkg.touch(CONTENT_TYPES_PART);
+    }
+  }
+
+  // 3. Remove comment relationships from word/_rels/*.rels
+  for (const name of pkg.partNames()) {
+    if (!/^word\/_rels\/[^/]+\.rels$/i.test(name)) continue;
+    const relsDoc = pkg.part(name);
+    const root = relsDoc.documentElement;
+    if (!root) continue;
+    let changed = false;
+    for (const el of children(root)) {
+      if (el.localName !== 'Relationship') continue;
+      const type = (el.getAttribute('Type') ?? '').toLowerCase();
+      const target = (el.getAttribute('Target') ?? '').replace(/^\/+/, '');
+      if (type.includes('/comments') || /^comments[^/]*\.xml$/i.test(target) || COMMENT_PART_RE.test(target)) {
+        root.removeChild(el);
+        changed = true;
+      }
+    }
+    if (changed) pkg.touch(name);
+  }
+
+  // 4. Remove commentRangeStart, commentRangeEnd, commentReference (and empty reference runs) in all stories
+  for (const name of pkg.partNames()) {
+    if (!STORY_XML_RE.test(name)) continue;
+    const storyDoc = pkg.part(name);
+    const root = storyDoc.documentElement;
+    if (!root) continue;
+    const toRemove: Element[] = [];
+    for (const el of descendants(root)) {
+      if (isW(el, 'commentRangeStart') || isW(el, 'commentRangeEnd') || isW(el, 'commentReference')) {
+        toRemove.push(el);
+      }
+    }
+    if (toRemove.length === 0) continue;
+    const candidateRuns = new Set<Element>();
+    for (const el of toRemove) {
+      const parent = el.parentNode;
+      if (!parent) continue;
+      if (isW(el, 'commentReference') && isW(parent, 'r')) {
+        candidateRuns.add(parent as Element);
+      }
+      parent.removeChild(el);
+    }
+    for (const run of candidateRuns) {
+      const remaining = children(run).filter(c => !isW(c, 'rPr'));
+      if (remaining.length === 0 && run.parentNode) {
+        run.parentNode.removeChild(run);
+      }
+    }
+    pkg.touch(name);
+  }
+
+  return removedCount;
+}

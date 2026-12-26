@@ -12,9 +12,9 @@ export interface DesktopBridge {
   onOpenExternalFile?: (cb: (payload: { name: string; base64: string }) => void) => () => void;
   onFocusComposer?: (cb: () => void) => () => void;
   voiceStatus?: () => Promise<{ available: boolean; onDevice: boolean; engine: string; reason?: string; locale?: string }>;
-  voiceStart?: () => Promise<{ ok: boolean; error?: string }>;
-  voiceStop?: () => Promise<{ ok: boolean }>;
-  onVoiceEvent?: (cb: (ev: { type: string; text?: string; message?: string }) => void) => () => void;
+  voiceStart?: () => Promise<{ ok: boolean; sessionId?: number; error?: string }>;
+  voiceStop?: (opts?: { discard?: boolean }) => Promise<{ ok: boolean }>;
+  onVoiceEvent?: (cb: (ev: { type: string; text?: string; message?: string; sessionId?: number }) => void) => () => void;
 }
 
 declare global {

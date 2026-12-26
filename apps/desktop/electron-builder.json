@@ -37,11 +37,13 @@
     "category": "public.app-category.productivity",
     "extraResources": [
       {
-        "from": "dist/bin",
+        "from": "dist/bin/${arch}",
         "to": "bin",
         "filter": ["counsel-voice"]
       }
     ],
+    "entitlements": "build/entitlements.mac.plist",
+    "entitlementsInherit": "build/entitlements.mac.inherit.plist",
     "extendInfo": {
       "NSMicrophoneUsageDescription": "Counsel OS uses your microphone strictly for 100% on-device voice dictation. Audio never leaves your Mac.",
       "NSSpeechRecognitionUsageDescription": "Counsel OS uses Apple's on-device Speech Recognition so privileged legal dictation stays completely local."

@@ -43,6 +43,75 @@ if checkMode {
     exit(0)
 }
 
+signal(SIGINT) { _ in exit(0) }
+signal(SIGTERM) { _ in exit(0) }
+
+let stateLock = NSLock()
+var audioEngineRef: AVAudioEngine? = nil
+var requestRef: SFSpeechAudioBufferRecognitionRequest? = nil
+var latestText = ""
+var stopping = false
+var finished = false
+
+func emitFinalAndExit() {
+    stateLock.lock()
+    if finished {
+        stateLock.unlock()
+        return
+    }
+    finished = true
+    let finalText = latestText
+    let engine = audioEngineRef
+    stateLock.unlock()
+
+    if let engine = engine, engine.isRunning {
+        engine.stop()
+        engine.inputNode.removeTap(onBus: 0)
+    }
+    emit(VoiceEvent(type: "final", text: finalText, message: nil, available: nil, onDevice: true, locale: nil))
+    exit(0)
+}
+
+/// M1: Gracefully end audio and allow up to 400ms for Apple's on-device recognizer
+/// to flush the last trailing words via `result.isFinal` before emitting final & exiting.
+func requestGracefulStop() {
+    stateLock.lock()
+    if stopping || finished {
+        stateLock.unlock()
+        return
+    }
+    stopping = true
+    let engine = audioEngineRef
+    let req = requestRef
+    stateLock.unlock()
+
+    if let engine = engine, engine.isRunning {
+        engine.stop()
+        engine.inputNode.removeTap(onBus: 0)
+    }
+    if let req = req {
+        req.endAudio()
+        DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + 0.4) {
+            emitFinalAndExit()
+        }
+    } else {
+        // Parent closed stdin or sent "stop" before audio started (e.g. during permission prompt — M8)
+        exit(0)
+    }
+}
+
+// M8: Start watching stdin FIRST — before permission prompts — so closing the app
+// while a system permission dialog is open immediately exits the helper with zero orphans.
+DispatchQueue.global(qos: .userInitiated).async {
+    while let line = readLine(strippingNewline: true) {
+        if line.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "stop" {
+            requestGracefulStop()
+            return
+        }
+    }
+    requestGracefulStop()
+}
+
 guard let recognizer = SFSpeechRecognizer(locale: locale) ?? SFSpeechRecognizer(locale: Locale(identifier: "en-US")) else {
     emit(VoiceEvent(type: "error", text: nil, message: "Speech recognizer is unavailable for this locale.", available: false, onDevice: false, locale: locale.identifier))
     exit(1)
@@ -106,30 +175,31 @@ request.shouldReportPartialResults = true
 // HARD PRIVACY INVARIANT: never route legal dictation to cloud speech servers!
 request.requiresOnDeviceRecognition = true
 
-var latestText = ""
-var finished = false
-let finishLock = NSLock()
-
-func shutdownAndEmitFinal() {
-    finishLock.lock()
-    if finished {
-        finishLock.unlock()
-        return
-    }
-    finished = true
-    finishLock.unlock()
-
-    if audioEngine.isRunning {
-        audioEngine.stop()
-        audioEngine.inputNode.removeTap(onBus: 0)
-    }
-    request.endAudio()
-    emit(VoiceEvent(type: "final", text: latestText, message: nil, available: nil, onDevice: true, locale: nil))
-    exit(0)
-}
-
 let inputNode = audioEngine.inputNode
 let recordingFormat = inputNode.outputFormat(forBus: 0)
+
+// M9: Guard against Macs with no audio input device (zero sample rate / channel count throws uncaught ObjC exception)
+guard recordingFormat.sampleRate > 0 && recordingFormat.channelCount > 0 else {
+    emit(VoiceEvent(
+        type: "error",
+        text: nil,
+        message: "No active microphone input device was detected on this Mac.",
+        available: false,
+        onDevice: true,
+        locale: recognizer.locale.identifier
+    ))
+    exit(1)
+}
+
+stateLock.lock()
+if stopping || finished {
+    stateLock.unlock()
+    exit(0)
+}
+audioEngineRef = audioEngine
+requestRef = request
+stateLock.unlock()
+
 inputNode.installTap(onBus: 0, bufferSize: 1024, format: recordingFormat) { buffer, _ in
     request.append(buffer)
 }
@@ -147,37 +217,27 @@ emit(VoiceEvent(type: "ready", text: nil, message: nil, available: true, onDevic
 let task = recognizer.recognitionTask(with: request) { result, error in
     if let result = result {
         let text = result.bestTranscription.formattedString
+        stateLock.lock()
         latestText = text
+        stateLock.unlock()
         if result.isFinal {
-            shutdownAndEmitFinal()
+            emitFinalAndExit()
         } else {
             emit(VoiceEvent(type: "partial", text: text, message: nil, available: nil, onDevice: true, locale: nil))
         }
     }
     if let error = error {
-        finishLock.lock()
-        let alreadyDone = finished
-        finishLock.unlock()
-        if !alreadyDone {
+        stateLock.lock()
+        let isStoppingOrDone = stopping || finished
+        stateLock.unlock()
+        if isStoppingOrDone {
+            emitFinalAndExit()
+        } else {
             emit(VoiceEvent(type: "error", text: nil, message: error.localizedDescription, available: nil, onDevice: true, locale: nil))
-            shutdownAndEmitFinal()
+            emitFinalAndExit()
         }
     }
 }
 _ = task
-
-// Watch stdin for "stop" or parent process EOF so voice helper never orphans
-DispatchQueue.global(qos: .userInitiated).async {
-    while let line = readLine(strippingNewline: true) {
-        if line.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "stop" {
-            shutdownAndEmitFinal()
-            return
-        }
-    }
-    shutdownAndEmitFinal()
-}
-
-signal(SIGINT) { _ in exit(0) }
-signal(SIGTERM) { _ in exit(0) }
 
 RunLoop.main.run()

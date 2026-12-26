@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { statSync, unlinkSync } from 'node:fs';
 import { dirname, extname } from 'node:path';
 import { z } from 'zod';
 import {
@@ -943,11 +944,43 @@ export function buildEngineTools(ctx: ToolAssemblyContext): ToolDef[] {
           throw new Error('Provide at least one message (slackClient, emailClient, or forwardCounterparty).');
         }
         const disallowed = freshDisallowed();
+        const ALLOWED_ATTACHMENT_EXTS = new Set(['.docx', '.pdf', '.xlsx', '.pptx', '.png', '.jpg', '.jpeg']);
         const verifiedAttachments: Array<{ path: string; name: string }> = [];
+        const seenAttachments = new Set<string>();
         for (const rawPath of input.attachments ?? []) {
           assertPathReadableByDriver(ctx.workspace, rawPath, disallowed);
-          const { normalized } = ctx.workspace.resolveSafe(rawPath);
-          if (ctx.workspace.exists(normalized)) {
+          const { abs, normalized } = ctx.workspace.resolveSafe(rawPath);
+          if (!ctx.workspace.exists(normalized)) {
+            throw new Error(`Attachment does not exist: "${rawPath}". Remove it or verify the file path.`);
+          }
+          let isFile = false;
+          try {
+            isFile = statSync(abs).isFile();
+          } catch {
+            isFile = false;
+          }
+          if (!isFile) {
+            throw new Error(`Attachment "${rawPath}" is a directory, not a file.`);
+          }
+          const info = ctx.workspace.classifyPath(normalized);
+          if (info.kind !== 'matter' || !info.matterId) {
+            throw new Error(
+              `Attachment "${rawPath}" is outside any matter folder (internal files like Practice notes cannot be attached to outbound kits).`,
+            );
+          }
+          if (ctx.activeMatterId && info.matterId.toLowerCase() !== ctx.activeMatterId.toLowerCase()) {
+            throw new Error(
+              `Attachment "${rawPath}" belongs to a different matter ("${info.matterId}") than the active matter ("${ctx.activeMatterId}").`,
+            );
+          }
+          const ext = extname(normalized).toLowerCase();
+          if (!ALLOWED_ATTACHMENT_EXTS.has(ext) || normalized.toLowerCase().endsWith('/matter.md')) {
+            throw new Error(
+              `Attachment "${rawPath}" is an internal note or unsupported type (${ext || 'none'}). Only deliverable files (.docx, .pdf, .xlsx, .pptx, images) can be attached.`,
+            );
+          }
+          if (!seenAttachments.has(normalized)) {
+            seenAttachments.add(normalized);
             verifiedAttachments.push({ path: normalized, name: normalized.split('/').pop() ?? normalized });
           }
         }
@@ -1020,7 +1053,6 @@ export function buildEngineTools(ctx: ToolAssemblyContext): ToolDef[] {
             current: z.string(),
             proposed: z.string(),
             comment: z.string().nullable().optional(),
-            author: z.string().optional(),
             match: z.record(z.string(), z.unknown()).nullable().optional(),
           }),
         ),
@@ -1034,18 +1066,27 @@ export function buildEngineTools(ctx: ToolAssemblyContext): ToolDef[] {
         author,
       }: {
         original: string;
-        items: Array<{ current: string; proposed: string; comment?: string | null; author?: string; match?: Record<string, unknown> | null }>;
+        items: Array<{ current: string; proposed: string; comment?: string | null; match?: Record<string, unknown> | null }>;
         externalBaseName?: string;
         author: string;
       }) => {
         const disallowed = freshDisallowed();
         assertPathReadableByDriver(ctx.workspace, original, disallowed);
         const normalizedOrig = ctx.workspace.resolveSafe(original).normalized;
+        if (!normalizedOrig.toLowerCase().endsWith('.docx')) {
+          throw new Error('docx_create_execution_package requires a .docx file.');
+        }
         const origInfo = ctx.workspace.classifyPath(normalizedOrig);
-        const matterId = ctx.activeMatterId ?? origInfo.matterId;
-        if (!matterId) {
+        if (origInfo.kind !== 'matter' || !origInfo.matterId) {
           throw new Error('docx_create_execution_package requires a document inside a matter.');
         }
+        // H2: Refuse cross-matter execution package generation!
+        if (ctx.activeMatterId && origInfo.matterId.toLowerCase() !== ctx.activeMatterId.toLowerCase()) {
+          throw new Error(
+            `Cross-matter write refused: "${normalizedOrig}" belongs to matter "${origInfo.matterId}", not the active matter "${ctx.activeMatterId}".`,
+          );
+        }
+        const matterId = ctx.activeMatterId ?? origInfo.matterId;
 
         const roundsBefore = analyzeMatterRounds(ctx.workspace, matterId);
         let baseWarning: string | undefined;
@@ -1063,15 +1104,44 @@ export function buildEngineTools(ctx: ToolAssemblyContext): ToolDef[] {
           externalBaseName,
         });
 
+        // L2: Allocate one shared paired suffix (` (2)`, ` (3)`, ...) so redline and clean copy names always match cleanly!
         const matterDir = `matters/${matterId}`;
-        const redlineTarget = assertTargetMatterWritable(ctx, `${matterDir}/${pkgResult.redlineFileName}`, [normalizedOrig], disallowed).normalized;
-        const cleanTarget = assertTargetMatterWritable(ctx, `${matterDir}/${pkgResult.cleanFileName}`, [normalizedOrig], disallowed).normalized;
+        const addPairSuffix = (name: string, n: number): string => {
+          if (n <= 1) return name;
+          const dot = name.lastIndexOf('.');
+          return dot > 0 ? `${name.slice(0, dot)} (${n})${name.slice(dot)}` : `${name} (${n})`;
+        };
+        let suffixNum = 1;
+        let finalRedlinePath = '';
+        let finalCleanPath = '';
+        while (suffixNum < 200) {
+          const candR = `${matterDir}/${addPairSuffix(pkgResult.redlineFileName, suffixNum)}`;
+          const candC = `${matterDir}/${addPairSuffix(pkgResult.cleanFileName, suffixNum)}`;
+          const checkedR = assertTargetMatterWritable(ctx, candR, [normalizedOrig], disallowed).normalized;
+          const checkedC = assertTargetMatterWritable(ctx, candC, [normalizedOrig], disallowed).normalized;
+          if (!ctx.workspace.exists(checkedR) && !ctx.workspace.exists(checkedC)) {
+            finalRedlinePath = checkedR;
+            finalCleanPath = checkedC;
+            break;
+          }
+          suffixNum += 1;
+        }
+        if (!finalRedlinePath || !finalCleanPath) {
+          throw new Error('Could not allocate unique filenames for execution package.');
+        }
 
-        const finalRedlinePath = pickUniquePath(ctx.workspace, redlineTarget);
-        const finalCleanPath = pickUniquePath(ctx.workspace, cleanTarget);
-
+        // L3: Atomic paired write — clean up first file if the second write fails!
         ctx.workspace.writeBytesExclusive(finalRedlinePath, pkgResult.redlineBytes);
-        ctx.workspace.writeBytesExclusive(finalCleanPath, pkgResult.cleanBytes);
+        try {
+          ctx.workspace.writeBytesExclusive(finalCleanPath, pkgResult.cleanBytes);
+        } catch (err) {
+          try {
+            unlinkSync(ctx.workspace.resolveSafe(finalRedlinePath).abs);
+          } catch {
+            /* ignore cleanup error */
+          }
+          throw err;
+        }
 
         try {
           recordGeneratedRedlineSnapshot(ctx.workspace, finalRedlinePath, pkgResult.redlineBytes, {
@@ -1087,7 +1157,7 @@ export function buildEngineTools(ctx: ToolAssemblyContext): ToolDef[] {
 
         const redlineSummary: ArtifactSummary = {
           changes: pkgResult.redlineStats.regions,
-          comments: pkgResult.redlineStats.comments,
+          comments: pkgResult.redlineCommentsCount,
           applied: pkgResult.applied,
           skipped: pkgResult.skipped.length,
           clauses: pkgResult.redlineStats.paragraphs,
@@ -1095,7 +1165,7 @@ export function buildEngineTools(ctx: ToolAssemblyContext): ToolDef[] {
         };
         const cleanSummary: ArtifactSummary = {
           changes: 0,
-          comments: pkgResult.redlineStats.comments,
+          comments: pkgResult.cleanCommentsCount,
           applied: pkgResult.applied,
           skipped: pkgResult.skipped.length,
           clauses: pkgResult.redlineStats.paragraphs,
@@ -1112,10 +1182,12 @@ export function buildEngineTools(ctx: ToolAssemblyContext): ToolDef[] {
           cardKind: 'execution_package',
           title: pkgResult.readyToSign ? 'Execution Package · Ready to Send' : 'Execution Package · Review Before Signing',
           summary:
-            `Generated paired Redline + Clean Execution Word files (${pkgResult.applied} edit${pkgResult.applied === 1 ? '' : 's'} applied)` +
+            `Generated paired Redline + Clean Execution Word files (${pkgResult.applied} edit${pkgResult.applied === 1 ? '' : 's'} applied` +
+            (pkgResult.skipped.length > 0 ? `, ${pkgResult.skipped.length} skipped` : '') +
+            ')' +
             (pkgResult.brackets.count > 0 ? ` · ${pkgResult.brackets.count} open [bracket${pkgResult.brackets.count === 1 ? '' : 's'}]` : ' · 0 open brackets') +
             (qaErrors.length > 0 ? ` · ${qaErrors.length} QA issue${qaErrors.length === 1 ? '' : 's'}` : ' · QA clean') +
-            '.',
+            ' · 0 comments in clean copy.',
           data: {
             redlinePath: finalRedlinePath,
             cleanPath: finalCleanPath,
@@ -1123,6 +1195,9 @@ export function buildEngineTools(ctx: ToolAssemblyContext): ToolDef[] {
             cleanName: finalCleanPath.split('/').pop(),
             applied: pkgResult.applied,
             skippedCount: pkgResult.skipped.length,
+            skipped: pkgResult.skipped.slice(0, 10),
+            redlineCommentsCount: pkgResult.redlineCommentsCount,
+            cleanCommentsCount: pkgResult.cleanCommentsCount,
             readyToSign: pkgResult.readyToSign,
             openBracketsCount: pkgResult.brackets.count,
             openBrackets: pkgResult.brackets.items.slice(0, 8),
@@ -1137,6 +1212,8 @@ export function buildEngineTools(ctx: ToolAssemblyContext): ToolDef[] {
           cleanPath: finalCleanPath,
           applied: pkgResult.applied,
           skipped: pkgResult.skipped,
+          redlineCommentsCount: pkgResult.redlineCommentsCount,
+          cleanCommentsCount: pkgResult.cleanCommentsCount,
           readyToSign: pkgResult.readyToSign,
           openBrackets: pkgResult.brackets.count,
           qaErrors: qaErrors.length,

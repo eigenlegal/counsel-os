@@ -25,9 +25,9 @@ contextBridge.exposeInMainWorld('counselDesktop', {
   },
   voiceStatus: () => ipcRenderer.invoke('counsel:voiceStatus'),
   voiceStart: () => ipcRenderer.invoke('counsel:voiceStart'),
-  voiceStop: () => ipcRenderer.invoke('counsel:voiceStop'),
-  onVoiceEvent: (callback: (ev: { type: string; text?: string; message?: string }) => void) => {
-    const listener = (_event: unknown, ev: { type: string; text?: string; message?: string }) => callback(ev);
+  voiceStop: (opts?: { discard?: boolean }) => ipcRenderer.invoke('counsel:voiceStop', opts),
+  onVoiceEvent: (callback: (ev: { type: string; text?: string; message?: string; sessionId?: number }) => void) => {
+    const listener = (_event: unknown, ev: { type: string; text?: string; message?: string; sessionId?: number }) => callback(ev);
     ipcRenderer.on('counsel:voiceEvent', listener);
     return () => {
       ipcRenderer.removeListener('counsel:voiceEvent', listener);

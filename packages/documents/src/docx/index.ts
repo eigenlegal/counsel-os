@@ -14,7 +14,7 @@ export { cleanProposal } from './clean-proposal';
 export { computeReplacementRegions, type Region } from './diff';
 export { compareDocuments, compareOutputName, type CompareOptions, type CompareResult } from './compare';
 export { diffRounds, norm, paragraphViews, roundsToMarkdown, type ParagraphView, type RoundFinding, type RoundsResult } from './rounds';
-export { addComment, commentCount } from './comments';
+export { addComment, commentCount, stripAllComments } from './comments';
 
 /** `.docx`, in any casing. */
 export function isDocxPath(path: string): boolean {

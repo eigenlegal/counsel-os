@@ -1,34 +1,45 @@
 import { describe, expect, test } from 'bun:test';
 import {
+  addComment,
   applyRedlines,
   buildExecutionPackage,
   cleanExternalStem,
+  commentCount,
+  commentsOf,
   docxToMarkdown,
   extractRedlines,
   openDocx,
 } from './index';
 import { buildDocx } from './docx/test/builder';
 
-describe('execution package generator (Milestone B)', () => {
-  test('cleanExternalStem strips internal redline dates and noisy suffixes', () => {
+describe('execution package generator (Milestone B + Opus 5.6 regressions)', () => {
+  test('L1: cleanExternalStem strips trailing redline/draft noise while preserving real mid-filename words', () => {
     expect(cleanExternalStem('matters/m1/originals/Acme-MSA-redline-2026-12-26.docx')).toBe('Acme-MSA');
     expect(cleanExternalStem('Sample_NDA_v2 (JW REDLINE).docx')).toBe('Sample NDA');
     expect(cleanExternalStem('Vendor Agreement (Clean) - Draft.docx')).toBe('Vendor Agreement');
+    expect(cleanExternalStem('Vendor_Internal_Controls_Agreement.docx')).toBe('Vendor Internal Controls Agreement');
+    expect(cleanExternalStem('Acme (Final Settlement) Agreement.docx')).toBe('Acme (Final Settlement) Agreement');
   });
 
-  test('generates paired Redline + Clean Execution .docx with 0 tracked changes in Clean copy', () => {
-    const baseBytes = buildDocx({
-      blocks: [
-        {
-          runs: [
-            '1. Confidentiality. Each party shall keep Confidential Information strictly confidential for five (5) years.',
-          ],
-        },
-        {
-          runs: ['2. Liability Cap. Total liability shall not exceed $5,000.'],
-        },
-      ],
-    });
+  test('C1 + M2: generates paired Redline + Clean Execution .docx, strips ALL comments from Clean copy, and normalizes per-item author', () => {
+    const basePkg = openDocx(
+      buildDocx({
+        blocks: [
+          {
+            runs: [
+              '1. Confidentiality. Each party shall keep Confidential Information strictly confidential for five (5) years.',
+            ],
+          },
+          {
+            runs: ['2. Liability Cap. Total liability shall not exceed $5,000.'],
+          },
+        ],
+      }),
+    );
+    // Add a pre-existing internal comment to the original document too!
+    const firstP = basePkg.document.getElementsByTagName('w:p')[0]!;
+    addComment(basePkg, firstP, 'PRE-EXISTING INTERNAL NOTE: Do not concede below 3 years.', 'Partner', new Date(2026, 11, 25));
+    const baseBytes = basePkg.save();
 
     const result = buildExecutionPackage(
       baseBytes,
@@ -36,7 +47,8 @@ describe('execution package generator (Milestone B)', () => {
         {
           current: 'five (5) years',
           proposed: 'three (3) years',
-          comment: 'Aligned with market 3-year mutual confidentiality term.',
+          comment: 'PRIVILEGED: client will settle for $20k if pushed.',
+          author: 'Associate Override', // M2: must NOT break cleanProposal!
         },
         {
           current: '$5,000',
@@ -56,19 +68,44 @@ describe('execution package generator (Milestone B)', () => {
     expect(result.applied).toBe(2);
     expect(result.skipped).toHaveLength(0);
     expect(result.brackets.count).toBe(0);
+    expect(result.redlineCommentsCount).toBe(3); // 1 pre-existing + 2 newly added
+    expect(result.cleanCommentsCount).toBe(0);
     expect(result.readyToSign).toBe(true);
 
     // Redline must contain tracked revisions
     const redlineInfo = extractRedlines(openDocx(result.redlineBytes), result.redlineFileName);
     expect(redlineInfo.changes.length).toBeGreaterThan(0);
 
-    // Clean execution copy must have ZERO tracked revisions and contain our proposed terms!
-    const cleanInfo = extractRedlines(openDocx(result.cleanBytes), result.cleanFileName);
+    // C1: Clean execution copy must have ZERO tracked revisions, ZERO comments, and NO comments XML part!
+    const cleanPkg = openDocx(result.cleanBytes);
+    const cleanInfo = extractRedlines(cleanPkg, result.cleanFileName);
     expect(cleanInfo.changes).toHaveLength(0);
-    const cleanText = docxToMarkdown(openDocx(result.cleanBytes), { changes: 'accept' }).markdown;
+    expect(commentsOf(cleanPkg)).toHaveLength(0);
+    expect(commentCount(cleanPkg)).toBe(0);
+    expect(cleanPkg.partNames().some(p => /comments/i.test(p))).toBe(false);
+
+    const cleanText = docxToMarkdown(cleanPkg, { changes: 'accept' }).markdown;
     expect(cleanText).toContain('three (3) years');
     expect(cleanText).toContain('twelve (12) months of fees paid');
     expect(cleanText).not.toContain('$5,000');
+    expect(cleanText).not.toContain('PRIVILEGED');
+  });
+
+  test('H1: skipped edits MUST set readyToSign=false', () => {
+    const baseBytes = buildDocx({
+      blocks: [{ runs: ['1. Fees. Customer shall pay within thirty (30) days.'] }],
+    });
+    const result = buildExecutionPackage(
+      baseBytes,
+      [
+        { current: 'thirty (30) days', proposed: 'forty-five (45) days' },
+        { current: 'NONEXISTENT CLAUSE TEXT', proposed: 'replacement' },
+      ],
+      { originalPath: 'MSA.docx', date: new Date(2026, 11, 26) },
+    );
+    expect(result.applied).toBe(1);
+    expect(result.skipped).toHaveLength(1);
+    expect(result.readyToSign).toBe(false);
   });
 
   test('Pre-Send Gate flags open [brackets] and sets readyToSign=false', () => {

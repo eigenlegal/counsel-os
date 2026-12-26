@@ -433,5 +433,44 @@ describe('Milestone A: Bracket Scanner, Restraint Check, Round Intelligence & Cl
       sig,
     );
     expect(cards.some(c => c.cardKind === 'precall_brief')).toBe(true);
+
+    // H2: Cross-matter standard->standard execution package MUST be refused!
+    const rivalMatter = db.createMatter({ title: 'Beta Rival MSA', locality: 'standard' });
+    const rivalDoc = `matters/${rivalMatter.id}/originals/Beta.docx`;
+    workspace.writeBytesExclusive(rivalDoc, buildDocx({ blocks: [{ runs: ['1. Terms. Beta rival terms.'] }] }));
+    await expect(
+      execTool.execute(
+        { original: rivalDoc, items: [{ current: 'Beta rival', proposed: 'Alpha' }], author: 'Counsel OS' },
+        sig,
+      ),
+    ).rejects.toThrow(/Cross-matter/i);
+
+    // H3 + M4: Outbound kit MUST reject cross-matter files, internal notes, Practice, directories, and missing files!
+    workspace.writeText('practice/practice.md', '# Practice\nInternal playbook.');
+    workspace.writeText(`matters/${stdMatter.id}/notes.md`, 'Internal memo.');
+    for (const badAtt of [
+      rivalDoc,
+      `matters/${stdMatter.id}/notes.md`,
+      `matters/${stdMatter.id}/matter.md`,
+      'practice/practice.md',
+      `matters/${stdMatter.id}`,
+      `matters/${stdMatter.id}/does-not-exist.docx`,
+    ]) {
+      await expect(
+        outboundTool.execute({ title: 'Bad kit', slackClient: 'test', attachments: [badAtt] }, sig),
+      ).rejects.toThrow();
+    }
+
+    // L2: Second execution package on same doc allocates shared matching ` (2)` suffix on BOTH files!
+    const execRes2 = (await execTool.execute(
+      {
+        original: origPath,
+        items: [{ current: '$10,000', proposed: '24 months of Fees' }],
+        author: 'Counsel OS',
+      },
+      sig,
+    )) as { redlinePath: string; cleanPath: string };
+    expect(execRes2.redlinePath).toContain('(2).docx');
+    expect(execRes2.cleanPath).toContain('(2).docx');
   });
 });

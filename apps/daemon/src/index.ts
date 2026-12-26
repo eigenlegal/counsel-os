@@ -1,5 +1,5 @@
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync, statSync, watch, type FSWatcher } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync, statSync, unlinkSync, watch, type FSWatcher } from 'node:fs';
 import { dirname, extname, join, resolve, sep } from 'node:path';
 import type { ServerWebSocket } from 'bun';
 import { z } from 'zod';
@@ -1386,7 +1386,7 @@ export async function dispatchRpc(
                 current: z.string(),
                 proposed: z.string(),
                 comment: z.string().nullable().optional(),
-                author: z.string().optional(),
+                match: z.record(z.string(), z.unknown()).nullable().optional(),
               }),
             ),
             externalBaseName: z.string().optional(),
@@ -1403,17 +1403,38 @@ export async function dispatchRpc(
           author: input.author,
           externalBaseName: input.externalBaseName,
         });
-        const allocate = (candidate: string): string => {
-          if (!engine.workspace.exists(candidate)) return candidate;
-          const dot = candidate.lastIndexOf('.');
-          const stem = dot > 0 ? candidate.slice(0, dot) : candidate;
-          const ext = dot > 0 ? candidate.slice(dot) : '';
-          return `${stem}-${randomUUID().slice(0, 6)}${ext}`;
+        const addPairSuffix = (name: string, n: number): string => {
+          if (n <= 1) return name;
+          const dot = name.lastIndexOf('.');
+          return dot > 0 ? `${name.slice(0, dot)} (${n})${name.slice(dot)}` : `${name} (${n})`;
         };
-        const redlinePath = allocate(`matters/${info.matterId}/${pkgRes.redlineFileName}`);
-        const cleanPath = allocate(`matters/${info.matterId}/${pkgRes.cleanFileName}`);
+        let suffixNum = 1;
+        let redlinePath = '';
+        let cleanPath = '';
+        while (suffixNum < 200) {
+          const candR = `matters/${info.matterId}/${addPairSuffix(pkgRes.redlineFileName, suffixNum)}`;
+          const candC = `matters/${info.matterId}/${addPairSuffix(pkgRes.cleanFileName, suffixNum)}`;
+          if (!engine.workspace.exists(candR) && !engine.workspace.exists(candC)) {
+            redlinePath = candR;
+            cleanPath = candC;
+            break;
+          }
+          suffixNum += 1;
+        }
+        if (!redlinePath || !cleanPath) {
+          return fail('conflict', 'Could not allocate unique paired filenames for execution package.');
+        }
         engine.workspace.writeBytesExclusive(redlinePath, pkgRes.redlineBytes);
-        engine.workspace.writeBytesExclusive(cleanPath, pkgRes.cleanBytes);
+        try {
+          engine.workspace.writeBytesExclusive(cleanPath, pkgRes.cleanBytes);
+        } catch (err) {
+          try {
+            unlinkSync(engine.workspace.resolveSafe(redlinePath).abs);
+          } catch {
+            /* ignore */
+          }
+          throw err;
+        }
         try {
           recordGeneratedRedlineSnapshot(engine.workspace, redlinePath, pkgRes.redlineBytes, {
             matterId: info.matterId,
@@ -1429,6 +1450,8 @@ export async function dispatchRpc(
           cleanPath,
           applied: pkgRes.applied,
           skipped: pkgRes.skipped,
+          redlineCommentsCount: pkgRes.redlineCommentsCount,
+          cleanCommentsCount: pkgRes.cleanCommentsCount,
           readyToSign: pkgRes.readyToSign,
           brackets: pkgRes.brackets,
           qa: pkgRes.qa,

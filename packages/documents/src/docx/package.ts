@@ -118,6 +118,13 @@ export class DocxPackage {
     this.dirty.delete(name);
   }
 
+  /** Removes a part outright (e.g., stripping comments parts from a clean execution copy). */
+  deletePart(name: string): void {
+    delete this.raw[name];
+    this.parsed.delete(name);
+    this.dirty.delete(name);
+  }
+
   save(): Uint8Array {
     const out: Record<string, [Uint8Array, { level: 0 | 6; mtime: Date }]> = {};
     for (const name of Object.keys(this.raw)) {

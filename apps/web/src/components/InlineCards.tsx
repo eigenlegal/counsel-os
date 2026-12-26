@@ -383,7 +383,15 @@ export function InlineLegalCard({
     const redlineName = asString(data['redlineName'], redlinePath.split('/').pop() ?? 'Redline.docx');
     const cleanName = asString(data['cleanName'], cleanPath.split('/').pop() ?? 'Clean.docx');
     const applied = asNumber(data['applied']);
-    const readyToSign = Boolean(data['readyToSign']);
+    const skippedCount = asNumber(data['skippedCount']);
+    const skipped = (Array.isArray(data['skipped']) ? data['skipped'] : []) as Array<{
+      index?: number;
+      reason?: string;
+      current?: string;
+    }>;
+    const redlineCommentsCount = asNumber(data['redlineCommentsCount']);
+    const cleanCommentsCount = asNumber(data['cleanCommentsCount']);
+    const readyToSign = Boolean(data['readyToSign']) && skippedCount === 0 && cleanCommentsCount === 0;
     const openBracketsCount = asNumber(data['openBracketsCount']);
     const qaErrorsCount = asNumber(data['qaErrorsCount']);
     const baseWarning = asString(data['baseWarning']);
@@ -417,13 +425,46 @@ export function InlineLegalCard({
             <span className="inline-stat">
               <strong>{applied}</strong> {applied === 1 ? 'edit' : 'edits'} applied
             </span>
+            {skippedCount > 0 && (
+              <span className="inline-stat" style={{ color: 'var(--crimson)', borderColor: 'var(--crimson-border)', background: 'var(--crimson-soft)' }}>
+                <strong>{skippedCount}</strong> skipped
+              </span>
+            )}
             <span className="inline-stat">
               <strong>{openBracketsCount}</strong> open [brackets]
             </span>
             <span className="inline-stat">
               <strong>{qaErrorsCount}</strong> QA {qaErrorsCount === 1 ? 'error' : 'errors'}
             </span>
+            <span className="inline-stat">
+              <strong>{cleanCommentsCount}</strong> comments in clean copy
+            </span>
           </div>
+
+          {redlineCommentsCount > 0 && (
+            <div className="muted" style={{ fontSize: 12.5 }}>
+              The Redline includes {redlineCommentsCount} margin {redlineCommentsCount === 1 ? 'comment' : 'comments'} — review before sending externally. All margin comments were stripped from the Clean Execution copy.
+            </div>
+          )}
+
+          {skipped.length > 0 && (
+            <div className="outbound-checklist">
+              <div style={{ fontWeight: 600, fontSize: 12.5, color: 'var(--crimson)', marginBottom: 4 }}>
+                {skippedCount} {skippedCount === 1 ? 'edit was' : 'edits were'} NOT applied — review before sending
+              </div>
+              <ul className="inline-detail-list">
+                {skipped.map((s, idx) => (
+                  <li key={idx}>
+                    <AlertCircle size={13} style={{ color: 'var(--crimson)', flexShrink: 0, marginTop: 2 }} />
+                    <span>
+                      <strong>{s.reason ?? 'unmatched'}:</strong>{' '}
+                      {s.current ? `“${s.current.slice(0, 120)}”` : `Edit #${(s.index ?? idx) + 1}`}
+                    </span>
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
 
           <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
             {redlinePath && (
@@ -431,7 +472,7 @@ export function InlineLegalCard({
                 <div>
                   <div style={{ fontSize: 13, fontWeight: 600 }}>{redlineName}</div>
                   <div className="muted" style={{ fontSize: 12 }}>
-                    Tracked-changes redline for review
+                    Tracked-changes redline{redlineCommentsCount > 0 ? ` (${redlineCommentsCount} margin ${redlineCommentsCount === 1 ? 'comment' : 'comments'})` : ''}
                   </div>
                 </div>
                 <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
@@ -459,7 +500,7 @@ export function InlineLegalCard({
                 <div>
                   <div style={{ fontSize: 13, fontWeight: 600 }}>{cleanName}</div>
                   <div className="muted" style={{ fontSize: 12 }}>
-                    Clean execution copy (0 tracked revisions)
+                    Clean execution copy (0 tracked revisions · 0 margin comments)
                   </div>
                 </div>
                 <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>

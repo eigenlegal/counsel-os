@@ -270,6 +270,7 @@ async function spawnAndVerifyDaemon(workspaceRoot: string): Promise<{ proc: Chil
             .then(conn => {
               activeConn = conn;
               if (mainWindow && !mainWindow.isDestroyed()) {
+                stopVoiceHelper(true);
                 void mainWindow.loadURL(activeDevOrigin() ? process.env['COUNSEL_DESKTOP_DEV_URL']! : conn.url);
               }
             })
@@ -380,6 +381,13 @@ async function createMainWindow(conn: DaemonConnection): Promise<void> {
   };
   mainWindow.webContents.on('will-navigate', guardNavigation);
   mainWindow.webContents.on('will-redirect', guardNavigation);
+  // H6: Never keep the microphone recording across a page reload, navigation, or renderer crash!
+  mainWindow.webContents.on('did-start-navigation', (_event, _url, isInPlace, isMainFrame) => {
+    if (!isInPlace && isMainFrame) stopVoiceHelper(true);
+  });
+  mainWindow.webContents.on('render-process-gone', () => {
+    stopVoiceHelper(true);
+  });
 
   const loadTarget = !app.isPackaged && process.env['COUNSEL_DESKTOP_DEV_URL'] ? process.env['COUNSEL_DESKTOP_DEV_URL'] : conn.url;
   windowPageLoaded = false;
@@ -388,7 +396,7 @@ async function createMainWindow(conn: DaemonConnection): Promise<void> {
   });
   await mainWindow.loadURL(loadTarget);
   mainWindow.on('closed', () => {
-    stopVoiceHelper();
+    stopVoiceHelper(true);
     windowPageLoaded = false;
     mainWindow = null;
   });
@@ -456,7 +464,10 @@ function resolveVoiceHelperBinary(): string | null {
   return null;
 }
 
-function stopVoiceHelper(): void {
+function stopVoiceHelper(discard = false): void {
+  if (discard) {
+    voiceGeneration += 1;
+  }
   const proc = voiceProc;
   voiceProc = null;
   if (!proc) return;
@@ -503,29 +514,43 @@ function summonMainWindowAndFocusComposer(): void {
   }
 }
 
+// Crisp 16x16 monochrome scales-of-justice template PNG for macOS menu bar (M5: nativeImage decodes PNG, not SVG)
+const TRAY_ICON_PNG_DATA_URL =
+  'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAYAAAAf8/9hAAAATklEQVR4nGNgwA/+QzHZgGQD/hOJcWom1gX/qW7AfxwS2AzAqpYiA3ApwGYAVrX4QhkXH0MtrijCJ0ZU+qB/SmSghgFkJWNiNVPsJQwAAAFMU630GOn6AAAAAElFTkSuQmCC';
+
 function setupTrayAndGlobalShortcut(): void {
   if (process.env['COUNSEL_OS_SMOKE_QUIT_AFTER_LOAD'] === '1') return;
-  try {
-    globalShortcut.register('CommandOrControl+Shift+Space', () => {
-      summonMainWindowAndFocusComposer();
-    });
-  } catch {
-    /* shortcut already claimed by another app */
+  // M6: Check register() return value and fall back if 1Password or another app owns Cmd+Shift+Space
+  let registeredAccelerator: string | null = null;
+  for (const candidate of ['CommandOrControl+Shift+Space', 'CommandOrControl+Shift+L']) {
+    try {
+      if (globalShortcut.register(candidate, () => summonMainWindowAndFocusComposer())) {
+        registeredAccelerator = candidate;
+        break;
+      }
+    } catch {
+      /* try fallback */
+    }
   }
   if (process.platform === 'darwin' && !tray) {
     try {
-      // Minimal 16x16 template SVG icon for macOS menu bar
-      const svg =
-        '<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16">' +
-        '<path fill="black" d="M8 1.5a.75.75 0 0 1 .75.75V3h3.5a.75.75 0 0 1 0 1.5h-.6l1.7 3.85a.75.75 0 0 1-.15.83A2.75 2.75 0 0 1 11.25 10a2.75 2.75 0 0 1-1.95-.82.75.75 0 0 1-.15-.83L10.85 4.5H8.75v8h2.5a.75.75 0 0 1 0 1.5h-6.5a.75.75 0 0 1 0-1.5h2.5v-8H5.15l1.7 3.85a.75.75 0 0 1-.15.83A2.75 2.75 0 0 1 4.75 10a2.75 2.75 0 0 1-1.95-.82.75.75 0 0 1-.15-.83L4.35 4.5h-.6a.75.75 0 0 1 0-1.5h3.5v-.75A.75.75 0 0 1 8 1.5Z"/>' +
-        '</svg>';
-      const img = nativeImage.createFromDataURL(`data:image/svg+xml;base64,${Buffer.from(svg).toString('base64')}`);
+      const img = nativeImage.createFromDataURL(TRAY_ICON_PNG_DATA_URL);
       img.setTemplateImage(true);
       tray = new Tray(img);
-      tray.setToolTip('Counsel OS (⌘⇧Space)');
+      const shortcutLabel =
+        registeredAccelerator === 'CommandOrControl+Shift+Space'
+          ? ' (⌘⇧Space)'
+          : registeredAccelerator === 'CommandOrControl+Shift+L'
+            ? ' (⌘⇧L)'
+            : '';
+      tray.setToolTip(`Counsel OS${shortcutLabel}`);
       tray.setContextMenu(
         Menu.buildFromTemplate([
-          { label: 'Open Counsel OS', accelerator: 'CommandOrControl+Shift+Space', click: summonMainWindowAndFocusComposer },
+          {
+            label: 'Open Counsel OS',
+            ...(registeredAccelerator ? { accelerator: registeredAccelerator } : {}),
+            click: summonMainWindowAndFocusComposer,
+          },
           {
             label: 'Open Workspace Folder',
             click: () => {
@@ -577,7 +602,18 @@ ipcMain.handle('counsel:voiceStatus', async event => {
       settled = true;
       resolveStatus(val);
     };
-    const proc = spawn(bin, ['--check'], { stdio: ['ignore', 'pipe', 'pipe'] });
+    let proc: ChildProcess;
+    try {
+      proc = spawn(bin, ['--check'], { stdio: ['ignore', 'pipe', 'pipe'] });
+    } catch (err) {
+      finish({
+        available: false,
+        onDevice: false,
+        engine: 'macos-speech',
+        reason: err instanceof Error ? err.message : 'Voice helper could not start.',
+      });
+      return;
+    }
     let out = '';
     const timer = setTimeout(() => {
       try {
@@ -619,9 +655,14 @@ ipcMain.handle('counsel:voiceStart', event => {
   if (!bin) {
     return { ok: false, error: 'On-device voice dictation is not available on this platform.' };
   }
+  stopVoiceHelper(true);
   const myGen = ++voiceGeneration;
-  stopVoiceHelper();
-  const proc = spawn(bin, [], { stdio: ['pipe', 'pipe', 'pipe'] });
+  let proc: ChildProcess;
+  try {
+    proc = spawn(bin, [], { stdio: ['pipe', 'pipe', 'pipe'] });
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : 'Could not launch on-device voice helper.' };
+  }
   voiceProc = proc;
   let buf = '';
   proc.stdout?.on('data', chunk => {
@@ -635,7 +676,7 @@ ipcMain.handle('counsel:voiceStart', event => {
       try {
         const parsed = JSON.parse(trimmed) as { type?: string; text?: string; message?: string };
         if (mainWindow && !mainWindow.isDestroyed()) {
-          mainWindow.webContents.send('counsel:voiceEvent', parsed);
+          mainWindow.webContents.send('counsel:voiceEvent', { ...parsed, sessionId: myGen });
         }
       } catch {
         /* ignore malformed line */
@@ -645,22 +686,23 @@ ipcMain.handle('counsel:voiceStart', event => {
   proc.on('error', err => {
     if (voiceProc === proc) voiceProc = null;
     if (voiceGeneration === myGen && mainWindow && !mainWindow.isDestroyed()) {
-      mainWindow.webContents.send('counsel:voiceEvent', { type: 'error', message: err.message });
-      mainWindow.webContents.send('counsel:voiceEvent', { type: 'stopped' });
+      mainWindow.webContents.send('counsel:voiceEvent', { type: 'error', message: err.message, sessionId: myGen });
+      mainWindow.webContents.send('counsel:voiceEvent', { type: 'stopped', sessionId: myGen });
     }
   });
   proc.on('close', () => {
     if (voiceProc === proc) voiceProc = null;
     if (voiceGeneration === myGen && mainWindow && !mainWindow.isDestroyed()) {
-      mainWindow.webContents.send('counsel:voiceEvent', { type: 'stopped' });
+      mainWindow.webContents.send('counsel:voiceEvent', { type: 'stopped', sessionId: myGen });
     }
   });
-  return { ok: true };
+  return { ok: true, sessionId: myGen };
 });
 
-ipcMain.handle('counsel:voiceStop', event => {
+ipcMain.handle('counsel:voiceStop', (event, opts?: unknown) => {
   assertAuthorizedSender(event);
-  stopVoiceHelper();
+  const discard = Boolean(opts && typeof opts === 'object' && (opts as { discard?: unknown }).discard);
+  stopVoiceHelper(discard);
   return { ok: true };
 });
 
@@ -690,6 +732,7 @@ ipcMain.handle('counsel:switchWorkspace', async event => {
     daemonProc = nextProc;
     activeConn = nextConn;
     saveWorkspace(nextPath);
+    stopVoiceHelper(true);
     const loadTarget = !app.isPackaged && process.env['COUNSEL_DESKTOP_DEV_URL'] ? process.env['COUNSEL_DESKTOP_DEV_URL'] : nextConn.url;
     await mainWindow.loadURL(loadTarget);
     if (previousProc && previousProc !== nextProc) {
@@ -758,7 +801,7 @@ if (!singleInstance) {
   });
 
   app.on('before-quit', event => {
-    stopVoiceHelper();
+    stopVoiceHelper(true);
     globalShortcut.unregisterAll();
     if (isQuitting) return;
     isQuitting = true;

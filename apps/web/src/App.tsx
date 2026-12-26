@@ -50,6 +50,13 @@ import { InlineLegalCard } from './components/InlineCards';
 import { ModelBenchmarks } from './components/ModelBenchmarks';
 import { OnboardingWizard } from './components/OnboardingWizard';
 import { buildPracticeMarkdown, PRACTICE_TEMPLATES, type PracticeTemplate } from './components/practiceTemplates';
+import {
+  adjustVoiceSessionForManualEdit,
+  applyVoiceTranscript,
+  createVoiceSession,
+  isVoiceEventForActiveSession,
+  type VoiceSessionState,
+} from './voiceDraft';
 
 interface MatterSummary {
   id: string;
@@ -435,7 +442,7 @@ export function App({ client }: { client: CounselClient }) {
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const composerInputRef = useRef<HTMLTextAreaElement | null>(null);
-  const voiceBaseDraftRef = useRef<string>('');
+  const voiceSessionRef = useRef<VoiceSessionState | null>(null);
   const voiceListeningRef = useRef<boolean>(false);
   const draftRef = useRef<string>('');
   const messagesScrollRef = useRef<HTMLDivElement | null>(null);
@@ -526,14 +533,31 @@ export function App({ client }: { client: CounselClient }) {
     el.scrollTop = el.scrollHeight;
   }, [chatItems, activeRunId]);
 
+  // Stop dictation if the active matter becomes blocked by privacy policy (M7).
+  useEffect(() => {
+    if (matterBlockedByNoAllowedModel && voiceListeningRef.current) {
+      stopVoiceIfActive(true);
+    }
+  }, [matterBlockedByNoAllowedModel]);
+
+  // L5: Re-check macOS on-device voice availability when returning from System Settings.
+  useEffect(() => {
+    if (!window.counselDesktop?.voiceStatus) return;
+    const onFocus = () => {
+      void window.counselDesktop?.voiceStatus?.().then(status => {
+        setVoiceStatus(status);
+      });
+    };
+    window.addEventListener('focus', onFocus);
+    return () => window.removeEventListener('focus', onFocus);
+  }, []);
+
   function selectMatter(nextMatterId: string | null, nextSurface: ActiveSurface = 'matter') {
     if (nextMatterId === activeMatterIdRef.current && nextSurface === surfaceRef.current) {
       return;
     }
-    if (voiceListeningRef.current) {
-      setVoiceListening(false);
-      void window.counselDesktop?.voiceStop?.();
-    }
+    stopVoiceIfActive(true);
+    setDraft('');
     matterLoadSeqRef.current += 1;
     threadLoadSeqRef.current += 1;
     docPreviewSeqRef.current += 1;
@@ -931,23 +955,34 @@ export function App({ client }: { client: CounselClient }) {
 
     const unsubVoiceEvent = window.counselDesktop?.onVoiceEvent?.(ev => {
       if (!mounted) return;
+      const currentContext = {
+        matterId: surfaceRef.current === 'general' ? null : activeMatterIdRef.current,
+        threadId: activeThreadIdRef.current,
+      };
+      if (!isVoiceEventForActiveSession(voiceSessionRef.current, ev, currentContext)) {
+        return;
+      }
       if (ev.type === 'ready') {
         setVoiceError(null);
         setVoiceListening(true);
       } else if (ev.type === 'partial' || ev.type === 'final') {
         const spoken = (ev.text ?? '').trim();
         if (spoken) {
-          const base = voiceBaseDraftRef.current.trimEnd();
-          const combined = base ? `${base} ${spoken}` : spoken;
-          setDraft(combined);
-          if (ev.type === 'final') {
-            voiceBaseDraftRef.current = combined;
-          }
+          const { nextDraft, nextSession } = applyVoiceTranscript(voiceSessionRef.current, draftRef.current, spoken);
+          voiceSessionRef.current = nextSession;
+          draftRef.current = nextDraft;
+          setDraft(nextDraft);
+        }
+        if (ev.type === 'final') {
+          voiceSessionRef.current = null;
+          setVoiceListening(false);
         }
       } else if (ev.type === 'error') {
         setVoiceError(ev.message ?? 'Voice dictation error.');
+        voiceSessionRef.current = null;
         setVoiceListening(false);
       } else if (ev.type === 'stopped') {
+        voiceSessionRef.current = null;
         setVoiceListening(false);
       }
     });
@@ -983,8 +1018,9 @@ export function App({ client }: { client: CounselClient }) {
       unsubExternalFile?.();
       unsubFocusComposer?.();
       unsubVoiceEvent?.();
-      if (voiceListeningRef.current) {
-        void window.counselDesktop?.voiceStop?.();
+      if (voiceListeningRef.current || voiceSessionRef.current) {
+        voiceSessionRef.current = null;
+        void window.counselDesktop?.voiceStop?.({ discard: true });
       }
     };
   }, [client]);
@@ -1112,25 +1148,36 @@ export function App({ client }: { client: CounselClient }) {
     }
   }
 
-  function stopVoiceIfActive() {
-    if (!voiceListeningRef.current) return;
+  function stopVoiceIfActive(discard = false) {
+    if (!voiceListeningRef.current && !voiceSessionRef.current) return;
+    if (discard) {
+      voiceSessionRef.current = null;
+    }
     setVoiceListening(false);
-    void window.counselDesktop?.voiceStop?.();
+    void window.counselDesktop?.voiceStop?.({ discard });
   }
 
   async function toggleVoiceDictation() {
     setVoiceError(null);
     if (voiceListeningRef.current) {
-      stopVoiceIfActive();
+      stopVoiceIfActive(false);
       return;
     }
     if (!window.counselDesktop?.voiceStart) return;
-    voiceBaseDraftRef.current = draftRef.current;
+    const matterId = surfaceRef.current === 'general' ? null : activeMatterIdRef.current;
+    const threadId = activeThreadIdRef.current;
     const res = await window.counselDesktop.voiceStart();
     if (!res.ok) {
+      voiceSessionRef.current = null;
       setVoiceError(res.error ?? 'Could not start on-device voice dictation.');
       setVoiceListening(false);
     } else {
+      voiceSessionRef.current = createVoiceSession({
+        sessionId: res.sessionId ?? Date.now(),
+        matterId,
+        threadId,
+        currentDraft: draftRef.current,
+      });
       setVoiceListening(true);
       composerInputRef.current?.focus();
     }
@@ -1157,10 +1204,11 @@ export function App({ client }: { client: CounselClient }) {
 
   async function handleSend(e?: React.FormEvent) {
     e?.preventDefault();
-    stopVoiceIfActive();
+    stopVoiceIfActive(true);
     const message = draft.trim();
     if (!message || activeRunId || matterBlockedByNoAllowedModel) return;
     setDraft('');
+    draftRef.current = '';
     await sendPromptToThread(message);
   }
 
@@ -1873,6 +1921,8 @@ export function App({ client }: { client: CounselClient }) {
                         aria-label="Conversation thread"
                         value={activeThreadId ?? threads[0]!.id}
                         onValueChange={tid => {
+                          stopVoiceIfActive(true);
+                          setDraft('');
                           activeThreadIdRef.current = tid;
                           setActiveThreadId(tid);
                           void loadThreadEvents(tid);
@@ -1884,6 +1934,8 @@ export function App({ client }: { client: CounselClient }) {
                     <Button
                       size="sm"
                       onClick={async () => {
+                        stopVoiceIfActive(true);
+                        setDraft('');
                         setActionError(null);
                         try {
                           const created = await client.call<ThreadSummary>('threads.create', {
@@ -2192,7 +2244,18 @@ export function App({ client }: { client: CounselClient }) {
                             : 'Ask Counsel OS to review a contract, draft counter-language, verify a statute, or redline a Word doc…'
                       }
                       value={draft}
-                      onChange={e => setDraft(e.target.value)}
+                      onChange={e => {
+                        const nextVal = e.target.value;
+                        if (voiceSessionRef.current) {
+                          voiceSessionRef.current = adjustVoiceSessionForManualEdit(
+                            voiceSessionRef.current,
+                            draftRef.current,
+                            nextVal,
+                          );
+                        }
+                        draftRef.current = nextVal;
+                        setDraft(nextVal);
+                      }}
                       onKeyDown={e => {
                         if (e.key === 'Enter' && !e.shiftKey) {
                           e.preventDefault();
@@ -2229,16 +2292,18 @@ export function App({ client }: { client: CounselClient }) {
                             size="sm"
                             variant={voiceListening ? 'danger' : 'secondary'}
                             className={voiceListening ? 'voice-btn-active' : undefined}
-                            disabled={matterBlockedByNoAllowedModel || (voiceStatus !== null && !voiceStatus.available)}
+                            disabled={!voiceListening && (matterBlockedByNoAllowedModel || (voiceStatus !== null && !voiceStatus.available))}
                             title={
-                              voiceStatus && !voiceStatus.available
-                                ? voiceStatus.reason ?? 'On-device dictation unavailable'
-                                : '100% on-device macOS voice dictation (audio never leaves your Mac)'
+                              voiceListening
+                                ? 'Stop on-device dictation'
+                                : voiceStatus && !voiceStatus.available
+                                  ? voiceStatus.reason ?? 'On-device dictation unavailable'
+                                  : '100% on-device macOS voice dictation (audio never leaves your Mac)'
                             }
                             onClick={() => void toggleVoiceDictation()}
                           >
                             <Mic size={13} />
-                            {voiceListening ? 'Listening (On-Device)…' : 'Dictate'}
+                            {voiceListening ? 'Stop Listening' : 'Dictate'}
                           </Button>
                         )}
                         <span className="muted">

@@ -470,7 +470,7 @@ describe('@counsel-os/daemon', () => {
       });
       expect(dismissLearn.ok).toBe(true);
 
-      // Milestone B RPC: documents.executionPackage (succeeds on clean original, refuses pre-existing redline)
+      // Milestone B RPC: documents.executionPackage (supports match anchor M3, strips comments C1, refuses pre-existing redline)
       const originalSamplePath = `matters/${sampleRes.matter.id}/originals/Sample-Mutual-NDA.docx`;
       const execPkgRes = await rpc('documents.executionPackage', {
         original: originalSamplePath,
@@ -478,15 +478,25 @@ describe('@counsel-os/daemon', () => {
           {
             current: 'five (5) years following expiration or termination of this Agreement.',
             proposed: 'three (3) years following expiration or termination of this Agreement.',
-            comment: 'Standard 3-year confidentiality survival.',
+            comment: 'PRIVILEGED INTERNAL: standard 3-year survival.',
+            match: { section: '2. Confidentiality Obligations and Survival.' },
           },
         ],
       });
       expect(execPkgRes.ok).toBe(true);
-      const execPkg = execPkgRes.result as { redlinePath: string; cleanPath: string; applied: number; readyToSign: boolean };
+      const execPkg = execPkgRes.result as {
+        redlinePath: string;
+        cleanPath: string;
+        applied: number;
+        cleanCommentsCount: number;
+        redlineCommentsCount: number;
+        readyToSign: boolean;
+      };
       expect(execPkg.applied).toBe(1);
       expect(execPkg.redlinePath).toContain('Redline');
       expect(execPkg.cleanPath).toContain('Clean Execution');
+      expect(execPkg.redlineCommentsCount).toBe(1);
+      expect(execPkg.cleanCommentsCount).toBe(0);
       expect(execPkg.readyToSign).toBe(true);
 
       // Refuses pre-existing third-party tracked revisions
