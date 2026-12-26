@@ -3,7 +3,7 @@ import { z } from 'zod';
 export const EcfrPublication = z.object({
   publisher: z.literal('ecfr'),
   title: z.number().int().min(1).max(50),
-  section: z.string().regex(/^\d{1,4}[a-z]?\.\d{1,5}[a-z]?(?:-\d{1,3})?$/),
+  section: z.string().regex(/^\d{1,4}[a-zA-Z]?\.\d{1,5}[a-zA-Z0-9()\-]{0,20}$/),
   requestedDate: z.iso.date().nullable(),
   versionDate: z.iso.date(),
   publisherCurrentThrough: z.iso.date(),
@@ -11,7 +11,7 @@ export const EcfrPublication = z.object({
 }).strict();
 export const StatuteLookup = z.object({
   title: z.number().int().min(1).max(54),
-  section: z.string().regex(/^\d{1,6}[a-z]{0,3}(?:-\d{1,4}[a-z]?)?$/),
+  section: z.string().regex(/^\d{1,6}[a-zA-Z0-9\-]{0,16}$/),
 }).strict();
 export type StatuteLookup = z.infer<typeof StatuteLookup>;
 export const UscPublication = StatuteLookup.extend({

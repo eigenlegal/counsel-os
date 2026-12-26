@@ -1,9 +1,27 @@
 import { describe, expect, test } from 'bun:test';
 import { PrivacyViolationError } from '@counsel-os/contracts';
 import { memoryStore } from '@counsel-os/platform';
-import { FakeDriver, probeProviders, ProviderRouter } from './index';
+import { createDirectDriver, FakeDriver, normalizeOllamaBaseURL, probeProviders, ProviderRouter } from './index';
 
 describe('@counsel-os/providers', () => {
+  test('C2 & H9 regressions: remote Ollama/LM Studio and Ollama -cloud models are cloud, and Ollama baseURL strips /api', () => {
+    expect(normalizeOllamaBaseURL('http://127.0.0.1:11434/api')).toBe('http://127.0.0.1:11434');
+    expect(normalizeOllamaBaseURL('http://127.0.0.1:11434/')).toBe('http://127.0.0.1:11434');
+
+    const localOllama = createDirectDriver('ollama/qwen3:14b');
+    expect(localOllama.capabilities.locality).toBe('local');
+    expect(localOllama.baseURL).toBe('http://127.0.0.1:11434');
+
+    const remoteOllama = createDirectDriver('ollama/qwen3:14b', { baseURL: 'https://ollama.com/api' });
+    expect(remoteOllama.capabilities.locality).toBe('cloud');
+
+    const cloudTaggedOllama = createDirectDriver('ollama/gpt-oss:120b-cloud');
+    expect(cloudTaggedOllama.capabilities.locality).toBe('cloud');
+
+    const remoteLmStudio = createDirectDriver('lmstudio/llama', { baseURL: 'https://remote.example/v1' });
+    expect(remoteLmStudio.capabilities.locality).toBe('cloud');
+  });
+
   test('router strictly enforces local_only and enterprise_only locality policies', () => {
     const cloud = new FakeDriver([], { id: 'openai/gpt-5', capabilities: { locality: 'cloud', auth: 'apikey' } });
     const bedrock = new FakeDriver([], { id: 'bedrock/claude', capabilities: { locality: 'cloud', auth: 'sigv4' } });

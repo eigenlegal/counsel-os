@@ -91,7 +91,7 @@ export function listPrimitiveNames(): PrimitiveName[] {
 }
 
 export function getPrimitive(name: string): string | null {
-  if (name in PRIMITIVES) return PRIMITIVES[name as PrimitiveName];
+  if (Object.hasOwn(PRIMITIVES, name)) return PRIMITIVES[name as PrimitiveName];
   return null;
 }
 

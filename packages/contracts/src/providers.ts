@@ -128,7 +128,7 @@ export const VENDOR_SECRET_SHAPES: Readonly<Record<string, VendorSecretShape>> =
     defaultBaseURL: 'https://api.cloudflare.com/client/v4/accounts/{account_id}/ai/v1',
     baseURLFields: ['account_id'],
   },
-  ollama: { prefix: 'ollama', auth: 'local', locality: 'local', defaultBaseURL: 'http://127.0.0.1:11434/api' },
+  ollama: { prefix: 'ollama', auth: 'local', locality: 'local', defaultBaseURL: 'http://127.0.0.1:11434' },
   lmstudio: { prefix: 'lmstudio', auth: 'local', locality: 'local', defaultBaseURL: 'http://127.0.0.1:1234/v1' },
   'openai-compatible': { prefix: 'openai-compatible', auth: 'apikey', locality: 'by-baseURL' },
   azure: { prefix: 'azure', auth: 'azure', locality: 'cloud', fields: [{ name: 'resourceName', label: 'Resource name', secret: false, required: true }] },

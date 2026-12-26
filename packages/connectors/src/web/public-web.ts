@@ -1,8 +1,8 @@
 import { lookup } from 'node:dns/promises';
-import { BlockList, isIP } from 'node:net';
+import { BlockList, connect as netConnect, isIP } from 'node:net';
 import { request as httpRequest, type IncomingMessage } from 'node:http';
 import { request as httpsRequest } from 'node:https';
-import { checkServerIdentity } from 'node:tls';
+import { checkServerIdentity, connect as tlsConnect } from 'node:tls';
 import { createBrotliDecompress, createGunzip, createInflate } from 'node:zlib';
 import { TextDecoder } from 'node:util';
 import { parse, type DefaultTreeAdapterMap } from 'parse5';
@@ -88,11 +88,37 @@ export const publicWebNetwork: WebNetwork = {
       });
       stream.on('end', () => resolve({ status, headers: responseHeaders, bytes: Buffer.concat(chunks) }));
     };
-    const options = { hostname: address, port: url.protocol === 'https:' ? 443 : 80,
-      path: url.pathname + url.search, method: 'GET', headers, signal, agent: false as const,
-      maxHeaderSize: 32_768, family: isIP(address),
-      ...(url.protocol === 'https:' ? { servername: isIP(host) ? '' : host, rejectUnauthorized: true,
-        checkServerIdentity: (_: string, cert: Parameters<typeof checkServerIdentity>[1]) => checkServerIdentity(host, cert) } : {}) };
+    const port = url.protocol === 'https:' ? 443 : 80;
+    const family = isIP(address);
+    const options = {
+      hostname: address,
+      port,
+      path: url.pathname + url.search,
+      method: 'GET',
+      headers,
+      signal,
+      agent: false as const,
+      maxHeaderSize: 32_768,
+      family,
+      createConnection: () =>
+        url.protocol === 'https:'
+          ? tlsConnect({
+              socket: netConnect({ host: address, port, family }),
+              servername: isIP(host) ? '' : host,
+              rejectUnauthorized: true,
+              checkServerIdentity: (_: string, cert: Parameters<typeof checkServerIdentity>[1]) =>
+                checkServerIdentity(host, cert),
+            })
+          : netConnect({ host: address, port, family }),
+      ...(url.protocol === 'https:'
+        ? {
+            servername: isIP(host) ? '' : host,
+            rejectUnauthorized: true,
+            checkServerIdentity: (_: string, cert: Parameters<typeof checkServerIdentity>[1]) =>
+              checkServerIdentity(host, cert),
+          }
+        : {}),
+    };
     const request = (url.protocol === 'https:' ? httpsRequest : httpRequest)(options, receive);
     request.on('error', reject); request.end();
   }),

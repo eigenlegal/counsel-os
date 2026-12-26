@@ -1,20 +1,20 @@
 import { Database } from 'bun:sqlite';
 import { randomUUID } from 'node:crypto';
-import { mkdirSync } from 'node:fs';
+import { chmodSync, mkdirSync } from 'node:fs';
 import { dirname, extname, join } from 'node:path';
-import type {
-  ApprovalKind,
-  ApprovalRequest,
-  ApprovalStatus,
+import {
   InteractionMode,
   MatterLocality,
-  MatterPolicy,
-  RunEvent,
-  RunStatus,
-  TaskId,
+  type ApprovalKind,
+  type ApprovalRequest,
+  type ApprovalStatus,
+  type MatterPolicy,
+  type RunEvent,
+  type RunStatus,
+  type TaskId,
 } from '@counsel-os/contracts';
 import { extractDocument } from '@counsel-os/documents';
-import { WorkspaceConflictError, WorkspaceStore, sha256Bytes } from './workspace';
+import { parseFrontmatter, sha256Bytes, WorkspaceConflictError, WorkspaceStore } from './workspace';
 
 export interface MatterRecord {
   id: string;
@@ -91,6 +91,26 @@ export interface EvalScoreRow {
   meanCostUsd: number | null;
   medianMs: number | null;
   samples: number;
+}
+
+const LOCALITY_RANK: Readonly<Record<MatterLocality, number>> = {
+  standard: 0,
+  enterprise_only: 1,
+  local_only: 2,
+};
+
+const MODE_RANK: Readonly<Record<InteractionMode, number>> = {
+  working: 0,
+  supervised: 1,
+  advisory: 2,
+};
+
+export function stricterLocality(a: MatterLocality, b: MatterLocality): MatterLocality {
+  return LOCALITY_RANK[a] >= LOCALITY_RANK[b] ? a : b;
+}
+
+export function stricterMode(a: InteractionMode, b: InteractionMode): InteractionMode {
+  return MODE_RANK[a] >= MODE_RANK[b] ? a : b;
 }
 
 const SCHEMA_SQL = `
@@ -209,6 +229,8 @@ CREATE VIRTUAL TABLE IF NOT EXISTS search_fts USING fts5(
 );
 `;
 
+const BOOLEAN_OPERATORS = new Set(['or', 'and', 'not']);
+
 function nowIso(): string {
   return new Date().toISOString();
 }
@@ -221,13 +243,23 @@ function deriveTitle(path: string, body: string): string {
 }
 
 function toFtsQuery(raw: string): string | null {
-  const tokens = raw
-    .toLowerCase()
-    .split(/[^\p{L}\p{N}]+/u)
-    .filter(t => t.length >= 2)
+  // Preserve dotted section tokens like `7.2` as well as alphanumeric words.
+  const rawTokens = raw.match(/[\p{L}\p{N}]+(?:\.[\p{L}\p{N}]+)*/gu) ?? [];
+  const filtered = rawTokens
+    .map(t => t.toLowerCase())
+    .filter(t => t.length > 0 && !BOOLEAN_OPERATORS.has(t))
     .slice(0, 12);
-  if (tokens.length === 0) return null;
-  return tokens.map(t => `"${t}"*`).join(' OR ');
+  if (filtered.length === 0) return null;
+  return filtered
+    .map(t => (t.includes('.') ? `"${t.replace(/"/g, '')}"` : `"${t.replace(/"/g, '')}"*`))
+    .join(' OR ');
+}
+
+function median(values: number[]): number | null {
+  if (values.length === 0) return null;
+  const sorted = [...values].sort((a, b) => a - b);
+  const mid = Math.floor(sorted.length / 2);
+  return sorted.length % 2 === 1 ? sorted[mid]! : (sorted[mid - 1]! + sorted[mid]!) / 2;
 }
 
 export class StateDb {
@@ -237,11 +269,24 @@ export class StateDb {
   constructor(dbPath: string) {
     this.dbPath = dbPath;
     if (dbPath !== ':memory:') {
-      mkdirSync(dirname(dbPath), { recursive: true });
+      const dir = dirname(dbPath);
+      mkdirSync(dir, { recursive: true, mode: 0o700 });
+      try {
+        chmodSync(dir, 0o700);
+      } catch {
+        /* ignore */
+      }
     }
     this.db = new Database(dbPath);
     this.db.exec(SCHEMA_SQL);
     this.db.query(`INSERT OR IGNORE INTO meta (key, value) VALUES ('schema_version', '2')`).run();
+    if (dbPath !== ':memory:') {
+      try {
+        chmodSync(dbPath, 0o600);
+      } catch {
+        /* ignore */
+      }
+    }
   }
 
   static forWorkspace(workspaceRoot: string): StateDb {
@@ -252,13 +297,21 @@ export class StateDb {
     this.db.close();
   }
 
+  /** Marks any leftover `'running'` runs from a prior crash/shutdown as `'failed'`. */
+  reconcileStaleRuns(): number {
+    const res = this.db
+      .query(`UPDATE runs SET status = 'failed', error = 'interrupted by shutdown', finished_at = ? WHERE status = 'running'`)
+      .run(nowIso());
+    return Number(res.changes);
+  }
+
   // ── Matters ──────────────────────────────────────────────────────────────
 
   createMatter(input: {
     id?: string;
     title: string;
     counterparty?: string;
-    locality?: MatterLocality;
+    locality: MatterLocality;
     interactionMode?: InteractionMode;
   }): MatterRecord {
     const now = nowIso();
@@ -271,15 +324,72 @@ export class StateDb {
         .slice(0, 48) +
         '-' +
         randomUUID().slice(0, 6);
-    const locality = input.locality ?? 'standard';
     const interactionMode = input.interactionMode ?? 'working';
     this.db
       .query(
         `INSERT INTO matters (id, title, stage, locality, interaction_mode, counterparty, created_at, updated_at)
          VALUES (?, ?, 'working', ?, ?, ?, ?, ?)`,
       )
-      .run(id, input.title, locality, interactionMode, input.counterparty ?? null, now, now);
+      .run(id, input.title, input.locality, interactionMode, input.counterparty ?? null, now, now);
     return this.getMatter(id)!;
+  }
+
+  /**
+   * Rebuilds/reconciles matters from plain `matters/<id>/matter.md` files on disk.
+   * When both DB and disk have policy fields, the STRICTER posture wins so a
+   * deleted/rebuilt DB can never weaken `local_only` or `advisory`!
+   */
+  syncMattersFromWorkspace(workspace: WorkspaceStore, workspaceDefault: MatterLocality = 'standard'): number {
+    let synced = 0;
+    for (const entry of workspace.list('matters')) {
+      if (entry.kind !== 'dir') continue;
+      const matterId = entry.path.slice('matters/'.length);
+      const mdPath = `${entry.path}/matter.md`;
+      if (!workspace.exists(mdPath)) continue;
+      let text: string;
+      try {
+        text = workspace.readText(mdPath);
+      } catch {
+        continue;
+      }
+      const { frontmatter, body } = parseFrontmatter(text);
+      const parsedLoc = MatterLocality.safeParse(frontmatter['locality']);
+      const staysLocalFlag = frontmatter['stays_local'] === true || String(frontmatter['stays_local']).toLowerCase() === 'true';
+      const diskLocality: MatterLocality = staysLocalFlag
+        ? 'local_only'
+        : parsedLoc.success
+          ? parsedLoc.data
+          : workspaceDefault;
+      const parsedMode = InteractionMode.safeParse(frontmatter['interaction_mode'] ?? frontmatter['interactionMode']);
+      const diskMode: InteractionMode = parsedMode.success ? parsedMode.data : 'working';
+      const stageRaw = String(frontmatter['stage'] ?? 'working');
+      const stage: MatterRecord['stage'] =
+        stageRaw === 'intake' || stageRaw === 'closed' ? stageRaw : 'working';
+      const title = String(frontmatter['title'] ?? deriveTitle(mdPath, body));
+      const counterparty = frontmatter['counterparty'] ? String(frontmatter['counterparty']) : null;
+
+      const existing = this.getMatter(matterId);
+      const now = nowIso();
+      if (!existing) {
+        this.db
+          .query(
+            `INSERT INTO matters (id, title, stage, locality, interaction_mode, counterparty, created_at, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+          )
+          .run(matterId, title, stage, diskLocality, diskMode, counterparty, now, now);
+        synced++;
+      } else {
+        const mergedLoc = stricterLocality(existing.locality, diskLocality);
+        const mergedMode = stricterMode(existing.interactionMode, diskMode);
+        if (mergedLoc !== existing.locality || mergedMode !== existing.interactionMode) {
+          this.db
+            .query(`UPDATE matters SET locality = ?, interaction_mode = ?, updated_at = ? WHERE id = ?`)
+            .run(mergedLoc, mergedMode, now, matterId);
+          synced++;
+        }
+      }
+    }
+    return synced;
   }
 
   getMatter(id: string): MatterRecord | null {
@@ -311,7 +421,10 @@ export class StateDb {
     }));
   }
 
-  updateMatterPolicy(id: string, patch: { locality?: MatterLocality; interactionMode?: InteractionMode; stage?: MatterRecord['stage'] }): MatterRecord {
+  updateMatterPolicy(
+    id: string,
+    patch: { locality?: MatterLocality; interactionMode?: InteractionMode; stage?: MatterRecord['stage'] },
+  ): MatterRecord {
     const existing = this.getMatter(id);
     if (!existing) throw new Error(`unknown matter: ${id}`);
     const now = nowIso();
@@ -327,17 +440,37 @@ export class StateDb {
     return this.getMatter(id)!;
   }
 
-  policyForMatter(matterId: string | null, workspaceDefault: MatterLocality = 'standard'): MatterPolicy {
-    if (matterId) {
+  /**
+   * Resolves effective matter policy. Fails closed (throws) if a non-null
+   * `matterId` does not exist, and reconciles against `matter.md` on disk if
+   * `workspace` is supplied (stricter posture always wins).
+   */
+  policyForMatter(
+    matterId: string | null,
+    workspaceDefault: MatterLocality = 'standard',
+    workspace?: WorkspaceStore,
+  ): MatterPolicy {
+    if (matterId !== null) {
       const m = this.getMatter(matterId);
-      if (m) {
-        return {
-          locality: m.locality,
-          interactionMode: m.interactionMode,
-          source: 'matter',
-          matterId: m.id,
-        };
+      if (!m) {
+        throw new Error(`unknown matter "${matterId}": refusing to fall back to standard policy`);
       }
+      let locality = stricterLocality(m.locality, workspaceDefault);
+      let interactionMode = m.interactionMode;
+      if (workspace) {
+        const mdPath = `matters/${matterId}/matter.md`;
+        if (workspace.exists(mdPath)) {
+          const { frontmatter } = parseFrontmatter(workspace.readText(mdPath));
+          const parsedLoc = MatterLocality.safeParse(frontmatter['locality']);
+          const staysLocalFlag =
+            frontmatter['stays_local'] === true || String(frontmatter['stays_local']).toLowerCase() === 'true';
+          if (staysLocalFlag) locality = 'local_only';
+          else if (parsedLoc.success) locality = stricterLocality(locality, parsedLoc.data);
+          const parsedMode = InteractionMode.safeParse(frontmatter['interaction_mode'] ?? frontmatter['interactionMode']);
+          if (parsedMode.success) interactionMode = stricterMode(interactionMode, parsedMode.data);
+        }
+      }
+      return { locality, interactionMode, source: 'matter', matterId: m.id };
     }
     return {
       locality: workspaceDefault,
@@ -501,12 +634,12 @@ export class StateDb {
 
   listRuns(threadId?: string): RunRecord[] {
     const rows = (threadId
-      ? this.db.query(`SELECT * FROM runs WHERE thread_id = ? ORDER BY started_at DESC`).all(threadId)
-      : this.db.query(`SELECT * FROM runs ORDER BY started_at DESC LIMIT 100`).all()) as Array<Record<string, unknown>>;
-    return rows.map(r => this.getRun(String(r.id))!);
+      ? this.db.query(`SELECT id FROM runs WHERE thread_id = ? ORDER BY started_at DESC`).all(threadId)
+      : this.db.query(`SELECT id FROM runs ORDER BY started_at DESC LIMIT 100`).all()) as Array<{ id: string }>;
+    return rows.map(r => this.getRun(r.id)!);
   }
 
-  // ── Approvals (Proposal Gate) ────────────────────────────────────────────
+  // ── Approvals (Atomic Claim Proposal Gate) ───────────────────────────────
 
   createApproval(input: {
     threadId: string;
@@ -563,23 +696,44 @@ export class StateDb {
     return rows.map(r => this.getApproval(r.id)!);
   }
 
+  /**
+   * Atomically claims a pending approval before applying any filesystem write so
+   * two concurrent processes cannot both decide the same approval.
+   */
   decideApproval(
     id: string,
     decision: 'approve' | 'reject',
     workspace?: WorkspaceStore,
   ): { approval: ApprovalRequest; version?: string; conflict?: { expected: string | null; actual: string | null } } {
-    const existing = this.getApproval(id);
-    if (!existing) throw new Error(`unknown approval: ${id}`);
-    if (existing.status !== 'pending') {
-      throw new Error(`approval ${id} is already ${existing.status}`);
-    }
     const now = nowIso();
     if (decision === 'reject') {
-      this.db.query(`UPDATE approvals SET status = 'rejected', decided_at = ? WHERE id = ?`).run(now, id);
+      const claimed = this.db
+        .query(`UPDATE approvals SET status = 'rejected', decided_at = ? WHERE id = ? AND status = 'pending'`)
+        .run(now, id);
+      if (Number(claimed.changes) === 0) {
+        const cur = this.getApproval(id);
+        if (!cur) throw new Error(`unknown approval: ${id}`);
+        throw new Error(`approval ${id} is already ${cur.status}`);
+      }
       return { approval: this.getApproval(id)! };
     }
+
+    // Atomically claim as `processing` so no concurrent reject/approve can race the write.
+    const claimed = this.db
+      .query(`UPDATE approvals SET status = 'processing' WHERE id = ? AND status = 'pending'`)
+      .run(id);
+    if (Number(claimed.changes) === 0) {
+      const cur = this.getApproval(id);
+      if (!cur) throw new Error(`unknown approval: ${id}`);
+      throw new Error(`approval ${id} is already ${cur.status}`);
+    }
+
+    const existing = this.getApproval(id)!;
     if (existing.targetPath && existing.proposedContent !== undefined) {
-      if (!workspace) throw new Error('workspace is required to apply file approval');
+      if (!workspace) {
+        this.db.query(`UPDATE approvals SET status = 'pending' WHERE id = ?`).run(id);
+        throw new Error('workspace is required to apply file approval');
+      }
       try {
         const version = workspace.writeText(existing.targetPath, existing.proposedContent, {
           expectedVersion: existing.expectedVersion ?? null,
@@ -594,9 +748,11 @@ export class StateDb {
             conflict: { expected: err.expected, actual: err.actual },
           };
         }
+        this.db.query(`UPDATE approvals SET status = 'pending' WHERE id = ?`).run(id);
         throw err;
       }
     }
+
     this.db.query(`UPDATE approvals SET status = 'approved', decided_at = ? WHERE id = ?`).run(now, id);
     return { approval: this.getApproval(id)! };
   }
@@ -672,24 +828,40 @@ export class StateDb {
 
   scoresForTask(task: TaskId): EvalScoreRow[] {
     const rows = this.db
-      .query(
-        `SELECT provider_id, task, AVG(score) AS mean_score, AVG(cost_usd) AS mean_cost, AVG(duration_ms) AS mean_ms, COUNT(*) AS samples
-         FROM eval_results WHERE task = ? GROUP BY provider_id ORDER BY mean_score DESC`,
-      )
-      .all(task) as Array<Record<string, unknown>>;
-    return rows.map(r => ({
-      providerId: String(r.provider_id),
-      task: r.task as TaskId,
-      meanScore: Number(r.mean_score),
-      meanCostUsd: r.mean_cost === null ? null : Number(r.mean_cost),
-      medianMs: r.mean_ms === null ? null : Number(r.mean_ms),
-      samples: Number(r.samples),
-    }));
+      .query(`SELECT provider_id, score, cost_usd, duration_ms FROM eval_results WHERE task = ?`)
+      .all(task) as Array<{ provider_id: string; score: number; cost_usd: number | null; duration_ms: number | null }>;
+
+    const byProvider = new Map<string, { scores: number[]; costs: number[]; durations: number[] }>();
+    for (const r of rows) {
+      let bucket = byProvider.get(r.provider_id);
+      if (!bucket) {
+        bucket = { scores: [], costs: [], durations: [] };
+        byProvider.set(r.provider_id, bucket);
+      }
+      bucket.scores.push(Number(r.score));
+      if (r.cost_usd !== null) bucket.costs.push(Number(r.cost_usd));
+      if (r.duration_ms !== null) bucket.durations.push(Number(r.duration_ms));
+    }
+
+    const out: EvalScoreRow[] = [];
+    for (const [providerId, b] of byProvider.entries()) {
+      const meanScore = b.scores.reduce((s, n) => s + n, 0) / b.scores.length;
+      const meanCostUsd = b.costs.length > 0 ? b.costs.reduce((s, n) => s + n, 0) / b.costs.length : null;
+      out.push({
+        providerId,
+        task,
+        meanScore,
+        meanCostUsd,
+        medianMs: median(b.durations),
+        samples: b.scores.length,
+      });
+    }
+    return out.sort((a, b) => b.meanScore - a.meanScore);
   }
 
   // ── Incremental SQLite FTS5 Search Index ─────────────────────────────────
 
-  async indexWorkspace(workspace: WorkspaceStore): Promise<{ indexed: number; removed: number }> {
+  async indexWorkspace(workspace: WorkspaceStore): Promise<{ indexed: number; removed: number; failed: number }> {
     const files = workspace.walkFiles('.');
     const existingRows = this.db.query(`SELECT path, sha256 FROM search_docs`).all() as Array<{
       path: string;
@@ -698,6 +870,7 @@ export class StateDb {
     const existingMap = new Map(existingRows.map(r => [r.path, r.sha256]));
     const seen = new Set<string>();
     let indexed = 0;
+    let failed = 0;
 
     for (const file of files) {
       seen.add(file.path);
@@ -711,6 +884,7 @@ export class StateDb {
       try {
         bytes = workspace.readBytes(file.path);
       } catch {
+        failed++;
         continue;
       }
       const hash = sha256Bytes(bytes);
@@ -724,7 +898,9 @@ export class StateDb {
           const extracted = await extractDocument(bytes, ext.slice(1));
           body = extracted.body ?? '';
         } catch {
-          body = '';
+          // Do NOT cache failed extraction with its sha256 so future runs can retry.
+          failed++;
+          continue;
         }
       }
 
@@ -753,12 +929,12 @@ export class StateDb {
         removed++;
       }
     }
-    return { indexed, removed };
+    return { indexed, removed, failed };
   }
 
   search(
     query: string,
-    opts: { kind?: string; matterId?: string; limit?: number } = {},
+    opts: { kind?: string; matterId?: string; excludeMatterIds?: ReadonlySet<string>; limit?: number } = {},
   ): SearchHit[] {
     const fts = toFtsQuery(query);
     if (!fts) return [];
@@ -772,6 +948,12 @@ export class StateDb {
     if (opts.matterId) {
       clauses.push(`d.matter_id = ?`);
       params.push(opts.matterId);
+    }
+    if (opts.excludeMatterIds && opts.excludeMatterIds.size > 0) {
+      const excluded = [...opts.excludeMatterIds];
+      const placeholders = excluded.map(() => '?').join(', ');
+      clauses.push(`(d.matter_id IS NULL OR d.matter_id NOT IN (${placeholders}))`);
+      params.push(...excluded);
     }
     params.push(limit);
 

@@ -2,9 +2,10 @@ import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { z } from 'zod';
 import { buildDocx } from '@counsel-os/documents/testing';
 import { FakeDriver, type ProviderDriver, type TurnRequest } from '@counsel-os/providers';
-import { CounselEngine } from './index';
+import { CounselEngine, type PolicyScopedTool } from './index';
 
 let root: string;
 
@@ -17,20 +18,23 @@ afterEach(() => {
 });
 
 describe('@counsel-os/engine', () => {
-  test('runs a legal review, creates an approval slip, applies it on approval, and refuses direct practice writes', async () => {
+  test('runs review, blocks direct practice writes & originals overwrite, enforces read-time version lock on propose_update', async () => {
+    const engine0 = new CounselEngine({ workspaceRoot: root });
+    const initialPracticeVer = engine0.workspace.version('practice/practice.md');
+    engine0.close();
+
     const fake = new FakeDriver([
       {
         toolCalls: [
-          {
-            name: 'matter_write',
-            input: { path: 'practice/practice.md', content: 'illegal direct write' },
-          },
+          { name: 'matter_write', input: { path: 'practice/practice.md', content: 'illegal direct write' } },
+          { name: 'propose_update', input: { path: 'random/evil.sh', content: 'bad', rationale: 'escape', expectedVersion: null } },
           {
             name: 'propose_update',
             input: {
               path: 'practice/practice.md',
               content: '# Your Practice\nLiability cap: 12 months fees.\n',
               rationale: 'Record standard 12-month cap',
+              expectedVersion: initialPracticeVer,
             },
           },
         ],
@@ -47,13 +51,13 @@ describe('@counsel-os/engine', () => {
         events.push(ev);
       }
 
-      // Direct matter_write to practice/ was blocked
-      const blocked = events.find(e => e.type === 'tool_result' && e.name === 'matter_write');
-      expect(blocked && 'isError' in blocked && blocked.isError).toBe(true);
+      // Direct matter_write to practice/ and propose_update to non-protected path were both rejected
+      const blockedWrite = events.find(e => e.type === 'tool_result' && e.name === 'matter_write');
+      expect(blockedWrite && 'isError' in blockedWrite && blockedWrite.isError).toBe(true);
+      const blockedPropose = events.find(e => e.type === 'tool_result' && e.name === 'propose_update' && 'isError' in e && e.isError);
+      expect(blockedPropose).toBeDefined();
 
       // Approval slip was synthesized & persisted
-      const approvalEv = events.find(e => e.type === 'approval_requested');
-      expect(approvalEv).toBeDefined();
       const pending = engine.listApprovals('pending');
       expect(pending).toHaveLength(1);
 
@@ -67,62 +71,189 @@ describe('@counsel-os/engine', () => {
     }
   });
 
-  test('enforces local_only policy on both providers AND cloud connectors, and advisory mode hides mutating tools', async () => {
-    let seenToolsLocal: string[] = [];
-    let seenToolsAdvisory: string[] = [];
+  test('C1 regression: cloud run on a standard matter cannot read, list, search, docket-sweep, or inspect docx from a local_only matter', async () => {
+    const cloudToolCalls: Array<{ name: string; input: unknown }> = [];
+    const results: Array<{ name: string; isError: boolean; output: unknown }> = [];
 
-    const spyDriver = (id: string, locality: 'local' | 'cloud', capture: (names: string[]) => void): ProviderDriver => ({
+    const engineSetup = new CounselEngine({ workspaceRoot: root });
+    const secretMatter = engineSetup.createMatter({ title: 'Board Investigation', locality: 'local_only' });
+    const publicMatter = engineSetup.createMatter({ title: 'Public NDA', locality: 'standard' });
+
+    engineSetup.workspace.writeText(
+      `matters/${secretMatter.id}/matter.md`,
+      `---\ntitle: Board Investigation\nlocality: local_only\ndeadlines:\n  - date: 2026-11-01\n    action: Secret subpoena response\n    type: filing\n---\n# Secret\nTopSecretBoardCodeword999\n`,
+    );
+    const secretDocx = buildDocx({ blocks: [{ runs: ['TopSecretBoardDocx999 confidential'] }] });
+    engineSetup.workspace.writeBytesExclusive(`matters/${secretMatter.id}/originals/memo.docx`, secretDocx);
+    await engineSetup.reindex();
+    engineSetup.close();
+
+    cloudToolCalls.push(
+      { name: 'workspace_search', input: { query: 'TopSecretBoardCodeword999' } },
+      { name: 'workspace_read', input: { path: `matters/${secretMatter.id}/matter.md` } },
+      { name: 'workspace_list', input: { dir: 'matters' } },
+      { name: 'docx_read', input: { path: `matters/${secretMatter.id}/originals/memo.docx` } },
+      { name: 'docket_sweep', input: { windowDays: 365 } },
+    );
+
+    const cloudDriver = new FakeDriver([{ toolCalls: cloudToolCalls, finalText: 'done' }], {
+      id: 'openai/gpt-5',
+      capabilities: { locality: 'cloud', auth: 'apikey' },
+    });
+
+    const engine = new CounselEngine({ workspaceRoot: root, drivers: [cloudDriver], defaultProviderId: 'openai/gpt-5' });
+    try {
+      const thread = engine.createThread({ matterId: publicMatter.id });
+      for await (const ev of engine.runTurn({ threadId: thread.id, message: 'Search everything' })) {
+        if (ev.type === 'tool_result') {
+          results.push({ name: ev.name, isError: Boolean(ev.isError), output: ev.output });
+        }
+      }
+      // workspace_search must return zero hits from secretMatter
+      const searchRes = results.find(r => r.name === 'workspace_search')!;
+      expect(searchRes.isError).toBe(false);
+      expect(JSON.stringify(searchRes.output)).not.toContain('TopSecretBoardCodeword999');
+
+      // workspace_read and docx_read must fail with PrivacyViolationError
+      expect(results.find(r => r.name === 'workspace_read')!.isError).toBe(true);
+      expect(results.find(r => r.name === 'docx_read')!.isError).toBe(true);
+
+      // workspace_list must hide secretMatter
+      const listRes = results.find(r => r.name === 'workspace_list')!;
+      expect(JSON.stringify(listRes.output)).not.toContain(secretMatter.id);
+      expect(JSON.stringify(listRes.output)).toContain(publicMatter.id);
+
+      // docket_sweep must hide secretMatter deadlines
+      const docketRes = results.find(r => r.name === 'docket_sweep')!;
+      expect(JSON.stringify(docketRes.output)).not.toContain('Secret subpoena');
+    } finally {
+      engine.close();
+    }
+  });
+
+  test('C3 & H1 regressions: new matters inherit local_only workspace default and policy survives deleting state.db', () => {
+    const cloud = new FakeDriver([], { id: 'openai/gpt-5', capabilities: { locality: 'cloud', auth: 'apikey' } });
+    const local = new FakeDriver([], { id: 'ollama/qwen3:14b', capabilities: { locality: 'local', auth: 'local' } });
+
+    const e1 = new CounselEngine({ workspaceRoot: root, drivers: [cloud, local], workspaceLocality: 'local_only' });
+    const m1 = e1.createMatter({ title: 'Inherited Local' });
+    expect(m1.locality).toBe('local_only');
+    e1.close();
+
+    // Update a standard matter to local_only, then DELETE state.db and reopen
+    const e2 = new CounselEngine({ workspaceRoot: root, drivers: [cloud, local] });
+    const m2 = e2.createMatter({ title: 'Upgraded Secret', locality: 'standard' });
+    e2.updateMatterPolicy(m2.id, { locality: 'local_only', interactionMode: 'advisory' });
+    e2.close();
+
+    rmSync(join(root, '.counsel', 'state.db'), { force: true });
+
+    const e3 = new CounselEngine({ workspaceRoot: root, drivers: [cloud, local] });
+    try {
+      const rebuilt = e3.db.getMatter(m2.id);
+      expect(rebuilt?.locality).toBe('local_only');
+      expect(rebuilt?.interactionMode).toBe('advisory');
+      expect(() => e3.db.policyForMatter('does-not-exist', 'standard', e3.workspace)).toThrow('unknown matter');
+    } finally {
+      e3.close();
+    }
+  });
+
+  test('H4, H6, H7 regressions: originals protected, supervised mode gates mutations, enterprise_only hides unapproved cloud tools', async () => {
+    let seenEnterpriseTools: string[] = [];
+    let seenAdvisoryTools: string[] = [];
+    const unapprovedCloudTool: PolicyScopedTool = {
+      name: 'slack_post',
+      locality: 'cloud',
+      mutating: true,
+      enterpriseApproved: false,
+      description: 'Post to Slack',
+      inputSchema: z.object({ text: z.string() }),
+      execute: async () => 'posted',
+    };
+
+    const captureDriver = (id: string, auth: 'sigv4' | 'apikey', cb: (names: string[]) => void): ProviderDriver => ({
       id,
       vendor: 'spy',
       kind: 'direct',
-      capabilities: {
-        tools: true,
-        caching: false,
-        thinking: false,
-        vision: false,
-        webSearch: false,
-        contextTokens: 64_000,
-        auth: locality === 'local' ? 'local' : 'apikey',
-        locality,
-      },
+      capabilities: { tools: true, caching: false, thinking: false, vision: false, webSearch: false, contextTokens: 64_000, auth, locality: 'cloud' },
       async *runTurn(req: TurnRequest) {
-        capture(req.tools.map(t => t.name));
+        cb(req.tools.map(t => t.name));
         yield { type: 'text', text: 'ok' };
-        yield { type: 'done', output: 'ok', usage: { inputTokens: 10, outputTokens: 5 } };
+        yield { type: 'done', output: 'ok', usage: { inputTokens: 1, outputTokens: 1 } };
       },
     });
 
-    const cloud = spyDriver('openai/gpt-5', 'cloud', names => (seenToolsAdvisory = names));
-    const local = spyDriver('ollama/qwen3:14b', 'local', names => (seenToolsLocal = names));
-    const engine = new CounselEngine({ workspaceRoot: root, drivers: [cloud, local], defaultProviderId: 'openai/gpt-5' });
+    const bedrock = captureDriver('bedrock/sonnet', 'sigv4', n => (seenEnterpriseTools = n));
+    const openai = captureDriver('openai/gpt-5', 'apikey', n => (seenAdvisoryTools = n));
+    const supervisedDriver = new FakeDriver(
+      [
+        {
+          toolCalls: [
+            { name: 'matter_write', input: { path: 'matters/sup/originals/doc.docx', content: 'pwn' } },
+            { name: 'matter_write', input: { path: 'matters/sup/notes.md', content: 'note', expectedVersion: null } },
+          ],
+          finalText: 'waiting for approval',
+        },
+      ],
+      { id: 'ollama/local', capabilities: { locality: 'local', auth: 'local' } },
+    );
 
+    const engine = new CounselEngine({
+      workspaceRoot: root,
+      drivers: [bedrock, openai, supervisedDriver],
+      extraTools: () => [unapprovedCloudTool],
+    });
     try {
-      // local_only matter refuses explicit cloud provider and strips cloud connectors (ecfr_lookup, uscode_lookup)
-      const localMatter = engine.createMatter({ title: 'Board Investigation', locality: 'local_only' });
-      const localThread = engine.createThread({ matterId: localMatter.id });
+      // enterprise_only hides unapproved slack_post, keeps enterpriseApproved ecfr_lookup
+      const entMatter = engine.createMatter({ title: 'Enterprise Deal', locality: 'enterprise_only' });
+      const entThread = engine.createThread({ matterId: entMatter.id });
+      for await (const _ of engine.runTurn({ threadId: entThread.id, message: 'Check', providerId: 'bedrock/sonnet' })) { /* */ }
+      expect(seenEnterpriseTools).toContain('ecfr_lookup');
+      expect(seenEnterpriseTools).not.toContain('slack_post');
 
-      const cloudErrs = [];
-      for await (const ev of engine.runTurn({ threadId: localThread.id, message: 'Check this', providerId: 'openai/gpt-5' })) {
-        cloudErrs.push(ev);
-      }
-      expect(cloudErrs[0]?.type).toBe('error');
-
-      for await (const _ev of engine.runTurn({ threadId: localThread.id, message: 'Check this' })) {
-        /* drain */
-      }
-      expect(seenToolsLocal).toContain('workspace_search');
-      expect(seenToolsLocal).not.toContain('ecfr_lookup');
-      expect(seenToolsLocal).not.toContain('uscode_lookup');
-
-      // advisory matter strips mutating tools
-      const advMatter = engine.createMatter({ title: 'Quick Advice', interactionMode: 'advisory' });
+      // advisory hides mutating tools including propose_update and slack_post
+      const advMatter = engine.createMatter({ title: 'Advisory', interactionMode: 'advisory' });
       const advThread = engine.createThread({ matterId: advMatter.id });
-      for await (const _ev of engine.runTurn({ threadId: advThread.id, message: 'Advise on GDPR' })) {
-        /* drain */
+      for await (const _ of engine.runTurn({ threadId: advThread.id, message: 'Advise', providerId: 'openai/gpt-5' })) { /* */ }
+      expect(seenAdvisoryTools).not.toContain('matter_write');
+      expect(seenAdvisoryTools).not.toContain('propose_update');
+      expect(seenAdvisoryTools).not.toContain('slack_post');
+
+      // supervised mode pauses matter_write for tool_call approval instead of writing directly
+      const supMatter = engine.createMatter({ title: 'Supervised', interactionMode: 'supervised' });
+      const supThread = engine.createThread({ matterId: supMatter.id });
+      for await (const _ of engine.runTurn({ threadId: supThread.id, message: 'Write note', providerId: 'ollama/local' })) { /* */ }
+      expect(engine.workspace.exists('matters/sup/notes.md')).toBe(false);
+      expect(engine.listApprovals('pending').some(a => a.kind === 'tool_call')).toBe(true);
+    } finally {
+      engine.close();
+    }
+  });
+
+  test('H5 regression: hung driver stops promptly on timeout and consumer disconnect aborts run', async () => {
+    const hungDriver: ProviderDriver = {
+      id: 'ollama/hung',
+      vendor: 'ollama',
+      kind: 'direct',
+      capabilities: { tools: true, caching: false, thinking: false, vision: false, webSearch: false, contextTokens: 32_000, auth: 'local', locality: 'local' },
+      async *runTurn() {
+        await new Promise(() => { /* never resolves */ });
+        yield { type: 'text', text: 'never' };
+      },
+    };
+
+    const engine = new CounselEngine({ workspaceRoot: root, drivers: [hungDriver] });
+    try {
+      const thread = engine.createThread();
+      const t0 = Date.now();
+      const events = [];
+      for await (const ev of engine.runTurn({ threadId: thread.id, message: 'Hang', timeoutMs: 60 })) {
+        events.push(ev);
       }
-      expect(seenToolsAdvisory).toContain('ecfr_lookup');
-      expect(seenToolsAdvisory).not.toContain('matter_write');
-      expect(seenToolsAdvisory).not.toContain('docx_apply_redlines');
+      expect(Date.now() - t0).toBeLessThan(1000);
+      expect(events.some(e => e.type === 'error' && e.message.includes('timed out'))).toBe(true);
+      expect(engine.db.listRuns(thread.id)[0]?.status).toBe('cancelled');
     } finally {
       engine.close();
     }

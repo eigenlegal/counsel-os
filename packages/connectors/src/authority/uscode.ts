@@ -59,7 +59,7 @@ export function extractStatute(bytes: Buffer, raw: StatuteLookup) {
   if (body.length < 40 || body.length > 500_000) throw new Error('The statute did not yield bounded readable text.');
   const publication = UscPublication.parse({ publisher: 'uscode', ...input, requestedDate: null,
     versionDate: currentThrough, publisherCurrentThrough: currentThrough, currentThroughPublicLaw: marker[3], lawsInEffectOn,
-    url: `${HOST}/view.xhtml?req=granuleid:USC-prelim-title${input.title}-section${input.section}&num=0&edition=prelim` });
+    url: `${HOST}/view.xhtml?req=granuleid:USC-prelim-title${input.title}-section${encodeURIComponent(input.section)}&num=0&edition=prelim` });
   const extracted: ExtractedDocument = { body, textStatus: complex ? 'partial' : 'ready', mediaType: 'text/plain',
     extraction: { parser: 'counsel-uscode-v1', notes: [...STATUTE_LIMITS, ...(complex ? ['Tables or graphics require inspection of the publisher original.'] : [])],
       sections: [{ label: `${input.title} USC ${input.section}`, start: 0, end: body.length }] } };
@@ -70,7 +70,7 @@ export async function fetchUscStatute(raw: StatuteLookup, signal: AbortSignal,
   options: { transport?: typeof fetch; now?: () => Date } = {}): Promise<PublisherSnapshot> {
   const input = StatuteLookup.parse(raw);
   return withPublisherLimit(signal, async combined => {
-    const path = `/view.xhtml?req=granuleid:USC-prelim-title${input.title}-section${input.section}&num=0&edition=prelim`;
+    const path = `/view.xhtml?req=granuleid:USC-prelim-title${input.title}-section${encodeURIComponent(input.section)}&num=0&edition=prelim`;
     const bytes = await getPublisherBytes(HOST, path, combined, options.transport ?? fetch);
     const { publication, extracted } = extractStatute(bytes, input);
     combined.throwIfAborted();

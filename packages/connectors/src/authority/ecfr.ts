@@ -76,12 +76,40 @@ export function extractAuthority(bytes: Buffer, input: AuthorityLookup): Extract
 }
 
 let running = 0;
-export async function withPublisherLimit<T>(signal: AbortSignal, work: (combined: AbortSignal) => Promise<T>): Promise<T> {
+const waitQueue: Array<() => void> = [];
+
+async function acquirePublisherSlot(signal: AbortSignal): Promise<void> {
   signal.throwIfAborted();
-  if (running >= 2) throw new Error('Two publisher lookups are running. Try again when one finishes.');
-  running++;
+  if (running < 2) {
+    running++;
+    return;
+  }
+  await new Promise<void>((resolve, reject) => {
+    const onAbort = () => {
+      const idx = waitQueue.indexOf(grant);
+      if (idx !== -1) waitQueue.splice(idx, 1);
+      reject(signal.reason ?? new Error('aborted'));
+    };
+    const grant = () => {
+      signal.removeEventListener('abort', onAbort);
+      running++;
+      resolve();
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+    waitQueue.push(grant);
+  });
+}
+
+function releasePublisherSlot(): void {
+  running--;
+  const next = waitQueue.shift();
+  if (next) next();
+}
+
+export async function withPublisherLimit<T>(signal: AbortSignal, work: (combined: AbortSignal) => Promise<T>): Promise<T> {
+  await acquirePublisherSlot(signal);
   try { return await work(AbortSignal.any([signal, AbortSignal.timeout(20_000)])); }
-  finally { running--; }
+  finally { releasePublisherSlot(); }
 }
 export async function fetchEcfrAuthority(raw: AuthorityLookup, signal: AbortSignal,
   options: { transport?: typeof fetch; now?: () => Date } = {}): Promise<PublisherSnapshot> {
@@ -97,13 +125,13 @@ export async function fetchEcfrAuthority(raw: AuthorityLookup, signal: AbortSign
     if (date < '2017-01-01' || date > title.up_to_date_as_of)
       throw new Error(`Choose a date between 2017-01-01 and the publisher’s current-through date, ${title.up_to_date_as_of}. Earlier historical coverage is not connected.`);
     const part = input.section.split('.')[0]!;
-    const origin = `/api/versioner/v1/full/${date}/title-${input.title}.xml?part=${part}&section=${input.section}`;
+    const origin = `/api/versioner/v1/full/${encodeURIComponent(date)}/title-${input.title}.xml?part=${encodeURIComponent(part)}&section=${encodeURIComponent(input.section)}`;
     const bytes = await getPublisherBytes(HOST, origin, combined, transport);
     const extracted = extractAuthority(bytes, input);
     combined.throwIfAborted();
     const publication = Publication.parse({ publisher: 'ecfr', title: input.title, section: input.section,
       requestedDate: input.asOf ?? null, versionDate: date, publisherCurrentThrough: title.up_to_date_as_of,
-      url: `${HOST}/on/${date}/title-${input.title}/section-${input.section}` });
+      url: `${HOST}/on/${encodeURIComponent(date)}/title-${input.title}/section-${encodeURIComponent(input.section)}` });
     const retrievedAt = now().toISOString();
     return {
       name: `${input.title}-CFR-${input.section}-${date}.xml`,

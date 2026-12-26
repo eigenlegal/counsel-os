@@ -1,6 +1,6 @@
-import type { ProviderCapabilityReport, VendorModel } from '@counsel-os/contracts';
+import { isLoopbackURL, type ProviderCapabilityReport, type VendorModel } from '@counsel-os/contracts';
 import { keyStateFor, type SecretStore } from '@counsel-os/platform';
-import { VENDOR_CATALOG } from './catalog';
+import { createLoopbackNoProxyFetch, normalizeOllamaBaseURL, VENDOR_CATALOG } from './catalog';
 
 export interface ProbeOptions {
   secrets?: SecretStore;
@@ -16,11 +16,15 @@ export interface ProbeOptions {
  */
 export async function probeProviders(opts: ProbeOptions = {}): Promise<ProviderCapabilityReport[]> {
   const env = opts.env ?? process.env;
-  const doFetch = opts.fetch ?? fetch;
+  const doFetch = opts.fetch ?? createLoopbackNoProxyFetch();
   const timeoutMs = opts.timeoutMs ?? 1200;
 
+  const ollamaHostRaw = env['OLLAMA_HOST'] ?? 'http://127.0.0.1:11434';
+  const ollamaHostUrl = normalizeOllamaBaseURL(ollamaHostRaw.startsWith('http') ? ollamaHostRaw : `http://${ollamaHostRaw}`);
+  const ollamaIsLocal = isLoopbackURL(ollamaHostUrl);
+
   const [ollamaModels, lmStudioModels] = await Promise.all([
-    probeOllama(env['OLLAMA_HOST'] ?? 'http://127.0.0.1:11434', doFetch, timeoutMs),
+    probeOllama(ollamaHostUrl, doFetch, timeoutMs),
     probeOpenAiModels('http://127.0.0.1:1234/v1', doFetch, timeoutMs),
   ]);
 
@@ -29,18 +33,18 @@ export async function probeProviders(opts: ProbeOptions = {}): Promise<ProviderC
     if (vendor.prefix === 'ollama') {
       reports.push({
         vendor: vendor.prefix,
-        name: vendor.name,
-        group: vendor.group,
+        name: ollamaIsLocal ? vendor.name : 'Ollama (Remote)',
+        group: ollamaIsLocal ? vendor.group : 'hosted',
         available: ollamaModels !== null,
         configured: ollamaModels !== null && ollamaModels.length > 0,
-        locality: 'local',
+        locality: ollamaIsLocal ? 'local' : 'cloud',
         models: ollamaModels ?? vendor.curatedModels,
         statusMessage:
           ollamaModels === null
             ? 'Not running'
             : ollamaModels.length === 0
               ? 'Running (no models pulled)'
-              : `Running · ${ollamaModels.length} local model${ollamaModels.length === 1 ? '' : 's'}`,
+              : `${ollamaIsLocal ? 'Running' : 'Remote server'} · ${ollamaModels.length} model${ollamaModels.length === 1 ? '' : 's'}`,
       });
       continue;
     }

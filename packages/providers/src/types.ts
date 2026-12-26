@@ -51,6 +51,9 @@ export async function runToolSafely(
   rawInput: unknown,
   ctx: ToolExecutionContext,
 ): Promise<{ output: unknown; isError: boolean }> {
+  if (ctx.signal.aborted) {
+    return { output: 'run cancelled before tool execution', isError: true };
+  }
   const tool = tools.find(t => t.name === name);
   if (!tool) return { output: `unknown tool: ${name}`, isError: true };
   const parsed = tool.inputSchema.safeParse(rawInput);

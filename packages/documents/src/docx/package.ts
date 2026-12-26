@@ -38,10 +38,32 @@ export class DocxPackage {
 
   /** Opens the package. Only the zip container and the presence of
    * `word/document.xml` are checked here; parts parse lazily, so a hostile
-   * header does not stop a caller that never reads headers. */
+   * header does not stop a caller that never reads headers. Enforces bounded
+   * expansion limits against zip bombs and unsafe entry names before
+   * decompression. */
   static open(bytes: Uint8Array): DocxPackage {
+    if (bytes.byteLength > 25_000_000) {
+      throw new NotADocxError('file exceeds 25 MB safety limit');
+    }
     let raw: Record<string, Uint8Array>;
     try {
+      let total = 0;
+      let count = 0;
+      const seen = new Set<string>();
+      unzipSync(bytes, {
+        filter: entry => {
+          total += entry.originalSize;
+          count++;
+          if (total > 40_000_000 || entry.originalSize > 12_000_000 || count > 2_000) {
+            throw new Error('zip expansion exceeds safety limits');
+          }
+          if (seen.has(entry.name) || /(^\/|\\|(^|\/)\.\.(\/|$))/.test(entry.name)) {
+            throw new Error('unsafe or duplicate zip entry name');
+          }
+          seen.add(entry.name);
+          return false;
+        },
+      });
       raw = unzipSync(bytes);
     } catch (err) {
       throw new NotADocxError(`not a zip archive (${err instanceof Error ? err.message : String(err)})`);

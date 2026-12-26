@@ -136,6 +136,7 @@ export function createDirectDriver(
     extra?: Record<string, string>;
     secrets?: Record<string, string>;
     capabilities?: Partial<ProviderCapabilities>;
+    env?: NodeJS.ProcessEnv;
   } = {},
 ): DirectDriver {
   const { prefix, model } = parseProviderId(id);
@@ -144,14 +145,18 @@ export function createDirectDriver(
   const effectiveBaseURL = opts.baseURL || vendor.defaultBaseURL;
   validateProviderBaseURL(effectiveBaseURL);
 
+  const env = opts.env ?? process.env;
+  const resolvedApiKey =
+    opts.apiKey ?? (vendor.keyEnv ? env[vendor.keyEnv] : undefined);
+
   const sdkModel = vendor.make({
     model,
-    apiKey: opts.apiKey,
+    apiKey: resolvedApiKey,
     baseURL: effectiveBaseURL,
     extra: opts.extra,
     secrets: opts.secrets,
   });
-  const locality = resolveLocality(vendor, effectiveBaseURL);
+  const locality = resolveLocality(vendor, effectiveBaseURL, model);
   const capabilities: ProviderCapabilities = {
     ...vendor.capabilities,
     auth: vendor.auth,

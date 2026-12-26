@@ -1,5 +1,14 @@
 import { createHash } from 'node:crypto';
-import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
+import {
+  chmodSync,
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  realpathSync,
+  writeFileSync,
+} from 'node:fs';
 import { dirname, extname, join, relative, sep } from 'node:path';
 import { normalizeWorkspacePath, writeFileAtomic } from '@counsel-os/platform';
 
@@ -24,7 +33,8 @@ export interface WorkspaceEntry {
 
 const PROTECTED_PREFIXES = ['practice/', 'counterparties/'];
 const RESERVED_SEGMENTS = new Set(['.counsel', '.git', '.obsidian', 'node_modules']);
-const JUNK_NAMES = new Set(['.DS_Store', 'Thumbs.db']);
+const JUNK_NAMES = new Set(['.ds_store', 'thumbs.db']);
+const WINDOWS_8_3_RE = /^.{1,6}~\d+(\..+)?$/;
 
 export function sha256Text(text: string): string {
   return createHash('sha256').update(text, 'utf8').digest('hex');
@@ -34,24 +44,57 @@ export function sha256Bytes(bytes: Uint8Array): string {
   return createHash('sha256').update(bytes).digest('hex');
 }
 
+/** Canonical case-folded NFKC representation of a filename segment. */
+export function foldSegment(segment: string): string {
+  return segment.normalize('NFKC').toLowerCase();
+}
+
+/** True if a segment is reserved (`.counsel`, `.git`, etc.) under NFKC case-folding. */
+export function isReservedSegment(segment: string): boolean {
+  return RESERVED_SEGMENTS.has(foldSegment(segment));
+}
+
+/** Rejects dangerous cross-platform path segments (Unicode NFKC collisions, Windows trailing dots/spaces, colons, 8.3 names). */
+export function assertSafeSegment(segment: string): void {
+  if (segment === '' || segment === '.' || segment === '..') return;
+  if (segment.includes('\0') || segment.includes(':')) {
+    throw new Error(`unsafe filename segment: ${segment}`);
+  }
+  if (/[. ]$/.test(segment)) {
+    throw new Error(`trailing dot or space not allowed in path segment: ${segment}`);
+  }
+  if (WINDOWS_8_3_RE.test(segment)) {
+    throw new Error(`short 8.3 filename segment not allowed: ${segment}`);
+  }
+  // Reject non-ASCII characters whose NFKC folding changes ASCII lookalikes (e.g. long s `\u017f` -> `s`).
+  const nfkc = segment.normalize('NFKC');
+  if (nfkc.toLowerCase() !== segment.toLowerCase()) {
+    throw new Error(`ambiguous Unicode path segment rejected: ${segment}`);
+  }
+  if (isReservedSegment(segment)) {
+    throw new Error(`access denied to reserved path segment: ${segment}`);
+  }
+}
+
 /** True when `path` is a protected knowledge path requiring approval (`practice/`, `counterparties/`). */
 export function isProtectedKnowledgePath(path: string): boolean {
-  const normalized = normalizeWorkspacePath(path).toLowerCase();
+  const normalized = normalizeWorkspacePath(path).normalize('NFKC').toLowerCase();
   return PROTECTED_PREFIXES.some(prefix => normalized.startsWith(prefix));
 }
 
 /** True when `path` is inside a matter workspace (`matters/...`). */
 export function isMatterPath(path: string): boolean {
-  const normalized = normalizeWorkspacePath(path).toLowerCase();
+  const normalized = normalizeWorkspacePath(path).normalize('NFKC').toLowerCase();
   return normalized.startsWith('matters/');
 }
 
 /** True for filenames skipped during workspace walks and listings. */
 export function isSkippedName(name: string): boolean {
-  return JUNK_NAMES.has(name) || RESERVED_SEGMENTS.has(name) || name.startsWith('._');
+  const folded = foldSegment(name);
+  return JUNK_NAMES.has(folded) || RESERVED_SEGMENTS.has(folded) || name.startsWith('._');
 }
 
-export function parseFrontmatter(text: string): { frontmatter: Record<string, string>; body: string } {
+export function parseFrontmatter(text: string): { frontmatter: Record<string, unknown>; body: string } {
   const normalized = text.replace(/\r\n/g, '\n');
   if (!normalized.startsWith('---\n')) return { frontmatter: {}, body: normalized };
   const close = normalized.indexOf('\n---\n', 4);
@@ -60,7 +103,15 @@ export function parseFrontmatter(text: string): { frontmatter: Record<string, st
   if (end === -1) return { frontmatter: {}, body: normalized };
   const raw = normalized.slice(4, end);
   const body = close !== -1 ? normalized.slice(close + 5) : '';
-  const frontmatter: Record<string, string> = {};
+  try {
+    const parsed = Bun.YAML.parse(raw);
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      return { frontmatter: parsed as Record<string, unknown>, body };
+    }
+  } catch {
+    /* fall through to simple key:value extraction */
+  }
+  const frontmatter: Record<string, unknown> = {};
   for (const line of raw.split('\n')) {
     const m = /^([A-Za-z0-9_-]+):\s*(.*)$/.exec(line);
     if (m) frontmatter[m[1]!] = m[2]!.trim().replace(/^["']|["']$/g, '');
@@ -71,20 +122,27 @@ export function parseFrontmatter(text: string): { frontmatter: Record<string, st
 /**
  * Plain-file workspace store. Everything the lawyer owns lives as ordinary files
  * under `root` (`practice/`, `counterparties/`, `matters/`). Every path passes
- * strict normalization and symlink/reserved-directory guards.
+ * strict normalization, NFKC Unicode folding checks, inode comparison against
+ * reserved directories, and symlink guards.
  */
 export class WorkspaceStore {
   readonly root: string;
 
   constructor(root: string) {
-    mkdirSync(root, { recursive: true });
+    mkdirSync(root, { recursive: true, mode: 0o700 });
     this.root = realpathSync(root);
   }
 
   /** Ensures standard v2 workspace folders and starter `practice/practice.md` exist. */
   ensureLayout(): void {
     for (const sub of ['practice/library', 'practice/authorities', 'counterparties', 'matters', '.counsel/backups']) {
-      mkdirSync(join(this.root, sub), { recursive: true });
+      const dir = join(this.root, sub);
+      mkdirSync(dir, { recursive: true, mode: 0o700 });
+      try {
+        chmodSync(dir, 0o700);
+      } catch {
+        /* ignore on platforms without POSIX chmod */
+      }
     }
     const practiceFile = join(this.root, 'practice/practice.md');
     if (!existsSync(practiceFile)) {
@@ -96,24 +154,42 @@ export class WorkspaceStore {
     }
   }
 
-  /** Resolves a workspace-relative path safely, blocking `.counsel/`, symlinks, and escapes. */
-  resolveSafe(relPath: string): { normalized: string; abs: string } {
-    const normalized = normalizeWorkspacePath(relPath);
-    if (normalized !== '.') {
-      const parts = normalized.split('/');
-      if (parts.some(seg => RESERVED_SEGMENTS.has(seg.toLowerCase()))) {
-        throw new Error(`access denied to reserved path: ${normalized}`);
+  /** Returns `(dev, ino)` pairs for all existing reserved directories at workspace root. */
+  private reservedInodes(): Array<{ dev: number | bigint; ino: number | bigint }> {
+    const out: Array<{ dev: number | bigint; ino: number | bigint }> = [];
+    for (const name of RESERVED_SEGMENTS) {
+      const p = join(this.root, name);
+      if (!existsSync(p)) continue;
+      try {
+        const st = lstatSync(p);
+        out.push({ dev: st.dev, ino: st.ino });
+      } catch {
+        /* skip */
       }
     }
-    const abs = normalized === '.' ? this.root : join(this.root, normalized);
-    // Reject symlinks anywhere along the existing portion of the path.
+    return out;
+  }
+
+  /** Resolves a workspace-relative path safely, blocking `.counsel/`, Unicode/APFS aliases, symlinks, and escapes. */
+  resolveSafe(relPath: string): { normalized: string; abs: string } {
+    const normalized = normalizeWorkspacePath(relPath);
     const segments = normalized === '.' ? [] : normalized.split('/');
+    for (const seg of segments) {
+      assertSafeSegment(seg);
+    }
+    const abs = normalized === '.' ? this.root : join(this.root, normalized);
+    const reserved = this.reservedInodes();
+
     let probe = this.root;
     for (const seg of segments) {
       probe = join(probe, seg);
       if (!existsSync(probe)) break;
-      if (lstatSync(probe).isSymbolicLink()) {
+      const st = lstatSync(probe);
+      if (st.isSymbolicLink()) {
         throw new Error(`symlinks are not allowed inside workspace: ${normalized}`);
+      }
+      if (reserved.some(r => r.dev === st.dev && r.ino === st.ino)) {
+        throw new Error(`access denied to reserved directory: ${normalized}`);
       }
     }
     return { normalized, abs };
@@ -154,11 +230,16 @@ export class WorkspaceStore {
     return sha256Text(content);
   }
 
-  /** Writes binary bytes without overwriting an existing file. */
+  /** Writes binary bytes without overwriting an existing file (0600 permissions). */
   writeBytesExclusive(relPath: string, bytes: Uint8Array): string {
     const { abs } = this.resolveSafe(relPath);
-    mkdirSync(dirname(abs), { recursive: true });
-    writeFileSync(abs, bytes, { flag: 'wx' });
+    mkdirSync(dirname(abs), { recursive: true, mode: 0o700 });
+    writeFileSync(abs, bytes, { flag: 'wx', mode: 0o600 });
+    try {
+      chmodSync(abs, 0o600);
+    } catch {
+      /* ignore on platforms without POSIX chmod */
+    }
     return sha256Bytes(bytes);
   }
 
@@ -168,6 +249,12 @@ export class WorkspaceStore {
     const entries: WorkspaceEntry[] = [];
     for (const name of readdirSync(abs)) {
       if (isSkippedName(name)) continue;
+      if (name.includes('\\') || name.includes(':')) continue;
+      try {
+        assertSafeSegment(name);
+      } catch {
+        continue;
+      }
       const full = join(abs, name);
       let st;
       try {
@@ -188,11 +275,18 @@ export class WorkspaceStore {
     return entries.sort((a, b) => a.path.localeCompare(b.path));
   }
 
-  /** Recursively lists all non-skipped files in the workspace. */
-  walkFiles(relDir = '.'): WorkspaceEntry[] {
+  /** Recursively lists all non-skipped, safe files in the workspace. */
+  walkFiles(relDir = '.', onSkipped?: (badPath: string, reason: string) => void): WorkspaceEntry[] {
     const out: WorkspaceEntry[] = [];
     const visit = (dir: string) => {
-      for (const entry of this.list(dir)) {
+      let entries: WorkspaceEntry[];
+      try {
+        entries = this.list(dir);
+      } catch (err) {
+        onSkipped?.(dir, err instanceof Error ? err.message : String(err));
+        return;
+      }
+      for (const entry of entries) {
         if (entry.kind === 'dir') visit(entry.path);
         else out.push(entry);
       }
@@ -205,9 +299,10 @@ export class WorkspaceStore {
   classifyPath(relPath: string): { kind: 'practice' | 'counterparty' | 'matter' | 'other'; matterId?: string } {
     const normalized = normalizeWorkspacePath(relPath);
     const parts = normalized.split('/');
-    if (parts[0] === 'practice') return { kind: 'practice' };
-    if (parts[0] === 'counterparties') return { kind: 'counterparty' };
-    if (parts[0] === 'matters') {
+    const top = foldSegment(parts[0] ?? '');
+    if (top === 'practice') return { kind: 'practice' };
+    if (top === 'counterparties') return { kind: 'counterparty' };
+    if (top === 'matters') {
       const matterId = parts.length >= 2 ? parts[1]!.replace(/\.md$/i, '') : undefined;
       return matterId ? { kind: 'matter', matterId } : { kind: 'matter' };
     }

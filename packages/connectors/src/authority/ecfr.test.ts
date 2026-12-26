@@ -44,6 +44,9 @@ describe('eCFR authority fetcher', () => {
     ]) {
       await expect(fetchEcfrAuthority(citation, signal(), { transport: mockTransport(bad) })).rejects.toThrow();
     }
+    expect(AuthorityLookup.safeParse({ title: 17, section: '240.10b5-1' }).success).toBe(true);
+    expect(AuthorityLookup.safeParse({ title: 26, section: '1.401(k)-1' }).success).toBe(true);
+    expect(AuthorityLookup.safeParse({ title: 26, section: '1.409A-1' }).success).toBe(true);
     expect(extractAuthority(xml('<GPOTABLE><ROW><ENT>One</ENT><ENT>Two</ENT></ROW></GPOTABLE>'), citation).textStatus).toBe('partial');
   });
 });

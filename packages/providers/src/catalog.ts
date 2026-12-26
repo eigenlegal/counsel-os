@@ -1,3 +1,5 @@
+import { connect as netConnect } from 'node:net';
+import { request as httpRequest } from 'node:http';
 import type { LanguageModel } from 'ai';
 import { createAmazonBedrock } from '@ai-sdk/amazon-bedrock';
 import { createAnthropic } from '@ai-sdk/anthropic';
@@ -46,6 +48,97 @@ export interface VendorDefinition {
   make: (opts: MakeModelOptions) => LanguageModel;
 }
 
+/**
+ * Direct TCP fetch for loopback HTTP servers (Ollama, LM Studio, local vLLM)
+ * that NEVER consults ambient HTTP_PROXY / HTTPS_PROXY environment variables,
+ * ensuring `local_only` prompts can never leak off the machine via a proxy.
+ */
+export function createLoopbackNoProxyFetch(): typeof fetch {
+  return (async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
+    const req = input instanceof Request ? input : null;
+    const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.href : input.url);
+    if (url.protocol !== 'http:' || !isLoopbackURL(url.href)) {
+      return fetch(input, init);
+    }
+    const method = init?.method ?? req?.method ?? 'GET';
+    const headers: Record<string, string> = {};
+    const srcHeaders = new Headers(init?.headers ?? req?.headers);
+    srcHeaders.forEach((v, k) => {
+      headers[k] = v;
+    });
+    const rawBody =
+      init?.body !== undefined
+        ? init.body
+        : req && method !== 'GET' && method !== 'HEAD'
+          ? await req.arrayBuffer()
+          : undefined;
+    let bodyBuf: Buffer | undefined;
+    if (rawBody !== undefined && rawBody !== null) {
+      if (typeof rawBody === 'string') bodyBuf = Buffer.from(rawBody, 'utf8');
+      else if (rawBody instanceof ArrayBuffer) bodyBuf = Buffer.from(rawBody);
+      else if (ArrayBuffer.isView(rawBody)) bodyBuf = Buffer.from(rawBody.buffer, rawBody.byteOffset, rawBody.byteLength);
+      else if (rawBody instanceof ReadableStream) bodyBuf = Buffer.from(await new Response(rawBody).arrayBuffer());
+      else bodyBuf = Buffer.from(String(rawBody), 'utf8');
+    }
+    if (bodyBuf && !Object.keys(headers).some(k => k.toLowerCase() === 'content-length')) {
+      headers['content-length'] = String(bodyBuf.byteLength);
+    }
+    const host = url.hostname.replace(/^\[|\]$/g, '');
+    const port = url.port ? Number(url.port) : 80;
+
+    return new Promise<Response>((resolve, reject) => {
+      const httpReq = httpRequest(
+        {
+          host,
+          port,
+          path: `${url.pathname}${url.search}`,
+          method,
+          headers,
+          agent: false,
+          signal: init?.signal ?? req?.signal,
+          createConnection: () => netConnect({ host, port }),
+        },
+        res => {
+          const respHeaders = new Headers();
+          for (const [k, v] of Object.entries(res.headers)) {
+            if (Array.isArray(v)) {
+              for (const item of v) respHeaders.append(k, item);
+            } else if (v !== undefined) {
+              respHeaders.set(k, v);
+            }
+          }
+          const stream = new ReadableStream<Uint8Array>({
+            start(controller) {
+              res.on('data', chunk => controller.enqueue(new Uint8Array(chunk)));
+              res.on('end', () => controller.close());
+              res.on('error', err => controller.error(err));
+            },
+            cancel() {
+              res.destroy();
+            },
+          });
+          resolve(new Response(stream, { status: res.statusCode ?? 200, statusText: res.statusMessage, headers: respHeaders }));
+        },
+      );
+      httpReq.on('error', reject);
+      if (bodyBuf) httpReq.write(bodyBuf);
+      httpReq.end();
+    });
+  }) as typeof fetch;
+}
+
+const LOOPBACK_FETCH = createLoopbackNoProxyFetch();
+
+export function normalizeOllamaBaseURL(raw?: string): string {
+  const base = (raw && raw.trim() !== '' ? raw.trim() : 'http://127.0.0.1:11434').replace(/\/+$/, '');
+  return base.endsWith('/api') ? base.slice(0, -4) : base;
+}
+
+/** Ollama forwards `-cloud` / `:cloud` tagged models to Ollama cloud servers. */
+export function isOllamaCloudModel(model: string): boolean {
+  const lower = model.trim().toLowerCase();
+  return lower.endsWith('-cloud') || lower.endsWith(':cloud') || lower.includes('-cloud:');
+}
 const CLOUD_CAPS = { tools: true, caching: true, thinking: true, vision: true, webSearch: false, contextTokens: 200_000 };
 const LOCAL_CAPS = { tools: true, caching: false, thinking: false, vision: false, webSearch: false, contextTokens: 32_768 };
 
@@ -111,7 +204,8 @@ export const VENDOR_CATALOG: readonly VendorDefinition[] = [
       { id: 'google/gemini-2.5-pro', label: 'Google Gemini 2.5 Pro' },
     ],
     capabilities: CLOUD_CAPS,
-    make: ({ model, apiKey }) => createOpenRouter({ apiKey })(model) as unknown as LanguageModel,
+    make: ({ model, apiKey, baseURL }) =>
+      createOpenRouter({ apiKey, ...(baseURL ? { baseURL } : {}) })(model) as unknown as LanguageModel,
   },
   {
     prefix: 'mistral',
@@ -174,14 +268,20 @@ export const VENDOR_CATALOG: readonly VendorDefinition[] = [
     auth: 'local',
     locality: 'local',
     handles: null,
-    defaultBaseURL: 'http://127.0.0.1:11434/api',
+    defaultBaseURL: 'http://127.0.0.1:11434',
     curatedModels: [
       { id: 'qwen3:14b', label: 'Qwen 3 14B' },
       { id: 'llama3.3:70b', label: 'Llama 3.3 70B' },
       { id: 'gemma3:12b', label: 'Gemma 3 12B' },
     ],
     capabilities: LOCAL_CAPS,
-    make: ({ model, baseURL }) => createOllama({ baseURL })(model) as unknown as LanguageModel,
+    make: ({ model, baseURL }) => {
+      const normalized = normalizeOllamaBaseURL(baseURL);
+      return createOllama({
+        baseURL: normalized,
+        ...(isLoopbackURL(normalized) ? { fetch: LOOPBACK_FETCH } : {}),
+      })(model) as unknown as LanguageModel;
+    },
   },
   {
     prefix: 'lmstudio',
@@ -193,8 +293,14 @@ export const VENDOR_CATALOG: readonly VendorDefinition[] = [
     defaultBaseURL: 'http://127.0.0.1:1234/v1',
     curatedModels: [],
     capabilities: LOCAL_CAPS,
-    make: ({ model, baseURL }) =>
-      createOpenAICompatible({ name: 'lmstudio', baseURL: baseURL ?? 'http://127.0.0.1:1234/v1' })(model),
+    make: ({ model, baseURL }) => {
+      const effective = baseURL ?? 'http://127.0.0.1:1234/v1';
+      return createOpenAICompatible({
+        name: 'lmstudio',
+        baseURL: effective,
+        ...(isLoopbackURL(effective) ? { fetch: LOOPBACK_FETCH } : {}),
+      })(model);
+    },
   },
   {
     prefix: 'openai-compatible',
@@ -207,7 +313,12 @@ export const VENDOR_CATALOG: readonly VendorDefinition[] = [
     capabilities: { ...CLOUD_CAPS, caching: false },
     make: ({ model, apiKey, baseURL }) => {
       if (!baseURL) throw new Error('openai-compatible requires a baseURL');
-      return createOpenAICompatible({ name: 'openai-compatible', baseURL, apiKey })(model);
+      return createOpenAICompatible({
+        name: 'openai-compatible',
+        baseURL,
+        apiKey,
+        ...(isLoopbackURL(baseURL) ? { fetch: LOOPBACK_FETCH } : {}),
+      })(model);
     },
   },
   {
@@ -220,9 +331,10 @@ export const VENDOR_CATALOG: readonly VendorDefinition[] = [
     keyEnv: 'AZURE_OPENAI_API_KEY',
     curatedModels: [{ id: 'gpt-5', label: 'Azure GPT-5 deployment' }],
     capabilities: CLOUD_CAPS,
-    make: ({ model, apiKey, extra, secrets }) =>
+    make: ({ model, apiKey, baseURL, extra, secrets }) =>
       createAzure({
         resourceName: extra?.['resourceName'],
+        ...(baseURL ? { baseURL } : {}),
         apiVersion: extra?.['apiVersion'],
         apiKey: secrets?.['apiKey'] ?? apiKey,
       })(model),
@@ -268,11 +380,17 @@ export function findVendor(prefix: string): VendorDefinition | undefined {
   return VENDOR_CATALOG.find(v => v.prefix === prefix);
 }
 
-export function resolveLocality(vendor: VendorDefinition, baseURL?: string): Locality {
-  if (vendor.locality === 'by-baseURL') {
-    return isLoopbackURL(baseURL) ? 'local' : 'cloud';
-  }
-  return vendor.locality;
+/**
+ * Effective locality: returns `'local'` ONLY when the vendor is local/by-baseURL,
+ * the resolved baseURL is strictly loopback, AND (for Ollama) the model is not
+ * a cloud-forwarded `-cloud` / `:cloud` tag.
+ */
+export function resolveLocality(vendor: VendorDefinition, baseURL?: string, model?: string): Locality {
+  if (vendor.locality === 'cloud') return 'cloud';
+  const effectiveUrl = baseURL || vendor.defaultBaseURL;
+  if (!isLoopbackURL(effectiveUrl)) return 'cloud';
+  if (vendor.prefix === 'ollama' && model && isOllamaCloudModel(model)) return 'cloud';
+  return 'local';
 }
 
 export function validateProviderBaseURL(baseURL: string | undefined): void {

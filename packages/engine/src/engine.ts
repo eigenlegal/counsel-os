@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import type {
   ApprovalRequest,
   InteractionMode,
@@ -16,6 +16,7 @@ import {
 import {
   StateDb,
   WorkspaceStore,
+  parseFrontmatter,
   sweepDocket,
   type DocketReport,
   type MatterRecord,
@@ -49,6 +50,7 @@ export interface RunTurnInput {
   task?: TaskId;
   parentRunId?: string;
   timeoutMs?: number;
+  signal?: AbortSignal;
 }
 
 export interface BatchSubtaskInput {
@@ -57,14 +59,68 @@ export interface BatchSubtaskInput {
   items: Array<{ label: string; prompt: string; task?: TaskId }>;
   concurrency?: number;
   providerId?: string;
+  signal?: AbortSignal;
 }
 
 export interface BatchSubtaskResult {
   label: string;
   runId: string;
-  status: 'completed' | 'failed';
+  status: 'completed' | 'failed' | 'cancelled';
   output: unknown;
   error?: string;
+}
+
+interface ActiveRunEntry {
+  ac: AbortController;
+  matterId: string | null;
+}
+
+function counterpartySlug(name: string): string {
+  const ascii = name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '');
+  if (ascii.length > 0) return ascii.slice(0, 64);
+  return `entity-${createHash('sha256').update(name.trim()).digest('hex').slice(0, 12)}`;
+}
+
+/** Updates (or inserts) YAML frontmatter keys in a matter markdown file cleanly. */
+function upsertMatterFrontmatter(
+  text: string,
+  updates: Record<string, string>,
+): string {
+  const { frontmatter, body } = parseFrontmatter(text);
+  const merged: Record<string, unknown> = { ...frontmatter, ...updates };
+  if (updates['locality'] === 'local_only') {
+    merged['stays_local'] = true;
+  } else if (updates['locality']) {
+    delete merged['stays_local'];
+  }
+  const yaml = Bun.YAML.stringify(merged).trimEnd();
+  return `---\n${yaml}\n---\n${body.startsWith('\n') ? body : `\n${body}`}`;
+}
+
+/** Races an async iterator `.next()` call against an `AbortSignal` so even a hung driver stops immediately (H5). */
+function nextWithAbort<T>(
+  iterator: AsyncIterator<T>,
+  signal: AbortSignal,
+): Promise<IteratorResult<T>> {
+  if (signal.aborted) {
+    return Promise.reject(signal.reason instanceof Error ? signal.reason : new Error('run aborted'));
+  }
+  return new Promise<IteratorResult<T>>((resolve, reject) => {
+    const onAbort = () => {
+      reject(signal.reason instanceof Error ? signal.reason : new Error('run aborted'));
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+    iterator.next().then(
+      res => {
+        signal.removeEventListener('abort', onAbort);
+        resolve(res);
+      },
+      err => {
+        signal.removeEventListener('abort', onAbort);
+        reject(err);
+      },
+    );
+  });
 }
 
 /**
@@ -79,20 +135,22 @@ export class CounselEngine {
   private readonly defaultStepTimeoutMs: number;
   private readonly extraToolsProvider?: () => PolicyScopedTool[];
   private readonly listeners = new Set<EngineListener>();
-  private readonly activeRuns = new Map<string, AbortController>();
+  private readonly activeRuns = new Map<string, ActiveRunEntry>();
 
   constructor(opts: EngineOptions) {
     this.workspace = new WorkspaceStore(opts.workspaceRoot);
     this.workspace.ensureLayout();
     this.db = StateDb.forWorkspace(this.workspace.root);
-    this.router = new ProviderRouter(opts.drivers ?? [], opts.defaultProviderId);
     this.workspaceLocality = opts.workspaceLocality ?? 'standard';
+    this.db.reconcileStaleRuns();
+    this.db.syncMattersFromWorkspace(this.workspace, this.workspaceLocality);
+    this.router = new ProviderRouter(opts.drivers ?? [], opts.defaultProviderId);
     this.defaultStepTimeoutMs = opts.stepTimeoutMs ?? 300_000;
     this.extraToolsProvider = opts.extraTools;
   }
 
   close(): void {
-    for (const ac of this.activeRuns.values()) ac.abort(new Error('engine closing'));
+    for (const entry of this.activeRuns.values()) entry.ac.abort(new Error('engine closing'));
     this.activeRuns.clear();
     this.db.close();
   }
@@ -114,9 +172,14 @@ export class CounselEngine {
 
   setWorkspaceLocality(locality: MatterLocality): void {
     this.workspaceLocality = locality;
+    if (locality === 'local_only') {
+      for (const entry of this.activeRuns.values()) {
+        entry.ac.abort(new Error('workspace privacy tightened to local_only'));
+      }
+    }
   }
 
-  async reindex(): Promise<{ indexed: number; removed: number }> {
+  async reindex(): Promise<{ indexed: number; removed: number; failed: number }> {
     const res = await this.db.indexWorkspace(this.workspace);
     this.emit('workspace.indexed', res);
     return res;
@@ -130,7 +193,14 @@ export class CounselEngine {
     locality?: MatterLocality;
     interactionMode?: InteractionMode;
   }): MatterRecord {
-    const matter = this.db.createMatter(input);
+    const effectiveLocality = input.locality ?? this.workspaceLocality;
+    const effectiveMode = input.interactionMode ?? 'working';
+    const matter = this.db.createMatter({
+      title: input.title,
+      counterparty: input.counterparty,
+      locality: effectiveLocality,
+      interactionMode: effectiveMode,
+    });
     const matterMdPath = `matters/${matter.id}/matter.md`;
     if (!this.workspace.exists(matterMdPath)) {
       this.workspace.writeText(
@@ -140,6 +210,8 @@ export class CounselEngine {
           `title: "${matter.title.replace(/"/g, '\\"')}"`,
           `stage: ${matter.stage}`,
           `locality: ${matter.locality}`,
+          `interaction_mode: ${matter.interactionMode}`,
+          ...(matter.locality === 'local_only' ? ['stays_local: true'] : []),
           ...(matter.counterparty ? [`counterparty: "${matter.counterparty.replace(/"/g, '\\"')}"`] : []),
           '---',
           '',
@@ -156,11 +228,43 @@ export class CounselEngine {
     return matter;
   }
 
+  /**
+   * Persists policy changes durably to BOTH `matters/<id>/matter.md` AND SQLite,
+   * and aborts active runs on that matter whenever policy tightens (H1 / M4).
+   */
   updateMatterPolicy(
     matterId: string,
     patch: { locality?: MatterLocality; interactionMode?: InteractionMode; stage?: MatterRecord['stage'] },
   ): MatterRecord {
+    const before = this.db.getMatter(matterId);
+    if (!before) throw new Error(`unknown matter: ${matterId}`);
     const updated = this.db.updateMatterPolicy(matterId, patch);
+
+    // Keep `matter.md` in sync so deleting/rebuilding `.counsel/state.db` never loses privacy posture (H1).
+    const matterMdPath = `matters/${matterId}/matter.md`;
+    const existingText = this.workspace.exists(matterMdPath)
+      ? this.workspace.readText(matterMdPath)
+      : `# ${updated.title}\n`;
+    const nextText = upsertMatterFrontmatter(existingText, {
+      title: updated.title,
+      stage: updated.stage,
+      locality: updated.locality,
+      interaction_mode: updated.interactionMode,
+    });
+    this.workspace.writeText(matterMdPath, nextText);
+
+    // Abort in-flight runs on this matter when policy tightens (M4).
+    const tightened =
+      (patch.locality && patch.locality !== before.locality) ||
+      (patch.interactionMode && patch.interactionMode !== before.interactionMode);
+    if (tightened) {
+      for (const entry of this.activeRuns.values()) {
+        if (entry.matterId === matterId) {
+          entry.ac.abort(new Error(`matter policy updated to ${updated.locality} / ${updated.interactionMode}`));
+        }
+      }
+    }
+
     this.emit('matter.updated', updated);
     return updated;
   }
@@ -172,6 +276,9 @@ export class CounselEngine {
   // ── Threads & Approvals ──────────────────────────────────────────────────
 
   createThread(input: { title?: string; matterId?: string; task?: TaskId } = {}): ThreadRecord {
+    if (input.matterId && !this.db.getMatter(input.matterId)) {
+      throw new Error(`unknown matter: ${input.matterId}`);
+    }
     const thread = this.db.createThread(input);
     this.emit('thread.created', thread);
     return thread;
@@ -191,9 +298,9 @@ export class CounselEngine {
   }
 
   cancelRun(runId: string): boolean {
-    const ac = this.activeRuns.get(runId);
-    if (!ac) return false;
-    ac.abort(new Error('cancelled by user'));
+    const entry = this.activeRuns.get(runId);
+    if (!entry) return false;
+    entry.ac.abort(new Error('cancelled by user'));
     return true;
   }
 
@@ -207,7 +314,15 @@ export class CounselEngine {
       return;
     }
 
-    const policy = this.db.policyForMatter(thread.matterId, this.workspaceLocality);
+    let policy;
+    try {
+      policy = this.db.policyForMatter(thread.matterId, this.workspaceLocality, this.workspace);
+    } catch (err) {
+      const errId = randomUUID();
+      yield { type: 'error', message: err instanceof Error ? err.message : String(err), runId: errId };
+      return;
+    }
+
     const task: TaskId = input.task ?? thread.task ?? classifyTaskByRules(input.message);
 
     // Pre-dispatch policy & provider routing — happens BEFORE user message persistence
@@ -238,77 +353,94 @@ export class CounselEngine {
     });
     const runId = run.id;
 
-    // Persist user message event
-    this.db.appendEvent(thread.id, 'user', { content: input.message }, runId);
-    this.emit('run.started', run);
-
-    // Reconstruct conversation history from persisted events
-    const history = this.buildTurnMessages(thread.id, input.images);
-
-    // Assemble host-agnostic system prompt with Practice, Matter, and Counterparty context
-    const practiceText = this.workspace.exists('practice/practice.md')
-      ? this.workspace.readText('practice/practice.md')
-      : null;
-    let matterText: string | null = null;
-    let counterpartyText: string | null = null;
-    if (thread.matterId) {
-      const matterPath = `matters/${thread.matterId}/matter.md`;
-      if (this.workspace.exists(matterPath)) matterText = this.workspace.readText(matterPath);
-      const matter = this.db.getMatter(thread.matterId);
-      if (matter?.counterparty) {
-        const slug = matter.counterparty.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '');
-        const cpPath = `counterparties/${slug}.md`;
-        if (this.workspace.exists(cpPath)) counterpartyText = this.workspace.readText(cpPath);
-      }
-    }
-
-    const synthesizedEvents: RunEvent[] = [];
-    const tools = buildEngineTools({
-      workspace: this.workspace,
-      db: this.db,
-      policy,
-      threadId: thread.id,
-      runId,
-      extraTools: this.extraToolsProvider?.(),
-      onApprovalRequested: approval => {
-        synthesizedEvents.push({ type: 'approval_requested', approval });
-        this.emit('approval.created', approval);
-      },
-      onArtifactProduced: artifact => {
-        synthesizedEvents.push({ type: 'artifact', ...artifact });
-        this.emit('artifact.created', { threadId: thread.id, runId, ...artifact });
-      },
-      onCitation: citation => {
-        synthesizedEvents.push({ type: 'citation', ...citation });
-      },
-    });
-
-    const system = assembleSystemPrompt({
-      practiceText,
-      matterText,
-      counterpartyText,
-      policy,
-      availableTools: tools.map(t => t.name),
-    });
-
     const ac = new AbortController();
-    this.activeRuns.set(runId, ac);
+    const onParentAbort = () => ac.abort(input.signal?.reason ?? new Error('parent cancelled'));
+    if (input.signal) {
+      if (input.signal.aborted) onParentAbort();
+      else input.signal.addEventListener('abort', onParentAbort, { once: true });
+    }
+    this.activeRuns.set(runId, { ac, matterId: thread.matterId });
     const timeoutMs = input.timeoutMs ?? this.defaultStepTimeoutMs;
     const timer = setTimeout(() => ac.abort(new Error(`step timed out after ${timeoutMs}ms`)), timeoutMs);
 
     let assistantText = '';
     let finalized = false;
+    let iterator: AsyncIterator<RunEvent> | null = null;
 
+    // Single try/finally immediately after createRun so setup failures never orphan a 'running' record (M3).
     try {
+      this.db.appendEvent(thread.id, 'user', { content: input.message }, runId);
+      this.emit('run.started', run);
+
+      const history = this.buildTurnMessages(thread.id, input.images);
+
+      const practiceText = this.workspace.exists('practice/practice.md')
+        ? this.workspace.readText('practice/practice.md')
+        : null;
+      let matterText: string | null = null;
+      let counterpartyText: string | null = null;
+      if (thread.matterId) {
+        const matterPath = `matters/${thread.matterId}/matter.md`;
+        if (this.workspace.exists(matterPath)) matterText = this.workspace.readText(matterPath);
+        const matter = this.db.getMatter(thread.matterId);
+        if (matter?.counterparty) {
+          const cpPath = `counterparties/${counterpartySlug(matter.counterparty)}.md`;
+          if (this.workspace.exists(cpPath)) counterpartyText = this.workspace.readText(cpPath);
+        }
+      }
+
+      const synthesizedEvents: RunEvent[] = [];
+      const tools = buildEngineTools({
+        workspace: this.workspace,
+        db: this.db,
+        driver: routed.driver,
+        policy,
+        activeMatterId: thread.matterId,
+        threadId: thread.id,
+        runId,
+        extraTools: this.extraToolsProvider?.(),
+        onApprovalRequested: approval => {
+          synthesizedEvents.push({ type: 'approval_requested', approval });
+          this.emit('approval.created', approval);
+        },
+        onArtifactProduced: artifact => {
+          synthesizedEvents.push({ type: 'artifact', ...artifact });
+          this.emit('artifact.created', { threadId: thread.id, runId, ...artifact });
+        },
+        onCitation: citation => {
+          synthesizedEvents.push({ type: 'citation', ...citation });
+        },
+      });
+
+      const system = assembleSystemPrompt({
+        practiceText,
+        matterText,
+        counterpartyText,
+        policy,
+        availableTools: tools.map(t => t.name),
+      });
+
       const stream = routed.driver.runTurn({
         system,
         messages: history,
         tools,
-        enableWebSearch: policy.locality !== 'local_only',
+        enableWebSearch: policy.locality === 'standard',
         signal: ac.signal,
       });
+      iterator = stream[Symbol.asyncIterator]();
 
-      for await (const ev of stream) {
+      while (true) {
+        if (ac.signal.aborted) {
+          throw ac.signal.reason instanceof Error ? ac.signal.reason : new Error('run cancelled');
+        }
+        const next = await nextWithAbort(iterator, ac.signal);
+        if (next.done) break;
+        const ev = next.value;
+
+        if (ac.signal.aborted) {
+          throw ac.signal.reason instanceof Error ? ac.signal.reason : new Error('run cancelled');
+        }
+
         if (ev.type === 'text') {
           assistantText += ev.text;
           this.emit('run.event', { threadId: thread.id, runId, event: ev });
@@ -316,7 +448,6 @@ export class CounselEngine {
           continue;
         }
 
-        // Flush any events synthesized during a tool call right after its tool_result
         if (ev.type === 'tool_result') {
           this.db.appendRunEvent(thread.id, runId, ev);
           this.emit('run.event', { threadId: thread.id, runId, event: ev });
@@ -349,6 +480,9 @@ export class CounselEngine {
         }
 
         if (ev.type === 'error') {
+          if (assistantText) {
+            this.db.appendEvent(thread.id, 'assistant', { content: assistantText, partial: true }, runId);
+          }
           this.db.appendRunEvent(thread.id, runId, ev);
           const status = ac.signal.aborted ? 'cancelled' : 'failed';
           const finished = this.db.updateRun(runId, {
@@ -368,6 +502,9 @@ export class CounselEngine {
       }
 
       if (!finalized) {
+        if (assistantText) {
+          this.db.appendEvent(thread.id, 'assistant', { content: assistantText, partial: true }, runId);
+        }
         const msg = ac.signal.aborted
           ? ac.signal.reason instanceof Error
             ? ac.signal.reason.message
@@ -382,6 +519,9 @@ export class CounselEngine {
         yield { ...errEv, runId };
       }
     } catch (err) {
+      if (assistantText) {
+        this.db.appendEvent(thread.id, 'assistant', { content: assistantText, partial: true }, runId);
+      }
       const msg = err instanceof Error ? err.message : String(err);
       const status = ac.signal.aborted ? 'cancelled' : 'failed';
       const errEv: RunEvent = { type: 'error', message: msg };
@@ -392,24 +532,39 @@ export class CounselEngine {
       yield { ...errEv, runId };
     } finally {
       clearTimeout(timer);
+      if (input.signal) input.signal.removeEventListener('abort', onParentAbort);
+      // Always abort on consumer disconnect / unwind so in-flight SDK & tools stop immediately (H5).
+      if (!finalized && !ac.signal.aborted) {
+        ac.abort(new Error('consumer disconnected'));
+      }
+      if (iterator && typeof iterator.return === 'function') {
+        void Promise.resolve(iterator.return()).catch(() => {});
+      }
       this.activeRuns.delete(runId);
       if (!finalized) {
-        this.db.updateRun(runId, {
+        if (assistantText) {
+          this.db.appendEvent(thread.id, 'assistant', { content: assistantText, partial: true }, runId);
+        }
+        const finished = this.db.updateRun(runId, {
           status: 'cancelled',
           error: 'consumer disconnected',
           finishedAt: new Date().toISOString(),
         });
+        this.emit('run.finished', finished);
       }
     }
   }
 
   /**
    * Runs parallel child subtasks (e.g., batch NDA triage or parallel multi-law checks)
-   * inheriting the parent thread's matter & privacy policy.
+   * inheriting the parent thread's matter & privacy policy, with full cancellation and
+   * per-item error isolation (M10).
    */
   async runBatchSubtasks(input: BatchSubtaskInput): Promise<BatchSubtaskResult[]> {
     const parentThread = this.db.getThread(input.parentThreadId);
     if (!parentThread) throw new Error(`unknown parent thread: ${input.parentThreadId}`);
+    const validParentRunId =
+      input.parentRunId && this.db.getRun(input.parentRunId) ? input.parentRunId : undefined;
     const concurrency = Math.max(1, Math.min(input.concurrency ?? 4, 10));
     const results: BatchSubtaskResult[] = new Array(input.items.length);
     let nextIdx = 0;
@@ -419,33 +574,48 @@ export class CounselEngine {
         const idx = nextIdx++;
         if (idx >= input.items.length) return;
         const item = input.items[idx]!;
-        const childThread = this.createThread({
-          title: item.label,
-          matterId: parentThread.matterId ?? undefined,
-          task: item.task,
-        });
-        let runId = '';
-        let status: 'completed' | 'failed' = 'failed';
-        let output: unknown = null;
-        let error: string | undefined;
-
-        for await (const ev of this.runTurn({
-          threadId: childThread.id,
-          message: item.prompt,
-          task: item.task,
-          parentRunId: input.parentRunId,
-          providerId: input.providerId,
-        })) {
-          runId = ev.runId;
-          if (ev.type === 'done') {
-            status = 'completed';
-            output = ev.output;
-          } else if (ev.type === 'error') {
-            status = 'failed';
-            error = ev.message;
-          }
+        if (input.signal?.aborted) {
+          results[idx] = { label: item.label, runId: '', status: 'cancelled', output: null, error: 'batch cancelled' };
+          continue;
         }
-        results[idx] = { label: item.label, runId, status, output, ...(error ? { error } : {}) };
+        try {
+          const childThread = this.createThread({
+            title: item.label,
+            matterId: parentThread.matterId ?? undefined,
+            task: item.task,
+          });
+          let runId = '';
+          let status: 'completed' | 'failed' | 'cancelled' = 'failed';
+          let output: unknown = null;
+          let error: string | undefined;
+
+          for await (const ev of this.runTurn({
+            threadId: childThread.id,
+            message: item.prompt,
+            task: item.task,
+            parentRunId: validParentRunId,
+            providerId: input.providerId,
+            signal: input.signal,
+          })) {
+            runId = ev.runId;
+            if (ev.type === 'done') {
+              status = 'completed';
+              output = ev.output;
+            } else if (ev.type === 'error') {
+              status = input.signal?.aborted ? 'cancelled' : 'failed';
+              error = ev.message;
+            }
+          }
+          results[idx] = { label: item.label, runId, status, output, ...(error ? { error } : {}) };
+        } catch (err) {
+          results[idx] = {
+            label: item.label,
+            runId: '',
+            status: input.signal?.aborted ? 'cancelled' : 'failed',
+            output: null,
+            error: err instanceof Error ? err.message : String(err),
+          };
+        }
       }
     };
 
@@ -453,16 +623,27 @@ export class CounselEngine {
     return results;
   }
 
+  /** Rebuilds clean alternating user/assistant history without consecutive duplicate user roles (M8). */
   private buildTurnMessages(threadId: string, latestImages?: ImageAttachment[]): TurnMessage[] {
     const events = this.db.listEvents(threadId);
     const messages: TurnMessage[] = [];
     for (const ev of events) {
       if (ev.type === 'user') {
         const content = String((ev.payload as { content?: string }).content ?? '');
-        messages.push({ role: 'user', content });
+        const prev = messages[messages.length - 1];
+        if (prev && prev.role === 'user') {
+          prev.content = `${prev.content}\n\n${content}`;
+        } else {
+          messages.push({ role: 'user', content });
+        }
       } else if (ev.type === 'assistant') {
         const content = String((ev.payload as { content?: string }).content ?? '');
-        messages.push({ role: 'assistant', content });
+        const prev = messages[messages.length - 1];
+        if (prev && prev.role === 'assistant') {
+          prev.content = `${prev.content}\n\n${content}`;
+        } else {
+          messages.push({ role: 'assistant', content });
+        }
       }
     }
     if (latestImages && latestImages.length > 0 && messages.length > 0) {

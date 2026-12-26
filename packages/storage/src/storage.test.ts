@@ -32,6 +32,10 @@ describe('@counsel-os/storage', () => {
     expect(() => workspace.resolveSafe('../escape.md')).toThrow('outside workspace');
     expect(() => workspace.resolveSafe('practice\\bad.md')).toThrow('backslashes');
     expect(() => workspace.resolveSafe('.counsel/state.db')).toThrow('reserved');
+    // H2 regression: Unicode long-s `\u017f` NFKC-folds to `s` on case-insensitive APFS
+    expect(() => workspace.resolveSafe('.coun\u017fel/state.db')).toThrow();
+    expect(() => workspace.resolveSafe('practice/evil:stream.md')).toThrow();
+    expect(() => workspace.resolveSafe('practice/trailing.')).toThrow();
 
     const link = join(root, 'matters', 'leak.md');
     symlinkSync('/etc/hosts', link);
@@ -102,6 +106,28 @@ describe('@counsel-os/storage', () => {
     const conflict = db.decideApproval(stale.id, 'approve', workspace);
     expect(conflict.approval.status).toBe('conflict');
     expect(workspace.readText('practice/practice.md')).toContain('24 months');
+  });
+
+  test('H8 regression: docket parses unindented YAML lists, inline arrays, and local dates', () => {
+    workspace.writeText(
+      'matters/unindented/matter.md',
+      [
+        '---',
+        'title: Unindented YAML',
+        'deadlines:',
+        '- date: 2026-10-10',
+        '  action: Unindented item',
+        '  type: notice',
+        '---',
+      ].join('\n'),
+    );
+    workspace.writeText(
+      'matters/broken/matter.md',
+      ['---', 'title: Broken', 'deadlines: "not-a-list"', '---'].join('\n'),
+    );
+    const report = sweepDocket(workspace, { asOfDate: '2026-10-10', windowDays: 30 });
+    expect(report.dueSoon.some(d => d.action === 'Unindented item' && d.daysUntil === 0)).toBe(true);
+    expect(report.malformed.some(d => d.matterId === 'broken')).toBe(true);
   });
 
   test('docket sweep classifies overdue, due_soon, upcoming, and malformed dates', () => {
