@@ -3,6 +3,7 @@ export * from './docx/safety';
 export * from './brackets';
 export * from './restraint';
 export * from './execution';
+export * from './brief';
 export * from './extract';
 export * from './images';
 export * from './image-types';

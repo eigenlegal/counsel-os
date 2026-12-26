@@ -31,9 +31,11 @@ import {
 import {
   analyzeRedlineRestraint,
   applyRedlines,
+  briefFileName,
   buildExecutionPackage,
   checkDocx,
   checkText,
+  ClientDecisionBrief,
   compareDocuments,
   compareOutputName,
   createSampleMutualNdaDocx,
@@ -44,6 +46,7 @@ import {
   isImageName,
   openDocx,
   redlineOutputName,
+  renderClientBriefPdf,
   scanDocxBrackets,
   scanTextBrackets,
 } from '@counsel-os/documents';
@@ -80,7 +83,18 @@ import {
   probeProviders,
   type ProviderDriver,
 } from '@counsel-os/providers';
-import { WorkspaceConflictError, WorkspaceStore } from '@counsel-os/storage';
+import {
+  ContractDocumentType,
+  ObligationCategory,
+  ObligationOwner,
+  ObligationStatus,
+  WorkspaceConflictError,
+  WorkspaceStore,
+  queryPortfolio,
+  readMatterLedger,
+  recordExecutedContract,
+  updateObligationStatus,
+} from '@counsel-os/storage';
 
 export const DAEMON_VERSION = '2.0.0-alpha.0';
 const MAX_UPLOAD_BYTES = 25_000_000;
@@ -1456,6 +1470,143 @@ export async function dispatchRpc(
           brackets: pkgRes.brackets,
           qa: pkgRes.qa,
         });
+      }
+
+      case 'documents.exportBrief': {
+        const input = z
+          .object({
+            matterId: z.string().min(1),
+            brief: ClientDecisionBrief,
+          })
+          .parse(req.params);
+        if (input.matterId === '.' || input.matterId === '..' || /[/\\]/.test(input.matterId)) {
+          return fail('invalid_matter', 'Invalid matter ID.');
+        }
+        const matter = engine.db.getMatter(input.matterId);
+        if (!matter) {
+          return fail('not_found', `Matter not found: ${input.matterId}`);
+        }
+        const pdfBytes = renderClientBriefPdf(input.brief);
+        const baseName = briefFileName(input.brief.title);
+        const addSuffix = (name: string, n: number): string => {
+          if (n <= 1) return name;
+          const dot = name.lastIndexOf('.');
+          return dot > 0 ? `${name.slice(0, dot)} (${n})${name.slice(dot)}` : `${name} (${n})`;
+        };
+        let targetPath = '';
+        for (let n = 1; n < 200; n++) {
+          const cand = `matters/${matter.id}/${addSuffix(baseName, n)}`;
+          if (!engine.workspace.exists(cand)) {
+            targetPath = cand;
+            break;
+          }
+        }
+        if (!targetPath) {
+          return fail('conflict', 'Could not allocate unique PDF filename.');
+        }
+        engine.workspace.writeBytesExclusive(targetPath, pdfBytes);
+        await engine.db.indexFile(engine.workspace, targetPath).catch(() => {});
+        return ok({
+          path: targetPath,
+          fileName: targetPath.split('/').pop() ?? baseName,
+          bytes: pdfBytes.byteLength,
+        });
+      }
+
+      case 'ledger.list': {
+        const input = z.object({ matterId: z.string().min(1).optional() }).parse(req.params ?? {});
+        if (input.matterId) {
+          const { ledger, parseError } = readMatterLedger(engine.workspace, input.matterId);
+          return ok({
+            contracts: ledger.contracts,
+            totalPermittedContracts: ledger.contracts.length,
+            excludedMattersCount: 0,
+            ...(parseError ? { malformedLedgers: [{ matterId: input.matterId, path: `matters/${input.matterId}/obligations.json`, error: parseError }] } : { malformedLedgers: [] }),
+          });
+        }
+        const res = queryPortfolio(engine.workspace);
+        return ok(res);
+      }
+
+      case 'ledger.query': {
+        const input = z
+          .object({
+            counterparty: z.string().optional(),
+            documentType: ContractDocumentType.optional(),
+            autoRenew: z.boolean().optional(),
+            governingLaw: z.string().optional(),
+            keyword: z.string().optional(),
+            obligationStatus: ObligationStatus.optional(),
+            dueWithinDays: z.number().int().min(0).max(3650).optional(),
+          })
+          .parse(req.params ?? {});
+        return ok(queryPortfolio(engine.workspace, input));
+      }
+
+      case 'ledger.record': {
+        const input = z
+          .object({
+            matterId: z.string().min(1),
+            id: z.string().optional(),
+            title: z.string().min(1).max(200),
+            counterparty: z.string().min(1).max(200),
+            documentType: ContractDocumentType.default('Other'),
+            executedPath: z.string().optional(),
+            effectiveDate: z.string().optional(),
+            expirationDate: z.string().optional(),
+            autoRenew: z.boolean().default(false),
+            renewalNoticeDays: z.number().int().min(0).max(730).optional(),
+            renewalNoticeDeadline: z.string().optional(),
+            liabilityCap: z.string().max(400).optional(),
+            governingLaw: z.string().max(160).optional(),
+            indemnitySummary: z.string().max(500).optional(),
+            paymentTerms: z.string().max(300).optional(),
+            specialCommitments: z.array(z.string().max(300)).max(30).optional(),
+            obligations: z
+              .array(
+                z.object({
+                  id: z.string().optional(),
+                  description: z.string().min(1).max(600),
+                  dueDate: z.string().optional(),
+                  recurring: z.enum(['one_time', 'monthly', 'quarterly', 'annually']).default('one_time'),
+                  owner: ObligationOwner.default('mutual'),
+                  category: ObligationCategory.default('other'),
+                  status: ObligationStatus.default('open'),
+                  clauseRef: z.string().max(120).optional(),
+                }),
+              )
+              .max(100)
+              .optional(),
+          })
+          .parse(req.params);
+        if (!engine.db.getMatter(input.matterId)) {
+          return fail('not_found', `Matter not found: ${input.matterId}`);
+        }
+        const { matterId, ...contractInput } = input;
+        const { record, path } = recordExecutedContract(engine.workspace, matterId, contractInput);
+        await engine.db.indexFile(engine.workspace, path).catch(() => {});
+        broadcast({ event: 'ledger.updated', payload: { matterId } });
+        return ok({ record, path });
+      }
+
+      case 'ledger.updateObligation': {
+        const input = z
+          .object({
+            matterId: z.string().min(1),
+            contractId: z.string().min(1),
+            obligationId: z.string().min(1),
+            status: ObligationStatus,
+          })
+          .parse(req.params);
+        const updated = updateObligationStatus(
+          engine.workspace,
+          input.matterId,
+          input.contractId,
+          input.obligationId,
+          input.status,
+        );
+        broadcast({ event: 'ledger.updated', payload: { matterId: input.matterId } });
+        return ok({ contract: updated });
       }
 
       case 'documents.redline': {

@@ -34,6 +34,7 @@ import {
   buildExecutionPackage,
   checkDocx,
   checkText,
+  ClientDecisionBrief,
   compareDocuments,
   compareOutputName,
   detectFormat,
@@ -49,13 +50,20 @@ import {
 import { getPrimitive, listPrimitiveNames } from '@counsel-os/methodology';
 import { isProviderAllowedByLocality, type ProviderDriver, type ToolDef } from '@counsel-os/providers';
 import {
+  ContractDocumentType,
+  ObligationCategory,
+  ObligationOwner,
+  ObligationStatus,
   StateDb,
   WorkspaceStore,
   foldSegment,
   isEvalPath,
   isMatterPath,
   isProtectedKnowledgePath,
+  ledgerPathForMatter,
   parseFrontmatter,
+  queryPortfolio,
+  recordExecutedContract,
   stricterLocality,
   sweepDocket,
 } from '@counsel-os/storage';
@@ -1263,10 +1271,190 @@ export function buildEngineTools(ctx: ToolAssemblyContext): ToolDef[] {
       locality: 'local',
       mutating: false,
       enterpriseApproved: true,
-      description: 'Sweep permitted matters for upcoming, overdue, and malformed deadlines.',
+      description: 'Sweep permitted matters (both matter.md deadlines and executed contract obligation ledgers) for upcoming, overdue, and malformed deadlines.',
       inputSchema: z.object({ windowDays: z.number().int().min(1).max(365).default(60) }),
       execute: async ({ windowDays }: { windowDays: number }) =>
         sweepDocket(ctx.workspace, { windowDays, excludeMatterIds: freshDisallowed() }),
+    },
+    {
+      name: 'record_executed_contract',
+      locality: 'local',
+      mutating: true,
+      enterpriseApproved: true,
+      description:
+        'Record a signed/executed agreement and its key commercial terms (liability cap, governing law, auto-renewal notice window, special commitments, and ongoing obligations) into the active matter ledger so deadlines automatically appear in Deadlines & Docket and cross-portfolio queries.',
+      inputSchema: z.object({
+        id: z.string().optional(),
+        title: z.string().min(1).max(200),
+        counterparty: z.string().min(1).max(200),
+        documentType: ContractDocumentType.default('Other'),
+        executedPath: z.string().optional(),
+        effectiveDate: z.string().optional(),
+        expirationDate: z.string().optional(),
+        autoRenew: z.boolean().default(false),
+        renewalNoticeDays: z.number().int().min(0).max(730).optional(),
+        renewalNoticeDeadline: z.string().optional(),
+        liabilityCap: z.string().max(400).optional(),
+        governingLaw: z.string().max(160).optional(),
+        indemnitySummary: z.string().max(500).optional(),
+        paymentTerms: z.string().max(300).optional(),
+        specialCommitments: z.array(z.string().max(300)).max(30).optional(),
+        obligations: z
+          .array(
+            z.object({
+              id: z.string().optional(),
+              description: z.string().min(1).max(600),
+              dueDate: z.string().optional(),
+              recurring: z.enum(['one_time', 'monthly', 'quarterly', 'annually']).default('one_time'),
+              owner: ObligationOwner.default('mutual'),
+              category: ObligationCategory.default('other'),
+              status: ObligationStatus.default('open'),
+              clauseRef: z.string().max(120).optional(),
+            }),
+          )
+          .max(100)
+          .optional(),
+      }),
+      execute: async (input: {
+        id?: string;
+        title: string;
+        counterparty: string;
+        documentType: z.infer<typeof ContractDocumentType>;
+        executedPath?: string;
+        effectiveDate?: string;
+        expirationDate?: string;
+        autoRenew: boolean;
+        renewalNoticeDays?: number;
+        renewalNoticeDeadline?: string;
+        liabilityCap?: string;
+        governingLaw?: string;
+        indemnitySummary?: string;
+        paymentTerms?: string;
+        specialCommitments?: string[];
+        obligations?: Array<{
+          id?: string;
+          description: string;
+          dueDate?: string;
+          recurring: 'one_time' | 'monthly' | 'quarterly' | 'annually';
+          owner: z.infer<typeof ObligationOwner>;
+          category: z.infer<typeof ObligationCategory>;
+          status: z.infer<typeof ObligationStatus>;
+          clauseRef?: string;
+        }>;
+      }) => {
+        if (!ctx.activeMatterId) {
+          throw new Error('record_executed_contract must be called inside an active matter.');
+        }
+        const disallowed = freshDisallowed();
+        const targetLedgerPath = ledgerPathForMatter(ctx.activeMatterId);
+        const sourcePaths: string[] = [];
+        if (input.executedPath) {
+          assertPathReadableByDriver(ctx.workspace, input.executedPath, disallowed);
+          sourcePaths.push(input.executedPath);
+        }
+        assertTargetMatterWritable(ctx, targetLedgerPath, sourcePaths, disallowed);
+
+        const { record, path } = recordExecutedContract(ctx.workspace, ctx.activeMatterId, input);
+        await ctx.db.indexFile(ctx.workspace, path).catch(() => {});
+
+        const openObs = record.obligations.filter(o => o.status === 'open');
+        ctx.onCard?.({
+          cardKind: 'obligation_ledger',
+          title: `Executed Contract Logged · ${record.title}`,
+          summary:
+            `Recorded ${record.documentType} with ${record.counterparty}` +
+            (record.renewalNoticeDeadline ? ` · Renewal notice due ${record.renewalNoticeDeadline}` : '') +
+            ` · ${openObs.length} open obligation${openObs.length === 1 ? '' : 's'} synced to Deadlines & Docket.`,
+          data: {
+            contract: record,
+            ledgerPath: path,
+          },
+        });
+        return { recorded: true, path, contract: record };
+      },
+    },
+    {
+      name: 'portfolio_query',
+      locality: 'local',
+      mutating: false,
+      enterpriseApproved: true,
+      description:
+        'Query across all permitted executed contracts and ongoing obligations in the workspace (filter by counterparty, documentType, autoRenew, governingLaw, keyword, obligationStatus, or dueWithinDays). Strictly excludes matters whose privacy policy disallows the active provider.',
+      inputSchema: z.object({
+        title: z.string().default('Portfolio Query Results'),
+        counterparty: z.string().optional(),
+        documentType: ContractDocumentType.optional(),
+        autoRenew: z.boolean().optional(),
+        governingLaw: z.string().optional(),
+        keyword: z.string().optional(),
+        obligationStatus: ObligationStatus.optional(),
+        dueWithinDays: z.number().int().min(0).max(3650).optional(),
+      }),
+      execute: async (input: {
+        title: string;
+        counterparty?: string;
+        documentType?: z.infer<typeof ContractDocumentType>;
+        autoRenew?: boolean;
+        governingLaw?: string;
+        keyword?: string;
+        obligationStatus?: z.infer<typeof ObligationStatus>;
+        dueWithinDays?: number;
+      }) => {
+        const disallowed = freshDisallowed();
+        const res = queryPortfolio(ctx.workspace, {
+          excludeMatterIds: disallowed,
+          counterparty: input.counterparty,
+          documentType: input.documentType,
+          autoRenew: input.autoRenew,
+          governingLaw: input.governingLaw,
+          keyword: input.keyword,
+          obligationStatus: input.obligationStatus,
+          dueWithinDays: input.dueWithinDays,
+        });
+
+        ctx.onCard?.({
+          cardKind: 'portfolio_summary',
+          title: input.title,
+          summary:
+            `Matched ${res.contracts.length} of ${res.totalPermittedContracts} executed contract${res.totalPermittedContracts === 1 ? '' : 's'}` +
+            (res.matchingObligations.length > 0
+              ? ` and ${res.matchingObligations.length} obligation${res.matchingObligations.length === 1 ? '' : 's'}`
+              : '') +
+            (res.excludedMattersCount > 0
+              ? ` (${res.excludedMattersCount} stricter-privacy matter${res.excludedMattersCount === 1 ? '' : 's'} omitted)`
+              : '') +
+            '.',
+          data: {
+            contracts: res.contracts.slice(0, 25),
+            matchingObligations: res.matchingObligations.slice(0, 25),
+            totalPermittedContracts: res.totalPermittedContracts,
+            excludedMattersCount: res.excludedMattersCount,
+          },
+        });
+        return res;
+      },
+    },
+    {
+      name: 'prepare_client_decision_brief',
+      locality: 'local',
+      mutating: false,
+      enterpriseApproved: true,
+      description:
+        'Present a 1-click Plain-English Client Decision Brief for business stakeholders (founder, CFO, deal desk) summarizing deal posture, key commercial terms, plain-English risks, recommendations, and next step. Supports 1-click Rich Copy and native PDF export.',
+      inputSchema: ClientDecisionBrief,
+      execute: async (input: z.infer<typeof ClientDecisionBrief>) => {
+        const brief = ClientDecisionBrief.parse(input);
+        ctx.onCard?.({
+          cardKind: 'client_brief',
+          title: brief.title,
+          summary: `${brief.recommendation} — ${brief.dealSummary.slice(0, 180)}`,
+          data: {
+            brief,
+            matterId: ctx.activeMatterId ?? null,
+          },
+        });
+        return { presented: true, title: brief.title, recommendation: brief.recommendation };
+      },
     },
     {
       name: 'ecfr_lookup',

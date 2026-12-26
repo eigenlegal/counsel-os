@@ -1,4 +1,5 @@
 import type { WorkspaceStore } from './workspace';
+import { LEDGER_FILENAME, readMatterLedger } from './ledger';
 
 export interface DocketEntry {
   matterPath: string;
@@ -119,11 +120,97 @@ export function sweepDocket(
   const malformed: DocketEntry[] = [];
 
   const skipped: Array<{ path: string; reason: string }> = [];
+  const excludedFolded = new Set<string>();
+  for (const ex of opts.excludeMatterIds ?? []) {
+    excludedFolded.add(ex.normalize('NFKC').toLowerCase());
+  }
+
+  const pushDatedEntry = (entry: {
+    matterPath: string;
+    matterId: string;
+    date: string;
+    action: string;
+    type: string;
+    source?: string;
+  }) => {
+    const targetDay = parseIsoDay(entry.date);
+    if (targetDay === null) {
+      malformed.push({ ...entry, status: 'malformed' });
+      return;
+    }
+    const daysUntil = targetDay - todayDay;
+    if (daysUntil < 0) {
+      overdue.push({ ...entry, status: 'overdue', daysUntil });
+    } else if (daysUntil <= windowDays) {
+      dueSoon.push({ ...entry, status: 'due_soon', daysUntil });
+    } else {
+      upcoming.push({ ...entry, status: 'upcoming', daysUntil });
+    }
+  };
+
   for (const file of workspace.walkFiles('matters', (p, reason) => skipped.push({ path: p, reason }))) {
-    if (!file.path.endsWith('.md')) continue;
     const { matterId } = workspace.classifyPath(file.path);
     const id = matterId ?? file.path;
-    if (opts.excludeMatterIds?.has(id.normalize('NFKC').toLowerCase())) continue;
+    if (excludedFolded.has(id.normalize('NFKC').toLowerCase())) continue;
+
+    // 1. Executed Contract & Obligation Ledger (`matters/<id>/obligations.json`)
+    if (file.path.endsWith(`/${LEDGER_FILENAME}`) && matterId) {
+      const { ledger, parseError } = readMatterLedger(workspace, matterId);
+      if (parseError) {
+        malformed.push({
+          matterPath: file.path,
+          matterId,
+          date: '',
+          action: parseError,
+          type: 'ledger',
+          status: 'malformed',
+        });
+        continue;
+      }
+      for (const contract of ledger.contracts) {
+        const coveredRenewalDates = new Set<string>();
+        for (const ob of contract.obligations) {
+          if (ob.status !== 'open' || !ob.dueDate) continue;
+          if (ob.category === 'renewal') coveredRenewalDates.add(ob.dueDate);
+          pushDatedEntry({
+            matterPath: file.path,
+            matterId,
+            date: ob.dueDate,
+            action: `${contract.title}: ${ob.description}`,
+            type: ob.category,
+            source: contract.counterparty,
+          });
+        }
+        if (
+          contract.autoRenew &&
+          contract.renewalNoticeDeadline &&
+          !coveredRenewalDates.has(contract.renewalNoticeDeadline)
+        ) {
+          pushDatedEntry({
+            matterPath: file.path,
+            matterId,
+            date: contract.renewalNoticeDeadline,
+            action: `${contract.title}: Auto-renewal opt-out notice deadline (${contract.renewalNoticeDays ?? 'notice'} days before expiration)`,
+            type: 'renewal',
+            source: contract.counterparty,
+          });
+        }
+        if (contract.expirationDate) {
+          pushDatedEntry({
+            matterPath: file.path,
+            matterId,
+            date: contract.expirationDate,
+            action: `${contract.title}: Agreement expiration date${contract.autoRenew ? ' (auto-renews)' : ''}`,
+            type: 'expiration',
+            source: contract.counterparty,
+          });
+        }
+      }
+      continue;
+    }
+
+    // 2. Markdown frontmatter deadlines (`matters/<id>/matter.md` etc.)
+    if (!file.path.endsWith('.md')) continue;
 
     let content: string;
     try {
@@ -146,24 +233,7 @@ export function sweepDocket(
     }
 
     for (const item of entries) {
-      const targetDay = parseIsoDay(item.date);
-      if (targetDay === null) {
-        malformed.push({
-          matterPath: file.path,
-          matterId: id,
-          ...item,
-          status: 'malformed',
-        });
-        continue;
-      }
-      const daysUntil = targetDay - todayDay;
-      if (daysUntil < 0) {
-        overdue.push({ matterPath: file.path, matterId: id, ...item, status: 'overdue', daysUntil });
-      } else if (daysUntil <= windowDays) {
-        dueSoon.push({ matterPath: file.path, matterId: id, ...item, status: 'due_soon', daysUntil });
-      } else {
-        upcoming.push({ matterPath: file.path, matterId: id, ...item, status: 'upcoming', daysUntil });
-      }
+      pushDatedEntry({ matterPath: file.path, matterId: id, ...item });
     }
   }
 

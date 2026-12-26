@@ -473,4 +473,139 @@ describe('Milestone A: Bracket Scanner, Restraint Check, Round Intelligence & Cl
     expect(execRes2.redlinePath).toContain('(2).docx');
     expect(execRes2.cleanPath).toContain('(2).docx');
   });
+
+  test('Milestone C tools: record_executed_contract, portfolio_query (privacy-scoped), and prepare_client_decision_brief', async () => {
+    const stdMatter = db.createMatter({ title: 'Acme Services MSA', locality: 'standard' });
+    const secretMatter = db.createMatter({ title: 'Project Cobalt M&A', locality: 'local_only' });
+    workspace.writeText(`matters/${secretMatter.id}/matter.md`, '---\nlocality: local_only\nstays_local: true\n---\n');
+    const stdClean = `matters/${stdMatter.id}/Acme-Clean.docx`;
+    workspace.writeBytesExclusive(stdClean, buildDocx({ blocks: [{ runs: ['1. Executed terms.'] }] }));
+
+    // Seed a local_only executed contract on disk
+    const localDriver: ProviderDriver = {
+      id: 'ollama/qwen3:14b',
+      kind: 'direct',
+      vendor: 'ollama',
+      capabilities: {
+        locality: 'local',
+        auth: 'local',
+        tools: true,
+        caching: false,
+        thinking: false,
+        vision: false,
+        webSearch: false,
+        contextTokens: 32_000,
+      },
+      async *runTurn() {
+        yield { type: 'done', output: {}, usage: { inputTokens: 1, outputTokens: 1 } };
+      },
+    };
+    const cloudDriver: ProviderDriver = {
+      id: 'openai/gpt-5',
+      kind: 'direct',
+      vendor: 'openai',
+      capabilities: {
+        locality: 'cloud',
+        auth: 'apikey',
+        tools: true,
+        caching: false,
+        thinking: false,
+        vision: false,
+        webSearch: false,
+        contextTokens: 128_000,
+      },
+      async *runTurn() {
+        yield { type: 'done', output: {}, usage: { inputTokens: 1, outputTokens: 1 } };
+      },
+    };
+    const sig = { signal: new AbortController().signal };
+
+    const localTools = buildEngineTools({
+      workspace,
+      db,
+      driver: localDriver,
+      policy: { locality: 'local_only', interactionMode: 'working', source: 'matter', matterId: secretMatter.id },
+      activeMatterId: secretMatter.id,
+      threadId: 't-loc',
+      runId: 'r-loc',
+    });
+    await localTools.find(t => t.name === 'record_executed_contract')!.execute(
+      {
+        title: 'Cobalt Acquisition Agreement',
+        counterparty: 'Cobalt Holdings',
+        documentType: 'Other',
+        autoRenew: true,
+        liabilityCap: 'TOPSECRET-COBALT-CAP',
+        governingLaw: 'Delaware',
+      },
+      sig,
+    );
+
+    const cards: Array<{ cardKind: string; title: string; data: Record<string, unknown> }> = [];
+    const cloudTools = buildEngineTools({
+      workspace,
+      db,
+      driver: cloudDriver,
+      policy: { locality: 'standard', interactionMode: 'working', source: 'matter', matterId: stdMatter.id },
+      activeMatterId: stdMatter.id,
+      threadId: 't-std',
+      runId: 'r-std',
+      onCard: c => cards.push({ cardKind: c.cardKind, title: c.title, data: c.data }),
+    });
+
+    // 1. record_executed_contract logs standard contract and emits obligation_ledger card
+    const recRes = (await cloudTools.find(t => t.name === 'record_executed_contract')!.execute(
+      {
+        title: 'Acme Services MSA',
+        counterparty: 'Acme Corp',
+        documentType: 'MSA',
+        executedPath: stdClean,
+        expirationDate: '2027-06-30',
+        autoRenew: true,
+        renewalNoticeDays: 60,
+        liabilityCap: '12 months fees',
+        governingLaw: 'Delaware',
+        obligations: [
+          { description: 'Deliver annual SOC 2 report', dueDate: '2027-01-15', category: 'compliance', owner: 'us' },
+        ],
+      },
+      sig,
+    )) as { recorded: boolean; contract: { renewalNoticeDeadline?: string } };
+    expect(recRes.recorded).toBe(true);
+    expect(recRes.contract.renewalNoticeDeadline).toBe('2027-05-01');
+    expect(cards.some(c => c.cardKind === 'obligation_ledger')).toBe(true);
+
+    // 2. portfolio_query on cloud driver MUST exclude local_only Cobalt contract!
+    const portRes = (await cloudTools.find(t => t.name === 'portfolio_query')!.execute(
+      { title: 'All Delaware Auto-Renew Agreements', autoRenew: true, governingLaw: 'Delaware' },
+      sig,
+    )) as { contracts: Array<{ counterparty: string }>; excludedMattersCount: number };
+    expect(portRes.excludedMattersCount).toBe(1);
+    expect(portRes.contracts).toHaveLength(1);
+    expect(portRes.contracts[0]!.counterparty).toBe('Acme Corp');
+    expect(JSON.stringify(portRes)).not.toContain('TOPSECRET');
+    expect(cards.some(c => c.cardKind === 'portfolio_summary')).toBe(true);
+
+    // 3. prepare_client_decision_brief emits client_brief card
+    const briefRes = (await cloudTools.find(t => t.name === 'prepare_client_decision_brief')!.execute(
+      {
+        title: 'Acme MSA — Executive Brief',
+        counterparty: 'Acme Corp',
+        recommendation: 'Sign with minor edits',
+        dealSummary: 'Clean commercial deal pending one confidentiality cap fix.',
+        keyCommercialTerms: [{ label: 'Cap', value: '12 months fees' }],
+        decisions: [
+          {
+            topic: 'Confidentiality Cap',
+            impact: 'high',
+            plainEnglishRisk: 'Current $5k cap leaves IP unprotected.',
+            ourRecommendation: 'Uncap confidentiality breaches.',
+          },
+        ],
+      },
+      sig,
+    )) as { presented: boolean };
+    expect(briefRes.presented).toBe(true);
+    expect(cards.some(c => c.cardKind === 'client_brief')).toBe(true);
+  });
 });

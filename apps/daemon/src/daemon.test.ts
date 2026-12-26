@@ -505,6 +505,85 @@ describe('@counsel-os/daemon', () => {
         items: [{ current: 'State of New York', proposed: 'State of Delaware' }],
       });
       expect(refuseDirtyExec.ok).toBe(false);
+
+      // Milestone C RPCs: ledger.record -> ledger.list / ledger.query -> docket.sweep -> ledger.updateObligation -> documents.exportBrief
+      const recLedger = await rpc('ledger.record', {
+        matterId: sampleRes.matter.id,
+        title: 'Sample Mutual NDA',
+        counterparty: 'Acme Innovations Inc.',
+        documentType: 'NDA',
+        executedPath: execPkg.cleanPath,
+        expirationDate: '2027-06-30',
+        autoRenew: true,
+        renewalNoticeDays: 60,
+        liabilityCap: 'Uncapped for confidentiality breach',
+        governingLaw: 'New York',
+        obligations: [
+          {
+            id: 'ob-return',
+            description: 'Destroy or return confidential materials upon termination',
+            dueDate: '2027-01-15',
+            category: 'compliance',
+            owner: 'mutual',
+          },
+        ],
+      });
+      expect(recLedger.ok).toBe(true);
+      const ledgerRecord = (recLedger.result as { record: { id: string; renewalNoticeDeadline?: string } }).record;
+      expect(ledgerRecord.renewalNoticeDeadline).toBe('2027-05-01');
+
+      const ledgerList = await rpc('ledger.list');
+      expect(ledgerList.ok).toBe(true);
+      expect((ledgerList.result as { contracts: unknown[] }).contracts.length).toBeGreaterThanOrEqual(1);
+
+      const ledgerQuery = await rpc('ledger.query', { autoRenew: true, governingLaw: 'New York' });
+      expect(ledgerQuery.ok).toBe(true);
+      expect((ledgerQuery.result as { contracts: Array<{ counterparty: string }> }).contracts[0]?.counterparty).toBe(
+        'Acme Innovations Inc.',
+      );
+
+      const docketSweep = await rpc('docket.sweep', { windowDays: 60 });
+      expect(docketSweep.ok).toBe(true);
+      const allDocketEntries = [
+        ...(docketSweep.result as { overdue: Array<{ action: string }> }).overdue,
+        ...(docketSweep.result as { dueSoon: Array<{ action: string }> }).dueSoon,
+        ...(docketSweep.result as { upcoming: Array<{ action: string }> }).upcoming,
+      ];
+      expect(allDocketEntries.some(e => e.action.includes('Destroy or return'))).toBe(true);
+
+      const toggleOb = await rpc('ledger.updateObligation', {
+        matterId: sampleRes.matter.id,
+        contractId: ledgerRecord.id,
+        obligationId: 'ob-return',
+        status: 'completed',
+      });
+      expect(toggleOb.ok).toBe(true);
+
+      const exportBriefRes = await rpc('documents.exportBrief', {
+        matterId: sampleRes.matter.id,
+        brief: {
+          title: 'Acme Mutual NDA — Executive Decision Brief',
+          counterparty: 'Acme Innovations Inc.',
+          recommendation: 'Sign with minor edits',
+          dealSummary: 'Standard mutual NDA once the $5,000 confidentiality cap is removed.',
+          keyCommercialTerms: [{ label: 'Survival', value: '3 years' }],
+          decisions: [
+            {
+              topic: 'Liability Cap',
+              impact: 'high',
+              plainEnglishRisk: '$5k cap leaves trade secrets unprotected.',
+              ourRecommendation: 'Uncap breach of confidentiality.',
+            },
+          ],
+        },
+      });
+      expect(exportBriefRes.ok).toBe(true);
+      const exportedPdf = exportBriefRes.result as { path: string; fileName: string; bytes: number };
+      expect(exportedPdf.path.endsWith('.pdf')).toBe(true);
+      expect(exportedPdf.bytes).toBeGreaterThan(500);
+      const extractedBrief = await rpc('documents.extract', { path: exportedPdf.path });
+      expect(extractedBrief.ok).toBe(true);
+      expect((extractedBrief.result as { body: string }).body).toContain('SIGN WITH MINOR EDITS');
     } finally {
       await d.stop();
       rmSync(homeDir, { recursive: true, force: true });

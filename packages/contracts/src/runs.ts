@@ -63,6 +63,9 @@ export const InlineCardKind = z.enum([
   'outbound_kit',
   'precall_brief',
   'execution_package',
+  'obligation_ledger',
+  'portfolio_summary',
+  'client_brief',
 ]);
 export type InlineCardKind = z.infer<typeof InlineCardKind>;
 

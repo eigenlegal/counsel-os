@@ -1,11 +1,16 @@
 import React, { useState } from 'react';
 import {
   AlertCircle,
+  BookOpen,
   Brackets,
+  Briefcase,
+  CalendarClock,
   Check,
   CheckCircle2,
   Copy,
+  Download,
   FileCheck2,
+  FileText,
   FolderOpen,
   GitCompareArrows,
   PhoneCall,
@@ -25,6 +30,12 @@ export interface InlineCardProps {
   onOpenFile?: (path: string) => void;
   onRevealInFolder?: (path: string) => void;
   onCopyText?: (text: string, html?: string) => Promise<void> | void;
+  onOpenMatter?: (matterId: string) => void;
+  onOpenDocket?: () => void;
+  onExportBriefPdf?: (
+    brief: Record<string, unknown>,
+    matterId?: string | null,
+  ) => Promise<{ path: string; fileName: string } | null>;
 }
 
 function asString(v: unknown, fallback = ''): string {
@@ -111,6 +122,198 @@ function CopyButton({
   );
 }
 
+function ClientBriefCard({
+  title,
+  data,
+  onCopyText,
+  onExportBriefPdf,
+  onPreviewPath,
+  onOpenFile,
+  onRevealInFolder,
+}: {
+  title: string;
+  data: Record<string, unknown>;
+  onCopyText?: (text: string, html?: string) => Promise<void> | void;
+  onExportBriefPdf?: (
+    brief: Record<string, unknown>,
+    matterId?: string | null,
+  ) => Promise<{ path: string; fileName: string } | null>;
+  onPreviewPath?: (path: string) => void;
+  onOpenFile?: (path: string) => void;
+  onRevealInFolder?: (path: string) => void;
+}) {
+  const [exporting, setExporting] = useState(false);
+  const [exported, setExported] = useState<{ path: string; fileName: string } | null>(null);
+  const [exportErr, setExportErr] = useState<string | null>(null);
+
+  const brief = (data['brief'] && typeof data['brief'] === 'object' ? data['brief'] : data) as Record<string, unknown>;
+  const matterId = typeof data['matterId'] === 'string' ? data['matterId'] : null;
+  const recommendation = asString(brief['recommendation'], 'Push back on key terms');
+  const audience = asString(brief['audience'], 'Executive / Business Stakeholder');
+  const counterparty = asString(brief['counterparty']);
+  const dealSummary = asString(brief['dealSummary']);
+  const nextStep = asString(brief['nextStep']);
+  const keyTerms = (Array.isArray(brief['keyCommercialTerms']) ? brief['keyCommercialTerms'] : []) as Array<{
+    label: string;
+    value: string;
+  }>;
+  const decisions = (Array.isArray(brief['decisions']) ? brief['decisions'] : []) as Array<{
+    topic: string;
+    impact: string;
+    plainEnglishRisk: string;
+    ourRecommendation: string;
+    fallbackOption?: string;
+  }>;
+
+  const recTone =
+    recommendation === 'Sign as-is' || recommendation === 'Sign with minor edits'
+      ? 'local'
+      : recommendation === 'Escalate / Do not sign'
+        ? 'danger'
+        : 'warning';
+
+  const copyText = [
+    `**${title}**`,
+    [counterparty ? `Counterparty: ${counterparty}` : '', `Audience: ${audience}`].filter(Boolean).join(' · '),
+    '',
+    `**Recommendation:** ${recommendation}`,
+    dealSummary,
+    ...(keyTerms.length > 0 ? ['', '**Key Commercial Terms**', ...keyTerms.map(t => `- **${t.label}:** ${t.value}`)] : []),
+    ...(decisions.length > 0
+      ? [
+          '',
+          '**Key Decisions**',
+          ...decisions.map(
+            (d, i) =>
+              `- **${i + 1}. ${d.topic} (${(d.impact || 'medium').toUpperCase()}):** ${d.plainEnglishRisk} Recommendation: ${d.ourRecommendation}${d.fallbackOption ? ` Fallback: ${d.fallbackOption}` : ''}`,
+          ),
+        ]
+      : []),
+    ...(nextStep ? ['', `**Next Step:** ${nextStep}`] : []),
+  ].join('\n');
+
+  async function handleExportPdf() {
+    if (!onExportBriefPdf || exporting) return;
+    setExporting(true);
+    setExportErr(null);
+    try {
+      const res = await onExportBriefPdf(brief, matterId);
+      if (res) setExported(res);
+    } catch (err) {
+      setExportErr(err instanceof Error ? err.message : 'PDF export failed.');
+    } finally {
+      setExporting(false);
+    }
+  }
+
+  return (
+    <div className="action-card">
+      <div className="action-card-header">
+        <span style={{ display: 'inline-flex', alignItems: 'center', gap: 7 }}>
+          <FileText size={15} />
+          {title}
+        </span>
+        <Badge tone={recTone}>{recommendation}</Badge>
+      </div>
+      <div className="action-card-body">
+        <div className="muted" style={{ fontSize: 12.5 }}>
+          {[counterparty ? `Counterparty: ${counterparty}` : '', `Prepared for: ${audience}`].filter(Boolean).join(' · ')}
+        </div>
+        <div style={{ fontSize: 13.5, lineHeight: 1.55 }}>{dealSummary}</div>
+
+        {keyTerms.length > 0 && (
+          <div className="ledger-kv-grid">
+            {keyTerms.map((t, idx) => (
+              <div key={idx} className="ledger-kv-cell">
+                <div className="muted" style={{ fontSize: 11.5 }}>{t.label}</div>
+                <div style={{ fontSize: 13, fontWeight: 500, marginTop: 2 }}>{t.value}</div>
+              </div>
+            ))}
+          </div>
+        )}
+
+        {decisions.length > 0 && (
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+            <div className="muted" style={{ fontWeight: 600, fontSize: 12.5 }}>
+              Key Decisions ({decisions.length})
+            </div>
+            {decisions.map((d, idx) => (
+              <div key={idx} className="brief-decision-item">
+                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+                  <strong style={{ fontSize: 13.5 }}>
+                    {idx + 1}. {d.topic}
+                  </strong>
+                  <Badge tone={d.impact === 'high' ? 'danger' : d.impact === 'low' ? 'local' : 'warning'}>
+                    {d.impact || 'medium'} impact
+                  </Badge>
+                </div>
+                <div style={{ fontSize: 13, lineHeight: 1.5, color: 'var(--ink-secondary)' }}>
+                  <strong>Risk:</strong> {d.plainEnglishRisk}
+                </div>
+                <div style={{ fontSize: 13, lineHeight: 1.5 }}>
+                  <strong>Recommendation:</strong> {d.ourRecommendation}
+                </div>
+                {d.fallbackOption && (
+                  <div className="muted" style={{ fontSize: 12.5 }}>
+                    <strong>Fallback:</strong> {d.fallbackOption}
+                  </div>
+                )}
+              </div>
+            ))}
+          </div>
+        )}
+
+        {nextStep && (
+          <div style={{ fontSize: 13, paddingTop: 6, borderTop: '1px solid var(--border)' }}>
+            <strong>Next Step:</strong> {nextStep}
+          </div>
+        )}
+
+        {exportErr && (
+          <div className="muted" style={{ color: 'var(--crimson)', fontSize: 12.5 }}>
+            {exportErr}
+          </div>
+        )}
+
+        {exported && (
+          <div className="exec-file-row">
+            <div>
+              <div style={{ fontSize: 13, fontWeight: 600 }}>{exported.fileName}</div>
+              <div className="muted" style={{ fontSize: 12 }}>Saved to matter folder</div>
+            </div>
+            <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+              {onPreviewPath && (
+                <Button size="sm" variant="ghost" onClick={() => onPreviewPath(exported.path)}>
+                  Preview
+                </Button>
+              )}
+              {onOpenFile && (
+                <Button size="sm" variant="secondary" onClick={() => onOpenFile(exported.path)}>
+                  Open PDF
+                </Button>
+              )}
+              {onRevealInFolder && (
+                <Button size="sm" variant="ghost" onClick={() => onRevealInFolder(exported.path)}>
+                  <FolderOpen size={12} /> Reveal
+                </Button>
+              )}
+            </div>
+          </div>
+        )}
+
+        <div className="slip-actions">
+          <CopyButton label="Copy Client Brief" text={copyText} onCopyText={onCopyText} variant="primary" />
+          {onExportBriefPdf && (
+            <Button size="sm" variant="secondary" disabled={exporting} onClick={() => void handleExportPdf()}>
+              <Download size={12} /> {exporting ? 'Exporting PDF…' : exported ? 'Export New PDF Copy' : 'Export PDF Brief'}
+            </Button>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}
+
 /**
  * Calm, full-perimeter editorial cards rendered inline inside the chat stream
  * when Counsel OS's deterministic analyzers and communication generators run.
@@ -125,7 +328,220 @@ export function InlineLegalCard({
   onOpenFile,
   onRevealInFolder,
   onCopyText,
+  onOpenMatter,
+  onOpenDocket,
+  onExportBriefPdf,
 }: InlineCardProps) {
+  if (cardKind === 'client_brief') {
+    return (
+      <ClientBriefCard
+        title={title}
+        data={data}
+        onCopyText={onCopyText}
+        onExportBriefPdf={onExportBriefPdf}
+        onPreviewPath={onPreviewPath}
+        onOpenFile={onOpenFile}
+        onRevealInFolder={onRevealInFolder}
+      />
+    );
+  }
+
+  if (cardKind === 'obligation_ledger') {
+    const contract = (data['contract'] && typeof data['contract'] === 'object' ? data['contract'] : {}) as {
+      title?: string;
+      counterparty?: string;
+      documentType?: string;
+      executedPath?: string;
+      effectiveDate?: string;
+      expirationDate?: string;
+      autoRenew?: boolean;
+      renewalNoticeDays?: number;
+      renewalNoticeDeadline?: string;
+      liabilityCap?: string;
+      governingLaw?: string;
+      paymentTerms?: string;
+      specialCommitments?: string[];
+      obligations?: Array<{
+        id: string;
+        description: string;
+        dueDate?: string;
+        owner: string;
+        category: string;
+        status: string;
+      }>;
+    };
+    const obligations = Array.isArray(contract.obligations) ? contract.obligations : [];
+    const commitments = asStringArray(contract.specialCommitments);
+
+    return (
+      <div className="action-card">
+        <div className="action-card-header">
+          <span style={{ display: 'inline-flex', alignItems: 'center', gap: 7 }}>
+            <Briefcase size={15} />
+            {title}
+          </span>
+          <Badge tone="local">{contract.documentType || 'Executed'}</Badge>
+        </div>
+        <div className="action-card-body">
+          <div style={{ fontSize: 13.5, lineHeight: 1.5 }}>{summary}</div>
+
+          <div className="ledger-kv-grid">
+            {contract.counterparty && (
+              <div className="ledger-kv-cell">
+                <div className="muted" style={{ fontSize: 11.5 }}>Counterparty</div>
+                <div style={{ fontSize: 13, fontWeight: 500, marginTop: 2 }}>{contract.counterparty}</div>
+              </div>
+            )}
+            {contract.liabilityCap && (
+              <div className="ledger-kv-cell">
+                <div className="muted" style={{ fontSize: 11.5 }}>Liability Cap</div>
+                <div style={{ fontSize: 13, fontWeight: 500, marginTop: 2 }}>{contract.liabilityCap}</div>
+              </div>
+            )}
+            {contract.governingLaw && (
+              <div className="ledger-kv-cell">
+                <div className="muted" style={{ fontSize: 11.5 }}>Governing Law</div>
+                <div style={{ fontSize: 13, fontWeight: 500, marginTop: 2 }}>{contract.governingLaw}</div>
+              </div>
+            )}
+            {(contract.autoRenew || contract.renewalNoticeDeadline || contract.expirationDate) && (
+              <div className="ledger-kv-cell">
+                <div className="muted" style={{ fontSize: 11.5 }}>Term &amp; Renewal</div>
+                <div style={{ fontSize: 13, fontWeight: 500, marginTop: 2 }}>
+                  {contract.autoRenew
+                    ? `Auto-renews${contract.renewalNoticeDeadline ? ` (notice by ${contract.renewalNoticeDeadline})` : ''}`
+                    : contract.expirationDate
+                      ? `Expires ${contract.expirationDate}`
+                      : 'Fixed term'}
+                </div>
+              </div>
+            )}
+          </div>
+
+          {commitments.length > 0 && (
+            <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
+              {commitments.map((c, idx) => (
+                <Badge key={idx} tone="neutral">{c}</Badge>
+              ))}
+            </div>
+          )}
+
+          {obligations.length > 0 && (
+            <div>
+              <div className="muted" style={{ fontWeight: 600, fontSize: 12.5, marginBottom: 4 }}>
+                Tracked Obligations ({obligations.length})
+              </div>
+              <ul className="inline-detail-list">
+                {obligations.slice(0, 8).map(ob => (
+                  <li key={ob.id}>
+                    <CalendarClock size={13} style={{ color: 'var(--forest)', flexShrink: 0, marginTop: 2 }} />
+                    <span>
+                      {ob.dueDate ? <strong>{ob.dueDate} — </strong> : null}
+                      {ob.description}{' '}
+                      <span className="muted">({ob.owner} · {ob.category})</span>
+                    </span>
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
+
+          <div className="slip-actions">
+            {onOpenDocket && (
+              <Button size="sm" variant="secondary" onClick={onOpenDocket}>
+                <CalendarClock size={12} /> View in Deadlines &amp; Docket
+              </Button>
+            )}
+            {contract.executedPath && onOpenFile && (
+              <Button size="sm" variant="ghost" onClick={() => onOpenFile(contract.executedPath!)}>
+                Open Executed Copy
+              </Button>
+            )}
+            {contract.executedPath && onRevealInFolder && (
+              <Button size="sm" variant="ghost" onClick={() => onRevealInFolder(contract.executedPath!)}>
+                <FolderOpen size={12} /> Reveal
+              </Button>
+            )}
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  if (cardKind === 'portfolio_summary') {
+    const contracts = (Array.isArray(data['contracts']) ? data['contracts'] : []) as Array<{
+      id: string;
+      matterId: string;
+      title: string;
+      counterparty: string;
+      documentType: string;
+      autoRenew?: boolean;
+      renewalNoticeDeadline?: string;
+      liabilityCap?: string;
+      governingLaw?: string;
+    }>;
+    const excludedCount = asNumber(data['excludedMattersCount']);
+
+    return (
+      <div className="action-card">
+        <div className="action-card-header">
+          <span style={{ display: 'inline-flex', alignItems: 'center', gap: 7 }}>
+            <BookOpen size={15} />
+            {title}
+          </span>
+          <Badge tone="neutral">
+            {contracts.length} {contracts.length === 1 ? 'contract' : 'contracts'}
+          </Badge>
+        </div>
+        <div className="action-card-body">
+          <div style={{ fontSize: 13.5, lineHeight: 1.5 }}>{summary}</div>
+
+          {excludedCount > 0 && (
+            <div className="muted" style={{ fontSize: 12.5 }}>
+              Privacy notice: {excludedCount} stricter-privacy {excludedCount === 1 ? 'matter was' : 'matters were'} excluded from this cloud query.
+            </div>
+          )}
+
+          {contracts.length > 0 && (
+            <div style={{ overflowX: 'auto' }}>
+              <table className="portfolio-table">
+                <thead>
+                  <tr>
+                    <th>Agreement</th>
+                    <th>Counterparty</th>
+                    <th>Type</th>
+                    <th>Liability Cap</th>
+                    <th>Renewal</th>
+                    <th>Law</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {contracts.map(c => (
+                    <tr key={`${c.matterId}-${c.id}`}>
+                      <td>
+                        {onOpenMatter ? (
+                          <button type="button" className="link-btn" onClick={() => onOpenMatter(c.matterId)}>
+                            {c.title}
+                          </button>
+                        ) : (
+                          c.title
+                        )}
+                      </td>
+                      <td>{c.counterparty}</td>
+                      <td>{c.documentType}</td>
+                      <td>{c.liabilityCap || '—'}</td>
+                      <td>{c.autoRenew ? c.renewalNoticeDeadline || 'Auto-renew' : 'No'}</td>
+                      <td>{c.governingLaw || '—'}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </div>
+      </div>
+    );
+  }
   if (cardKind === 'outbound_kit') {
     const slackClient = asString(data['slackClient']).trim();
     const emailClient =

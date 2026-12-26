@@ -50,6 +50,11 @@ export const RPC_METHODS = [
   'documents.brackets',
   'documents.restraint',
   'documents.executionPackage',
+  'documents.exportBrief',
+  'ledger.list',
+  'ledger.record',
+  'ledger.updateObligation',
+  'ledger.query',
   'docket.sweep',
 ] as const;
 

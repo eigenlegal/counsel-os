@@ -8,6 +8,7 @@
   "dependencies": {
     "@counsel-os/contracts": "workspace:*",
     "@counsel-os/platform": "workspace:*",
-    "@counsel-os/documents": "workspace:*"
+    "@counsel-os/documents": "workspace:*",
+    "zod": "^4.4.3"
   }
 }

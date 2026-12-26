@@ -110,6 +110,7 @@
         "@xmldom/xmldom": "0.9.12",
         "fflate": "0.8.3",
         "pdfjs-dist": "6.3.289",
+        "zod": "^4.4.3",
       },
     },
     "packages/engine": {
@@ -185,6 +186,7 @@
         "@counsel-os/contracts": "workspace:*",
         "@counsel-os/documents": "workspace:*",
         "@counsel-os/platform": "workspace:*",
+        "zod": "^4.4.3",
       },
     },
   },
