@@ -279,7 +279,7 @@ async function getValidCloudAccessToken(
       throw new Error(`${id} session was revoked (invalid_grant); please sign in again.`);
     }
     throw new Error(
-      `${id} token refresh temporarily failed (${err instanceof Error ? err.message : String(err)}). Check network connectivity and retry.`,
+      `${id} token refresh failed (${err instanceof Error ? err.message : String(err)}). Verify OAuth settings or network connectivity and retry.`,
     );
   }
 }

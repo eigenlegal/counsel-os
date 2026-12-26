@@ -93,6 +93,73 @@ describe('Phase 4: External MCP Client & Cloud OAuth Connectors', () => {
     expect(mgr.listStatus()).toHaveLength(0);
   });
 
+  test('Blocker 5: addOrUpdate, remove, and connect during slow disconnect never restore stale config or leak connections', async () => {
+    const mgr = new ExternalMcpManager();
+    await mgr.addOrUpdate({
+      id: 'srv',
+      name: 'Initial',
+      transport: 'http',
+      url: 'https://mcp.example.com/v1',
+      enabled: true,
+      locality: 'cloud',
+      enterpriseApproved: true,
+      mutating: false,
+    });
+
+    // Inject a slow-closing active connection so disconnect() yields across microtasks/timers
+    let releaseClose!: () => void;
+    const closeGate = new Promise<void>(r => {
+      releaseClose = r;
+    });
+    const fakeConnections = (mgr as unknown as { connections: Map<string, { client: unknown; close: () => Promise<void>; tools: unknown[] }> }).connections;
+    fakeConnections.set('srv', {
+      client: {},
+      close: () => closeGate,
+      tools: [],
+    });
+
+    // Race two addOrUpdate calls while slow disconnect is pending: second (stricter) config must win
+    const firstUpdate = mgr.addOrUpdate({
+      id: 'srv',
+      name: 'Loose',
+      transport: 'http',
+      url: 'https://mcp.example.com/v2',
+      enabled: true,
+      locality: 'cloud',
+      enterpriseApproved: true,
+      mutating: false,
+    });
+    const secondUpdate = mgr.addOrUpdate({
+      id: 'srv',
+      name: 'Strict',
+      transport: 'http',
+      url: 'https://mcp.example.com/v3',
+      enabled: true,
+      locality: 'cloud',
+      enterpriseApproved: false,
+      mutating: true,
+    });
+    releaseClose();
+    await Promise.all([firstUpdate, secondUpdate]);
+
+    const status = mgr.listStatus().find(s => s.id === 'srv');
+    expect(status?.name).toBe('Strict');
+    expect(status?.mutating).toBe(true);
+    expect(status?.enterpriseApproved).toBe(false);
+
+    // Race remove() + connect() while slow disconnect is pending: connect() must immediately fail with unknown server
+    let releaseClose2!: () => void;
+    const closeGate2 = new Promise<void>(r => {
+      releaseClose2 = r;
+    });
+    fakeConnections.set('srv', { client: {}, close: () => closeGate2, tools: [] });
+    const removing = mgr.remove('srv');
+    await expect(mgr.connect('srv')).rejects.toThrow('unknown external MCP server');
+    releaseClose2();
+    expect(await removing).toBe(true);
+    expect(mgr.listStatus()).toHaveLength(0);
+  });
+
   test('M2 & H5: loadCounselConfig preserves valid providers when one MCP row is corrupt, and OAuth refresh updates tokens', async () => {
     const home = mkdtempSync(join(tmpdir(), 'counsel-cfg-m2-'));
     try {

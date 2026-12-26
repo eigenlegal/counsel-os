@@ -189,19 +189,27 @@ export class ExternalMcpManager {
     if (cfg.transport === 'stdio' && !cfg.command?.trim()) {
       throw new Error('stdio MCP server requires a non-empty command.');
     }
+    // Mutate config & bump generation synchronously BEFORE awaiting disconnect so concurrent connect/addOrUpdate/remove calls never observe stale state (Blocker 5).
     this.bumpGeneration(cfg.id);
-    await this.disconnect(cfg.id);
     this.configs.set(cfg.id, cfg);
     this.errors.delete(cfg.id);
-    return this.listStatus().find(s => s.id === cfg.id)!;
+    await this.disconnect(cfg.id);
+    return this.listStatus().find(s => s.id === cfg.id) ?? {
+      ...cfg,
+      effectiveLocality: resolveMcpServerLocality(cfg),
+      connected: false,
+      toolCount: 0,
+      hasCredentials: Boolean(this.secrets?.get(`mcp_creds:${cfg.id}`)),
+    };
   }
 
   async remove(id: string): Promise<boolean> {
     this.bumpGeneration(id);
-    await this.disconnect(id);
+    const existed = this.configs.delete(id);
     this.errors.delete(id);
     this.secrets?.delete(`mcp_creds:${id}`);
-    return this.configs.delete(id);
+    await this.disconnect(id);
+    return existed;
   }
 
   async setEnabled(id: string, enabled: boolean): Promise<ExternalMcpServerStatus> {
@@ -363,8 +371,10 @@ export class ExternalMcpManager {
       this.connections.set(cfg.id, { client, close: closeTransport, tools });
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
-      this.errors.set(cfg.id, msg);
-      await client.close().catch(() => {});
+      if (this.generations.get(id) === myGen) {
+        this.errors.set(cfg.id, msg);
+      }
+      await closeTransport().catch(() => {});
       throw err;
     }
 
@@ -379,6 +389,10 @@ export class ExternalMcpManager {
   }
 
   async closeAll(): Promise<void> {
+    // Bump every server generation first so any in-flight connect() is immediately cancelled & discarded (Blocker 5).
+    for (const id of this.configs.keys()) {
+      this.bumpGeneration(id);
+    }
     const ids = [...this.connections.keys()];
     await Promise.all(ids.map(id => this.disconnect(id)));
   }

@@ -262,6 +262,7 @@ export function App({ client }: { client: CounselClient }) {
   const threadLoadSeqRef = useRef(0);
   const docPreviewSeqRef = useRef(0);
   const qaSeqRef = useRef(0);
+  const finishedBatchesRef = useRef<Set<string>>(new Set());
   const activeStreamsRef = useRef<Map<string, ActiveStreamBuffer>>(new Map());
   const prevStatusRef = useRef<ConnectionStatus>(client.getStatus());
 
@@ -533,6 +534,7 @@ export function App({ client }: { client: CounselClient }) {
           results: Array<{ label: string; status: string; output?: unknown; error?: string }>;
         };
         const mid = bf.matterId;
+        finishedBatchesRef.current.add(bf.batchId);
         if (mid) {
           setActiveBatchByMatter(prev => {
             if (prev[mid] !== bf.batchId) return prev;
@@ -975,14 +977,16 @@ export function App({ client }: { client: CounselClient }) {
           task: 'review',
         })),
       });
-      setActiveBatchByMatter(prev => ({ ...prev, [targetMatterId]: started.batchId }));
-      setBatchProgressByMatter(prev => ({
-        ...prev,
-        [targetMatterId]:
-          docs.length > 20
-            ? `Triaging first 20 of ${docs.length} files (0/20)…`
-            : `Triaging 0/${started.total}…`,
-      }));
+      if (!finishedBatchesRef.current.has(started.batchId)) {
+        setActiveBatchByMatter(prev => ({ ...prev, [targetMatterId]: started.batchId }));
+        setBatchProgressByMatter(prev => ({
+          ...prev,
+          [targetMatterId]:
+            docs.length > 20
+              ? `Triaging first 20 of ${docs.length} files (0/20)…`
+              : `Triaging 0/${started.total}…`,
+        }));
+      }
     } catch (err) {
       setBatchProgressByMatter(prev => {
         const next = { ...prev };
