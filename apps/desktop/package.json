@@ -3,6 +3,18 @@
   "version": "2.0.0-alpha.0",
   "private": true,
   "type": "module",
-  "scripts": { "typecheck": "tsc --noEmit -p tsconfig.json" },
-  "dependencies": { "@counsel-os/contracts": "workspace:*" }
+  "main": "./dist/main.js",
+  "scripts": {
+    "typecheck": "tsc --noEmit -p tsconfig.json",
+    "test": "bun test src",
+    "build": "bun build src/main.ts --target=node --external electron --outdir dist && bun build src/preload.ts --target=node --external electron --outdir dist",
+    "start": "electron ."
+  },
+  "dependencies": {
+    "@counsel-os/contracts": "workspace:*",
+    "@counsel-os/platform": "workspace:*"
+  },
+  "devDependencies": {
+    "electron": "^35.2.0"
+  }
 }

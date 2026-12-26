@@ -172,10 +172,14 @@ export async function runCli(argv: string[]): Promise<number> {
       console.error('--port must be between 1 and 65535');
       return 2;
     }
+    const envToken = process.env['COUNSEL_OS_DAEMON_TOKEN'];
+    const envWebDist = process.env['COUNSEL_OS_WEB_DIST'];
     const daemon = await startDaemon({
       workspaceRoot,
       port,
       writeStateFile: true,
+      ...(envToken ? { token: envToken } : {}),
+      ...(envWebDist ? { webDistDir: envWebDist } : {}),
       ...(values.fake ? { drivers: [new FakeDriver([{ text: 'Counsel OS daemon running in fake mode.' }])] } : {}),
     });
     console.log(`Counsel OS daemon ${DAEMON_VERSION} listening on ${daemon.url}`);

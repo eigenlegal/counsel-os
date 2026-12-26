@@ -643,7 +643,7 @@ export async function startDaemon(opts: DaemonOptions): Promise<RunningDaemon> {
           try {
             const bytes = engine.workspace.readBytes(path);
             const name = sanitizeFilename(path);
-            return new Response(bytes, {
+            return new Response(new Uint8Array(bytes), {
               headers: {
                 ...cors,
                 'Content-Type': mimeForExt(extname(name)),
