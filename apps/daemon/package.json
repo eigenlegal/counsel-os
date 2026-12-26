@@ -3,10 +3,20 @@
   "version": "2.0.0-alpha.0",
   "private": true,
   "type": "module",
-  "scripts": { "typecheck": "tsc --noEmit -p tsconfig.json" },
+  "exports": { ".": "./src/index.ts" },
+  "scripts": {
+    "typecheck": "tsc --noEmit -p tsconfig.json",
+    "test": "bun test src"
+  },
   "dependencies": {
+    "@counsel-os/connectors": "workspace:*",
     "@counsel-os/contracts": "workspace:*",
+    "@counsel-os/documents": "workspace:*",
     "@counsel-os/engine": "workspace:*",
-    "@counsel-os/mcp-server": "workspace:*"
+    "@counsel-os/mcp-server": "workspace:*",
+    "@counsel-os/platform": "workspace:*",
+    "@counsel-os/providers": "workspace:*",
+    "@counsel-os/storage": "workspace:*",
+    "zod": "^4.4.3"
   }
 }

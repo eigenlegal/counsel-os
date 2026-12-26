@@ -10,11 +10,17 @@ import {
 } from '@counsel-os/contracts';
 import {
   AuthorityLookup,
+  CourtListenerQuery,
+  EdgarQuery,
   StatuteLookup,
+  WebSearchQuery,
   fetchEcfrAuthority,
   fetchUscStatute,
   publisherHash,
   publisherKey,
+  runWebSearch,
+  searchCourtListener,
+  searchEdgar,
 } from '@counsel-os/connectors';
 import {
   applyRedlines,
@@ -518,6 +524,45 @@ export function buildEngineTools(ctx: ToolAssemblyContext): ToolDef[] {
           notes: receipt.notes,
         };
       },
+    },
+    {
+      name: 'courtlistener_search',
+      locality: 'cloud',
+      mutating: false,
+      enterpriseApproved: true,
+      description: 'Search U.S. federal and state court opinions via Free Law Project / CourtListener.',
+      inputSchema: CourtListenerQuery,
+      execute: async (input: z.infer<typeof CourtListenerQuery>, execCtx) => {
+        const res = await searchCourtListener(input, execCtx.signal);
+        for (const hit of res.hits.slice(0, 3)) {
+          ctx.onCitation?.({ sourceId: `courtlistener:${hit.url}`, title: hit.caseName, url: hit.url });
+        }
+        return res;
+      },
+    },
+    {
+      name: 'edgar_search',
+      locality: 'cloud',
+      mutating: false,
+      enterpriseApproved: true,
+      description: 'Search public SEC EDGAR filings and Exhibit 10 material contracts for market precedent.',
+      inputSchema: EdgarQuery,
+      execute: async (input: z.infer<typeof EdgarQuery>, execCtx) => {
+        const res = await searchEdgar(input, execCtx.signal);
+        for (const hit of res.hits.slice(0, 3)) {
+          ctx.onCitation?.({ sourceId: `edgar:${hit.accessionNumber}`, title: `${hit.entityName} (${hit.form})`, url: hit.url });
+        }
+        return res;
+      },
+    },
+    {
+      name: 'web_search',
+      locality: 'cloud',
+      mutating: false,
+      enterpriseApproved: false,
+      description: 'Search the public web for current regulatory guidance or legal developments (requires configured search key or provider-native search).',
+      inputSchema: WebSearchQuery,
+      execute: async (input: z.infer<typeof WebSearchQuery>, execCtx) => runWebSearch(input, execCtx.signal),
     },
     ...(ctx.extraTools ?? []),
   ];
