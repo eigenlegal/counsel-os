@@ -42,7 +42,14 @@ import {
   openDocx,
   redlineOutputName,
 } from '@counsel-os/documents';
-import { CounselEngine, resolveMatterPolicyLive } from '@counsel-os/engine';
+import {
+  CounselEngine,
+  generateEvalSuite,
+  loadEvalSuite,
+  loadLastEvalRun,
+  resolveMatterPolicyLive,
+  runEvalSuite,
+} from '@counsel-os/engine';
 import {
   counselHome,
   ExternalMcpServerEntry,
@@ -300,13 +307,14 @@ export async function dispatchRpc(
     mcpManager: ExternalMcpManager;
     oauthStates: OAuthStateStore;
     activeBatches: Map<string, AbortController>;
+    activeEvalRuns: Map<string, AbortController>;
     broadcast: (notif: { event: string; payload: unknown }) => void;
     getBaseUrl: () => string;
     secrets: SecretStore;
     env: NodeJS.ProcessEnv;
   },
 ): Promise<RpcResponse> {
-  const { engine, connectors, mcpManager, oauthStates, activeBatches, broadcast, getBaseUrl, secrets, env } = ctx;
+  const { engine, connectors, mcpManager, oauthStates, activeBatches, activeEvalRuns, broadcast, getBaseUrl, secrets, env } = ctx;
   const ok = (result: unknown): RpcResponse => ({ id: req.id, ok: true, result });
   const fail = (code: string, message: string): RpcResponse => ({ id: req.id, ok: false, code, message });
 
@@ -666,6 +674,135 @@ export async function dispatchRpc(
         return ok({ recorded: true });
       }
 
+      case 'evals.suite': {
+        const loaded = loadEvalSuite(engine.workspace);
+        if (loaded.suite) {
+          return ok({ suite: loaded.suite, practiceOutdated: loaded.practiceOutdated });
+        }
+        const suite = await generateEvalSuite({
+          workspace: engine.workspace,
+          workspaceLocality: engine.getWorkspaceLocality(),
+        });
+        return ok({ suite, practiceOutdated: false });
+      }
+
+      case 'evals.generate': {
+        const input = z
+          .object({
+            includeCounterparties: z.boolean().optional(),
+            useModel: z.boolean().optional(),
+            generatorProviderId: z.string().optional(),
+          })
+          .parse(req.params ?? {});
+        const generatorDriver = input.useModel
+          ? (input.generatorProviderId
+              ? engine.router.get(input.generatorProviderId)
+              : engine.router.get(engine.router.getDefaultId() ?? '') ?? engine.router.list()[0])
+          : undefined;
+        const suite = await generateEvalSuite({
+          workspace: engine.workspace,
+          workspaceLocality: engine.getWorkspaceLocality(),
+          includeCounterparties: input.includeCounterparties,
+          ...(generatorDriver ? { generatorDriver } : {}),
+        });
+        broadcast({ event: 'eval.suite.updated', payload: { suite } });
+        return ok({ suite, practiceOutdated: false });
+      }
+
+      case 'evals.lastRun': {
+        const activeRunIds = [...activeEvalRuns.keys()];
+        return ok({
+          report: loadLastEvalRun(engine.workspace),
+          activeRunId: activeRunIds[0] ?? null,
+        });
+      }
+
+      case 'evals.run': {
+        const input = z
+          .object({
+            providerIds: z.array(z.string().min(1)).optional(),
+            caseIds: z.array(z.string().min(1)).optional(),
+            perCaseTimeoutMs: z.number().int().min(1000).max(300_000).optional(),
+          })
+          .parse(req.params ?? {});
+
+        let suite = loadEvalSuite(engine.workspace).suite;
+        if (!suite) {
+          suite = await generateEvalSuite({
+            workspace: engine.workspace,
+            workspaceLocality: engine.getWorkspaceLocality(),
+          });
+        }
+
+        const requestedIds = input.providerIds && input.providerIds.length > 0 ? input.providerIds : null;
+        const drivers = requestedIds
+          ? requestedIds.map(id => {
+              const d = engine.router.get(id);
+              if (!d) throw new Error(`Unknown provider: ${id}`);
+              return d;
+            })
+          : engine.router.list();
+
+        if (drivers.length === 0) {
+          return fail('no_providers', 'Connect at least one AI model before running benchmarks.');
+        }
+
+        const selectedSet = input.caseIds && input.caseIds.length > 0 ? new Set(input.caseIds) : null;
+        const enabledCases = suite.cases.filter(c => c.enabled && (!selectedSet || selectedSet.has(c.id)));
+        if (enabledCases.length === 0) {
+          return fail('empty_suite', 'No enabled benchmark cases to run.');
+        }
+
+        const runId = randomUUID();
+        const totalSteps = enabledCases.length * drivers.length;
+        const ac = new AbortController();
+        activeEvalRuns.set(runId, ac);
+
+        void (async () => {
+          try {
+            const report = await runEvalSuite({
+              runId,
+              suite,
+              drivers,
+              workspace: engine.workspace,
+              db: engine.db,
+              workspaceLocality: engine.getWorkspaceLocality(),
+              caseIds: input.caseIds,
+              perCaseTimeoutMs: input.perCaseTimeoutMs,
+              signal: ac.signal,
+              onProgress: progress => {
+                broadcast({ event: 'eval.progress', payload: progress });
+              },
+            });
+            broadcast({ event: 'eval.finished', payload: { report } });
+          } catch (err) {
+            broadcast({
+              event: 'eval.finished',
+              payload: {
+                runId,
+                error: err instanceof Error ? err.message : String(err),
+              },
+            });
+          } finally {
+            activeEvalRuns.delete(runId);
+          }
+        })();
+
+        return ok({
+          runId,
+          totalSteps,
+          providerIds: drivers.map(d => d.id),
+        });
+      }
+
+      case 'evals.cancel': {
+        const { runId } = z.object({ runId: z.string() }).parse(req.params);
+        const ac = activeEvalRuns.get(runId);
+        if (!ac) return ok({ cancelled: false });
+        ac.abort(new Error('benchmark cancelled by user'));
+        return ok({ cancelled: true });
+      }
+
       case 'approvals.list': {
         const { status } = z
           .object({ status: z.enum(['pending', 'approved', 'rejected', 'conflict']).optional() })
@@ -764,6 +901,15 @@ export async function dispatchRpc(
         }
         // Vendors without a live check return verified: false so the UI never claims live verification (H6).
         return ok({ verified: false, mode: 'config', locality: driver.capabilities.locality });
+      }
+
+      case 'providers.setDefault': {
+        const { id } = z.object({ id: z.string().min(1) }).parse(req.params);
+        engine.router.setDefault(id);
+        const cfg = loadCounselConfig(env);
+        saveCounselConfig({ ...cfg, defaultProvider: id }, env);
+        broadcast({ event: 'providers.updated', payload: { defaultProviderId: id } });
+        return ok({ defaultProviderId: id });
       }
 
       case 'providers.probe':
@@ -1147,6 +1293,7 @@ export async function startDaemon(opts: DaemonOptions): Promise<RunningDaemon> {
   const mcpManager = persisted.mcpManager;
   const oauthStates = new OAuthStateStore();
   const activeBatches = new Map<string, AbortController>();
+  const activeEvalRuns = new Map<string, AbortController>();
   const allowNullOrigin = opts.allowNullOrigin === true;
 
   // Bind engine WITHOUT reconciling runs yet until the port bind succeeds (H6).
@@ -1284,6 +1431,7 @@ export async function startDaemon(opts: DaemonOptions): Promise<RunningDaemon> {
             mcpManager,
             oauthStates,
             activeBatches,
+            activeEvalRuns,
             broadcast,
             getBaseUrl: () => `http://127.0.0.1:${srv.port}`,
             secrets,
@@ -1490,6 +1638,7 @@ export async function startDaemon(opts: DaemonOptions): Promise<RunningDaemon> {
             mcpManager,
             oauthStates,
             activeBatches,
+            activeEvalRuns,
             broadcast,
             getBaseUrl: () => `http://127.0.0.1:${server.port}`,
             secrets,
@@ -1535,6 +1684,8 @@ export async function startDaemon(opts: DaemonOptions): Promise<RunningDaemon> {
       unsubscribe();
       for (const ac of activeBatches.values()) ac.abort(new Error('daemon stopping'));
       activeBatches.clear();
+      for (const ac of activeEvalRuns.values()) ac.abort(new Error('daemon stopping'));
+      activeEvalRuns.clear();
       await mcpManager.closeAll();
       for (const ws of sockets) ws.close();
       sockets.clear();

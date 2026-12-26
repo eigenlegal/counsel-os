@@ -18,7 +18,7 @@ import {
   redlineOutputName,
   renderReport,
 } from '@counsel-os/documents';
-import { CounselEngine } from '@counsel-os/engine';
+import { CounselEngine, generateEvalSuite, loadEvalSuite, runEvalSuite } from '@counsel-os/engine';
 import { runMcpStdio } from '@counsel-os/mcp-server';
 import { openSecretStore, readKey } from '@counsel-os/platform';
 import { createDirectDriver, FakeDriver, probeProviders } from '@counsel-os/providers';
@@ -34,6 +34,8 @@ Usage:
   counsel-os mcp [--workspace <dir>] [--allow-local-matters] [--read-only]
   counsel-os ask [--workspace <dir>] [--matter <id>] [--provider <vendor/model>] "<prompt>"
   counsel-os docket [--workspace <dir>] [--days <n>] [--json]
+  counsel-os eval generate [--workspace <dir>] [--use-model] [--json]
+  counsel-os eval run [--workspace <dir>] [--providers <id1,id2>] [--fake] [--json]
   counsel-os providers [--json]
   counsel-os docx read|extract|check|apply|compare|rounds ...
   counsel-os version`;
@@ -123,6 +125,8 @@ export async function runCli(argv: string[]): Promise<number> {
         workspace: { type: 'string' },
         port: { type: 'string' },
         provider: { type: 'string' },
+        providers: { type: 'string' },
+        'use-model': { type: 'boolean' },
         matter: { type: 'string' },
         days: { type: 'string' },
         json: { type: 'boolean' },
@@ -170,6 +174,98 @@ export async function runCli(argv: string[]): Promise<number> {
       }
     }
     return 0;
+  }
+
+  if (cmd === 'eval') {
+    const sub = rest[0] ?? 'run';
+    const secrets = openSecretStore();
+    const persisted = loadPersistedRuntimeConfig(secrets);
+    const drivers = [...persisted.drivers];
+    if (values.fake) {
+      drivers.unshift(
+        new FakeDriver(
+          Array.from({ length: 12 }, () => ({
+            text: 'Red: Section 3 residual knowledge and Section 5 $5,000 liability cap; Section 4 24-month non-solicitation. Replace with 12 months of Fees for Customer and Vendor IP infringement indemnity. Per 18 U.S.C. § 1836 (injunction, exemplary damages, attorney fees); no California cases are attached and need verification. 48 hours security incident notice with cooperation and no admission of fault.',
+          })),
+          { id: 'fake/default' },
+        ),
+      );
+    }
+    const engine = new CounselEngine({
+      workspaceRoot,
+      drivers,
+      defaultProviderId: values.fake ? 'fake/default' : persisted.defaultProviderId,
+      connectors: persisted.connectors,
+    });
+    try {
+      if (sub === 'generate') {
+        const generatorDriver = values['use-model']
+          ? engine.router.get(engine.router.getDefaultId() ?? '') ?? engine.router.list()[0]
+          : undefined;
+        const suite = await generateEvalSuite({
+          workspace: engine.workspace,
+          workspaceLocality: engine.getWorkspaceLocality(),
+          ...(generatorDriver ? { generatorDriver } : {}),
+        });
+        if (values.json) {
+          console.log(JSON.stringify(suite, null, 2));
+        } else {
+          console.log(`Generated ${suite.cases.length} eval cases -> evals/suite.json`);
+          for (const c of suite.cases) {
+            console.log(`  - [${c.task}] ${c.title} (${c.sourceLabel}, ${c.checks.length} checks)`);
+          }
+        }
+        return 0;
+      }
+
+      if (sub === 'run') {
+        let suite = loadEvalSuite(engine.workspace).suite;
+        if (!suite) {
+          suite = await generateEvalSuite({
+            workspace: engine.workspace,
+            workspaceLocality: engine.getWorkspaceLocality(),
+          });
+        }
+        const wantedIds = values.providers
+          ? values.providers.split(',').map(s => s.trim()).filter(Boolean)
+          : null;
+        const selectedDrivers = wantedIds
+          ? wantedIds.map(id => {
+              const d = engine.router.get(id);
+              if (!d) throw new Error(`Unknown provider: ${id}`);
+              return d;
+            })
+          : engine.router.list();
+        if (selectedDrivers.length === 0) {
+          console.error('No providers configured. Run with --fake or configure models in Counsel OS.');
+          return 1;
+        }
+        const report = await runEvalSuite({
+          suite,
+          drivers: selectedDrivers,
+          workspace: engine.workspace,
+          db: engine.db,
+          workspaceLocality: engine.getWorkspaceLocality(),
+        });
+        if (values.json) {
+          console.log(JSON.stringify(report, null, 2));
+        } else {
+          console.log(`Counsel OS Legal Benchmark (${report.completedSteps}/${report.totalSteps} checks)`);
+          for (const s of report.summaries) {
+            const pct = s.overallScore !== null ? `${Math.round(s.overallScore * 100)}%` : 'n/a';
+            const speed = s.medianMs !== null ? `${Math.round(s.medianMs)}ms` : 'n/a';
+            const cost = s.totalCostUsd !== null ? `$${s.totalCostUsd.toFixed(4)}` : 'local/n/a';
+            console.log(`  ${s.providerId} [${s.locality}] — ${pct} · ${speed} · ${cost} (${s.completedCases} passed/scored, ${s.skippedPrivacyCases} skipped privacy, ${s.failedCases} failed)`);
+          }
+        }
+        return 0;
+      }
+
+      console.error(`Unknown eval subcommand: ${sub}. Use "generate" or "run".`);
+      return 2;
+    } finally {
+      engine.close();
+    }
   }
 
   if (cmd === 'docket') {

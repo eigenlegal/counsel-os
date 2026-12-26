@@ -44,6 +44,7 @@ import {
   TabsTrigger,
 } from './components/ui/primitives';
 import { MarkdownContent, RedlinePreview } from './components/RichText';
+import { ModelBenchmarks } from './components/ModelBenchmarks';
 import { OnboardingWizard } from './components/OnboardingWizard';
 import { buildPracticeMarkdown, PRACTICE_TEMPLATES, type PracticeTemplate } from './components/practiceTemplates';
 
@@ -182,7 +183,7 @@ function friendlyToolName(raw: string): string {
   return TOOL_FRIENDLY_LABELS[raw] ?? raw.replace(/^mcp_[^_]+_/, '').replace(/_/g, ' ');
 }
 
-function friendlyProviderLabel(p: ProviderInfo): string {
+function friendlyProviderLabel(p: { id: string; locality: string; capabilities?: { auth?: string } }): string {
   const modelPart = p.id.includes('/') ? p.id.slice(p.id.indexOf('/') + 1) : p.id;
   const loc = p.locality === 'local' ? 'Local' : ENTERPRISE_AUTHS.has(p.capabilities?.auth ?? '') ? 'Enterprise' : 'Cloud';
   const map: Record<string, string> = {
@@ -338,7 +339,9 @@ export function App({ client }: { client: CounselClient }) {
   const [connectorTokens, setConnectorTokens] = useState<Record<string, string>>({});
   const [connectorMsg, setConnectorMsg] = useState<string>('');
   const [providers, setProviders] = useState<ProviderInfo[]>([]);
+  const [defaultProviderId, setDefaultProviderId] = useState<string | null>(null);
   const [selectedProvider, setSelectedProvider] = useState<string>('');
+  const [modelsTab, setModelsTab] = useState<'setup' | 'benchmarks'>('setup');
   const [probeReports, setProbeReports] = useState<ProviderCapabilityReport[]>([]);
   const [scoreboard, setScoreboard] = useState<ScoreboardRow[]>([]);
   const [mcpServers, setMcpServers] = useState<ExternalMcpServerItem[]>([]);
@@ -517,6 +520,7 @@ export function App({ client }: { client: CounselClient }) {
     if (info.workspaceRoot) setWorkspaceRoot(info.workspaceRoot);
     if (info.secretStorage) setSecretStorage(info.secretStorage);
     setProviders(info.providers);
+    setDefaultProviderId(info.defaultProviderId ?? info.providers[0]?.id ?? null);
     setProbeReports(probe);
     setSelectedProvider(prev => {
       if (prev && info.providers.some(p => p.id === prev)) return prev;
@@ -2655,7 +2659,7 @@ export function App({ client }: { client: CounselClient }) {
                   <div>
                     <h2 className="page-title">Models &amp; Keys</h2>
                     <div className="muted" style={{ marginTop: 4 }}>
-                      Connect any cloud, enterprise, or private local AI model.{' '}
+                      Connect any cloud, enterprise, or private local AI model, and compare them on your auto-generated legal benchmark suite.{' '}
                       {secretStorage === 'keychain'
                         ? 'Keys are stored encrypted in your Mac Keychain.'
                         : secretStorage === 'libsecret'
@@ -2667,6 +2671,18 @@ export function App({ client }: { client: CounselClient }) {
                     Guided Setup Wizard
                   </Button>
                 </div>
+
+                <Tabs
+                  value={modelsTab}
+                  onValueChange={v => setModelsTab(v as 'setup' | 'benchmarks')}
+                  style={{ display: 'flex', flexDirection: 'column', gap: 16 }}
+                >
+                  <TabsList>
+                    <TabsTrigger value="setup">Models &amp; Setup</TabsTrigger>
+                    <TabsTrigger value="benchmarks">Model Benchmarks</TabsTrigger>
+                  </TabsList>
+
+                  <TabsContent value="setup" style={{ gap: 16 }}>
 
                 {detectedLocalProvider && (
                   <Card tone="forest" className="onboard-local-hero">
@@ -2913,6 +2929,28 @@ export function App({ client }: { client: CounselClient }) {
                     ))}
                   </div>
                 </Disclosure>
+                  </TabsContent>
+
+                  <TabsContent value="benchmarks" style={{ gap: 16 }}>
+                    <ModelBenchmarks
+                      client={client}
+                      providers={providers}
+                      defaultProviderId={defaultProviderId}
+                      friendlyLabel={friendlyProviderLabel}
+                      onDefaultChanged={async nextDefaultId => {
+                        setDefaultProviderId(nextDefaultId);
+                        setSelectedProvider(nextDefaultId);
+                        await refreshAll();
+                      }}
+                      onScoresUpdated={async () => {
+                        const res = await client
+                          .call<{ rows: ScoreboardRow[] }>('evals.scoreboard')
+                          .catch(() => ({ rows: [] as ScoreboardRow[] }));
+                        setScoreboard(res.rows);
+                      }}
+                    />
+                  </TabsContent>
+                </Tabs>
               </div>
             )}
           </main>

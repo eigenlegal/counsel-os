@@ -1,3 +1,4 @@
 export * from './classify';
 export * from './tools';
 export * from './engine';
+export * from './evals';

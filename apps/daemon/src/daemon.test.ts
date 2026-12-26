@@ -419,6 +419,36 @@ describe('@counsel-os/daemon', () => {
       const wsInfo = await rpc('workspace.info');
       expect(wsInfo.ok).toBe(true);
       expect(['keychain', 'libsecret', 'file']).toContain((wsInfo.result as { secretStorage: string }).secretStorage);
+
+      // Auto-generated eval suite RPCs: evals.suite -> evals.generate -> evals.run (WS streaming) -> evals.lastRun
+      const suiteRes = await rpc('evals.suite');
+      expect(suiteRes.ok).toBe(true);
+      const suiteCases = (suiteRes.result as { suite: { cases: Array<{ id: string }> } }).suite.cases;
+      expect(suiteCases.length).toBeGreaterThanOrEqual(4);
+
+      const evalWs = new WebSocket(d.wsUrl);
+      const evalFinished = new Promise<{ report: { status: string; completedSteps: number } }>((resolveEval, rejectEval) => {
+        evalWs.onopen = () => evalWs.send(JSON.stringify({ type: 'auth', token: d.token }));
+        evalWs.onerror = rejectEval;
+        evalWs.onmessage = ev => {
+          const msg = JSON.parse(String(ev.data)) as { event?: string; payload?: unknown };
+          if (msg.event === 'auth.ok') {
+            void rpc('evals.run', { caseIds: [suiteCases[0]!.id] }).then(r => {
+              expect(r.ok).toBe(true);
+            });
+          } else if (msg.event === 'eval.finished') {
+            resolveEval(msg.payload as { report: { status: string; completedSteps: number } });
+          }
+        };
+      });
+      const evalDone = await evalFinished;
+      evalWs.close();
+      expect(evalDone.report.status).toBe('completed');
+      expect(evalDone.report.completedSteps).toBe(1);
+
+      const lastRunRes = await rpc('evals.lastRun');
+      expect(lastRunRes.ok).toBe(true);
+      expect((lastRunRes.result as { report: { completedSteps: number } }).report.completedSteps).toBe(1);
     } finally {
       await d.stop();
       rmSync(homeDir, { recursive: true, force: true });
