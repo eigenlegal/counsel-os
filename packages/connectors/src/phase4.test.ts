@@ -16,6 +16,7 @@ import {
   listDriveFiles,
   listOneDriveFiles,
   microsoft365OAuthConfig,
+  OAuthRefreshError,
   OAuthStateStore,
   refreshOAuthToken,
   resolveMcpServerLocality,
@@ -126,6 +127,30 @@ describe('Phase 4: External MCP Client & Cloud OAuth Connectors', () => {
     expect(refreshed.accessToken).toBe('new-tok');
     expect(refreshed.refreshToken).toBe('ref-1');
     expect(refreshed.tenant).toBe('contoso-tenant');
+
+    // Blocker 4: 503 transient failure has invalidGrant=false; 400 invalid_grant has invalidGrant=true
+    try {
+      await refreshOAuthToken(googleDriveOAuthConfig('g-cid'), {
+        refreshToken: 'ref-1',
+        transport: (async () => new Response('Service Unavailable', { status: 503 })) as unknown as typeof fetch,
+      });
+      throw new Error('expected 503 failure');
+    } catch (err) {
+      expect(err).toBeInstanceOf(OAuthRefreshError);
+      expect((err as OAuthRefreshError).invalidGrant).toBe(false);
+    }
+
+    try {
+      await refreshOAuthToken(googleDriveOAuthConfig('g-cid'), {
+        refreshToken: 'ref-1',
+        transport: (async () =>
+          new Response(JSON.stringify({ error: 'invalid_grant' }), { status: 400 })) as unknown as typeof fetch,
+      });
+      throw new Error('expected invalid_grant failure');
+    } catch (err) {
+      expect(err).toBeInstanceOf(OAuthRefreshError);
+      expect((err as OAuthRefreshError).invalidGrant).toBe(true);
+    }
   });
 
   test('OAuth PKCE & CSRF state store enforces single-use state and exchanges codes cleanly', async () => {

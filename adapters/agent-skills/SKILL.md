@@ -34,4 +34,4 @@ Add the following stdio MCP server configuration to your client (Cursor, Codex, 
 - **Practice & Matter Memory:** `workspace_list`, `workspace_read`, `workspace_search`, `matter_write`, `propose_update` (creates a Review Slip for lawyer approval before touching `practice/practice.md` or `counterparties/`).
 - **Docket & Deadlines:** `docket_sweep` and `counsel://docket`.
 - **Live Primary Law:** `ecfr_lookup` (eCFR XML), `uscode_lookup` (uscode.house.gov), `courtlistener_search` (Free Law Project v4), `edgar_search` (SEC EDGAR Exhibit 10 precedent), `public_web_fetch`.
-- **Methodology & Prompts:** Built-in MCP prompts `review-contract`, `redline-document`, and `docket-sweep`, plus `read_primitive` for on-demand legal workflow primitives (`review`, `redline`, `draft`, `negotiate`, `research`, `diligence`, `triage`, `intake`, `docket`).
+- **Methodology & Prompts:** Built-in MCP prompts `review-contract`, `redline-document`, and `docket-sweep`, plus `read_primitive` for on-demand legal workflow primitives (`read`, `research`, `evaluate`, `draft`, `redline`, `remember`).

@@ -79,4 +79,33 @@ describe('@counsel-os/mcp-server', () => {
       await server.close();
     }
   });
+
+  test('Blocker 3: allowLocalMatters=true allows reading local_only matters while blocking all cloud tools', async () => {
+    const secret = engine.createMatter({ title: 'Local Only Matter', locality: 'local_only' });
+    engine.workspace.writeText(`matters/${secret.id}/notes.md`, 'LOCAL-OK-123');
+
+    const server = createCounselMcpServer(engine, { allowLocalMatters: true });
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    const client = new Client({ name: 'local-host', version: '1.0.0' });
+    await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
+
+    try {
+      const { tools } = await client.listTools();
+      expect(tools.some(t => t.name === 'workspace_read')).toBe(true);
+      // Cloud tools must be absent under local_only policy so local_only text can never leak
+      expect(tools.some(t => t.name === 'web_search')).toBe(false);
+      expect(tools.some(t => t.name === 'public_web_fetch')).toBe(false);
+      expect(tools.some(t => t.name === 'ecfr_lookup')).toBe(false);
+
+      const res = await client.callTool({
+        name: 'workspace_read',
+        arguments: { path: `matters/${secret.id}/notes.md` },
+      });
+      expect(res.isError).toBeFalsy();
+      expect(JSON.stringify(res.content)).toContain('LOCAL-OK-123');
+    } finally {
+      await client.close();
+      await server.close();
+    }
+  });
 });

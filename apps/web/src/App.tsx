@@ -220,9 +220,9 @@ export function App({ client }: { client: CounselClient }) {
   const [oauthTenant, setOauthTenant] = useState('common');
   const [cloudBrowseId, setCloudBrowseId] = useState<'google_drive' | 'microsoft_365' | null>(null);
   const [cloudFiles, setCloudFiles] = useState<CloudFileItem[]>([]);
-  const [activeBatchId, setActiveBatchId] = useState<string | null>(null);
-  const [batchProgress, setBatchProgress] = useState<string>('');
-  const [batchSummary, setBatchSummary] = useState<string>('');
+  const [activeBatchByMatter, setActiveBatchByMatter] = useState<Record<string, string>>({});
+  const [batchProgressByMatter, setBatchProgressByMatter] = useState<Record<string, string>>({});
+  const [batchSummaryByMatter, setBatchSummaryByMatter] = useState<Record<string, string>>({});
   const [docket, setDocket] = useState<DocketReport | null>(null);
 
   // Your Practice editor state with unsaved-draft preservation & conflict recovery (M4)
@@ -284,6 +284,9 @@ export function App({ client }: { client: CounselClient }) {
   );
   const practiceDirty = practiceLoaded && practiceText !== savedPracticeText;
   const activeRunId = activeThreadId ? runningByThread[activeThreadId] ?? null : null;
+  const activeBatchId = activeMatterId ? activeBatchByMatter[activeMatterId] ?? null : null;
+  const batchProgress = activeMatterId ? batchProgressByMatter[activeMatterId] ?? '' : '';
+  const batchSummary = activeMatterId ? batchSummaryByMatter[activeMatterId] ?? '' : '';
 
   const currentVendorReport = useMemo(
     () => probeReports.find(r => r.vendor === cfgVendor),
@@ -311,8 +314,6 @@ export function App({ client }: { client: CounselClient }) {
     setSelectedDocPath(null);
     setDocPreview('');
     setQaSummary('');
-    setBatchSummary('');
-    setBatchProgress('');
     setActionError(null);
     setPendingPolicyConfirm(null);
   }
@@ -408,8 +409,10 @@ export function App({ client }: { client: CounselClient }) {
       prevStatusRef.current = status;
       setConnStatus(status);
       if (status === 'connected' && prev === 'reconnecting') {
-        // Resync state after outage and clear any stale running indicators (H6).
+        // Resync state after outage and clear any stale running / batch indicators (H6, Blocker 1).
         setRunningByThread({});
+        setActiveBatchByMatter({});
+        setBatchProgressByMatter({});
         activeStreamsRef.current.clear();
         void refreshAll();
         if (activeThreadIdRef.current) {
@@ -506,26 +509,53 @@ export function App({ client }: { client: CounselClient }) {
       } else if (notif.event === 'connector.updated') {
         setConnectors(notif.payload as ConnectorStatus[]);
       } else if (notif.event === 'batch.progress') {
-        const bp = notif.payload as { batchId: string; completed: number; total: number; item: { label: string; status: string } };
-        setBatchProgress(`Triaged ${bp.completed}/${bp.total} (${bp.item.label}: ${bp.item.status})`);
+        const bp = notif.payload as {
+          batchId: string;
+          matterId?: string | null;
+          completed: number;
+          total: number;
+          item: { label: string; status: string };
+        };
+        if (bp.matterId) {
+          const mid = bp.matterId;
+          setBatchProgressByMatter(prev => ({
+            ...prev,
+            [mid]: `Triaged ${bp.completed}/${bp.total} (${bp.item.label}: ${bp.item.status})`,
+          }));
+        }
       } else if (notif.event === 'batch.finished') {
         const bf = notif.payload as {
           batchId: string;
           parentThreadId: string;
+          matterId?: string | null;
           status: string;
           error?: string;
           results: Array<{ label: string; status: string; output?: unknown; error?: string }>;
         };
-        setActiveBatchId(prev => (prev === bf.batchId ? null : prev));
-        setBatchProgress('');
-        if (bf.error) {
+        const mid = bf.matterId;
+        if (mid) {
+          setActiveBatchByMatter(prev => {
+            if (prev[mid] !== bf.batchId) return prev;
+            const next = { ...prev };
+            delete next[mid];
+            return next;
+          });
+          setBatchProgressByMatter(prev => {
+            const next = { ...prev };
+            delete next[mid];
+            return next;
+          });
+          if (!bf.error) {
+            setBatchSummaryByMatter(prev => ({
+              ...prev,
+              [mid]: bf.results
+                .map(r => `• ${r.label} [${r.status}]: ${String(r.output ?? r.error ?? '').slice(0, 220)}`)
+                .join('\n'),
+            }));
+          }
+        }
+        if (bf.error && (!mid || mid === activeMatterIdRef.current)) {
           setActionError(`Batch triage failed: ${bf.error}`);
-        } else {
-          setBatchSummary(
-            bf.results
-              .map(r => `• ${r.label} [${r.status}]: ${String(r.output ?? r.error ?? '').slice(0, 220)}`)
-              .join('\n'),
-          );
         }
         if (bf.parentThreadId === activeThreadIdRef.current) {
           void loadThreadEvents(bf.parentThreadId);
@@ -696,6 +726,8 @@ export function App({ client }: { client: CounselClient }) {
 
   async function loadDocumentPreview(path: string) {
     const seq = ++docPreviewSeqRef.current;
+    // Also invalidate any in-flight Mechanical QA from a previously selected document (Blocker 1).
+    qaSeqRef.current += 1;
     const matterId = activeMatterIdRef.current;
     setSelectedDocPath(path);
     setStudioOpen(true);
@@ -904,19 +936,29 @@ export function App({ client }: { client: CounselClient }) {
   }
 
   async function handleBatchTriageMatterFiles() {
-    if (!activeMatterId || activeBatchId) return;
+    const targetMatterId = activeMatterIdRef.current;
+    if (!targetMatterId || activeBatchByMatter[targetMatterId]) return;
     const docs = matterFiles.filter(f => f.kind === 'file' && !f.path.endsWith('/matter.md'));
     if (docs.length === 0) return;
-    setBatchSummary('');
-    setBatchProgress('Starting batch triage…');
+    setBatchSummaryByMatter(prev => ({ ...prev, [targetMatterId]: '' }));
+    setBatchProgressByMatter(prev => ({ ...prev, [targetMatterId]: 'Starting batch triage…' }));
     setActionError(null);
     try {
       let threadId = activeThreadIdRef.current;
       if (!threadId) {
         const created = await client.call<ThreadSummary>('threads.create', {
           title: `Batch Triage (${docs.length} files)`,
-          matterId: activeMatterId,
+          matterId: targetMatterId,
         });
+        // Guard against switching matters while threads.create was in flight (Blocker 1).
+        if (activeMatterIdRef.current !== targetMatterId) {
+          setBatchProgressByMatter(prev => {
+            const next = { ...prev };
+            delete next[targetMatterId];
+            return next;
+          });
+          return;
+        }
         threadId = created.id;
         activeThreadIdRef.current = threadId;
         setActiveThreadId(threadId);
@@ -925,7 +967,7 @@ export function App({ client }: { client: CounselClient }) {
       const slice = docs.slice(0, 20);
       const started = await client.call<{ batchId: string; total: number }>('runs.batch', {
         parentThreadId: threadId,
-        expectedMatterId: activeMatterId,
+        expectedMatterId: targetMatterId,
         ...(selectedProvider ? { providerId: selectedProvider } : {}),
         items: slice.map(f => ({
           label: f.path.split('/').pop() ?? f.path,
@@ -933,15 +975,23 @@ export function App({ client }: { client: CounselClient }) {
           task: 'review',
         })),
       });
-      setActiveBatchId(started.batchId);
-      setBatchProgress(
-        docs.length > 20
-          ? `Triaging first 20 of ${docs.length} files (0/20)…`
-          : `Triaging 0/${started.total}…`,
-      );
+      setActiveBatchByMatter(prev => ({ ...prev, [targetMatterId]: started.batchId }));
+      setBatchProgressByMatter(prev => ({
+        ...prev,
+        [targetMatterId]:
+          docs.length > 20
+            ? `Triaging first 20 of ${docs.length} files (0/20)…`
+            : `Triaging 0/${started.total}…`,
+      }));
     } catch (err) {
-      setBatchProgress('');
-      setActionError(err instanceof Error ? err.message : String(err));
+      setBatchProgressByMatter(prev => {
+        const next = { ...prev };
+        delete next[targetMatterId];
+        return next;
+      });
+      if (activeMatterIdRef.current === targetMatterId) {
+        setActionError(err instanceof Error ? err.message : String(err));
+      }
     }
   }
 
@@ -2062,7 +2112,23 @@ export function App({ client }: { client: CounselClient }) {
                   activeBatchId ? (
                     <button
                       className="btn btn-sm"
-                      onClick={() => void client.call('runs.cancelBatch', { batchId: activeBatchId })}
+                      onClick={async () => {
+                        const mid = activeMatterId;
+                        const bid = activeBatchId;
+                        const res = await client.call<{ cancelled: boolean }>('runs.cancelBatch', { batchId: bid });
+                        if (!res.cancelled && mid) {
+                          setActiveBatchByMatter(prev => {
+                            const next = { ...prev };
+                            delete next[mid];
+                            return next;
+                          });
+                          setBatchProgressByMatter(prev => {
+                            const next = { ...prev };
+                            delete next[mid];
+                            return next;
+                          });
+                        }
+                      }}
                     >
                       Stop Batch
                     </button>

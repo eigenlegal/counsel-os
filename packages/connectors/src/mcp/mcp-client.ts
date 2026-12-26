@@ -130,7 +130,14 @@ export class ExternalMcpManager {
   private readonly configs = new Map<string, ExternalMcpServerConfig>();
   private readonly connections = new Map<string, ActiveConnection>();
   private readonly errors = new Map<string, string>();
+  private readonly generations = new Map<string, number>();
   private readonly secrets?: SecretStore;
+
+  private bumpGeneration(id: string): number {
+    const next = (this.generations.get(id) ?? 0) + 1;
+    this.generations.set(id, next);
+    return next;
+  }
 
   constructor(initial: ExternalMcpServerConfig[] = [], secrets?: SecretStore) {
     this.secrets = secrets;
@@ -182,6 +189,7 @@ export class ExternalMcpManager {
     if (cfg.transport === 'stdio' && !cfg.command?.trim()) {
       throw new Error('stdio MCP server requires a non-empty command.');
     }
+    this.bumpGeneration(cfg.id);
     await this.disconnect(cfg.id);
     this.configs.set(cfg.id, cfg);
     this.errors.delete(cfg.id);
@@ -189,6 +197,7 @@ export class ExternalMcpManager {
   }
 
   async remove(id: string): Promise<boolean> {
+    this.bumpGeneration(id);
     await this.disconnect(id);
     this.errors.delete(id);
     this.secrets?.delete(`mcp_creds:${id}`);
@@ -200,6 +209,7 @@ export class ExternalMcpManager {
     if (!existing) throw new Error(`unknown external MCP server: ${id}`);
     this.configs.set(id, { ...existing, enabled });
     if (!enabled) {
+      this.bumpGeneration(id);
       await this.disconnect(id);
     }
     return this.listStatus().find(s => s.id === id)!;
@@ -219,6 +229,7 @@ export class ExternalMcpManager {
     if (!cfg) throw new Error(`unknown external MCP server: ${id}`);
     if (!cfg.enabled) throw new Error(`external MCP server "${id}" is disabled`);
 
+    const myGen = this.bumpGeneration(id);
     await this.disconnect(id);
     this.errors.delete(id);
 
@@ -227,7 +238,9 @@ export class ExternalMcpManager {
     const envVars = overrideCreds?.env ?? stored.env;
 
     const client = new Client({ name: 'counsel-os-client', version: '2.0.0-alpha.0' }, { capabilities: {} });
-    let closeTransport: () => Promise<void>;
+    let closeTransport: () => Promise<void> = async () => {
+      await client.close().catch(() => {});
+    };
 
     const markDisconnected = (reason?: string) => {
       const current = this.connections.get(id);
@@ -245,8 +258,13 @@ export class ExternalMcpManager {
           env: augmentedStdioEnv(envVars),
           stderr: 'pipe',
         });
+        // Only `onclose` removes a connection; non-fatal `onerror` events (e.g. stdout log lines or SSE hiccups) only record `lastError` (Blocker 2).
         transport.onclose = () => markDisconnected('MCP server process closed');
-        transport.onerror = err => markDisconnected(err instanceof Error ? err.message : String(err));
+        transport.onerror = err => {
+          if (this.generations.get(id) === myGen) {
+            this.errors.set(id, err instanceof Error ? err.message : String(err));
+          }
+        };
         await client.connect(transport);
         closeTransport = async () => {
           transport.onclose = undefined;
@@ -262,7 +280,11 @@ export class ExternalMcpManager {
           ...(headers && Object.keys(headers).length > 0 ? { requestInit: { headers } } : {}),
         });
         transport.onclose = () => markDisconnected('MCP HTTP connection closed');
-        transport.onerror = err => markDisconnected(err instanceof Error ? err.message : String(err));
+        transport.onerror = err => {
+          if (this.generations.get(id) === myGen) {
+            this.errors.set(id, err instanceof Error ? err.message : String(err));
+          }
+        };
         await client.connect(transport);
         closeTransport = async () => {
           transport.onclose = undefined;
@@ -270,6 +292,11 @@ export class ExternalMcpManager {
           await client.close().catch(() => {});
           await transport.close().catch(() => {});
         };
+      }
+
+      if (this.generations.get(id) !== myGen) {
+        await closeTransport();
+        return this.listStatus().find(s => s.id === id) ?? { ...cfg, effectiveLocality: resolveMcpServerLocality(cfg), connected: false, toolCount: 0, hasCredentials: false };
       }
 
       // Paginate through all pages of listTools (L5).
@@ -286,6 +313,12 @@ export class ExternalMcpManager {
         }
         if (!listed.nextCursor) break;
         cursor = listed.nextCursor;
+      }
+
+      // Discard superseded connection if server was reconfigured/removed while connecting (Blocker 5).
+      if (this.generations.get(id) !== myGen) {
+        await closeTransport();
+        return this.listStatus().find(s => s.id === id) ?? { ...cfg, effectiveLocality: resolveMcpServerLocality(cfg), connected: false, toolCount: 0, hasCredentials: false };
       }
 
       const effectiveLocality = resolveMcpServerLocality(cfg);

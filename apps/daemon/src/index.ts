@@ -22,6 +22,7 @@ import {
   listDriveFiles,
   listOneDriveFiles,
   microsoft365OAuthConfig,
+  OAuthRefreshError,
   OAuthStateStore,
   refreshOAuthToken,
   type OAuthTokens,
@@ -254,8 +255,10 @@ async function getValidCloudAccessToken(
     throw new Error(`${id} session expired and no refresh token is available; please sign in again.`);
   }
   const envKey = id === 'google_drive' ? 'GOOGLE_OAUTH_CLIENT_ID' : 'MICROSOFT_OAUTH_CLIENT_ID';
+  const secretEnvKey =
+    id === 'google_drive' ? 'GOOGLE_OAUTH_CLIENT_SECRET' : 'MICROSOFT_OAUTH_CLIENT_SECRET';
   const clientId = secrets.get(`oauth_client:${id}`) ?? env[envKey] ?? '';
-  const clientSecret = secrets.get(`oauth_secret:${id}`) ?? undefined;
+  const clientSecret = secrets.get(`oauth_secret:${id}`) ?? env[secretEnvKey] ?? undefined;
   const cfg =
     id === 'google_drive'
       ? googleDriveOAuthConfig(clientId)
@@ -268,10 +271,16 @@ async function getValidCloudAccessToken(
     });
     secrets.set(`oauth:${id}`, JSON.stringify(refreshed));
     return refreshed.accessToken;
-  } catch {
-    secrets.delete(`oauth:${id}`);
-    connectors.setCloudConnected(id, false);
-    throw new Error(`${id} token refresh failed; please sign in again.`);
+  } catch (err) {
+    // Only revoke stored credentials on explicit `invalid_grant`; keep refresh token on transient 5xx/offline failures (Blocker 4).
+    if (err instanceof OAuthRefreshError && err.invalidGrant) {
+      secrets.delete(`oauth:${id}`);
+      connectors.setCloudConnected(id, false);
+      throw new Error(`${id} session was revoked (invalid_grant); please sign in again.`);
+    }
+    throw new Error(
+      `${id} token refresh temporarily failed (${err instanceof Error ? err.message : String(err)}). Check network connectivity and retry.`,
+    );
   }
 }
 
@@ -482,7 +491,7 @@ export async function dispatchRpc(
         activeBatches.set(batchId, ac);
         broadcast({
           event: 'batch.started',
-          payload: { batchId, parentThreadId: input.parentThreadId, total: input.items.length },
+          payload: { batchId, parentThreadId: input.parentThreadId, matterId: thread.matterId, total: input.items.length },
         });
 
         // Execute batch asynchronously so long batches never hit the 30s RPC timeout (H6).
@@ -497,7 +506,14 @@ export async function dispatchRpc(
               onItemComplete(item, completed, total) {
                 broadcast({
                   event: 'batch.progress',
-                  payload: { batchId, parentThreadId: input.parentThreadId, completed, total, item },
+                  payload: {
+                    batchId,
+                    parentThreadId: input.parentThreadId,
+                    matterId: thread.matterId,
+                    completed,
+                    total,
+                    item,
+                  },
                 });
               },
             });
@@ -512,6 +528,7 @@ export async function dispatchRpc(
               payload: {
                 batchId,
                 parentThreadId: input.parentThreadId,
+                matterId: thread.matterId,
                 status: ac.signal.aborted ? 'cancelled' : 'completed',
                 results,
               },
@@ -522,6 +539,7 @@ export async function dispatchRpc(
               payload: {
                 batchId,
                 parentThreadId: input.parentThreadId,
+                matterId: thread.matterId,
                 status: 'failed',
                 error: err instanceof Error ? err.message : String(err),
                 results: [],

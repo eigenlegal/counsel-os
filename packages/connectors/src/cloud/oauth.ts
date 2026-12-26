@@ -158,7 +158,16 @@ export async function exchangeAuthorizationCode(
   };
 }
 
-/** Refreshes an expired OAuth access token using the stored refresh token (H5, L3). */
+export class OAuthRefreshError extends Error {
+  readonly invalidGrant: boolean;
+  constructor(message: string, opts: { invalidGrant: boolean }) {
+    super(message);
+    this.name = 'OAuthRefreshError';
+    this.invalidGrant = opts.invalidGrant;
+  }
+}
+
+/** Refreshes an expired OAuth access token using the stored refresh token (H5, L3, Blocker 4). */
 export async function refreshOAuthToken(
   cfg: OAuthProviderConfig,
   opts: {
@@ -190,7 +199,16 @@ export async function refreshOAuthToken(
   });
   const buf = await readBoundedResponse(res, MAX_TOKEN_RESPONSE_BYTES, sig);
   if (!res.ok) {
-    throw new Error(`OAuth token refresh failed (${res.status})`);
+    let oauthErr = '';
+    try {
+      const errBody = JSON.parse(buf.toString('utf8')) as { error?: unknown };
+      if (typeof errBody.error === 'string') oauthErr = errBody.error;
+    } catch {
+      /* non-JSON error body */
+    }
+    throw new OAuthRefreshError(`OAuth token refresh failed (${res.status}${oauthErr ? `: ${oauthErr}` : ''})`, {
+      invalidGrant: res.status === 400 && oauthErr === 'invalid_grant',
+    });
   }
   const parsed = JSON.parse(buf.toString('utf8')) as {
     access_token?: string;

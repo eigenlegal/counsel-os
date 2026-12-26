@@ -52,9 +52,11 @@ export function createCounselMcpServer(engine: CounselEngine, opts: CounselMcpOp
   const driver = syntheticClientDriver(allowLocalMatters);
   const wsLocality = engine.getWorkspaceLocality();
   const policy: MatterPolicy = {
-    locality: wsLocality,
+    // When --allow-local-matters is explicitly enabled for a strictly local MCP host,
+    // use local_only policy so local matters are readable AND cloud tools remain blocked (Blocker 3 + C2).
+    locality: allowLocalMatters ? 'local_only' : wsLocality,
     interactionMode: opts.readOnly ? 'advisory' : 'working',
-    source: wsLocality === 'standard' ? 'default' : 'workspace',
+    source: allowLocalMatters ? 'workspace' : wsLocality === 'standard' ? 'default' : 'workspace',
     ...(opts.matterId ? { matterId: opts.matterId } : {}),
   };
 
