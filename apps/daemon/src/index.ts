@@ -13,11 +13,18 @@ import {
 import {
   buildOAuthAuthorizeUrl,
   ConnectorRegistry,
+  downloadDriveFile,
+  downloadOneDriveFile,
   exchangeAuthorizationCode,
   ExternalMcpManager,
   googleDriveOAuthConfig,
+  isTokenExpiringSoon,
+  listDriveFiles,
+  listOneDriveFiles,
   microsoft365OAuthConfig,
   OAuthStateStore,
+  refreshOAuthToken,
+  type OAuthTokens,
 } from '@counsel-os/connectors';
 import {
   applyRedlines,
@@ -127,7 +134,7 @@ export function loadPersistedRuntimeConfig(
       exaApiKey: secrets.get('exa') ?? undefined,
     },
   });
-  const mcpManager = new ExternalMcpManager(cfg.mcpServers);
+  const mcpManager = new ExternalMcpManager(cfg.mcpServers, secrets);
   return {
     drivers,
     ...(cfg.defaultProvider && drivers.some(d => d.id === cfg.defaultProvider)
@@ -219,6 +226,55 @@ function daemonStatePath(workspaceRoot: string, env: NodeJS.ProcessEnv): string 
   return join(counselHome(env), `daemon-${slug}.json`);
 }
 
+async function getValidCloudAccessToken(
+  id: 'google_drive' | 'microsoft_365',
+  secrets: SecretStore,
+  connectors: ConnectorRegistry,
+  env: NodeJS.ProcessEnv,
+): Promise<string> {
+  const raw = secrets.get(`oauth:${id}`);
+  if (!raw) {
+    connectors.setCloudConnected(id, false);
+    throw new Error(`${id} is not connected. Sign in from Connectors first.`);
+  }
+  let tokens: OAuthTokens;
+  try {
+    tokens = JSON.parse(raw) as OAuthTokens;
+  } catch {
+    secrets.delete(`oauth:${id}`);
+    connectors.setCloudConnected(id, false);
+    throw new Error(`Stored token for ${id} is invalid; please sign in again.`);
+  }
+  if (!isTokenExpiringSoon(tokens)) {
+    return tokens.accessToken;
+  }
+  if (!tokens.refreshToken) {
+    secrets.delete(`oauth:${id}`);
+    connectors.setCloudConnected(id, false);
+    throw new Error(`${id} session expired and no refresh token is available; please sign in again.`);
+  }
+  const envKey = id === 'google_drive' ? 'GOOGLE_OAUTH_CLIENT_ID' : 'MICROSOFT_OAUTH_CLIENT_ID';
+  const clientId = secrets.get(`oauth_client:${id}`) ?? env[envKey] ?? '';
+  const clientSecret = secrets.get(`oauth_secret:${id}`) ?? undefined;
+  const cfg =
+    id === 'google_drive'
+      ? googleDriveOAuthConfig(clientId)
+      : microsoft365OAuthConfig(clientId, tokens.tenant ?? 'common');
+  try {
+    const refreshed = await refreshOAuthToken(cfg, {
+      refreshToken: tokens.refreshToken,
+      clientSecret,
+      tenant: tokens.tenant,
+    });
+    secrets.set(`oauth:${id}`, JSON.stringify(refreshed));
+    return refreshed.accessToken;
+  } catch {
+    secrets.delete(`oauth:${id}`);
+    connectors.setCloudConnected(id, false);
+    throw new Error(`${id} token refresh failed; please sign in again.`);
+  }
+}
+
 export async function dispatchRpc(
   req: z.infer<typeof RpcRequest>,
   ctx: {
@@ -226,12 +282,14 @@ export async function dispatchRpc(
     connectors: ConnectorRegistry;
     mcpManager: ExternalMcpManager;
     oauthStates: OAuthStateStore;
+    activeBatches: Map<string, AbortController>;
+    broadcast: (notif: { event: string; payload: unknown }) => void;
     getBaseUrl: () => string;
     secrets: SecretStore;
     env: NodeJS.ProcessEnv;
   },
 ): Promise<RpcResponse> {
-  const { engine, connectors, mcpManager, oauthStates, getBaseUrl, secrets, env } = ctx;
+  const { engine, connectors, mcpManager, oauthStates, activeBatches, broadcast, getBaseUrl, secrets, env } = ctx;
   const ok = (result: unknown): RpcResponse => ({ id: req.id, ok: true, result });
   const fail = (code: string, message: string): RpcResponse => ({ id: req.id, ok: false, code, message });
 
@@ -408,13 +466,81 @@ export async function dispatchRpc(
         if (input.expectedMatterId !== undefined && thread.matterId !== input.expectedMatterId) {
           return fail('matter_mismatch', 'Active matter changed before batch triage started.');
         }
-        const results = await engine.runBatchSubtasks({
-          parentThreadId: input.parentThreadId,
-          items: input.items,
-          providerId: input.providerId,
-          concurrency: input.concurrency,
+        // Pre-validate policy & provider synchronously so refused batches fail fast with 0 empty threads (H6, M5).
+        const policy =
+          thread.matterId !== null
+            ? resolveMatterPolicyLive(engine.db, engine.workspace, thread.matterId, engine.getWorkspaceLocality())
+            : engine.db.policyForMatter(null, engine.getWorkspaceLocality(), engine.workspace);
+        engine.router.route({
+          requestedId: input.providerId,
+          task: input.items[0]?.task,
+          locality: policy.locality,
         });
-        return ok({ results });
+
+        const batchId = randomUUID();
+        const ac = new AbortController();
+        activeBatches.set(batchId, ac);
+        broadcast({
+          event: 'batch.started',
+          payload: { batchId, parentThreadId: input.parentThreadId, total: input.items.length },
+        });
+
+        // Execute batch asynchronously so long batches never hit the 30s RPC timeout (H6).
+        void (async () => {
+          try {
+            const results = await engine.runBatchSubtasks({
+              parentThreadId: input.parentThreadId,
+              items: input.items,
+              providerId: input.providerId,
+              concurrency: input.concurrency,
+              signal: ac.signal,
+              onItemComplete(item, completed, total) {
+                broadcast({
+                  event: 'batch.progress',
+                  payload: { batchId, parentThreadId: input.parentThreadId, completed, total, item },
+                });
+              },
+            });
+            const summaryText =
+              `Batch Triage (${results.length} items):\n` +
+              results
+                .map(r => `• ${r.label} [${r.status}]: ${String(r.output ?? r.error ?? '').slice(0, 400)}`)
+                .join('\n');
+            engine.db.appendEvent(input.parentThreadId, 'assistant', { content: summaryText, batchId });
+            broadcast({
+              event: 'batch.finished',
+              payload: {
+                batchId,
+                parentThreadId: input.parentThreadId,
+                status: ac.signal.aborted ? 'cancelled' : 'completed',
+                results,
+              },
+            });
+          } catch (err) {
+            broadcast({
+              event: 'batch.finished',
+              payload: {
+                batchId,
+                parentThreadId: input.parentThreadId,
+                status: 'failed',
+                error: err instanceof Error ? err.message : String(err),
+                results: [],
+              },
+            });
+          } finally {
+            activeBatches.delete(batchId);
+          }
+        })();
+
+        return ok({ batchId, total: input.items.length });
+      }
+
+      case 'runs.cancelBatch': {
+        const { batchId } = z.object({ batchId: z.string() }).parse(req.params);
+        const ac = activeBatches.get(batchId);
+        if (!ac) return ok({ cancelled: false });
+        ac.abort(new Error('batch cancelled by user'));
+        return ok({ cancelled: true });
       }
 
       case 'evals.scoreboard': {
@@ -550,10 +676,13 @@ export async function dispatchRpc(
           .object({
             id: z.enum(['google_drive', 'microsoft_365']),
             clientId: z.string().trim().min(1).optional(),
+            clientSecret: z.string().trim().min(1).optional(),
             tenant: z.string().trim().min(1).optional(),
           })
           .parse(req.params);
         const envKey = input.id === 'google_drive' ? 'GOOGLE_OAUTH_CLIENT_ID' : 'MICROSOFT_OAUTH_CLIENT_ID';
+        const secretEnvKey =
+          input.id === 'google_drive' ? 'GOOGLE_OAUTH_CLIENT_SECRET' : 'MICROSOFT_OAUTH_CLIENT_SECRET';
         const clientId = input.clientId ?? secrets.get(`oauth_client:${input.id}`) ?? env[envKey];
         if (!clientId) {
           return fail(
@@ -562,12 +691,19 @@ export async function dispatchRpc(
           );
         }
         if (input.clientId) secrets.set(`oauth_client:${input.id}`, input.clientId);
+        const clientSecret = input.clientSecret ?? secrets.get(`oauth_secret:${input.id}`) ?? env[secretEnvKey];
+        if (input.clientSecret) secrets.set(`oauth_secret:${input.id}`, input.clientSecret);
+        const tenant = input.tenant ?? 'common';
         const redirectUri = `${getBaseUrl()}/oauth/callback`;
-        const { state, codeChallenge } = oauthStates.create(input.id, redirectUri);
+        const { state, codeChallenge } = oauthStates.create(input.id, redirectUri, {
+          clientId,
+          ...(clientSecret ? { clientSecret } : {}),
+          ...(input.id === 'microsoft_365' ? { tenant } : {}),
+        });
         const cfg =
           input.id === 'google_drive'
             ? googleDriveOAuthConfig(clientId)
-            : microsoft365OAuthConfig(clientId, input.tenant ?? 'common');
+            : microsoft365OAuthConfig(clientId, tenant);
         const authorizeUrl = buildOAuthAuthorizeUrl(cfg, { redirectUri, state, codeChallenge });
         return ok({ authorizeUrl, redirectUri, state });
       }
@@ -576,25 +712,100 @@ export async function dispatchRpc(
         const { id } = z.object({ id: z.enum(['google_drive', 'microsoft_365']) }).parse(req.params);
         secrets.delete(`oauth:${id}`);
         connectors.setCloudConnected(id, false);
-        return ok(connectors.list());
+        const list = connectors.list();
+        broadcast({ event: 'connector.updated', payload: list });
+        return ok(list);
+      }
+
+      case 'connectors.cloudList': {
+        const input = z
+          .object({
+            id: z.enum(['google_drive', 'microsoft_365']),
+            query: z.string().max(200).optional(),
+            limit: z.number().int().min(1).max(50).optional(),
+          })
+          .parse(req.params);
+        if (!connectors.isEnabled(input.id)) {
+          return fail('connector_disabled', `Connector "${input.id}" is disabled.`);
+        }
+        const token = await getValidCloudAccessToken(input.id, secrets, connectors, env);
+        const files =
+          input.id === 'google_drive'
+            ? await listDriveFiles(token, { query: input.query, limit: input.limit })
+            : await listOneDriveFiles(token, { query: input.query, limit: input.limit });
+        return ok({ files });
+      }
+
+      case 'connectors.cloudImport': {
+        const input = z
+          .object({
+            id: z.enum(['google_drive', 'microsoft_365']),
+            fileId: z.string().min(1),
+            name: z.string().min(1),
+            mimeType: z.string().optional(),
+            matterId: z.string().min(1),
+          })
+          .parse(req.params);
+        if (!connectors.isEnabled(input.id)) {
+          return fail('connector_disabled', `Connector "${input.id}" is disabled.`);
+        }
+        if (!engine.db.getMatter(input.matterId)) {
+          return fail('not_found', `unknown matter: ${input.matterId}`);
+        }
+        const policy = resolveMatterPolicyLive(
+          engine.db,
+          engine.workspace,
+          input.matterId,
+          engine.getWorkspaceLocality(),
+        );
+        if (policy.locality === 'local_only') {
+          return fail('privacy_violation', 'Cloud connectors are paused for Local Only matters.');
+        }
+        const token = await getValidCloudAccessToken(input.id, secrets, connectors, env);
+        let bytes: Uint8Array;
+        let finalName = input.name;
+        if (input.id === 'google_drive') {
+          const dl = await downloadDriveFile(token, input.fileId, input.mimeType ?? 'application/octet-stream');
+          bytes = dl.bytes;
+          if (dl.exportExtension && !finalName.toLowerCase().endsWith(dl.exportExtension)) {
+            finalName += dl.exportExtension;
+          }
+        } else {
+          bytes = await downloadOneDriveFile(token, input.fileId);
+        }
+        const safeName = sanitizeFilename(finalName);
+        let relPath = `matters/${input.matterId}/originals/${safeName}`;
+        if (engine.workspace.exists(relPath)) {
+          relPath = `matters/${input.matterId}/originals/${Date.now()}-${safeName}`;
+        }
+        engine.workspace.writeBytesExclusive(relPath, bytes);
+        await engine.db.indexFile(engine.workspace, relPath).catch(() => {});
+        return ok({ path: relPath, bytes: bytes.byteLength });
       }
 
       case 'mcp.list':
         return ok(mcpManager.listStatus());
 
       case 'mcp.add': {
-        const parsed = ExternalMcpServerEntry.parse(req.params);
-        const connectNow = Boolean(
-          req.params && typeof req.params === 'object' && (req.params as { connectNow?: unknown }).connectNow === true,
-        );
-        const added = mcpManager.addOrUpdate(parsed);
+        const rawObj = (req.params && typeof req.params === 'object' ? req.params : {}) as Record<string, unknown>;
+        const parsed = ExternalMcpServerEntry.parse(rawObj);
+        const connectNow = rawObj['connectNow'] !== false;
+        const headers = z.record(z.string(), z.string()).optional().parse(rawObj['headers']);
+        const envVars = z.record(z.string(), z.string()).optional().parse(rawObj['env']);
+        if (headers || envVars) {
+          mcpManager.setCredentials(parsed.id, { ...(headers ? { headers } : {}), ...(envVars ? { env: envVars } : {}) });
+        }
+        let status = await mcpManager.addOrUpdate(parsed);
         const cfg = loadCounselConfig(env);
         saveCounselConfig({ ...cfg, mcpServers: mcpManager.snapshot() }, env);
         if (connectNow && parsed.enabled) {
-          const connected = await mcpManager.connect(parsed.id);
-          return ok(connected);
+          try {
+            status = await mcpManager.connect(parsed.id);
+          } catch {
+            status = mcpManager.listStatus().find(s => s.id === parsed.id) ?? status;
+          }
         }
-        return ok(added);
+        return ok(status);
       }
 
       case 'mcp.remove': {
@@ -612,8 +823,23 @@ export async function dispatchRpc(
         let status = await mcpManager.setEnabled(id, enabled);
         const cfg = loadCounselConfig(env);
         saveCounselConfig({ ...cfg, mcpServers: mcpManager.snapshot() }, env);
-        if (enabled && connectNow) {
+        if (enabled && connectNow !== false) {
+          try {
+            status = await mcpManager.connect(id);
+          } catch {
+            status = mcpManager.listStatus().find(s => s.id === id) ?? status;
+          }
+        }
+        return ok(status);
+      }
+
+      case 'mcp.reconnect': {
+        const { id } = z.object({ id: z.string() }).parse(req.params);
+        let status: ReturnType<ExternalMcpManager['listStatus']>[number];
+        try {
           status = await mcpManager.connect(id);
+        } catch {
+          status = mcpManager.listStatus().find(s => s.id === id)!;
         }
         return ok(status);
       }
@@ -724,6 +950,7 @@ export async function startDaemon(opts: DaemonOptions): Promise<RunningDaemon> {
   const connectors = opts.connectors ?? persisted.connectors;
   const mcpManager = persisted.mcpManager;
   const oauthStates = new OAuthStateStore();
+  const activeBatches = new Map<string, AbortController>();
   const allowNullOrigin = opts.allowNullOrigin === true;
 
   // Bind engine WITHOUT reconciling runs yet until the port bind succeeds (H6).
@@ -737,7 +964,7 @@ export async function startDaemon(opts: DaemonOptions): Promise<RunningDaemon> {
   });
 
   const sockets = new Set<ServerWebSocket<WsData>>();
-  const unsubscribe = engine.subscribe(notification => {
+  const broadcast = (notification: { event: string; payload: unknown }) => {
     const frame = JSON.stringify(notification);
     for (const ws of sockets) {
       if (ws.data.authenticated) {
@@ -748,7 +975,8 @@ export async function startDaemon(opts: DaemonOptions): Promise<RunningDaemon> {
         }
       }
     }
-  });
+  };
+  const unsubscribe = engine.subscribe(broadcast);
 
   const authOk = (req: Request): boolean => {
     const header = req.headers.get('authorization');
@@ -809,31 +1037,21 @@ export async function startDaemon(opts: DaemonOptions): Promise<RunningDaemon> {
               { status: 400, headers: safeHeaders },
             );
           }
-          const envKey =
-            pending.providerId === 'google_drive' ? 'GOOGLE_OAUTH_CLIENT_ID' : 'MICROSOFT_OAUTH_CLIENT_ID';
-          const clientId = secrets.get(`oauth_client:${pending.providerId}`) ?? env[envKey] ?? '';
           const cfg =
             pending.providerId === 'google_drive'
-              ? googleDriveOAuthConfig(clientId)
-              : microsoft365OAuthConfig(clientId);
+              ? googleDriveOAuthConfig(pending.clientId)
+              : microsoft365OAuthConfig(pending.clientId, pending.tenant ?? 'common');
           try {
             const tokens = await exchangeAuthorizationCode(cfg, {
               code,
               redirectUri: pending.redirectUri,
               codeVerifier: pending.codeVerifier,
+              clientSecret: pending.clientSecret,
+              tenant: pending.tenant,
             });
             secrets.set(`oauth:${pending.providerId}`, JSON.stringify(tokens));
             connectors.setCloudConnected(pending.providerId, true);
-            const frame = JSON.stringify({ event: 'connector.updated', payload: connectors.list() });
-            for (const ws of sockets) {
-              if (ws.data.authenticated) {
-                try {
-                  ws.send(frame);
-                } catch {
-                  /* ignore */
-                }
-              }
-            }
+            broadcast({ event: 'connector.updated', payload: connectors.list() });
             return new Response(
               '<!doctype html><html><body style="font-family:sans-serif;padding:32px"><h2>Connected to Counsel OS</h2><p>Your account is linked securely in your OS Keychain. You may close this tab and return to Counsel OS.</p></body></html>',
               { status: 200, headers: safeHeaders },
@@ -869,6 +1087,8 @@ export async function startDaemon(opts: DaemonOptions): Promise<RunningDaemon> {
             connectors,
             mcpManager,
             oauthStates,
+            activeBatches,
+            broadcast,
             getBaseUrl: () => `http://127.0.0.1:${srv.port}`,
             secrets,
             env,
@@ -1073,6 +1293,8 @@ export async function startDaemon(opts: DaemonOptions): Promise<RunningDaemon> {
             connectors,
             mcpManager,
             oauthStates,
+            activeBatches,
+            broadcast,
             getBaseUrl: () => `http://127.0.0.1:${server.port}`,
             secrets,
             env,
@@ -1086,9 +1308,10 @@ export async function startDaemon(opts: DaemonOptions): Promise<RunningDaemon> {
     throw err;
   }
 
-  // Port bind succeeded — now safely reconcile stale dead-PID runs and warm FTS5 index (H6, H10).
+  // Port bind succeeded — now safely reconcile stale dead-PID runs, warm FTS5 index, and connect enabled external MCP servers (H3, H6, H10).
   engine.db.reconcileStaleRuns();
   void engine.reindex().catch(() => {});
+  void mcpManager.connectAllEnabled().catch(() => {});
 
   const port = server.port ?? 0;
   const statePath = daemonStatePath(engine.workspace.root, env);
@@ -1114,6 +1337,8 @@ export async function startDaemon(opts: DaemonOptions): Promise<RunningDaemon> {
     mcpManager,
     async stop() {
       unsubscribe();
+      for (const ac of activeBatches.values()) ac.abort(new Error('daemon stopping'));
+      activeBatches.clear();
       await mcpManager.closeAll();
       for (const ws of sockets) ws.close();
       sockets.clear();

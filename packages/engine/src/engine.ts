@@ -583,14 +583,31 @@ export class CounselEngine {
    * inheriting the parent thread's matter & privacy policy, with full cancellation and
    * per-item error isolation (M10).
    */
-  async runBatchSubtasks(input: BatchSubtaskInput): Promise<BatchSubtaskResult[]> {
+  async runBatchSubtasks(
+    input: BatchSubtaskInput & {
+      onItemComplete?: (item: BatchSubtaskResult, completed: number, total: number) => void;
+    },
+  ): Promise<BatchSubtaskResult[]> {
     const parentThread = this.db.getThread(input.parentThreadId);
     if (!parentThread) throw new Error(`unknown parent thread: ${input.parentThreadId}`);
+
+    // Pre-check matter policy + provider routing BEFORE creating any child threads so a refused local_only batch creates 0 empty threads (M5).
+    const policy =
+      parentThread.matterId !== null
+        ? resolveMatterPolicyLive(this.db, this.workspace, parentThread.matterId, this.workspaceLocality)
+        : this.db.policyForMatter(null, this.workspaceLocality, this.workspace);
+    this.router.route({
+      requestedId: input.providerId,
+      task: input.items[0]?.task,
+      locality: policy.locality,
+    });
+
     const validParentRunId =
       input.parentRunId && this.db.getRun(input.parentRunId) ? input.parentRunId : undefined;
     const concurrency = Math.max(1, Math.min(input.concurrency ?? 4, 10));
     const results: BatchSubtaskResult[] = new Array(input.items.length);
     let nextIdx = 0;
+    let completedCount = 0;
 
     const worker = async () => {
       while (true) {
@@ -599,6 +616,8 @@ export class CounselEngine {
         const item = input.items[idx]!;
         if (input.signal?.aborted) {
           results[idx] = { label: item.label, runId: '', status: 'cancelled', output: null, error: 'batch cancelled' };
+          completedCount++;
+          input.onItemComplete?.(results[idx]!, completedCount, input.items.length);
           continue;
         }
         try {
@@ -625,7 +644,8 @@ export class CounselEngine {
               status = 'completed';
               output = ev.output;
             } else if (ev.type === 'error') {
-              status = input.signal?.aborted ? 'cancelled' : 'failed';
+              const rec = runId ? this.db.getRun(runId) : null;
+              status = input.signal?.aborted || rec?.status === 'cancelled' ? 'cancelled' : 'failed';
               error = ev.message;
             }
           }
@@ -639,6 +659,8 @@ export class CounselEngine {
             error: err instanceof Error ? err.message : String(err),
           };
         }
+        completedCount++;
+        input.onItemComplete?.(results[idx]!, completedCount, input.items.length);
       }
     };
 

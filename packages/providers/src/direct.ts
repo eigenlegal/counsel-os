@@ -1,4 +1,4 @@
-import { Output, stepCountIs, streamText, tool, type LanguageModel, type ModelMessage } from 'ai';
+import { jsonSchema, Output, stepCountIs, streamText, tool, type LanguageModel, type ModelMessage } from 'ai';
 import { isLoopbackURL, type ProviderCapabilities, type RunEvent } from '@counsel-os/contracts';
 import { findVendor, parseProviderId, resolveLocality, validateProviderBaseURL } from './catalog';
 import { runToolSafely, type ProviderDriver, type TurnMessage, type TurnRequest } from './types';
@@ -49,7 +49,7 @@ export class DirectDriver implements ProviderDriver {
         t.name,
         tool({
           description: t.description,
-          inputSchema: t.inputSchema,
+          inputSchema: t.rawJsonSchema ? jsonSchema(t.rawJsonSchema) : t.inputSchema,
           execute: async (input: unknown) => runToolSafely(req.tools, t.name, input, { signal: req.signal }),
         }),
       ]),

@@ -1,9 +1,12 @@
+import { createHash } from 'node:crypto';
+import { homedir } from 'node:os';
+import { join } from 'node:path';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import { z } from 'zod';
 import { isAllowedBaseURL, isLoopbackURL, type Locality } from '@counsel-os/contracts';
-import type { ExternalMcpServerConfig } from '@counsel-os/platform';
+import type { ExternalMcpServerConfig, SecretStore } from '@counsel-os/platform';
 
 export interface ExternalMcpToolDescriptor {
   serverId: string;
@@ -11,9 +14,11 @@ export interface ExternalMcpToolDescriptor {
   name: string;
   description: string;
   inputSchema: z.ZodType;
+  rawJsonSchema: Record<string, unknown>;
   locality: Locality;
   mutating: boolean;
   enterpriseApproved: boolean;
+  external: true;
   execute: (input: unknown, ctx: { signal: AbortSignal }) => Promise<unknown>;
 }
 
@@ -21,6 +26,7 @@ export interface ExternalMcpServerStatus extends ExternalMcpServerConfig {
   effectiveLocality: Locality;
   connected: boolean;
   toolCount: number;
+  hasCredentials: boolean;
   lastError?: string;
 }
 
@@ -30,8 +36,55 @@ interface ActiveConnection {
   tools: ExternalMcpToolDescriptor[];
 }
 
-function sanitizeToolPart(raw: string): string {
-  return raw.replace(/[^a-zA-Z0-9_]/g, '_').replace(/_+/g, '_').slice(0, 48) || 'tool';
+const TOOL_CALL_TIMEOUT_MS = 30_000;
+
+function sanitizeToolPart(raw: string, maxLen: number): string {
+  const cleaned = raw.replace(/[^a-zA-Z0-9_]/g, '_').replace(/_+/g, '_').replace(/^_|_$/g, '');
+  return (cleaned || 'tool').slice(0, maxLen);
+}
+
+/**
+ * Generates a deterministic, collision-free MCP tool name strictly <= 64 chars
+ * (OpenAI/Anthropic/Gemini limit), incorporating a short hash of `(serverId, originalName)`
+ * so names like `get-doc` and `get_doc` never collide (H4).
+ */
+export function buildSafeMcpToolName(serverId: string, originalName: string): string {
+  const hash = createHash('sha256').update(`${serverId}:${originalName}`).digest('hex').slice(0, 8);
+  const sPart = sanitizeToolPart(serverId, 16);
+  const tPart = sanitizeToolPart(originalName, 32);
+  // Max length: 4 ("mcp_") + 16 + 1 + 32 + 1 + 8 = 62 <= 64
+  return `mcp_${sPart}_${tPart}_${hash}`;
+}
+
+/**
+ * Builds an augmented PATH for stdio MCP servers so commands like `npx`, `node`,
+ * `python3`, or `uvx` resolve cleanly even when launched from macOS Finder (M7).
+ */
+function augmentedStdioEnv(extraEnv?: Record<string, string>): Record<string, string> {
+  const base: Record<string, string> = {};
+  for (const [k, v] of Object.entries(process.env)) {
+    if (typeof v === 'string') base[k] = v;
+  }
+  const home = homedir();
+  const extraPaths = [
+    join(home, '.bun', 'bin'),
+    join(home, '.local', 'bin'),
+    '/opt/homebrew/bin',
+    '/usr/local/bin',
+    '/usr/bin',
+    '/bin',
+  ];
+  const current = (base['PATH'] ?? '').split(':').filter(Boolean);
+  for (const p of extraPaths) {
+    if (!current.includes(p)) current.push(p);
+  }
+  base['PATH'] = current.join(':');
+  if (extraEnv) {
+    for (const [k, v] of Object.entries(extraEnv)) {
+      if (k && typeof v === 'string') base[k] = v;
+    }
+  }
+  return base;
 }
 
 /**
@@ -48,6 +101,24 @@ export function resolveMcpServerLocality(cfg: ExternalMcpServerConfig): Locality
   return cfg.locality;
 }
 
+function readStoredCredentials(
+  secrets: SecretStore | undefined,
+  serverId: string,
+): { headers?: Record<string, string>; env?: Record<string, string> } {
+  if (!secrets) return {};
+  const raw = secrets.get(`mcp_creds:${serverId}`);
+  if (!raw) return {};
+  try {
+    const parsed = JSON.parse(raw) as { headers?: Record<string, string>; env?: Record<string, string> };
+    return {
+      ...(parsed.headers && typeof parsed.headers === 'object' ? { headers: parsed.headers } : {}),
+      ...(parsed.env && typeof parsed.env === 'object' ? { env: parsed.env } : {}),
+    };
+  } catch {
+    return {};
+  }
+}
+
 /**
  * Manages outbound MCP client connections to third-party or local MCP servers
  * (e.g. QMD, Slack, Gmail, NetDocuments, iManage, custom legal knowledge MCPs),
@@ -59,8 +130,10 @@ export class ExternalMcpManager {
   private readonly configs = new Map<string, ExternalMcpServerConfig>();
   private readonly connections = new Map<string, ActiveConnection>();
   private readonly errors = new Map<string, string>();
+  private readonly secrets?: SecretStore;
 
-  constructor(initial: ExternalMcpServerConfig[] = []) {
+  constructor(initial: ExternalMcpServerConfig[] = [], secrets?: SecretStore) {
+    this.secrets = secrets;
     for (const cfg of initial) {
       this.configs.set(cfg.id, cfg);
     }
@@ -74,23 +147,42 @@ export class ExternalMcpManager {
     return [...this.configs.values()].map(cfg => {
       const conn = this.connections.get(cfg.id);
       const lastError = this.errors.get(cfg.id);
+      const hasCredentials = Boolean(this.secrets?.get(`mcp_creds:${cfg.id}`));
       return {
         ...cfg,
         effectiveLocality: resolveMcpServerLocality(cfg),
         connected: Boolean(conn),
         toolCount: conn?.tools.length ?? 0,
+        hasCredentials,
         ...(lastError ? { lastError } : {}),
       };
     });
   }
 
-  addOrUpdate(cfg: ExternalMcpServerConfig): ExternalMcpServerStatus {
+  setCredentials(serverId: string, creds: { headers?: Record<string, string>; env?: Record<string, string> }): void {
+    if (!this.secrets) return;
+    const hasHeaders = creds.headers && Object.keys(creds.headers).length > 0;
+    const hasEnv = creds.env && Object.keys(creds.env).length > 0;
+    if (!hasHeaders && !hasEnv) {
+      this.secrets.delete(`mcp_creds:${serverId}`);
+    } else {
+      this.secrets.set(`mcp_creds:${serverId}`, JSON.stringify(creds));
+    }
+  }
+
+  /**
+   * Adds or updates an external MCP server config. Always disconnects any existing
+   * live connection first so reconfigured privacy/mutating flags take effect
+   * immediately and stale tools never remain active (H4).
+   */
+  async addOrUpdate(cfg: ExternalMcpServerConfig): Promise<ExternalMcpServerStatus> {
     if (cfg.transport === 'http' && (!cfg.url || !isAllowedBaseURL(cfg.url))) {
       throw new Error(`Unsafe MCP server URL "${cfg.url ?? ''}": must be https:// or loopback http://.`);
     }
     if (cfg.transport === 'stdio' && !cfg.command?.trim()) {
       throw new Error('stdio MCP server requires a non-empty command.');
     }
+    await this.disconnect(cfg.id);
     this.configs.set(cfg.id, cfg);
     this.errors.delete(cfg.id);
     return this.listStatus().find(s => s.id === cfg.id)!;
@@ -99,6 +191,7 @@ export class ExternalMcpManager {
   async remove(id: string): Promise<boolean> {
     await this.disconnect(id);
     this.errors.delete(id);
+    this.secrets?.delete(`mcp_creds:${id}`);
     return this.configs.delete(id);
   }
 
@@ -112,7 +205,16 @@ export class ExternalMcpManager {
     return this.listStatus().find(s => s.id === id)!;
   }
 
-  async connect(id: string, authHeaders?: Record<string, string>): Promise<ExternalMcpServerStatus> {
+  /** Connects all enabled configured MCP servers in parallel (best-effort; errors recorded per server) (H3). */
+  async connectAllEnabled(): Promise<void> {
+    const enabledIds = [...this.configs.values()].filter(c => c.enabled).map(c => c.id);
+    await Promise.allSettled(enabledIds.map(id => this.connect(id)));
+  }
+
+  async connect(
+    id: string,
+    overrideCreds?: { headers?: Record<string, string>; env?: Record<string, string> },
+  ): Promise<ExternalMcpServerStatus> {
     const cfg = this.configs.get(id);
     if (!cfg) throw new Error(`unknown external MCP server: ${id}`);
     if (!cfg.enabled) throw new Error(`external MCP server "${id}" is disabled`);
@@ -120,18 +222,35 @@ export class ExternalMcpManager {
     await this.disconnect(id);
     this.errors.delete(id);
 
+    const stored = readStoredCredentials(this.secrets, id);
+    const headers = overrideCreds?.headers ?? stored.headers;
+    const envVars = overrideCreds?.env ?? stored.env;
+
     const client = new Client({ name: 'counsel-os-client', version: '2.0.0-alpha.0' }, { capabilities: {} });
     let closeTransport: () => Promise<void>;
+
+    const markDisconnected = (reason?: string) => {
+      const current = this.connections.get(id);
+      if (current && current.client === client) {
+        this.connections.delete(id);
+        if (reason) this.errors.set(id, reason);
+      }
+    };
 
     try {
       if (cfg.transport === 'stdio') {
         const transport = new StdioClientTransport({
           command: cfg.command!,
           args: cfg.args ?? [],
+          env: augmentedStdioEnv(envVars),
           stderr: 'pipe',
         });
+        transport.onclose = () => markDisconnected('MCP server process closed');
+        transport.onerror = err => markDisconnected(err instanceof Error ? err.message : String(err));
         await client.connect(transport);
         closeTransport = async () => {
+          transport.onclose = undefined;
+          transport.onerror = undefined;
           await client.close().catch(() => {});
           await transport.close().catch(() => {});
         };
@@ -140,33 +259,73 @@ export class ExternalMcpManager {
           throw new Error(`Unsafe MCP URL: ${cfg.url ?? ''}`);
         }
         const transport = new StreamableHTTPClientTransport(new URL(cfg.url), {
-          ...(authHeaders ? { requestInit: { headers: authHeaders } } : {}),
+          ...(headers && Object.keys(headers).length > 0 ? { requestInit: { headers } } : {}),
         });
+        transport.onclose = () => markDisconnected('MCP HTTP connection closed');
+        transport.onerror = err => markDisconnected(err instanceof Error ? err.message : String(err));
         await client.connect(transport);
         closeTransport = async () => {
+          transport.onclose = undefined;
+          transport.onerror = undefined;
           await client.close().catch(() => {});
           await transport.close().catch(() => {});
         };
       }
 
-      const listed = await client.listTools();
+      // Paginate through all pages of listTools (L5).
+      const allServerTools: Array<{ name: string; description?: string; inputSchema?: Record<string, unknown> }> = [];
+      let cursor: string | undefined;
+      for (let page = 0; page < 20; page++) {
+        const listed = await client.listTools(cursor ? { cursor } : undefined);
+        for (const t of listed.tools ?? []) {
+          allServerTools.push({
+            name: t.name,
+            description: t.description,
+            inputSchema: t.inputSchema as Record<string, unknown> | undefined,
+          });
+        }
+        if (!listed.nextCursor) break;
+        cursor = listed.nextCursor;
+      }
+
       const effectiveLocality = resolveMcpServerLocality(cfg);
-      const tools: ExternalMcpToolDescriptor[] = (listed.tools ?? []).map(t => ({
-        serverId: cfg.id,
-        originalName: t.name,
-        name: `mcp_${sanitizeToolPart(cfg.id)}_${sanitizeToolPart(t.name)}`,
-        description: `[External MCP: ${cfg.name}] ${t.description ?? t.name}`,
-        inputSchema: z.record(z.string(), z.unknown()).default({}),
-        locality: effectiveLocality,
-        mutating: cfg.mutating,
-        enterpriseApproved: cfg.enterpriseApproved,
-        execute: async (input, execCtx) => {
-          if (execCtx.signal.aborted) throw new Error('run cancelled');
-          const args = input && typeof input === 'object' ? (input as Record<string, unknown>) : {};
-          const res = await client.callTool({ name: t.name, arguments: args });
-          return res;
-        },
-      }));
+      const tools: ExternalMcpToolDescriptor[] = allServerTools.map(t => {
+        const safeName = buildSafeMcpToolName(cfg.id, t.name);
+        const schema: Record<string, unknown> =
+          t.inputSchema && typeof t.inputSchema === 'object'
+            ? t.inputSchema
+            : { type: 'object', properties: {} };
+        return {
+          serverId: cfg.id,
+          originalName: t.name,
+          name: safeName,
+          description: `[External MCP: ${cfg.name} · ${t.name}] ${t.description ?? t.name}`,
+          inputSchema: z.record(z.string(), z.unknown()).default({}),
+          rawJsonSchema: schema,
+          locality: effectiveLocality,
+          mutating: cfg.mutating,
+          enterpriseApproved: cfg.enterpriseApproved,
+          external: true as const,
+          execute: async (input, execCtx) => {
+            if (execCtx.signal.aborted) throw new Error('run cancelled');
+            const args = input && typeof input === 'object' ? (input as Record<string, unknown>) : {};
+            const timeoutSignal = AbortSignal.timeout(TOOL_CALL_TIMEOUT_MS);
+            const combined = AbortSignal.any([execCtx.signal, timeoutSignal]);
+            const res = await client.callTool(
+              { name: t.name, arguments: args },
+              undefined,
+              { signal: combined, timeout: TOOL_CALL_TIMEOUT_MS },
+            );
+            // Propagate MCP tool-level errors so the engine marks tool_result.isError = true (M6).
+            if (res && typeof res === 'object' && (res as { isError?: unknown }).isError === true) {
+              const content = (res as { content?: Array<{ type?: string; text?: string }> }).content;
+              const text = content?.map(c => c.text).filter(Boolean).join('\n') || `MCP tool "${t.name}" failed.`;
+              throw new Error(text);
+            }
+            return res;
+          },
+        };
+      });
 
       this.connections.set(cfg.id, { client, close: closeTransport, tools });
     } catch (err) {

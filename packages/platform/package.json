@@ -11,6 +11,7 @@
     "test": "bun test src"
   },
   "dependencies": {
-    "@counsel-os/contracts": "workspace:*"
+    "@counsel-os/contracts": "workspace:*",
+    "zod": "^4.4.3"
   }
 }

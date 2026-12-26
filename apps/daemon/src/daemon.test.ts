@@ -285,21 +285,49 @@ describe('@counsel-os/daemon', () => {
           })
         ).json()) as { ok: boolean; code?: string; message?: string; result?: unknown };
 
-      // 1. runs.batch parallel triage
+      // 1. runs.batch returns batchId immediately and streams batch.progress + batch.finished over WS (H6)
       const m = (await rpc('matters.create', { title: 'Batch Diligence' })).result as { id: string };
       const t = (await rpc('threads.create', { matterId: m.id, title: 'Triage' })).result as { id: string };
-      const batch = await rpc('runs.batch', {
-        parentThreadId: t.id,
-        expectedMatterId: m.id,
-        items: [
-          { label: 'Vendor A NDA', prompt: 'Triage A', task: 'review' },
-          { label: 'Vendor B NDA', prompt: 'Triage B', task: 'review' },
-        ],
+      const ws = new WebSocket(d.wsUrl);
+      const batchFinished = new Promise<{ status: string; results: Array<{ status: string }> }>((resolveFin, rejectFin) => {
+        ws.onopen = () => ws.send(JSON.stringify({ type: 'auth', token: d.token }));
+        ws.onerror = rejectFin;
+        ws.onmessage = ev => {
+          const msg = JSON.parse(String(ev.data)) as { event?: string; payload?: unknown };
+          if (msg.event === 'auth.ok') {
+            void rpc('runs.batch', {
+              parentThreadId: t.id,
+              expectedMatterId: m.id,
+              items: [
+                { label: 'Vendor A NDA', prompt: 'Triage A', task: 'review' },
+                { label: 'Vendor B NDA', prompt: 'Triage B', task: 'review' },
+              ],
+            }).then(res => {
+              expect(res.ok).toBe(true);
+              expect((res.result as { batchId: string }).batchId).toBeTruthy();
+            });
+          } else if (msg.event === 'batch.finished') {
+            resolveFin(msg.payload as { status: string; results: Array<{ status: string }> });
+          }
+        };
       });
-      expect(batch.ok).toBe(true);
-      const batchRows = (batch.result as { results: Array<{ status: string }> }).results;
-      expect(batchRows).toHaveLength(2);
-      expect(batchRows.every(r => r.status === 'completed')).toBe(true);
+      const fin = await batchFinished;
+      ws.close();
+      expect(fin.status).toBe('completed');
+      expect(fin.results).toHaveLength(2);
+      expect(fin.results.every(r => r.status === 'completed')).toBe(true);
+
+      // H5: connectors.cloudImport refuses local_only matters
+      const localM = (await rpc('matters.create', { title: 'Local Secret', locality: 'local_only' })).result as { id: string };
+      await rpc('connectors.toggle', { id: 'google_drive', enabled: true });
+      const blockedImport = await rpc('connectors.cloudImport', {
+        id: 'google_drive',
+        fileId: 'f1',
+        name: 'secret.docx',
+        matterId: localM.id,
+      });
+      expect(blockedImport.ok).toBe(false);
+      expect(blockedImport.code).toBe('privacy_violation');
 
       // 2. evals.record + evals.scoreboard
       const rec = await rpc('evals.record', {

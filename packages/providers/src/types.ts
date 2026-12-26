@@ -5,6 +5,8 @@ export interface ToolDef<I = unknown, O = unknown> {
   name: string;
   description: string;
   inputSchema: ZodType<I>;
+  /** Optional raw JSON Schema (e.g. from external MCP tools) forwarded directly to the model (H4). */
+  rawJsonSchema?: Record<string, unknown>;
   execute(input: I, ctx: ToolExecutionContext): Promise<O>;
 }
 

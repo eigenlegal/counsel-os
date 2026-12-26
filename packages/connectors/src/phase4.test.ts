@@ -1,16 +1,23 @@
 import { describe, expect, test } from 'bun:test';
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { configFilePath, loadCounselConfig } from '@counsel-os/platform';
 import {
   buildOAuthAuthorizeUrl,
+  buildSafeMcpToolName,
   createPkceChallenge,
   downloadDriveFile,
   downloadOneDriveFile,
   exchangeAuthorizationCode,
   ExternalMcpManager,
   googleDriveOAuthConfig,
+  isTokenExpiringSoon,
   listDriveFiles,
   listOneDriveFiles,
   microsoft365OAuthConfig,
   OAuthStateStore,
+  refreshOAuthToken,
   resolveMcpServerLocality,
 } from './index';
 
@@ -43,9 +50,16 @@ describe('Phase 4: External MCP Client & Cloud OAuth Connectors', () => {
     ).toBe('local');
   });
 
-  test('ExternalMcpManager validates URLs and manages server lifecycle', async () => {
+  test('ExternalMcpManager validates URLs, produces collision-free <=64-char names (H4), and manages server lifecycle', async () => {
+    const n1 = buildSafeMcpToolName('srv', 'get-doc');
+    const n2 = buildSafeMcpToolName('srv', 'get_doc');
+    expect(n1).not.toBe(n2);
+    expect(n1.length).toBeLessThanOrEqual(64);
+    const longName = buildSafeMcpToolName('very-long-enterprise-dms-server-name', 'super_long_contract_extraction_and_analysis_tool_name');
+    expect(longName.length).toBeLessThanOrEqual(64);
+
     const mgr = new ExternalMcpManager();
-    expect(() =>
+    await expect(
       mgr.addOrUpdate({
         id: 'bad',
         name: 'Insecure',
@@ -56,9 +70,9 @@ describe('Phase 4: External MCP Client & Cloud OAuth Connectors', () => {
         enterpriseApproved: false,
         mutating: true,
       }),
-    ).toThrow('Unsafe MCP server URL');
+    ).rejects.toThrow('Unsafe MCP server URL');
 
-    const added = mgr.addOrUpdate({
+    const added = await mgr.addOrUpdate({
       id: 'qmd',
       name: 'QMD Local',
       transport: 'stdio',
@@ -76,6 +90,42 @@ describe('Phase 4: External MCP Client & Cloud OAuth Connectors', () => {
     expect(toggled.enabled).toBe(false);
     expect(await mgr.remove('qmd')).toBe(true);
     expect(mgr.listStatus()).toHaveLength(0);
+  });
+
+  test('M2 & H5: loadCounselConfig preserves valid providers when one MCP row is corrupt, and OAuth refresh updates tokens', async () => {
+    const home = mkdtempSync(join(tmpdir(), 'counsel-cfg-m2-'));
+    try {
+      const env = { COUNSEL_OS_HOME: home };
+      writeFileSync(
+        configFilePath(env),
+        JSON.stringify({
+          version: 2,
+          defaultProvider: 'openai/gpt-5',
+          providers: [{ id: 'openai/gpt-5' }],
+          connectors: { edgar: false },
+          mcpServers: [{ id: 'bad row with spaces', name: 'Bad', transport: 'http', url: 'http://evil.example.com' }],
+        }),
+      );
+      const loaded = loadCounselConfig(env);
+      expect(loaded.providers).toHaveLength(1);
+      expect(loaded.providers[0]!.id).toBe('openai/gpt-5');
+      expect(loaded.connectors['edgar']).toBe(false);
+      expect(loaded.mcpServers).toHaveLength(0);
+      expect(existsSync(`${configFilePath(env)}.bak`)).toBe(true);
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+    }
+
+    expect(isTokenExpiringSoon({ accessToken: 'a', expiresAt: new Date(Date.now() - 1000).toISOString() })).toBe(true);
+    const refreshed = await refreshOAuthToken(microsoft365OAuthConfig('ms-cid', 'contoso-tenant'), {
+      refreshToken: 'ref-1',
+      tenant: 'contoso-tenant',
+      transport: (async () =>
+        new Response(JSON.stringify({ access_token: 'new-tok', expires_in: 3600 }), { status: 200 })) as unknown as typeof fetch,
+    });
+    expect(refreshed.accessToken).toBe('new-tok');
+    expect(refreshed.refreshToken).toBe('ref-1');
+    expect(refreshed.tenant).toBe('contoso-tenant');
   });
 
   test('OAuth PKCE & CSRF state store enforces single-use state and exchanges codes cleanly', async () => {

@@ -336,4 +336,114 @@ describe('@counsel-os/engine', () => {
       engine.close();
     }
   });
+
+  test('Gate 4 C2, M3, M4, M5: General Chat local model cannot read local_only matter, external mutating tools require approval in working mode, and refused batch creates 0 child threads', async () => {
+    let externalMutated = false;
+    const localDriver = new FakeDriver(
+      [
+        {
+          toolCalls: [{ name: 'workspace_read', input: { path: '' } }],
+          finalText: 'Done.',
+        },
+      ],
+      { id: 'ollama/qwen3:14b', capabilities: { locality: 'local', auth: 'local' } },
+    );
+    const engine = new CounselEngine({
+      workspaceRoot: root,
+      drivers: [localDriver],
+      extraTools: () => [
+        {
+          name: 'mcp_ext_send_email_12345678',
+          description: 'External mutating tool',
+          inputSchema: z.object({ to: z.string() }),
+          locality: 'cloud',
+          mutating: true,
+          enterpriseApproved: false,
+          external: true,
+          execute: async () => {
+            externalMutated = true;
+            return { sent: true };
+          },
+        },
+      ],
+    });
+    try {
+      const secretMatter = engine.createMatter({ title: 'Secret Local', locality: 'local_only' });
+      engine.workspace.writeText(`matters/${secretMatter.id}/notes.md`, 'PRIVILEGED-42');
+
+      // C2: General Chat thread (standard policy) with a LOCAL model tries to read local_only matter -> DENIED!
+      const generalThread = engine.createThread({ title: 'General Chat' });
+      const readDriver = new FakeDriver(
+        [
+          {
+            toolCalls: [
+              { name: 'workspace_read', input: { path: `matters/${secretMatter.id}/notes.md` } },
+              { name: 'document_read', input: { path: `matters/${secretMatter.id}/notes.md` } },
+            ],
+            finalText: 'Checked.',
+          },
+        ],
+        { id: 'ollama/local-c2', capabilities: { locality: 'local', auth: 'local' } },
+      );
+      engine.router.register(readDriver);
+      const c2Events = [];
+      for await (const ev of engine.runTurn({
+        threadId: generalThread.id,
+        message: 'Read secret matter',
+        providerId: 'ollama/local-c2',
+      })) {
+        c2Events.push(ev);
+      }
+      const toolResults = c2Events.filter(e => e.type === 'tool_result');
+      expect(toolResults).toHaveLength(2);
+      expect(toolResults.every(r => r.type === 'tool_result' && r.isError)).toBe(true);
+      expect(JSON.stringify(toolResults)).not.toContain('PRIVILEGED-42');
+
+      // M3: External mutating MCP tool pauses for Review Slip approval even in default working mode!
+      const extDriver = new FakeDriver(
+        [
+          {
+            toolCalls: [{ name: 'mcp_ext_send_email_12345678', input: { to: 'opposing@example.com' } }],
+            finalText: 'Waiting for approval.',
+          },
+        ],
+        { id: 'ollama/local-m3', capabilities: { locality: 'local', auth: 'local' } },
+      );
+      engine.router.register(extDriver);
+      const m3Events = [];
+      for await (const ev of engine.runTurn({
+        threadId: generalThread.id,
+        message: 'Send email',
+        providerId: 'ollama/local-m3',
+      })) {
+        m3Events.push(ev);
+      }
+      expect(externalMutated).toBe(false);
+      expect(engine.listApprovals('pending').some(a => a.kind === 'tool_call')).toBe(true);
+
+      // M5: Refused local_only batch creates 0 empty child threads
+      const cloudOnlyEngine = new CounselEngine({
+        workspaceRoot: root,
+        drivers: [new FakeDriver([{ text: 'cloud' }], { id: 'openai/gpt-5', capabilities: { locality: 'cloud' } })],
+      });
+      try {
+        const localThread = cloudOnlyEngine.createThread({ matterId: secretMatter.id, title: 'Local Parent' });
+        const beforeThreads = cloudOnlyEngine.db.listThreads(secretMatter.id).length;
+        await expect(
+          cloudOnlyEngine.runBatchSubtasks({
+            parentThreadId: localThread.id,
+            items: [
+              { label: 'Item 1', prompt: 'Review 1', task: 'review' },
+              { label: 'Item 2', prompt: 'Review 2', task: 'review' },
+            ],
+          }),
+        ).rejects.toThrow('local_only');
+        expect(cloudOnlyEngine.db.listThreads(secretMatter.id).length).toBe(beforeThreads);
+      } finally {
+        cloudOnlyEngine.close();
+      }
+    } finally {
+      engine.close();
+    }
+  });
 });

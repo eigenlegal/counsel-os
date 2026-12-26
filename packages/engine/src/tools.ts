@@ -35,6 +35,7 @@ import {
   detectFormat,
   diffRounds,
   docxToMarkdown,
+  extractDocument,
   extractRedlines,
   openDocx,
   redlineOutputName,
@@ -59,6 +60,8 @@ export interface PolicyScopedTool extends ToolDef {
   mutating: boolean;
   /** Required explicit flag: true if this cloud tool is approved for `enterprise_only` matters. */
   enterpriseApproved: boolean;
+  /** True for third-party external MCP tools (mutating external tools require approval even in working mode, M3). */
+  external?: boolean;
   /** Optional connector id checked dynamically against ConnectorRegistry (H7). */
   connectorId?: string;
 }
@@ -144,14 +147,22 @@ export function resolveMatterPolicyLive(
 }
 
 /**
- * Computes every folded matter ID that `driver` is NOT allowed to read, freshly
+ * Computes every folded matter ID that a run is NOT allowed to read, freshly
  * scanning BOTH SQLite AND every entry under `matters/` on disk (C1, C2, H1, H3).
+ *
+ * A matter is blocked whenever:
+ * 1. The active model/driver is not permitted by the matter's locality, OR
+ * 2. The run's `threadPolicy` has a weaker locality than the matter (e.g., a
+ *    `standard` / General Chat thread cannot read `local_only` or `enterprise_only`
+ *    matters, preventing local models from leaking `local_only` text into cloud
+ *    tools like `web_search`, `public_web_fetch`, or cloud MCP servers) (Gate 4 C2).
  */
 export function computeDisallowedMatters(
   db: StateDb,
   workspace: WorkspaceStore,
   driver: ProviderDriver,
   workspaceDefault: MatterLocality = 'standard',
+  threadPolicy?: MatterPolicy,
 ): Set<string> {
   const allMatterIds = new Set<string>();
   for (const m of db.listMatters()) allMatterIds.add(foldSegment(m.id));
@@ -164,6 +175,10 @@ export function computeDisallowedMatters(
   for (const id of allMatterIds) {
     const effective = resolveMatterPolicyLive(db, workspace, id, workspaceDefault);
     if (!isProviderAllowedByLocality(driver, effective.locality)) {
+      blocked.add(id);
+      continue;
+    }
+    if (threadPolicy && LOCALITY_RANK[effective.locality] > LOCALITY_RANK[threadPolicy.locality]) {
       blocked.add(id);
     }
   }
@@ -283,9 +298,36 @@ function isToolPermittedByPolicy(
  */
 export function buildEngineTools(ctx: ToolAssemblyContext): ToolDef[] {
   const wsDefault = ctx.workspaceLocality ?? 'standard';
-  const freshDisallowed = () => computeDisallowedMatters(ctx.db, ctx.workspace, ctx.driver, wsDefault);
+  const freshPolicy = () =>
+    ctx.activeMatterId
+      ? resolveMatterPolicyLive(ctx.db, ctx.workspace, ctx.activeMatterId, wsDefault)
+      : ctx.policy;
+  const freshDisallowed = () => computeDisallowedMatters(ctx.db, ctx.workspace, ctx.driver, wsDefault, freshPolicy());
 
   const all: PolicyScopedTool[] = [
+    {
+      name: 'document_read',
+      locality: 'local',
+      mutating: false,
+      enterpriseApproved: true,
+      description: 'Read and extract text from any supported document (.pdf, .docx, .md, .txt) in the local workspace.',
+      inputSchema: z.object({ path: z.string() }),
+      execute: async ({ path }: { path: string }) => {
+        assertPathReadableByDriver(ctx.workspace, path, freshDisallowed());
+        const ext = extname(path).slice(1).toLowerCase();
+        if (WorkspaceStore.isTextFile(path)) {
+          return { path, text: ctx.workspace.readText(path), version: ctx.workspace.version(path) };
+        }
+        const bytes = ctx.workspace.readBytes(path);
+        const extracted = await extractDocument(bytes, ext);
+        return {
+          path,
+          text: extracted.body ?? '',
+          textStatus: extracted.textStatus,
+          notes: extracted.extraction.notes,
+        };
+      },
+    },
     {
       name: 'workspace_read',
       locality: 'local',
@@ -771,6 +813,7 @@ export function buildEngineTools(ctx: ToolAssemblyContext): ToolDef[] {
         name: tool.name,
         description: tool.description,
         inputSchema: tool.inputSchema,
+        ...(tool.rawJsonSchema ? { rawJsonSchema: tool.rawJsonSchema } : {}),
         execute: async (input, execCtx) => {
           if (execCtx.signal.aborted) {
             throw new Error('run cancelled');
@@ -804,12 +847,13 @@ export function buildEngineTools(ctx: ToolAssemblyContext): ToolDef[] {
             }
           }
 
-          // Supervised mode: check for a single-use approved tool_call grant; otherwise create pending approval (H6, M4, M12).
-          if (
-            effectiveMode === 'supervised' &&
-            tool.name !== 'propose_update' &&
-            (tool.mutating || tool.locality === 'cloud')
-          ) {
+          // Supervised mode OR mutating external MCP tools: require single-use lawyer approval (H6, M4, M12, Gate 4 M3).
+          const requiresApproval =
+            (effectiveMode === 'supervised' &&
+              tool.name !== 'propose_update' &&
+              (tool.mutating || tool.locality === 'cloud')) ||
+            (tool.external === true && tool.mutating === true);
+          if (requiresApproval) {
             const canonicalize = (v: unknown): unknown => {
               if (Array.isArray(v)) return v.map(canonicalize);
               if (v && typeof v === 'object') {

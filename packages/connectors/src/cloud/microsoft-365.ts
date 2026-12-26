@@ -10,7 +10,7 @@ export function microsoft365OAuthConfig(clientId: string, tenant = 'common'): OA
     authorizeUrl: `https://login.microsoftonline.com/${encodeURIComponent(tenant)}/oauth2/v2.0/authorize`,
     tokenUrl: `https://login.microsoftonline.com/${encodeURIComponent(tenant)}/oauth2/v2.0/token`,
     clientId,
-    scopes: ['offline_access', 'Files.ReadWrite', 'User.Read'],
+    scopes: ['offline_access', 'Files.Read', 'User.Read'],
   };
 }
 

@@ -139,7 +139,7 @@ async function verifyDaemonIdentity(url: string, token: string): Promise<void> {
   }
 }
 
-async function startLocalDaemon(workspaceRoot: string): Promise<DaemonConnection> {
+async function spawnAndVerifyDaemon(workspaceRoot: string): Promise<{ proc: ChildProcess; conn: DaemonConnection }> {
   const token = randomBytes(32).toString('hex');
   const requestedPort = process.env['COUNSEL_OS_PORT'] ?? '0';
   const { cmd, argsPrefix, webDistDir } = resolveRuntimeAssets();
@@ -155,7 +155,6 @@ async function startLocalDaemon(workspaceRoot: string): Promise<DaemonConnection
     ...(process.env['COUNSEL_OS_FAKE_DAEMON'] === '1' ? ['--fake'] : []),
   ];
 
-  intentionallyStoppingDaemon = false;
   // Pass token exclusively over stdin (never argv or env) and keep stdin open so OS EOF kills daemon on crash (H4, L6).
   const proc = spawn(cmd, args, {
     stdio: ['pipe', 'pipe', 'pipe'],
@@ -164,8 +163,8 @@ async function startLocalDaemon(workspaceRoot: string): Promise<DaemonConnection
       COUNSEL_OS_WEB_DIST: webDistDir,
     },
   });
-  daemonProc = proc;
 
+  const decoder = new TextDecoder();
   const readyInfo = await new Promise<{ port: number; url: string; wsUrl: string }>((resolveReady, rejectReady) => {
     let stdoutBuf = '';
     let settled = false;
@@ -189,8 +188,8 @@ async function startLocalDaemon(workspaceRoot: string): Promise<DaemonConnection
       fail(new Error(`Failed to launch Counsel OS engine (${cmd}): ${err.message}`));
     });
 
-    proc.stdout?.on('data', (chunk: Buffer) => {
-      const text = chunk.toString('utf8');
+    proc.stdout?.on('data', (chunk: Uint8Array) => {
+      const text = decoder.decode(chunk, { stream: true });
       stdoutBuf += text;
       const lines = stdoutBuf.split('\n');
       stdoutBuf = lines.pop() ?? '';
@@ -213,8 +212,8 @@ async function startLocalDaemon(workspaceRoot: string): Promise<DaemonConnection
       }
     });
 
-    proc.stderr?.on('data', (chunk: Buffer) => {
-      const text = chunk.toString('utf8').trim();
+    proc.stderr?.on('data', (chunk: Uint8Array) => {
+      const text = decoder.decode(chunk, { stream: true }).trim();
       if (text) {
         pushDaemonLog(`[stderr] ${text}`);
         console.error(`[counsel-daemon] ${text}`);
@@ -226,7 +225,7 @@ async function startLocalDaemon(workspaceRoot: string): Promise<DaemonConnection
       pushDaemonLog(`[exit] ${detail}`);
       if (!settled) {
         fail(new Error(`Counsel OS daemon exited before ready (${detail}).\n${daemonLogs.slice(-8).join('\n')}`));
-      } else if (!intentionallyStoppingDaemon && !isQuitting) {
+      } else if (daemonProc === proc && !intentionallyStoppingDaemon && !isQuitting) {
         console.error(`[counsel-desktop] Daemon exited unexpectedly (${detail}); attempting recovery.`);
         daemonProc = null;
         if (activeConn) {
@@ -253,16 +252,24 @@ async function startLocalDaemon(workspaceRoot: string): Promise<DaemonConnection
   });
 
   // Prove the bound server owns our exact token before pointing BrowserWindow at it (H4).
-  await verifyDaemonIdentity(readyInfo.url, token);
-  return { url: readyInfo.url, wsUrl: readyInfo.wsUrl, token, workspaceRoot };
+  try {
+    await verifyDaemonIdentity(readyInfo.url, token);
+  } catch (err) {
+    await terminateDaemonProc(proc);
+    throw err;
+  }
+  return { proc, conn: { url: readyInfo.url, wsUrl: readyInfo.wsUrl, token, workspaceRoot } };
 }
 
-async function stopLocalDaemon(): Promise<void> {
-  const proc = daemonProc;
-  if (!proc) return;
-  intentionallyStoppingDaemon = true;
-  daemonProc = null;
-  if (proc.exitCode !== null || proc.killed) return;
+async function startLocalDaemon(workspaceRoot: string): Promise<DaemonConnection> {
+  intentionallyStoppingDaemon = false;
+  const { proc, conn } = await spawnAndVerifyDaemon(workspaceRoot);
+  daemonProc = proc;
+  return conn;
+}
+
+async function terminateDaemonProc(proc: ChildProcess | null): Promise<void> {
+  if (!proc || proc.exitCode !== null || proc.killed) return;
   await new Promise<void>(resolveStop => {
     const killTimer = setTimeout(() => {
       try {
@@ -284,6 +291,14 @@ async function stopLocalDaemon(): Promise<void> {
       resolveStop();
     }
   });
+}
+
+async function stopLocalDaemon(): Promise<void> {
+  const proc = daemonProc;
+  if (!proc) return;
+  intentionallyStoppingDaemon = true;
+  daemonProc = null;
+  await terminateDaemonProc(proc);
 }
 
 async function createMainWindow(conn: DaemonConnection): Promise<void> {
@@ -386,13 +401,18 @@ ipcMain.handle('counsel:switchWorkspace', async event => {
   });
   const nextPath = picked.canceled ? null : picked.filePaths[0] ?? null;
   if (!nextPath) return { ok: false, canceled: true };
+  // Start and verify the NEW daemon BEFORE stopping the old one so a failed switch never leaves the app without an engine (M12).
+  const previousProc = daemonProc;
   try {
-    await stopLocalDaemon();
-    const nextConn = await startLocalDaemon(nextPath);
+    const { proc: nextProc, conn: nextConn } = await spawnAndVerifyDaemon(nextPath);
+    daemonProc = nextProc;
     activeConn = nextConn;
     saveWorkspace(nextPath);
     const loadTarget = !app.isPackaged && process.env['COUNSEL_DESKTOP_DEV_URL'] ? process.env['COUNSEL_DESKTOP_DEV_URL'] : nextConn.url;
     await mainWindow.loadURL(loadTarget);
+    if (previousProc && previousProc !== nextProc) {
+      await terminateDaemonProc(previousProc);
+    }
     return { ok: true, workspaceRoot: nextPath };
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);

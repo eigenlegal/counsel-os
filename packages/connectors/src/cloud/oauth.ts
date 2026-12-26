@@ -15,17 +15,22 @@ export interface OAuthTokens {
   expiresAt?: string;
   scope?: string;
   tokenType?: string;
+  tenant?: string;
 }
 
 export interface PendingOAuthState {
   providerId: 'google_drive' | 'microsoft_365';
   codeVerifier: string;
   redirectUri: string;
+  clientId: string;
+  clientSecret?: string;
+  tenant?: string;
   createdAt: number;
 }
 
 const MAX_TOKEN_RESPONSE_BYTES = 256_000;
 const STATE_TTL_MS = 10 * 60 * 1000;
+const OAUTH_TIMEOUT_MS = 15_000;
 
 export function createPkceChallenge(): { verifier: string; challenge: string } {
   const verifier = randomBytes(32).toString('base64url');
@@ -33,11 +38,15 @@ export function createPkceChallenge(): { verifier: string; challenge: string } {
   return { verifier, challenge };
 }
 
-/** Single-use CSRF state store with automatic expiration for loopback OAuth flows. */
+/** Single-use CSRF state store with automatic expiration for loopback OAuth flows (H5). */
 export class OAuthStateStore {
   private readonly pending = new Map<string, PendingOAuthState>();
 
-  create(providerId: 'google_drive' | 'microsoft_365', redirectUri: string): {
+  create(
+    providerId: 'google_drive' | 'microsoft_365',
+    redirectUri: string,
+    meta: { clientId: string; clientSecret?: string; tenant?: string } = { clientId: '' },
+  ): {
     state: string;
     codeChallenge: string;
   } {
@@ -48,6 +57,9 @@ export class OAuthStateStore {
       providerId,
       codeVerifier: verifier,
       redirectUri,
+      clientId: meta.clientId,
+      ...(meta.clientSecret ? { clientSecret: meta.clientSecret } : {}),
+      ...(meta.tenant ? { tenant: meta.tenant } : {}),
       createdAt: Date.now(),
     });
     return { state, codeChallenge: challenge };
@@ -96,6 +108,7 @@ export async function exchangeAuthorizationCode(
     redirectUri: string;
     codeVerifier: string;
     clientSecret?: string;
+    tenant?: string;
     transport?: typeof fetch;
     signal?: AbortSignal;
   },
@@ -103,6 +116,7 @@ export async function exchangeAuthorizationCode(
   const tokenUrl = new URL(cfg.tokenUrl);
   if (tokenUrl.protocol !== 'https:') throw new Error('OAuth tokenUrl must use https://');
   const transport = opts.transport ?? fetch;
+  const sig = opts.signal ?? AbortSignal.timeout(OAUTH_TIMEOUT_MS);
   const body = new URLSearchParams({
     grant_type: 'authorization_code',
     code: opts.code,
@@ -114,13 +128,13 @@ export async function exchangeAuthorizationCode(
 
   const res = await transport(tokenUrl.toString(), {
     method: 'POST',
-    signal: opts.signal,
+    signal: sig,
     redirect: 'error',
     credentials: 'omit',
     headers: { 'Content-Type': 'application/x-www-form-urlencoded', Accept: 'application/json' },
     body: body.toString(),
   });
-  const buf = await readBoundedResponse(res, MAX_TOKEN_RESPONSE_BYTES, opts.signal ?? AbortSignal.timeout(15_000));
+  const buf = await readBoundedResponse(res, MAX_TOKEN_RESPONSE_BYTES, sig);
   if (!res.ok) {
     throw new Error(`OAuth token exchange failed (${res.status})`);
   }
@@ -140,5 +154,67 @@ export async function exchangeAuthorizationCode(
       : {}),
     ...(parsed.scope ? { scope: parsed.scope } : {}),
     ...(parsed.token_type ? { tokenType: parsed.token_type } : {}),
+    ...(opts.tenant ? { tenant: opts.tenant } : {}),
   };
+}
+
+/** Refreshes an expired OAuth access token using the stored refresh token (H5, L3). */
+export async function refreshOAuthToken(
+  cfg: OAuthProviderConfig,
+  opts: {
+    refreshToken: string;
+    clientSecret?: string;
+    tenant?: string;
+    transport?: typeof fetch;
+    signal?: AbortSignal;
+  },
+): Promise<OAuthTokens> {
+  const tokenUrl = new URL(cfg.tokenUrl);
+  if (tokenUrl.protocol !== 'https:') throw new Error('OAuth tokenUrl must use https://');
+  const transport = opts.transport ?? fetch;
+  const sig = opts.signal ?? AbortSignal.timeout(OAUTH_TIMEOUT_MS);
+  const body = new URLSearchParams({
+    grant_type: 'refresh_token',
+    refresh_token: opts.refreshToken,
+    client_id: cfg.clientId,
+    ...(opts.clientSecret ? { client_secret: opts.clientSecret } : {}),
+  });
+
+  const res = await transport(tokenUrl.toString(), {
+    method: 'POST',
+    signal: sig,
+    redirect: 'error',
+    credentials: 'omit',
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded', Accept: 'application/json' },
+    body: body.toString(),
+  });
+  const buf = await readBoundedResponse(res, MAX_TOKEN_RESPONSE_BYTES, sig);
+  if (!res.ok) {
+    throw new Error(`OAuth token refresh failed (${res.status})`);
+  }
+  const parsed = JSON.parse(buf.toString('utf8')) as {
+    access_token?: string;
+    refresh_token?: string;
+    expires_in?: number;
+    scope?: string;
+    token_type?: string;
+  };
+  if (!parsed.access_token) throw new Error('OAuth refresh response missing access_token');
+  return {
+    accessToken: parsed.access_token,
+    refreshToken: parsed.refresh_token ?? opts.refreshToken,
+    ...(typeof parsed.expires_in === 'number'
+      ? { expiresAt: new Date(Date.now() + parsed.expires_in * 1000).toISOString() }
+      : {}),
+    ...(parsed.scope ? { scope: parsed.scope } : {}),
+    ...(parsed.token_type ? { tokenType: parsed.token_type } : {}),
+    ...(opts.tenant ? { tenant: opts.tenant } : {}),
+  };
+}
+
+export function isTokenExpiringSoon(tokens: OAuthTokens, skewMs = 60_000): boolean {
+  if (!tokens.expiresAt) return false;
+  const exp = Date.parse(tokens.expiresAt);
+  if (!Number.isFinite(exp)) return false;
+  return Date.now() + skewMs >= exp;
 }

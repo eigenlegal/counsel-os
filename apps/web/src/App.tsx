@@ -61,7 +61,42 @@ interface ExternalMcpServerItem {
   effectiveLocality: 'local' | 'cloud';
   connected: boolean;
   toolCount: number;
+  hasCredentials?: boolean;
   lastError?: string;
+}
+
+interface CloudFileItem {
+  id: string;
+  name: string;
+  mimeType: string;
+  modifiedTime?: string;
+  size?: number;
+}
+
+/** Quote-aware command line splitter for stdio MCP commands (M7). */
+function splitCommandLine(raw: string): string[] {
+  const out: string[] = [];
+  let cur = '';
+  let quote: '"' | "'" | null = null;
+  for (let i = 0; i < raw.length; i++) {
+    const ch = raw[i]!;
+    if (quote) {
+      if (ch === quote) quote = null;
+      else if (ch === '\\' && quote === '"' && i + 1 < raw.length) cur += raw[++i]!;
+      else cur += ch;
+    } else if (ch === '"' || ch === "'") {
+      quote = ch;
+    } else if (/\s/.test(ch)) {
+      if (cur) {
+        out.push(cur);
+        cur = '';
+      }
+    } else {
+      cur += ch;
+    }
+  }
+  if (cur) out.push(cur);
+  return out;
 }
 
 interface ScoreboardRow {
@@ -178,9 +213,15 @@ export function App({ client }: { client: CounselClient }) {
   const [mcpName, setMcpName] = useState('');
   const [mcpTransport, setMcpTransport] = useState<'http' | 'stdio'>('http');
   const [mcpTarget, setMcpTarget] = useState('');
+  const [mcpAuthToken, setMcpAuthToken] = useState('');
   const [mcpMsg, setMcpMsg] = useState('');
   const [oauthClientIds, setOauthClientIds] = useState<Record<string, string>>({});
-  const [batchRunning, setBatchRunning] = useState(false);
+  const [oauthClientSecrets, setOauthClientSecrets] = useState<Record<string, string>>({});
+  const [oauthTenant, setOauthTenant] = useState('common');
+  const [cloudBrowseId, setCloudBrowseId] = useState<'google_drive' | 'microsoft_365' | null>(null);
+  const [cloudFiles, setCloudFiles] = useState<CloudFileItem[]>([]);
+  const [activeBatchId, setActiveBatchId] = useState<string | null>(null);
+  const [batchProgress, setBatchProgress] = useState<string>('');
   const [batchSummary, setBatchSummary] = useState<string>('');
   const [docket, setDocket] = useState<DocketReport | null>(null);
 
@@ -219,6 +260,8 @@ export function App({ client }: { client: CounselClient }) {
   const surfaceRef = useRef<ActiveSurface>('matter');
   const matterLoadSeqRef = useRef(0);
   const threadLoadSeqRef = useRef(0);
+  const docPreviewSeqRef = useRef(0);
+  const qaSeqRef = useRef(0);
   const activeStreamsRef = useRef<Map<string, ActiveStreamBuffer>>(new Map());
   const prevStatusRef = useRef<ConnectionStatus>(client.getStatus());
 
@@ -248,9 +291,15 @@ export function App({ client }: { client: CounselClient }) {
   );
 
   function selectMatter(nextMatterId: string | null, nextSurface: ActiveSurface = 'matter') {
-    // Synchronously clear prior matter & studio state so stale docs or threads can never appear under the new header (C3, H10).
+    // Clicking the already-active matter should not wipe its files/threads/chat (H2).
+    if (nextMatterId === activeMatterIdRef.current && nextSurface === surfaceRef.current) {
+      return;
+    }
+    // Synchronously clear prior matter & studio state and invalidate in-flight preview/QA requests (C3, H1, H10).
     matterLoadSeqRef.current += 1;
     threadLoadSeqRef.current += 1;
+    docPreviewSeqRef.current += 1;
+    qaSeqRef.current += 1;
     activeMatterIdRef.current = nextMatterId;
     activeThreadIdRef.current = null;
     setActiveMatterId(nextMatterId);
@@ -263,6 +312,7 @@ export function App({ client }: { client: CounselClient }) {
     setDocPreview('');
     setQaSummary('');
     setBatchSummary('');
+    setBatchProgress('');
     setActionError(null);
     setPendingPolicyConfirm(null);
   }
@@ -453,6 +503,33 @@ export function App({ client }: { client: CounselClient }) {
         void client.call<ApprovalRequest[]>('approvals.list').then(setApprovals);
       } else if (notif.event === 'matter.created' || notif.event === 'matter.updated') {
         void client.call<MatterSummary[]>('matters.list').then(setMatters);
+      } else if (notif.event === 'connector.updated') {
+        setConnectors(notif.payload as ConnectorStatus[]);
+      } else if (notif.event === 'batch.progress') {
+        const bp = notif.payload as { batchId: string; completed: number; total: number; item: { label: string; status: string } };
+        setBatchProgress(`Triaged ${bp.completed}/${bp.total} (${bp.item.label}: ${bp.item.status})`);
+      } else if (notif.event === 'batch.finished') {
+        const bf = notif.payload as {
+          batchId: string;
+          parentThreadId: string;
+          status: string;
+          error?: string;
+          results: Array<{ label: string; status: string; output?: unknown; error?: string }>;
+        };
+        setActiveBatchId(prev => (prev === bf.batchId ? null : prev));
+        setBatchProgress('');
+        if (bf.error) {
+          setActionError(`Batch triage failed: ${bf.error}`);
+        } else {
+          setBatchSummary(
+            bf.results
+              .map(r => `• ${r.label} [${r.status}]: ${String(r.output ?? r.error ?? '').slice(0, 220)}`)
+              .join('\n'),
+          );
+        }
+        if (bf.parentThreadId === activeThreadIdRef.current) {
+          void loadThreadEvents(bf.parentThreadId);
+        }
       }
     });
 
@@ -525,20 +602,38 @@ export function App({ client }: { client: CounselClient }) {
     }
   }
 
-  async function sendPromptToThread(message: string, overrideThreadId?: string) {
-    const expectedMatterId = surface === 'general' ? null : activeMatterIdRef.current;
+  async function sendPromptToThread(
+    message: string,
+    overrideThreadId?: string,
+    overrideMatterId?: string | null,
+  ) {
+    const expectedMatterId =
+      overrideMatterId !== undefined
+        ? overrideMatterId
+        : surfaceRef.current === 'general'
+          ? null
+          : activeMatterIdRef.current;
     let threadId = overrideThreadId ?? activeThreadIdRef.current;
     if (!threadId) {
       const created = await client.call<ThreadSummary>('threads.create', {
         title: message.slice(0, 60),
         ...(expectedMatterId ? { matterId: expectedMatterId } : {}),
       });
+      // Abort if user switched matters while threads.create was in flight (H1).
+      if (
+        overrideThreadId === undefined &&
+        (surfaceRef.current === 'general' ? null : activeMatterIdRef.current) !== expectedMatterId
+      ) {
+        return;
+      }
       threadId = created.id;
       activeThreadIdRef.current = threadId;
       setActiveThreadId(threadId);
       setThreads(prev => [created, ...prev]);
     }
-    setChatItems(prev => [...prev, { id: `local-u-${Date.now()}`, role: 'user', text: message }]);
+    if (threadId === activeThreadIdRef.current) {
+      setChatItems(prev => [...prev, { id: `local-u-${Date.now()}`, role: 'user', text: message }]);
+    }
     try {
       const { runId } = await client.call<{ runId: string }>('runs.start', {
         threadId,
@@ -550,10 +645,14 @@ export function App({ client }: { client: CounselClient }) {
         setRunningByThread(prev => ({ ...prev, [threadId!]: runId }));
       }
     } catch (err) {
-      setChatItems(prev => [
-        ...prev,
-        { id: `err-${Date.now()}`, role: 'error', text: err instanceof Error ? err.message : String(err) },
-      ]);
+      if (threadId === activeThreadIdRef.current) {
+        setChatItems(prev => [
+          ...prev,
+          { id: `err-${Date.now()}`, role: 'error', text: err instanceof Error ? err.message : String(err) },
+        ]);
+      } else {
+        setActionError(err instanceof Error ? err.message : String(err));
+      }
     }
   }
 
@@ -596,20 +695,27 @@ export function App({ client }: { client: CounselClient }) {
   }
 
   async function loadDocumentPreview(path: string) {
+    const seq = ++docPreviewSeqRef.current;
+    const matterId = activeMatterIdRef.current;
     setSelectedDocPath(path);
     setStudioOpen(true);
     setQaSummary('');
     try {
       const extracted = await client.call<{ body: string | null }>('documents.extract', { path });
+      if (seq !== docPreviewSeqRef.current || activeMatterIdRef.current !== matterId) return;
       setDocPreview(extracted.body ?? '(No extractable text)');
     } catch (err) {
+      if (seq !== docPreviewSeqRef.current || activeMatterIdRef.current !== matterId) return;
       setDocPreview(err instanceof Error ? err.message : 'Preview unavailable');
     }
   }
 
   async function runMechanicalQa(path: string) {
+    const seq = ++qaSeqRef.current;
+    const matterId = activeMatterIdRef.current;
     try {
       const report = await client.call<{ findings?: Array<{ category: string; detail: string }> }>('documents.check', { path });
+      if (seq !== qaSeqRef.current || activeMatterIdRef.current !== matterId) return;
       const count = report.findings?.length ?? 0;
       setQaSummary(
         count === 0
@@ -617,6 +723,7 @@ export function App({ client }: { client: CounselClient }) {
           : `${count} mechanical findings:\n${report.findings!.slice(0, 12).map(f => `• [${f.category}] ${f.detail}`).join('\n')}`,
       );
     } catch (err) {
+      if (seq !== qaSeqRef.current || activeMatterIdRef.current !== matterId) return;
       setQaSummary(err instanceof Error ? err.message : 'QA check failed');
     }
   }
@@ -675,9 +782,12 @@ export function App({ client }: { client: CounselClient }) {
           [approval.id]: decision === 'approve' ? 'Approved and applied.' : 'Rejected.',
         }));
         if (autoContinue && decision === 'approve' && approval.kind === 'tool_call') {
+          // Resolve the approval thread's own matterId so Approve & Continue works across matters (M1).
+          const tDetail = await client.call<{ thread: ThreadSummary }>('threads.get', { id: approval.threadId });
           await sendPromptToThread(
             'Approved. Please proceed with the approved action now.',
             approval.threadId,
+            tDetail.thread.matterId,
           );
         }
       }
@@ -753,34 +863,52 @@ export function App({ client }: { client: CounselClient }) {
     e.preventDefault();
     setMcpMsg('');
     try {
+      const tokens = splitCommandLine(mcpTarget.trim());
+      const headers = mcpTransport === 'http' && mcpAuthToken.trim()
+        ? { Authorization: mcpAuthToken.trim().startsWith('Bearer ') ? mcpAuthToken.trim() : `Bearer ${mcpAuthToken.trim()}` }
+        : undefined;
       const payload =
         mcpTransport === 'http'
-          ? { id: mcpId.trim(), name: mcpName.trim(), transport: 'http', url: mcpTarget.trim(), enabled: true }
+          ? {
+              id: mcpId.trim(),
+              name: mcpName.trim(),
+              transport: 'http',
+              url: mcpTarget.trim(),
+              enabled: true,
+              connectNow: true,
+              ...(headers ? { headers } : {}),
+            }
           : {
               id: mcpId.trim(),
               name: mcpName.trim(),
               transport: 'stdio',
-              command: mcpTarget.trim().split(/\s+/)[0] ?? '',
-              args: mcpTarget.trim().split(/\s+/).slice(1),
+              command: tokens[0] ?? '',
+              args: tokens.slice(1),
               enabled: true,
+              connectNow: true,
             };
-      await client.call('mcp.add', payload);
+      const added = await client.call<ExternalMcpServerItem>('mcp.add', payload);
       setMcpId('');
       setMcpName('');
       setMcpTarget('');
+      setMcpAuthToken('');
       setMcpServers(await client.call<ExternalMcpServerItem[]>('mcp.list'));
-      setMcpMsg('External MCP server saved.');
+      setMcpMsg(
+        added.connected
+          ? `Connected ${added.name} (${added.toolCount} tools).`
+          : `Saved ${added.name}. ${added.lastError ? `Connection note: ${added.lastError}` : ''}`,
+      );
     } catch (err) {
       setMcpMsg(err instanceof Error ? err.message : String(err));
     }
   }
 
   async function handleBatchTriageMatterFiles() {
-    if (!activeMatterId || batchRunning) return;
+    if (!activeMatterId || activeBatchId) return;
     const docs = matterFiles.filter(f => f.kind === 'file' && !f.path.endsWith('/matter.md'));
     if (docs.length === 0) return;
-    setBatchRunning(true);
     setBatchSummary('');
+    setBatchProgress('Starting batch triage…');
     setActionError(null);
     try {
       let threadId = activeThreadIdRef.current;
@@ -794,29 +922,26 @@ export function App({ client }: { client: CounselClient }) {
         setActiveThreadId(threadId);
         setThreads(prev => [created, ...prev]);
       }
-      const res = await client.call<{
-        results: Array<{ label: string; status: string; output?: string; error?: string }>;
-      }>('runs.batch', {
+      const slice = docs.slice(0, 20);
+      const started = await client.call<{ batchId: string; total: number }>('runs.batch', {
         parentThreadId: threadId,
         expectedMatterId: activeMatterId,
         ...(selectedProvider ? { providerId: selectedProvider } : {}),
-        items: docs.slice(0, 20).map(f => ({
+        items: slice.map(f => ({
           label: f.path.split('/').pop() ?? f.path,
-          prompt: `Triage "${f.path}" against Your Practice standards. Rate GREEN / YELLOW / RED and list top issues concisely.`,
+          prompt: `Use document_read to read "${f.path}" and triage it against Your Practice standards. Rate GREEN / YELLOW / RED and list top issues concisely.`,
           task: 'review',
         })),
       });
-      if (activeMatterIdRef.current === activeMatterId) {
-        setBatchSummary(
-          res.results
-            .map(r => `• ${r.label} [${r.status}]: ${(r.output ?? r.error ?? '').slice(0, 220)}`)
-            .join('\n'),
-        );
-      }
+      setActiveBatchId(started.batchId);
+      setBatchProgress(
+        docs.length > 20
+          ? `Triaging first 20 of ${docs.length} files (0/20)…`
+          : `Triaging 0/${started.total}…`,
+      );
     } catch (err) {
+      setBatchProgress('');
       setActionError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setBatchRunning(false);
     }
   }
 
@@ -1492,46 +1617,133 @@ export function App({ client }: { client: CounselClient }) {
                     </div>
                   )}
                   {(c.id === 'google_drive' || c.id === 'microsoft_365') && (
-                    <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
-                      {c.connected ? (
-                        <button
-                          className="btn btn-sm"
-                          onClick={async () => {
-                            const next = await client.call<ConnectorStatus[]>('connectors.disconnect', { id: c.id });
-                            setConnectors(next);
-                            setConnectorMsg(`Disconnected ${c.name}.`);
-                          }}
-                        >
-                          Disconnect Account
-                        </button>
-                      ) : (
-                        <>
-                          <input
-                            className="input"
-                            style={{ flex: 1 }}
-                            placeholder="OAuth Client ID (or set env var)"
-                            value={oauthClientIds[c.id] ?? ''}
-                            onChange={e => setOauthClientIds(prev => ({ ...prev, [c.id]: e.target.value }))}
-                          />
-                          <button
-                            className="btn btn-primary btn-sm"
-                            onClick={async () => {
-                              setConnectorMsg('');
-                              try {
-                                const res = await client.call<{ authorizeUrl: string }>('connectors.oauthStart', {
-                                  id: c.id,
-                                  ...(oauthClientIds[c.id]?.trim() ? { clientId: oauthClientIds[c.id]!.trim() } : {}),
-                                });
-                                window.open(res.authorizeUrl, '_blank', 'noopener,noreferrer');
-                                setConnectorMsg(`Opened sign-in flow for ${c.name}.`);
-                              } catch (err) {
-                                setConnectorMsg(err instanceof Error ? err.message : String(err));
-                              }
-                            }}
-                          >
-                            Sign In…
-                          </button>
-                        </>
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                      <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
+                        {c.connected ? (
+                          <>
+                            <button
+                              className="btn btn-primary btn-sm"
+                              onClick={async () => {
+                                setConnectorMsg('');
+                                try {
+                                  const res = await client.call<{ files: CloudFileItem[] }>('connectors.cloudList', {
+                                    id: c.id,
+                                    limit: 20,
+                                  });
+                                  setCloudBrowseId(c.id as 'google_drive' | 'microsoft_365');
+                                  setCloudFiles(res.files);
+                                } catch (err) {
+                                  setConnectorMsg(err instanceof Error ? err.message : String(err));
+                                }
+                              }}
+                            >
+                              Browse &amp; Import Files
+                            </button>
+                            <button
+                              className="btn btn-sm"
+                              onClick={async () => {
+                                const next = await client.call<ConnectorStatus[]>('connectors.disconnect', { id: c.id });
+                                setConnectors(next);
+                                if (cloudBrowseId === c.id) {
+                                  setCloudBrowseId(null);
+                                  setCloudFiles([]);
+                                }
+                                setConnectorMsg(`Disconnected ${c.name}.`);
+                              }}
+                            >
+                              Disconnect Account
+                            </button>
+                          </>
+                        ) : (
+                          <>
+                            <input
+                              className="input"
+                              style={{ flex: '1 1 180px' }}
+                              placeholder="OAuth Client ID (or env var)"
+                              value={oauthClientIds[c.id] ?? ''}
+                              onChange={e => setOauthClientIds(prev => ({ ...prev, [c.id]: e.target.value }))}
+                            />
+                            {c.id === 'google_drive' && (
+                              <input
+                                className="input"
+                                type="password"
+                                style={{ flex: '1 1 160px' }}
+                                placeholder="Client Secret (optional for Google desktop)"
+                                value={oauthClientSecrets[c.id] ?? ''}
+                                onChange={e => setOauthClientSecrets(prev => ({ ...prev, [c.id]: e.target.value }))}
+                              />
+                            )}
+                            {c.id === 'microsoft_365' && (
+                              <input
+                                className="input"
+                                style={{ width: 140 }}
+                                placeholder="Tenant (default: common)"
+                                value={oauthTenant}
+                                onChange={e => setOauthTenant(e.target.value)}
+                              />
+                            )}
+                            <button
+                              className="btn btn-primary btn-sm"
+                              onClick={async () => {
+                                setConnectorMsg('');
+                                try {
+                                  const res = await client.call<{ authorizeUrl: string }>('connectors.oauthStart', {
+                                    id: c.id,
+                                    ...(oauthClientIds[c.id]?.trim() ? { clientId: oauthClientIds[c.id]!.trim() } : {}),
+                                    ...(oauthClientSecrets[c.id]?.trim()
+                                      ? { clientSecret: oauthClientSecrets[c.id]!.trim() }
+                                      : {}),
+                                    ...(c.id === 'microsoft_365' && oauthTenant.trim()
+                                      ? { tenant: oauthTenant.trim() }
+                                      : {}),
+                                  });
+                                  window.open(res.authorizeUrl, '_blank', 'noopener,noreferrer');
+                                  setConnectorMsg(`Opened sign-in flow for ${c.name}.`);
+                                } catch (err) {
+                                  setConnectorMsg(err instanceof Error ? err.message : String(err));
+                                }
+                              }}
+                            >
+                              Sign In…
+                            </button>
+                          </>
+                        )}
+                      </div>
+                      {cloudBrowseId === c.id && (
+                        <div style={{ borderTop: '1px solid var(--border)', paddingTop: 8, display: 'flex', flexDirection: 'column', gap: 6 }}>
+                          {cloudFiles.length === 0 ? (
+                            <div className="muted">No files found.</div>
+                          ) : (
+                            cloudFiles.map(f => (
+                              <div key={f.id} style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: 13 }}>
+                                <span>{f.name}</span>
+                                <button
+                                  className="btn btn-sm"
+                                  disabled={!activeMatterId}
+                                  onClick={async () => {
+                                    if (!activeMatterId) return;
+                                    setConnectorMsg('');
+                                    try {
+                                      const imported = await client.call<{ path: string }>('connectors.cloudImport', {
+                                        id: c.id,
+                                        fileId: f.id,
+                                        name: f.name,
+                                        mimeType: f.mimeType,
+                                        matterId: activeMatterId,
+                                      });
+                                      setConnectorMsg(`Imported to ${imported.path}`);
+                                      await refreshMatterFilesOnly(activeMatterId);
+                                    } catch (err) {
+                                      setConnectorMsg(err instanceof Error ? err.message : String(err));
+                                    }
+                                  }}
+                                >
+                                  {activeMatterId ? 'Import to Active Matter' : 'Select a Matter First'}
+                                </button>
+                              </div>
+                            ))
+                          )}
+                        </div>
                       )}
                     </div>
                   )}
@@ -1541,7 +1753,7 @@ export function App({ client }: { client: CounselClient }) {
               <div className="card" style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
                 <strong>External MCP Servers</strong>
                 <div className="muted">
-                  Connect QMD, Slack, Gmail, NetDocuments, iManage, or any MCP server. Remote MCP tools automatically pause on Local Only matters.
+                  Connect QMD, Slack, Gmail, NetDocuments, iManage, or any MCP server. Remote MCP tools automatically pause on Local Only matters, and mutating external tools require Review Slip approval.
                 </div>
                 <form style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }} onSubmit={handleAddMcpServer}>
                   <input
@@ -1571,8 +1783,18 @@ export function App({ client }: { client: CounselClient }) {
                     value={mcpTarget}
                     onChange={e => setMcpTarget(e.target.value)}
                   />
+                  {mcpTransport === 'http' && (
+                    <input
+                      className="input"
+                      type="password"
+                      style={{ flex: '1 1 180px' }}
+                      placeholder="Bearer Token (optional — OS Keychain)"
+                      value={mcpAuthToken}
+                      onChange={e => setMcpAuthToken(e.target.value)}
+                    />
+                  )}
                   <button className="btn btn-primary btn-sm" type="submit" disabled={!mcpId.trim() || !mcpName.trim() || !mcpTarget.trim()}>
-                    Add MCP Server
+                    Add &amp; Connect
                   </button>
                 </form>
                 {mcpMsg && <div className="muted">{mcpMsg}</div>}
@@ -1580,20 +1802,35 @@ export function App({ client }: { client: CounselClient }) {
                   <div className="muted">No external MCP servers configured yet.</div>
                 ) : (
                   mcpServers.map(s => (
-                    <div key={s.id} style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', borderTop: '1px solid var(--border)', paddingTop: 8 }}>
+                    <div key={s.id} style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', borderTop: '1px solid var(--border)', paddingTop: 8, gap: 10 }}>
                       <div>
                         <strong>{s.name}</strong>{' '}
-                        <span className={`pill ${s.effectiveLocality === 'local' ? 'pill-local' : 'pill-warn'}`}>
+                        <span className={`pill ${s.connected ? 'pill-local' : 'pill-warn'}`}>
+                          {s.connected ? `Connected (${s.toolCount} tools)` : s.enabled ? 'Disconnected' : 'Paused'}
+                        </span>{' '}
+                        <span className={`pill ${s.effectiveLocality === 'local' ? 'pill-local' : 'pill-enterprise'}`}>
                           {s.effectiveLocality}
                         </span>{' '}
                         <span className="muted">{s.transport === 'http' ? s.url : s.command}</span>
+                        {s.lastError && <div className="muted" style={{ color: 'var(--danger)' }}>{s.lastError}</div>}
                       </div>
                       <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+                        {s.enabled && (
+                          <button
+                            className="btn btn-sm"
+                            onClick={async () => {
+                              await client.call('mcp.reconnect', { id: s.id });
+                              setMcpServers(await client.call<ExternalMcpServerItem[]>('mcp.list'));
+                            }}
+                          >
+                            Reconnect
+                          </button>
+                        )}
                         <input
                           type="checkbox"
                           checked={s.enabled}
                           onChange={async e => {
-                            await client.call('mcp.toggle', { id: s.id, enabled: e.target.checked });
+                            await client.call('mcp.toggle', { id: s.id, enabled: e.target.checked, connectNow: true });
                             setMcpServers(await client.call<ExternalMcpServerItem[]>('mcp.list'));
                           }}
                         />
@@ -1782,7 +2019,7 @@ export function App({ client }: { client: CounselClient }) {
               <div className="card" style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
                 <strong>Legal Eval Scoreboard</strong>
                 {scoreboard.length === 0 ? (
-                  <div className="muted">No eval benchmark scores recorded yet. Run legal evals to enable score-backed routing.</div>
+                  <div className="muted">No eval scores recorded yet. Record task benchmarks via the `evals.record` RPC to enable score-backed routing.</div>
                 ) : (
                   scoreboard.map((row, idx) => (
                     <div key={`${row.providerId}-${row.task}-${idx}`} style={{ display: 'flex', justifyContent: 'space-between', fontSize: 13, padding: '4px 0', borderBottom: '1px solid var(--border)' }}>
@@ -1822,15 +2059,24 @@ export function App({ client }: { client: CounselClient }) {
               <div className="rail-section-title" style={{ padding: 0 }}>
                 <span>Matter Documents</span>
                 {activeMatterId && matterFiles.filter(f => f.kind === 'file' && !f.path.endsWith('/matter.md')).length >= 2 && (
-                  <button
-                    className="btn btn-sm"
-                    disabled={batchRunning}
-                    onClick={() => void handleBatchTriageMatterFiles()}
-                  >
-                    {batchRunning ? 'Triaging…' : 'Batch Triage'}
-                  </button>
+                  activeBatchId ? (
+                    <button
+                      className="btn btn-sm"
+                      onClick={() => void client.call('runs.cancelBatch', { batchId: activeBatchId })}
+                    >
+                      Stop Batch
+                    </button>
+                  ) : (
+                    <button
+                      className="btn btn-sm"
+                      onClick={() => void handleBatchTriageMatterFiles()}
+                    >
+                      Batch Triage
+                    </button>
+                  )
                 )}
               </div>
+              {batchProgress && <div className="muted" style={{ marginBottom: 6 }}>{batchProgress}</div>}
               {batchSummary && (
                 <div className="card" style={{ fontSize: 12.5, whiteSpace: 'pre-wrap', marginBottom: 8 }}>
                   <strong>Parallel Batch Triage</strong>
