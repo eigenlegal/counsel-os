@@ -374,18 +374,51 @@ describe('@counsel-os/daemon', () => {
       expect(badCallback.status).toBe(400);
       expect(badCallback.headers.get('x-frame-options')).toBe('DENY');
 
-      // 5. Onboarding RPCs: matters.createSample creates a real extractable .docx NDA
-      const sample = await rpc('matters.createSample', {});
+      // 5. Onboarding RPCs: matters.createSample creates a real extractable .docx NDA + demo redline (H9)
+      const sample = await rpc('matters.createSample', { withDemoReview: true });
       expect(sample.ok).toBe(true);
-      const sampleRes = sample.result as { matter: { id: string; title: string }; samplePath: string };
+      const sampleRes = sample.result as {
+        matter: { id: string; title: string };
+        samplePath: string;
+        redlinePath?: string;
+      };
       expect(sampleRes.matter.title).toBe('Sample Mutual NDA');
       const extractedSample = await rpc('documents.extract', { path: sampleRes.samplePath });
       expect(extractedSample.ok).toBe(true);
       expect((extractedSample.result as { body: string }).body).toContain('Residual Knowledge');
+      expect((extractedSample.result as { body: string }).body).toContain('Northstar Technologies Inc.');
+      expect(sampleRes.redlinePath).toBeTruthy();
+      const extractedRedline = await rpc('documents.extract', { path: sampleRes.redlinePath! });
+      expect(extractedRedline.ok).toBe(true);
+      expect((extractedRedline.result as { body: string }).body).toContain('{--');
+      expect((extractedRedline.result as { body: string }).body).toContain('{++');
 
-      // 6. providers.test rejects missing key cleanly
+      // H3: documents.check returns structured findings (type/message/locations), not undefined category
+      const checkSample = await rpc('documents.check', { path: sampleRes.samplePath });
+      expect(checkSample.ok).toBe(true);
+      const findings = (checkSample.result as { findings: Array<{ type: string; message: string; locations: string[] }> }).findings;
+      for (const f of findings) {
+        expect(typeof f.type).toBe('string');
+        expect(typeof f.message).toBe('string');
+        expect(Array.isArray(f.locations)).toBe(true);
+      }
+
+      // 6. providers.test rejects missing key cleanly & reports verified:false for unverified enterprise config (H6)
       const badTest = await rpc('providers.test', { id: 'openai/gpt-5' });
       expect(badTest.ok).toBe(false);
+      const enterpriseTest = await rpc('providers.test', {
+        id: 'azure/gpt-5',
+        extra: { resourceName: 'contoso-legal' },
+        secrets: { apiKey: 'fake-azure-key' },
+      });
+      expect(enterpriseTest.ok).toBe(true);
+      expect((enterpriseTest.result as { verified: boolean; mode: string }).verified).toBe(false);
+      expect((enterpriseTest.result as { verified: boolean; mode: string }).mode).toBe('config');
+
+      // M8: workspace.info exposes truthful secretStorage backend
+      const wsInfo = await rpc('workspace.info');
+      expect(wsInfo.ok).toBe(true);
+      expect(['keychain', 'libsecret', 'file']).toContain((wsInfo.result as { secretStorage: string }).secretStorage);
     } finally {
       await d.stop();
       rmSync(homeDir, { recursive: true, force: true });

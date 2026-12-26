@@ -100,8 +100,8 @@ export class ConnectorRegistry {
         connected: courtListenerConfigured,
         requiresAuth: true,
         description: courtListenerConfigured
-          ? 'Connected to Free Law Project v4 opinion search.'
-          : 'Free Law Project opinion search (add free COURTLISTENER_API_TOKEN to connect).',
+          ? 'Connected to Free Law Project federal and state opinion search.'
+          : 'Free Law Project court opinion search (add a free CourtListener account token to connect).',
       },
       {
         id: 'edgar',
@@ -119,7 +119,7 @@ export class ConnectorRegistry {
         locality: 'cloud',
         connected: true,
         requiresAuth: false,
-        description: 'SSRF-safe retrieval of cited agency guidance, policies, and public PDFs.',
+        description: 'Retrieve text from public agency guidance, policies, and regulatory PDFs.',
       },
       {
         id: 'web_search',

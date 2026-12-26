@@ -72,4 +72,44 @@ describe('@counsel-os/providers', () => {
     expect(openai.configured).toBe(true);
     expect(anthropic.configured).toBe(false);
   });
+
+  test('C2 regression: probeProviders filters Ollama cloud-forwarded and embedding models and honors OLLAMA_HOST', async () => {
+    const store = memoryStore();
+    const fakeFetch = (async (url: string) => {
+      if (url === 'http://127.0.0.1:11555/api/tags') {
+        return Response.json({
+          models: [
+            { name: 'gpt-oss:120b-cloud' },
+            { name: 'deepseek-r1:cloud' },
+            { name: 'nomic-embed-text:latest' },
+            { name: 'qwen3:14b' },
+          ],
+        });
+      }
+      throw new Error('offline');
+    }) as unknown as typeof fetch;
+
+    const reports = await probeProviders({
+      secrets: store,
+      env: { OLLAMA_HOST: 'http://127.0.0.1:11555' },
+      fetch: fakeFetch,
+    });
+    const ollama = reports.find(r => r.vendor === 'ollama')!;
+    expect(ollama.available).toBe(true);
+    expect(ollama.locality).toBe('local');
+    expect(ollama.baseURL).toBe('http://127.0.0.1:11555');
+    expect(ollama.models.map(m => m.id)).toEqual(['qwen3:14b']);
+
+    // When only cloud/embedding models are installed, Ollama has no local chat model ready
+    const onlyCloudFetch = (async (url: string) => {
+      if (url.includes('/api/tags')) {
+        return Response.json({ models: [{ name: 'gpt-oss:120b-cloud' }, { name: 'bge-large:latest' }] });
+      }
+      throw new Error('offline');
+    }) as unknown as typeof fetch;
+    const reports2 = await probeProviders({ secrets: store, env: {}, fetch: onlyCloudFetch });
+    const ollama2 = reports2.find(r => r.vendor === 'ollama')!;
+    expect(ollama2.models).toEqual([]);
+    expect(ollama2.configured).toBe(false);
+  });
 });

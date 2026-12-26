@@ -311,9 +311,11 @@ async function createMainWindow(conn: DaemonConnection): Promise<void> {
     height: 860,
     minWidth: 960,
     minHeight: 640,
-    show: !smokeMode,
+    show: false,
+    backgroundColor: '#f7f5f0',
     title: 'Counsel OS',
     titleBarStyle: 'hiddenInset',
+    trafficLightPosition: { x: 16, y: 18 },
     webPreferences: {
       preload: preloadPath,
       contextIsolation: true,
@@ -322,6 +324,11 @@ async function createMainWindow(conn: DaemonConnection): Promise<void> {
       webSecurity: true,
     },
   });
+  if (!smokeMode) {
+    mainWindow.once('ready-to-show', () => {
+      mainWindow?.show();
+    });
+  }
 
   // Block untrusted navigations and redirects using exact origin matching (H3).
   mainWindow.webContents.setWindowOpenHandler(({ url }) => {
@@ -350,7 +357,7 @@ async function createMainWindow(conn: DaemonConnection): Promise<void> {
         const deadline = Date.now() + 8000;
         const tick = () => {
           const hasBridge = typeof window.counselDesktop?.getConnection === 'function';
-          const connected = document.body.innerText.includes('Local Engine Connected');
+          const connected = document.querySelector('[data-connection-status="connected"]') !== null;
           if (hasBridge && connected) return resolve({ hasBridge, connected });
           if (Date.now() > deadline) return resolve({ hasBridge, connected, text: document.body.innerText.slice(0, 300) });
           setTimeout(tick, 100);

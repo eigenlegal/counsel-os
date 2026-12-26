@@ -35,4 +35,4 @@ bun test packages/*/src apps/*/src
 1. **Privacy fails closed:** `local_only` and `enterprise_only` matter policies are stored durably in `matter.md`, enforced before dispatch, and enforced across cross-matter reads and cloud tools.
 2. **Never overwrite client originals:** Word redlines and comparisons write new dated files with `flag: 'wx'`.
 3. **Human approval for durable knowledge & mutating external tools:** Edits to `practice/` and `counterparties/` and mutating external MCP calls require Review Slip approval.
-4. **Always test clean-clone builds:** Verify `bun install --frozen-lockfile && bun run typecheck && bun test` outside any parent repo directory.
+4. **Always test clean-clone builds:** Verify `bun install --frozen-lockfile && bun run typecheck && bun run --cwd apps/web build && bun run --cwd apps/desktop build && bun run --cwd apps/desktop build:daemon && bun test packages/*/src apps/*/src` outside any parent repo directory.

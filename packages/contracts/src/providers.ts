@@ -53,6 +53,7 @@ export const ProviderCapabilityReport = z.object({
   available: z.boolean(),
   configured: z.boolean(),
   locality: Locality,
+  baseURL: z.string().optional(),
   models: z.array(VendorModel),
   statusMessage: z.string(),
 });

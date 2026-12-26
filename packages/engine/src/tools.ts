@@ -79,7 +79,7 @@ export interface ToolAssemblyContext {
   extraTools?: PolicyScopedTool[];
   onApprovalRequested?: (approval: ApprovalRequest) => void;
   onArtifactProduced?: (artifact: { id: string; path: string; kind: ArtifactKind; summary: ArtifactSummary }) => void;
-  onCitation?: (citation: { sourceId: string; title: string; url?: string }) => void;
+  onCitation?: (citation: { sourceId: string; title: string; url?: string; sourceKind?: string }) => void;
 }
 
 const PROTECTED_TEXT_EXTS = new Set(['.md', '.txt']);
@@ -689,7 +689,7 @@ export function buildEngineTools(ctx: ToolAssemblyContext): ToolDef[] {
           bodyText: snap.extracted.body ?? '',
           notes: snap.extracted.extraction.notes,
         });
-        ctx.onCitation?.({ sourceId: receipt.id, title: receipt.title, url: receipt.url });
+        ctx.onCitation?.({ sourceId: receipt.id, title: receipt.title, url: receipt.url, sourceKind: 'ecfr' });
         return {
           receiptId: receipt.id,
           title: receipt.title,
@@ -721,7 +721,7 @@ export function buildEngineTools(ctx: ToolAssemblyContext): ToolDef[] {
           bodyText: snap.extracted.body ?? '',
           notes: snap.extracted.extraction.notes,
         });
-        ctx.onCitation?.({ sourceId: receipt.id, title: receipt.title, url: receipt.url });
+        ctx.onCitation?.({ sourceId: receipt.id, title: receipt.title, url: receipt.url, sourceKind: 'uscode' });
         return {
           receiptId: receipt.id,
           title: receipt.title,
@@ -745,7 +745,7 @@ export function buildEngineTools(ctx: ToolAssemblyContext): ToolDef[] {
           apiToken: ctx.connectors?.getCourtListenerToken(),
         });
         for (const hit of res.hits.slice(0, 3)) {
-          ctx.onCitation?.({ sourceId: `courtlistener:${hit.url}`, title: hit.caseName, url: hit.url });
+          ctx.onCitation?.({ sourceId: `courtlistener:${hit.url}`, title: hit.caseName, url: hit.url, sourceKind: 'courtlistener' });
         }
         return res;
       },
@@ -765,6 +765,7 @@ export function buildEngineTools(ctx: ToolAssemblyContext): ToolDef[] {
             sourceId: `edgar:${hit.accessionNumber}`,
             title: `${hit.entityName} (${hit.form})`,
             url: hit.url,
+            sourceKind: 'edgar',
           });
         }
         return res;
@@ -782,7 +783,7 @@ export function buildEngineTools(ctx: ToolAssemblyContext): ToolDef[] {
         const fetched = await downloadWebPage(url, execCtx.signal);
         const contentType = fetched.headers['content-type'] ?? 'text/html; charset=utf-8';
         const extracted = extractWebHtml(fetched.bytes, fetched.url, contentType);
-        ctx.onCitation?.({ sourceId: `web:${fetched.url}`, title: extracted.title, url: fetched.url });
+        ctx.onCitation?.({ sourceId: `web:${fetched.url}`, title: extracted.title, url: fetched.url, sourceKind: 'web' });
         return {
           url: fetched.url,
           title: extracted.title,

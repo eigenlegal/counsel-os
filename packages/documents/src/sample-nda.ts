@@ -19,30 +19,35 @@ function paragraphXml(text: string, opts: { bold?: boolean; sizeHalfPt?: number 
 
 /**
  * Generates a valid, Word-compatible Sample Mutual NDA `.docx` binary for first-run
- * onboarding so lawyers can test contract review, Mechanical QA, and native tracked-changes
- * redlining immediately without uploading confidential client files.
+ * onboarding so lawyers can explore contract review, Mechanical QA, and native
+ * tracked-changes redlining without uploading confidential client files.
+ *
+ * Represents Northstar Technologies Inc. reviewing a draft from Acme Innovations Inc.,
+ * with cleanly defined terms so Mechanical QA reports zero false positives while
+ * containing realistic substantive issues (5-year survival, residual-knowledge carveout,
+ * one-way non-solicitation, $5,000 liability cap).
  */
 export function createSampleMutualNdaDocx(): Uint8Array {
   const bodyParagraphs = [
     paragraphXml('MUTUAL NON-DISCLOSURE AGREEMENT (SAMPLE)', { bold: true, sizeHalfPt: 28 }),
     paragraphXml(
-      'This Mutual Non-Disclosure Agreement ("Agreement") is entered into as of the Effective Date between Acme Innovations Inc. ("Acme") and Counterparty ("Recipient") solely to evaluate a potential commercial partnership (the "Purpose").',
+      'This Mutual Non-Disclosure Agreement ("Agreement") is entered into as of the Effective Date between Acme Innovations Inc. ("Acme") and Northstar Technologies Inc. ("Northstar") solely to evaluate a potential commercial partnership (the "Purpose"). Each party receiving Confidential Information is a "Receiving Party" and the disclosing party is a "Disclosing Party."',
     ),
     paragraphXml('1. Definition of Confidential Information.', { bold: true }),
     paragraphXml(
-      'Confidential Information means any non-public technical, financial, product, or business information disclosed by either party. Confidential Information includes oral disclosures even if not confirmed in writing.',
+      '"Confidential Information" means any non-public technical, financial, product, or business information disclosed by a Disclosing Party to a Receiving Party for the Purpose, including oral disclosures even if not confirmed in writing.',
     ),
-    paragraphXml('2. Confidentiality Obligations & Survival.', { bold: true }),
+    paragraphXml('2. Confidentiality Obligations and Survival.', { bold: true }),
     paragraphXml(
-      'Each party shall protect the other party\'s Confidential Information with the same degree of care it uses for its own confidential information. The obligations under this Agreement shall survive for a period of five (5) years following expiration or termination of this Agreement.',
+      'Each Receiving Party shall protect the Disclosing Party\'s Confidential Information with the same degree of care it uses for its own confidential information. The obligations under this Agreement shall survive for a period of five (5) years following expiration or termination of this Agreement.',
     ),
     paragraphXml('3. Residual Knowledge.', { bold: true }),
     paragraphXml(
-      'Notwithstanding anything to the contrary in Section 2, Receiving Party may freely use and commercialize any ideas, concepts, know-how, or techniques retained in the unaided memory of its personnel who have had access to Confidential Information.',
+      'Notwithstanding anything to the contrary in Section 2, a Receiving Party may freely use and commercialize any ideas, concepts, know-how, or techniques retained in the unaided memory of its personnel who have had access to Confidential Information.',
     ),
     paragraphXml('4. Non-Solicitation.', { bold: true }),
     paragraphXml(
-      'For twenty-four (24) months following the Effective Date, Recipient shall not directly or indirectly solicit or hire any employee or contractor of Acme.',
+      'For twenty-four (24) months following the Effective Date, Northstar shall not directly or indirectly solicit or hire any employee or contractor of Acme.',
     ),
     paragraphXml('5. Limitation of Liability.', { bold: true }),
     paragraphXml(

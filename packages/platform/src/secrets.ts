@@ -295,9 +295,20 @@ export function keyStateFor(id: string, keyEnv: string | undefined, store: Secre
 export function keyIdFor(id: string, entry: { baseURL?: string } = {}): string {
   const vendor = vendorSecretShapeFor(prefixOf(id));
   if (vendor === undefined) return id;
+  const moved = movedElsewhere(vendor, entry.baseURL);
   const rowDecidesWhere =
-    vendor.fields !== undefined || vendor.baseURLFields !== undefined || vendor.locality === 'by-baseURL' || movedElsewhere(vendor, entry.baseURL);
-  return rowDecidesWhere ? id : prefixOf(id);
+    vendor.fields !== undefined || vendor.baseURLFields !== undefined || vendor.locality === 'by-baseURL' || moved;
+  if (!rowDecidesWhere) return prefixOf(id);
+  // Scope moved/custom endpoints by URL origin so changing a gateway host never reuses the old host's API key.
+  if (entry.baseURL && (moved || vendor.locality === 'by-baseURL')) {
+    try {
+      const origin = new URL(entry.baseURL).origin;
+      return `${id}@${origin}`;
+    } catch {
+      return id;
+    }
+  }
+  return id;
 }
 
 /** Whether a row's base URL points somewhere other than the vendor's own. */

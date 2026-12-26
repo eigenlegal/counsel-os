@@ -244,8 +244,11 @@ describe('secret fields — several secrets as ONE store item (providers spec §
     expect(keyIdFor('azure/deployment')).toBe('azure/deployment');
     expect(keyIdFor('vertex/gemini-3-pro')).toBe('vertex/gemini-3-pro');
     // A row pointing somewhere ELSE: a region, a proxy, a private gateway.
-    // DashScope's own note says its keys are per region.
-    expect(keyIdFor('dashscope/qwen-max', { baseURL: 'https://dashscope.aliyuncs.com/compatible-mode/v1' })).toBe('dashscope/qwen-max');
+    // DashScope's own note says its keys are per region; scoping by origin ensures
+    // switching hosts on the same row never leaks host A's key to host B.
+    expect(keyIdFor('dashscope/qwen-max', { baseURL: 'https://dashscope.aliyuncs.com/compatible-mode/v1' })).toBe(
+      'dashscope/qwen-max@https://dashscope.aliyuncs.com',
+    );
     expect(keyIdFor('openai/gpt-5.6', { baseURL: '' })).toBe('openai');
   });
 
@@ -261,8 +264,13 @@ describe('secret fields — several secrets as ONE store item (providers spec §
     expect(keyIdFor('moonshot/kimi-k2', { baseURL: preset })).toBe('moonshot');
     // Trailing slashes are the same address.
     expect(keyIdFor('moonshot/kimi-k2', { baseURL: `${preset}/` })).toBe('moonshot');
-    // Somewhere else really is somewhere else.
-    expect(keyIdFor('moonshot/kimi-k2', { baseURL: 'https://proxy.example/v1' })).toBe('moonshot/kimi-k2');
+    // Somewhere else really is somewhere else, scoped to that host's origin.
+    expect(keyIdFor('moonshot/kimi-k2', { baseURL: 'https://proxy.example/v1' })).toBe(
+      'moonshot/kimi-k2@https://proxy.example',
+    );
+    expect(keyIdFor('moonshot/kimi-k2', { baseURL: 'https://proxy-b.example/v1' })).toBe(
+      'moonshot/kimi-k2@https://proxy-b.example',
+    );
 
     // The round trip a lawyer actually makes: paste on the pending row,
     // then save the row.
@@ -310,6 +318,8 @@ describe('secret fields — several secrets as ONE store item (providers spec §
     store.set(keyIdFor('openai-compatible/b', other), 'sk-vendor');
     expect(readKey(store, 'openai-compatible/a', firm)).toBe('sk-firm');
     expect(readKey(store, 'openai-compatible/b', other)).toBe('sk-vendor');
+    // Re-pointing row `a` to a different host must NOT leak `sk-firm` to the new host.
+    expect(readKey(store, 'openai-compatible/a', other)).toBeNull();
   });
 
   test('a key an older install filed under the model is still found', () => {

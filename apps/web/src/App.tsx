@@ -18,7 +18,6 @@ import {
   Scale,
   Send,
   Settings2,
-  Sparkles,
   Square,
   Upload,
 } from 'lucide-react';
@@ -30,9 +29,23 @@ import type {
   ProviderCapabilityReport,
 } from '@counsel-os/contracts';
 import { CounselClient, type ConnectionStatus } from './client';
-import { Badge, Button, Card, Disclosure, Switch } from './components/ui/primitives';
+import {
+  Badge,
+  Button,
+  Card,
+  ConfirmDialog,
+  Disclosure,
+  SelectField,
+  Separator,
+  Switch,
+  Tabs,
+  TabsContent,
+  TabsList,
+  TabsTrigger,
+} from './components/ui/primitives';
+import { MarkdownContent, RedlinePreview } from './components/RichText';
 import { OnboardingWizard } from './components/OnboardingWizard';
-import { buildPracticeMarkdown, PRACTICE_TEMPLATES } from './components/practiceTemplates';
+import { buildPracticeMarkdown, PRACTICE_TEMPLATES, type PracticeTemplate } from './components/practiceTemplates';
 
 interface MatterSummary {
   id: string;
@@ -108,30 +121,11 @@ interface ScoreboardRow {
   samples: number;
 }
 
-/** Quote-aware command line splitter for stdio MCP commands (M7). */
-function splitCommandLine(raw: string): string[] {
-  const out: string[] = [];
-  let cur = '';
-  let quote: '"' | "'" | null = null;
-  for (let i = 0; i < raw.length; i++) {
-    const ch = raw[i]!;
-    if (quote) {
-      if (ch === quote) quote = null;
-      else if (ch === '\\' && quote === '"' && i + 1 < raw.length) cur += raw[++i]!;
-      else cur += ch;
-    } else if (ch === '"' || ch === "'") {
-      quote = ch;
-    } else if (/\s/.test(ch)) {
-      if (cur) {
-        out.push(cur);
-        cur = '';
-      }
-    } else {
-      cur += ch;
-    }
-  }
-  if (cur) out.push(cur);
-  return out;
+interface ProviderInfo {
+  id: string;
+  vendor: string;
+  locality: string;
+  capabilities?: { auth?: string };
 }
 
 type ActiveSurface = 'matter' | 'general' | 'practice' | 'docket' | 'approvals' | 'models' | 'connectors';
@@ -159,15 +153,101 @@ const VENDOR_PRESETS: Array<{
 ];
 
 const PRIMARY_CONNECTOR_IDS = new Set(['ecfr', 'uscode', 'courtlistener', 'edgar', 'google_drive', 'microsoft_365']);
+const ENTERPRISE_AUTHS = new Set(['azure', 'sigv4', 'gcp']);
+const ALLOWED_UPLOAD_EXTS = new Set(['.docx', '.pdf', '.md', '.txt', '.png', '.jpg', '.jpeg', '.webp']);
 
+const TOOL_FRIENDLY_LABELS: Record<string, string> = {
+  document_read: 'Reading document',
+  workspace_read: 'Reading workspace file',
+  workspace_list: 'Checking matter files',
+  workspace_search: 'Searching prior matters',
+  matter_write: 'Updating matter notes',
+  propose_update: 'Drafting Review Slip',
+  docx_read: 'Reading Word document',
+  docx_apply_redlines: 'Preparing Word redline',
+  docx_compare: 'Comparing Word drafts',
+  docx_diff_rounds: 'Comparing negotiation rounds',
+  docx_check: 'Checking definitions & cross-references',
+  docket_sweep: 'Checking matter deadlines',
+  ecfr_lookup: 'Checking eCFR regulations',
+  uscode_lookup: 'Checking U.S. Code',
+  courtlistener_search: 'Searching CourtListener case law',
+  edgar_search: 'Searching SEC EDGAR filings',
+  public_web_fetch: 'Reading web page',
+  web_search: 'Searching the web',
+  read_primitive: 'Loading legal workflow guide',
+};
+
+function friendlyToolName(raw: string): string {
+  return TOOL_FRIENDLY_LABELS[raw] ?? raw.replace(/^mcp_[^_]+_/, '').replace(/_/g, ' ');
+}
+
+function friendlyProviderLabel(p: ProviderInfo): string {
+  const modelPart = p.id.includes('/') ? p.id.slice(p.id.indexOf('/') + 1) : p.id;
+  const loc = p.locality === 'local' ? 'Local' : ENTERPRISE_AUTHS.has(p.capabilities?.auth ?? '') ? 'Enterprise' : 'Cloud';
+  const map: Record<string, string> = {
+    'gpt-5': 'GPT-5',
+    'gpt-5-mini': 'GPT-5 mini',
+    'claude-sonnet-4-5': 'Claude Sonnet 4.5',
+    'claude-opus-4-5': 'Claude Opus 4.5',
+    'gemini-2.5-pro': 'Gemini 2.5 Pro',
+    'gemini-2.5-flash': 'Gemini 2.5 Flash',
+  };
+  return `${map[modelPart] ?? modelPart} · ${loc}`;
+}
+
+function isProviderPermittedForMatter(p: ProviderInfo, locality: MatterLocality): boolean {
+  if (locality === 'standard') return true;
+  if (locality === 'local_only') return p.locality === 'local';
+  return p.locality === 'local' || ENTERPRISE_AUTHS.has(p.capabilities?.auth ?? '');
+}
+
+/** Checks `-redline-` and `-compare-` BEFORE `originals/` so real redlines never receive the Original badge (H4). */
 function formatStudioFileLabel(relPath: string): { label: string; badge?: string } {
   const parts = relPath.split('/');
   const filename = parts[parts.length - 1] ?? relPath;
   if (filename === 'matter.md') return { label: 'Matter Notes', badge: 'Notes' };
-  if (parts.includes('originals')) return { label: filename, badge: 'Original' };
   if (filename.includes('-redline-')) return { label: filename, badge: 'Redline' };
   if (filename.includes('-compare-')) return { label: filename, badge: 'Compare' };
+  if (parts.includes('originals')) return { label: filename, badge: 'Original' };
   return { label: filename };
+}
+
+function honestCitationLabel(meta?: Record<string, unknown>): string {
+  const kind = typeof meta?.['sourceKind'] === 'string' ? meta['sourceKind'] : '';
+  const sourceId = typeof meta?.['sourceId'] === 'string' ? meta['sourceId'] : '';
+  const url = typeof meta?.['url'] === 'string' ? meta['url'] : '';
+  if (kind === 'ecfr' || url.includes('ecfr.gov')) return 'Retrieved from eCFR';
+  if (kind === 'uscode' || url.includes('uscode.house.gov')) return 'Retrieved from U.S. Code';
+  if (kind === 'courtlistener' || sourceId.startsWith('courtlistener:')) return 'CourtListener search result';
+  if (kind === 'edgar' || sourceId.startsWith('edgar:')) return 'SEC EDGAR filing';
+  if (kind === 'web' || sourceId.startsWith('web:')) return 'Retrieved web page';
+  return 'Retrieved source';
+}
+
+function splitCommandLine(raw: string): string[] {
+  const out: string[] = [];
+  let cur = '';
+  let quote: '"' | "'" | null = null;
+  for (let i = 0; i < raw.length; i++) {
+    const ch = raw[i]!;
+    if (quote) {
+      if (ch === quote) quote = null;
+      else if (ch === '\\' && quote === '"' && i + 1 < raw.length) cur += raw[++i]!;
+      else cur += ch;
+    } else if (ch === '"' || ch === "'") {
+      quote = ch;
+    } else if (/\s/.test(ch)) {
+      if (cur) {
+        out.push(cur);
+        cur = '';
+      }
+    } else {
+      cur += ch;
+    }
+  }
+  if (cur) out.push(cur);
+  return out;
 }
 
 function formatApprovalPreview(approval: ApprovalRequest): string | null {
@@ -175,7 +255,7 @@ function formatApprovalPreview(approval: ApprovalRequest): string | null {
   if (approval.kind === 'tool_call') {
     try {
       const parsed = JSON.parse(approval.proposedContent) as { tool?: string; input?: unknown };
-      return `Tool: ${parsed.tool ?? 'unknown'}\nArguments:\n${JSON.stringify(parsed.input ?? {}, null, 2)}`;
+      return `Action: ${friendlyToolName(parsed.tool ?? 'unknown')}\nDetails:\n${JSON.stringify(parsed.input ?? {}, null, 2)}`;
     } catch {
       return approval.proposedContent;
     }
@@ -213,12 +293,22 @@ function eventsToChatItems(
   return items;
 }
 
+function dedupeMatters(list: MatterSummary[]): MatterSummary[] {
+  const seen = new Set<string>();
+  return list.filter(m => {
+    if (seen.has(m.id)) return false;
+    seen.add(m.id);
+    return true;
+  });
+}
+
 export function App({ client }: { client: CounselClient }) {
   const [connStatus, setConnStatus] = useState<ConnectionStatus>(client.getStatus());
   const [onboardingOpen, setOnboardingOpen] = useState(false);
   const onboardingCheckedRef = useRef(false);
 
   const [workspaceRoot, setWorkspaceRoot] = useState<string>(client.conn.workspaceRoot ?? '');
+  const [secretStorage, setSecretStorage] = useState<'keychain' | 'libsecret' | 'file'>('keychain');
   const [surface, setSurface] = useState<ActiveSurface>('matter');
   const [studioOpen, setStudioOpen] = useState(false);
 
@@ -234,6 +324,7 @@ export function App({ client }: { client: CounselClient }) {
   const [draft, setDraft] = useState('');
   const [runningByThread, setRunningByThread] = useState<Record<string, string>>({});
   const [dragOver, setDragOver] = useState(false);
+  const [creatingSample, setCreatingSample] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
   const [pendingPolicyConfirm, setPendingPolicyConfirm] = useState<{
     matterId: string;
@@ -241,11 +332,12 @@ export function App({ client }: { client: CounselClient }) {
   } | null>(null);
 
   const [approvals, setApprovals] = useState<ApprovalRequest[]>([]);
+  const [decidingApprovalIds, setDecidingApprovalIds] = useState<Record<string, boolean>>({});
   const [approvalFeedback, setApprovalFeedback] = useState<Record<string, string>>({});
   const [connectors, setConnectors] = useState<ConnectorStatus[]>([]);
   const [connectorTokens, setConnectorTokens] = useState<Record<string, string>>({});
   const [connectorMsg, setConnectorMsg] = useState<string>('');
-  const [providers, setProviders] = useState<Array<{ id: string; vendor: string; locality: string }>>([]);
+  const [providers, setProviders] = useState<ProviderInfo[]>([]);
   const [selectedProvider, setSelectedProvider] = useState<string>('');
   const [probeReports, setProbeReports] = useState<ProviderCapabilityReport[]>([]);
   const [scoreboard, setScoreboard] = useState<ScoreboardRow[]>([]);
@@ -265,14 +357,17 @@ export function App({ client }: { client: CounselClient }) {
   const [batchProgressByMatter, setBatchProgressByMatter] = useState<Record<string, string>>({});
   const [batchSummaryByMatter, setBatchSummaryByMatter] = useState<Record<string, string>>({});
   const [docket, setDocket] = useState<DocketReport | null>(null);
+  const [docketError, setDocketError] = useState<string>('');
 
-  // Your Practice editor state with unsaved-draft preservation & conflict recovery (M4)
+  // Your Practice editor state with unsaved-draft preservation & conflict recovery (H1, M4, M5)
   const [practiceText, setPracticeText] = useState('');
   const [savedPracticeText, setSavedPracticeText] = useState('');
   const [practiceVersion, setPracticeVersion] = useState<string | null>(null);
   const [practiceLoaded, setPracticeLoaded] = useState(false);
   const [practiceConflict, setPracticeConflict] = useState(false);
   const [practiceStatus, setPracticeStatus] = useState('');
+  const [practiceTab, setPracticeTab] = useState<'view' | 'edit'>('view');
+  const [pendingTemplateReplace, setPendingTemplateReplace] = useState<PracticeTemplate | null>(null);
 
   // Quick new matter form
   const [newMatterTitle, setNewMatterTitle] = useState('');
@@ -296,6 +391,8 @@ export function App({ client }: { client: CounselClient }) {
   const [cfgError, setCfgError] = useState(false);
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const messagesScrollRef = useRef<HTMLDivElement | null>(null);
+  const shouldStickToBottomRef = useRef(true);
   const activeMatterIdRef = useRef<string | null>(null);
   const activeThreadIdRef = useRef<string | null>(null);
   const surfaceRef = useRef<ActiveSurface>('matter');
@@ -306,7 +403,13 @@ export function App({ client }: { client: CounselClient }) {
   const finishedBatchesRef = useRef<Set<string>>(new Set());
   const activeStreamsRef = useRef<Map<string, ActiveStreamBuffer>>(new Map());
   const prevStatusRef = useRef<ConnectionStatus>(client.getStatus());
+  // Refs for Practice dirty/loaded state so WS reconnect never overwrites an unsaved draft (H1)!
+  const practiceLoadedRef = useRef(false);
+  const practiceDirtyRef = useRef(false);
 
+  const practiceDirty = practiceLoaded && practiceText !== savedPracticeText;
+  practiceLoadedRef.current = practiceLoaded;
+  practiceDirtyRef.current = practiceDirty;
   activeMatterIdRef.current = activeMatterId;
   activeThreadIdRef.current = activeThreadId;
   surfaceRef.current = surface;
@@ -330,11 +433,32 @@ export function App({ client }: { client: CounselClient }) {
     () => approvals.filter(a => a.status === 'pending'),
     [approvals],
   );
-  const practiceDirty = practiceLoaded && practiceText !== savedPracticeText;
   const activeRunId = activeThreadId ? runningByThread[activeThreadId] ?? null : null;
   const activeBatchId = activeMatterId ? activeBatchByMatter[activeMatterId] ?? null : null;
   const batchProgress = activeMatterId ? batchProgressByMatter[activeMatterId] ?? '' : '';
   const batchSummary = activeMatterId ? batchSummaryByMatter[activeMatterId] ?? '' : '';
+
+  const hasLocalModel = useMemo(() => providers.some(p => p.locality === 'local'), [providers]);
+
+  const effectiveMatterLocality: MatterLocality =
+    surface === 'matter' && activeMatter ? activeMatter.locality : 'standard';
+
+  // Filter selectable models to those permitted by the active matter's privacy policy (H5 / Fable #1).
+  const allowedProvidersForMatter = useMemo(
+    () => providers.filter(p => isProviderPermittedForMatter(p, effectiveMatterLocality)),
+    [providers, effectiveMatterLocality],
+  );
+
+  // Automatically switch selectedProvider to a permitted model when entering a local_only / enterprise_only matter (H5).
+  useEffect(() => {
+    if (allowedProvidersForMatter.length === 0) return;
+    if (!allowedProvidersForMatter.some(p => p.id === selectedProvider)) {
+      setSelectedProvider(allowedProvidersForMatter[0]!.id);
+    }
+  }, [allowedProvidersForMatter, selectedProvider]);
+
+  const matterBlockedByNoAllowedModel =
+    surface === 'matter' && activeMatter !== null && providers.length > 0 && allowedProvidersForMatter.length === 0;
 
   const currentVendorReport = useMemo(
     () => probeReports.find(r => r.vendor === cfgVendor),
@@ -346,7 +470,12 @@ export function App({ client }: { client: CounselClient }) {
     [probeReports],
   );
 
-  const showOnboardingWizard = onboardingOpen;
+  // Auto-scroll chat to bottom when new tokens/items arrive unless user scrolled up (H7 / Fable #8).
+  useEffect(() => {
+    const el = messagesScrollRef.current;
+    if (!el || !shouldStickToBottomRef.current) return;
+    el.scrollTop = el.scrollHeight;
+  }, [chatItems, activeRunId]);
 
   function selectMatter(nextMatterId: string | null, nextSurface: ActiveSurface = 'matter') {
     if (nextMatterId === activeMatterIdRef.current && nextSurface === surfaceRef.current) {
@@ -358,6 +487,7 @@ export function App({ client }: { client: CounselClient }) {
     qaSeqRef.current += 1;
     activeMatterIdRef.current = nextMatterId;
     activeThreadIdRef.current = null;
+    shouldStickToBottomRef.current = true;
     setActiveMatterId(nextMatterId);
     setSurface(nextSurface);
     setThreads([]);
@@ -375,8 +505,9 @@ export function App({ client }: { client: CounselClient }) {
     const [info, mList, aList, cList, probe] = await Promise.all([
       client.call<{
         workspaceRoot?: string;
+        secretStorage?: 'keychain' | 'libsecret' | 'file';
         defaultProviderId?: string | null;
-        providers: Array<{ id: string; vendor: string; locality: string }>;
+        providers: ProviderInfo[];
       }>('workspace.info'),
       client.call<MatterSummary[]>('matters.list'),
       client.call<ApprovalRequest[]>('approvals.list'),
@@ -384,6 +515,7 @@ export function App({ client }: { client: CounselClient }) {
       client.call<ProviderCapabilityReport[]>('providers.probe').catch(() => [] as ProviderCapabilityReport[]),
     ]);
     if (info.workspaceRoot) setWorkspaceRoot(info.workspaceRoot);
+    if (info.secretStorage) setSecretStorage(info.secretStorage);
     setProviders(info.providers);
     setProbeReports(probe);
     setSelectedProvider(prev => {
@@ -393,20 +525,22 @@ export function App({ client }: { client: CounselClient }) {
       }
       return info.providers[0]?.id ?? '';
     });
-    setMatters(mList);
+    setMatters(dedupeMatters(mList));
     setApprovals(aList);
     setConnectors(cList);
     if (!activeMatterIdRef.current && surfaceRef.current === 'matter' && mList[0]) {
       setActiveMatterId(mList[0].id);
     }
-    // Load Practice doc once so onboarding wizard knows whether it is already customized
-    if (!practiceLoaded) {
+    // Check refs (NOT stale state) so a WS reconnect NEVER overwrites an unsaved Practice edit (H1)!
+    if (!practiceLoadedRef.current && !practiceDirtyRef.current) {
       try {
         const p = await client.getPractice();
-        setPracticeText(p.content);
-        setSavedPracticeText(p.content);
-        setPracticeVersion(p.version);
-        setPracticeLoaded(true);
+        if (!practiceDirtyRef.current) {
+          setPracticeText(p.content);
+          setSavedPracticeText(p.content);
+          setPracticeVersion(p.version);
+          setPracticeLoaded(true);
+        }
       } catch {
         /* ignore */
       }
@@ -497,7 +631,18 @@ export function App({ client }: { client: CounselClient }) {
         const p = notif.payload as {
           threadId: string;
           runId: string;
-          event: { type: string; text?: string; message?: string; path?: string; title?: string; url?: string; name?: string; isError?: boolean };
+          event: {
+            type: string;
+            text?: string;
+            message?: string;
+            path?: string;
+            title?: string;
+            url?: string;
+            sourceId?: string;
+            sourceKind?: string;
+            name?: string;
+            isError?: boolean;
+          };
         };
         let buf = activeStreamsRef.current.get(p.threadId);
         if (!buf || buf.runId !== p.runId) {
@@ -513,12 +658,16 @@ export function App({ client }: { client: CounselClient }) {
             buf.items.push({ id: `stream-${p.runId}-text-${buf.items.length}`, role: 'assistant', text: ev.text });
           }
         } else if (ev.type === 'tool_call' && ev.name) {
-          buf.items.push({ id: `tool-${p.runId}-${buf.items.length}`, role: 'tool', text: `Running ${ev.name}…` });
+          buf.items.push({
+            id: `tool-${p.runId}-${buf.items.length}`,
+            role: 'tool',
+            text: `${friendlyToolName(ev.name)}…`,
+          });
         } else if (ev.type === 'tool_result' && ev.name) {
           buf.items.push({
             id: `toolr-${p.runId}-${buf.items.length}`,
             role: 'tool',
-            text: ev.isError ? `${ev.name} reported an issue` : `Finished ${ev.name}`,
+            text: ev.isError ? `${friendlyToolName(ev.name)} reported an issue` : `Completed: ${friendlyToolName(ev.name)}`,
           });
         } else if (ev.type === 'error') {
           buf.items.push({ id: `err-${p.runId}-${buf.items.length}`, role: 'error', text: ev.message ?? 'Run failed' });
@@ -582,7 +731,7 @@ export function App({ client }: { client: CounselClient }) {
       } else if (notif.event === 'approval.created' || notif.event === 'approval.decided') {
         void client.call<ApprovalRequest[]>('approvals.list').then(setApprovals);
       } else if (notif.event === 'matter.created' || notif.event === 'matter.updated') {
-        void client.call<MatterSummary[]>('matters.list').then(setMatters);
+        void client.call<MatterSummary[]>('matters.list').then(list => setMatters(dedupeMatters(list)));
       } else if (notif.event === 'connector.updated') {
         setConnectors(notif.payload as ConnectorStatus[]);
       } else if (notif.event === 'batch.progress') {
@@ -597,7 +746,7 @@ export function App({ client }: { client: CounselClient }) {
           const mid = bp.matterId;
           setBatchProgressByMatter(prev => ({
             ...prev,
-            [mid]: `Triaged ${bp.completed}/${bp.total} (${bp.item.label}: ${bp.item.status})`,
+            [mid]: `Reviewed ${bp.completed}/${bp.total} (${bp.item.label}: ${bp.item.status})`,
           }));
         }
       } else if (notif.event === 'batch.finished') {
@@ -633,7 +782,7 @@ export function App({ client }: { client: CounselClient }) {
           }
         }
         if (bf.error && (!mid || mid === activeMatterIdRef.current)) {
-          setActionError(`Batch triage failed: ${bf.error}`);
+          setActionError(`Batch review failed: ${bf.error}`);
         }
         if (bf.parentThreadId === activeThreadIdRef.current) {
           void loadThreadEvents(bf.parentThreadId);
@@ -669,22 +818,34 @@ export function App({ client }: { client: CounselClient }) {
 
   useEffect(() => {
     if (surface === 'practice') {
-      if (!practiceDirty) {
-        void client.getPractice().then(p => {
-          setPracticeText(p.content);
-          setSavedPracticeText(p.content);
-          setPracticeVersion(p.version);
-          setPracticeLoaded(true);
-          setPracticeConflict(false);
-        });
+      if (!practiceDirtyRef.current) {
+        void client
+          .getPractice()
+          .then(p => {
+            if (!practiceDirtyRef.current) {
+              setPracticeText(p.content);
+              setSavedPracticeText(p.content);
+              setPracticeVersion(p.version);
+              setPracticeLoaded(true);
+              setPracticeConflict(false);
+            }
+          })
+          .catch(err => setPracticeStatus(err instanceof Error ? err.message : 'Could not load Your Practice'));
       }
     } else if (surface === 'docket') {
-      void client.call<DocketReport>('docket.sweep', { windowDays: 60 }).then(setDocket);
+      setDocketError('');
+      void client
+        .call<DocketReport>('docket.sweep', { windowDays: 60 })
+        .then(setDocket)
+        .catch(err => setDocketError(err instanceof Error ? err.message : 'Could not load deadlines.'));
     } else if (surface === 'models') {
-      void client.call<ProviderCapabilityReport[]>('providers.probe').then(setProbeReports);
-      void client.call<{ rows: ScoreboardRow[] }>('evals.scoreboard').then(r => setScoreboard(r.rows));
+      void client.call<ProviderCapabilityReport[]>('providers.probe').then(setProbeReports).catch(() => {});
+      void client
+        .call<{ rows: ScoreboardRow[] }>('evals.scoreboard')
+        .then(r => setScoreboard(r.rows))
+        .catch(() => {});
     } else if (surface === 'connectors') {
-      void client.call<ExternalMcpServerItem[]>('mcp.list').then(setMcpServers);
+      void client.call<ExternalMcpServerItem[]>('mcp.list').then(setMcpServers).catch(() => {});
     }
   }, [surface]);
 
@@ -696,13 +857,13 @@ export function App({ client }: { client: CounselClient }) {
       const created = await client.call<MatterSummary>('matters.create', {
         title: newMatterTitle.trim(),
         ...(newMatterCounterparty.trim() ? { counterparty: newMatterCounterparty.trim() } : {}),
-        locality: newMatterLocal ? 'local_only' : 'standard',
+        locality: newMatterLocal && hasLocalModel ? 'local_only' : 'standard',
       });
       setNewMatterTitle('');
       setNewMatterCounterparty('');
       setNewMatterLocal(false);
       setShowNewMatter(false);
-      setMatters(prev => [created, ...prev]);
+      setMatters(prev => dedupeMatters([created, ...prev]));
       selectMatter(created.id, 'matter');
     } catch (err) {
       setActionError(err instanceof Error ? err.message : String(err));
@@ -714,6 +875,10 @@ export function App({ client }: { client: CounselClient }) {
     overrideThreadId?: string,
     overrideMatterId?: string | null,
   ) {
+    if (providers.length === 0) {
+      setOnboardingOpen(true);
+      return;
+    }
     const expectedMatterId =
       overrideMatterId !== undefined
         ? overrideMatterId
@@ -737,15 +902,19 @@ export function App({ client }: { client: CounselClient }) {
       setActiveThreadId(threadId);
       setThreads(prev => [created, ...prev]);
     }
+    shouldStickToBottomRef.current = true;
     if (threadId === activeThreadIdRef.current) {
       setChatItems(prev => [...prev, { id: `local-u-${Date.now()}`, role: 'user', text: message }]);
     }
+    const chosenProvider = allowedProvidersForMatter.some(p => p.id === selectedProvider)
+      ? selectedProvider
+      : allowedProvidersForMatter[0]?.id;
     try {
       const { runId } = await client.call<{ runId: string }>('runs.start', {
         threadId,
         message,
         expectedMatterId,
-        ...(selectedProvider ? { providerId: selectedProvider } : {}),
+        ...(chosenProvider ? { providerId: chosenProvider } : {}),
       });
       if (runId) {
         setRunningByThread(prev => ({ ...prev, [threadId!]: runId }));
@@ -765,7 +934,7 @@ export function App({ client }: { client: CounselClient }) {
   async function handleSend(e?: React.FormEvent) {
     e?.preventDefault();
     const message = draft.trim();
-    if (!message || activeRunId) return;
+    if (!message || activeRunId || matterBlockedByNoAllowedModel) return;
     setDraft('');
     await sendPromptToThread(message);
   }
@@ -773,18 +942,27 @@ export function App({ client }: { client: CounselClient }) {
   async function handleUploadFiles(files: FileList | null) {
     if (!files || files.length === 0) return;
     setActionError(null);
+    const validFiles = Array.from(files).filter(f => {
+      const dot = f.name.lastIndexOf('.');
+      const ext = dot >= 0 ? f.name.slice(dot).toLowerCase() : '';
+      return ALLOWED_UPLOAD_EXTS.has(ext);
+    });
+    if (validFiles.length === 0) {
+      setActionError('Unsupported file type. Upload a Word (.docx), PDF, Markdown, text, or image file.');
+      return;
+    }
     try {
       let targetMatterId = activeMatterIdRef.current;
       if (!targetMatterId) {
         const created = await client.call<MatterSummary>('matters.create', {
-          title: files[0]!.name.replace(/\.[^.]+$/, ''),
+          title: validFiles[0]!.name.replace(/\.[^.]+$/, ''),
         });
         targetMatterId = created.id;
-        setMatters(prev => [created, ...prev]);
+        setMatters(prev => dedupeMatters([created, ...prev]));
         selectMatter(created.id, 'matter');
       }
       let lastUploadedPath: string | null = null;
-      for (const f of Array.from(files)) {
+      for (const f of validFiles) {
         const uploaded = await client.uploadFile(targetMatterId, f);
         lastUploadedPath = uploaded.path;
       }
@@ -820,17 +998,25 @@ export function App({ client }: { client: CounselClient }) {
     const seq = ++qaSeqRef.current;
     const matterId = activeMatterIdRef.current;
     try {
-      const report = await client.call<{ findings?: Array<{ category: string; detail: string }> }>('documents.check', { path });
+      const report = await client.call<{
+        findings?: Array<{ type: string; severity?: string; message: string; locations?: string[] }>;
+      }>('documents.check', { path });
       if (seq !== qaSeqRef.current || activeMatterIdRef.current !== matterId) return;
-      const count = report.findings?.length ?? 0;
+      const list = report.findings ?? [];
       setQaSummary(
-        count === 0
-          ? 'No mechanical defects found (definitions, cross-references, exhibits look clean).'
-          : `${count} mechanical findings:\n${report.findings!.slice(0, 12).map(f => `• [${f.category}] ${f.detail}`).join('\n')}`,
+        list.length === 0
+          ? 'No drafting consistency defects found (defined terms, cross-references, and exhibits look clean).'
+          : `${list.length} consistency ${list.length === 1 ? 'note' : 'notes'}:\n${list
+              .slice(0, 12)
+              .map(f => {
+                const loc = f.locations && f.locations.length > 0 ? ` (${f.locations.slice(0, 2).join(', ')})` : '';
+                return `• [${f.type.replace(/_/g, ' ')}] ${f.message}${loc}`;
+              })
+              .join('\n')}`,
       );
     } catch (err) {
       if (seq !== qaSeqRef.current || activeMatterIdRef.current !== matterId) return;
-      setQaSummary(err instanceof Error ? err.message : 'QA check failed');
+      setQaSummary(err instanceof Error ? err.message : 'Draft check failed');
     }
   }
 
@@ -840,7 +1026,7 @@ export function App({ client }: { client: CounselClient }) {
       if (window.counselDesktop) {
         const res = await window.counselDesktop.openFile(path);
         if (res.ok) return;
-        setActionError(res.error ?? 'Could not open file in external app.');
+        setActionError(res.error ?? 'Could not open file.');
         return;
       }
       const blob = await client.downloadFile(path);
@@ -870,6 +1056,8 @@ export function App({ client }: { client: CounselClient }) {
   }
 
   async function handleDecideApproval(approval: ApprovalRequest, decision: 'approve' | 'reject', autoContinue = false) {
+    if (decidingApprovalIds[approval.id]) return;
+    setDecidingApprovalIds(prev => ({ ...prev, [approval.id]: true }));
     setActionError(null);
     try {
       const res = await client.call<{ approval: ApprovalRequest; conflict?: boolean }>('approvals.decide', {
@@ -903,6 +1091,12 @@ export function App({ client }: { client: CounselClient }) {
         ...prev,
         [approval.id]: err instanceof Error ? err.message : String(err),
       }));
+    } finally {
+      setDecidingApprovalIds(prev => {
+        const next = { ...prev };
+        delete next[approval.id];
+        return next;
+      });
     }
   }
 
@@ -913,23 +1107,35 @@ export function App({ client }: { client: CounselClient }) {
     const providerId = `${cfgVendor}/${cfgModel.trim()}`;
     const extra: Record<string, string> = {};
     const secrets: Record<string, string> = {};
+    let topLevelKey: string | undefined = cfgApiKey.trim() || undefined;
+
     if (cfgVendor === 'azure') {
       if (cfgAzureResource.trim()) extra['resourceName'] = cfgAzureResource.trim();
       if (cfgAzureApiVersion.trim()) extra['apiVersion'] = cfgAzureApiVersion.trim();
       if (cfgApiKey.trim()) secrets['apiKey'] = cfgApiKey.trim();
+      topLevelKey = undefined;
     } else if (cfgVendor === 'bedrock') {
       if (cfgBedrockRegion.trim()) extra['region'] = cfgBedrockRegion.trim();
       if (cfgBedrockAccessKey.trim()) secrets['accessKeyId'] = cfgBedrockAccessKey.trim();
       if (cfgBedrockSecretKey.trim()) secrets['secretAccessKey'] = cfgBedrockSecretKey.trim();
+      topLevelKey = undefined;
     } else if (cfgVendor === 'vertex') {
       if (cfgVertexProject.trim()) extra['project'] = cfgVertexProject.trim();
       if (cfgVertexLocation.trim()) extra['location'] = cfgVertexLocation.trim();
+      topLevelKey = undefined;
     }
 
     try {
+      const testRes = await client.call<{ verified: boolean }>('providers.test', {
+        id: providerId,
+        ...(topLevelKey ? { apiKey: topLevelKey } : {}),
+        ...(cfgBaseUrl.trim() ? { baseURL: cfgBaseUrl.trim() } : {}),
+        ...(Object.keys(extra).length > 0 ? { extra } : {}),
+        ...(Object.keys(secrets).length > 0 ? { secrets } : {}),
+      });
       const res = await client.call<{ id: string; locality: string }>('providers.configure', {
         id: providerId,
-        ...(cfgApiKey.trim() ? { apiKey: cfgApiKey.trim() } : {}),
+        ...(topLevelKey ? { apiKey: topLevelKey } : {}),
         ...(cfgBaseUrl.trim() ? { baseURL: cfgBaseUrl.trim() } : {}),
         ...(Object.keys(extra).length > 0 ? { extra } : {}),
         ...(Object.keys(secrets).length > 0 ? { secrets } : {}),
@@ -939,7 +1145,11 @@ export function App({ client }: { client: CounselClient }) {
       setCfgBedrockAccessKey('');
       setCfgBedrockSecretKey('');
       setCfgError(false);
-      setCfgMessage(`Connected ${res.id} (${res.locality}). Saved securely.`);
+      setCfgMessage(
+        testRes.verified
+          ? `Verified and connected ${res.id} (${res.locality}).`
+          : `Saved ${res.id} (${res.locality} — not live-verified).`,
+      );
       await refreshAll();
       setSelectedProvider(res.id);
     } catch (err) {
@@ -1010,17 +1220,17 @@ export function App({ client }: { client: CounselClient }) {
 
   async function handleBatchTriageMatterFiles() {
     const targetMatterId = activeMatterIdRef.current;
-    if (!targetMatterId || activeBatchByMatter[targetMatterId]) return;
+    if (!targetMatterId || activeBatchByMatter[targetMatterId] || matterBlockedByNoAllowedModel) return;
     const docs = matterFiles.filter(f => f.kind === 'file' && !f.path.endsWith('/matter.md'));
     if (docs.length === 0) return;
     setBatchSummaryByMatter(prev => ({ ...prev, [targetMatterId]: '' }));
-    setBatchProgressByMatter(prev => ({ ...prev, [targetMatterId]: 'Starting batch triage…' }));
+    setBatchProgressByMatter(prev => ({ ...prev, [targetMatterId]: 'Starting batch review…' }));
     setActionError(null);
     try {
       let threadId = activeThreadIdRef.current;
       if (!threadId) {
         const created = await client.call<ThreadSummary>('threads.create', {
-          title: `Batch Triage (${docs.length} files)`,
+          title: `Batch Review (${docs.length} files)`,
           matterId: targetMatterId,
         });
         if (activeMatterIdRef.current !== targetMatterId) {
@@ -1037,10 +1247,13 @@ export function App({ client }: { client: CounselClient }) {
         setThreads(prev => [created, ...prev]);
       }
       const slice = docs.slice(0, 20);
+      const chosenProvider = allowedProvidersForMatter.some(p => p.id === selectedProvider)
+        ? selectedProvider
+        : allowedProvidersForMatter[0]?.id;
       const started = await client.call<{ batchId: string; total: number }>('runs.batch', {
         parentThreadId: threadId,
         expectedMatterId: targetMatterId,
-        ...(selectedProvider ? { providerId: selectedProvider } : {}),
+        ...(chosenProvider ? { providerId: chosenProvider } : {}),
         items: slice.map(f => ({
           label: f.path.split('/').pop() ?? f.path,
           prompt: `Use document_read to read "${f.path}" and triage it against Your Practice standards. Rate GREEN / YELLOW / RED and list top issues concisely.`,
@@ -1053,8 +1266,8 @@ export function App({ client }: { client: CounselClient }) {
           ...prev,
           [targetMatterId]:
             docs.length > 20
-              ? `Triaging first 20 of ${docs.length} files (0/20)…`
-              : `Triaging 0/${started.total}…`,
+              ? `Reviewing first 20 of ${docs.length} files (0/20)…`
+              : `Reviewing 0/${started.total}…`,
         }));
       }
     } catch (err) {
@@ -1070,35 +1283,30 @@ export function App({ client }: { client: CounselClient }) {
   }
 
   async function handleOpenSampleNdaFromEmpty() {
+    if (creatingSample) return;
+    setCreatingSample(true);
     setActionError(null);
     try {
       const res = await client.call<{
         matter: MatterSummary;
         thread: ThreadSummary;
         samplePath: string;
-      }>('matters.createSample', {});
-      setMatters(prev => [res.matter, ...prev]);
+      }>('matters.createSample', { withDemoReview: true });
+      setMatters(prev => dedupeMatters([res.matter, ...prev]));
       selectMatter(res.matter.id, 'matter');
       await loadMatterDetail(res.matter.id);
       await loadDocumentPreview(res.samplePath);
     } catch (err) {
       setActionError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setCreatingSample(false);
     }
   }
 
-  const badgeLabel =
-    connStatus === 'connected'
-      ? 'Local Engine Connected'
-      : connStatus === 'reconnecting'
-        ? 'Reconnecting…'
-        : connStatus === 'connecting'
-          ? 'Connecting…'
-          : 'Disconnected';
+  const showStatusBadge = connStatus !== 'connected';
+  const statusBadgeLabel =
+    connStatus === 'reconnecting' ? 'Reconnecting…' : connStatus === 'connecting' ? 'Connecting…' : 'Offline';
 
-  const badgeTone =
-    connStatus === 'connected' ? 'local' : connStatus === 'reconnecting' ? 'warning' : 'neutral';
-
-  // Only show inline Review Slips belonging to the currently active thread (never leak another matter's slip when activeThreadId is null!).
   const activeThreadApprovals = useMemo(
     () => (activeThreadId ? pendingApprovals.filter(a => a.threadId === activeThreadId) : []),
     [pendingApprovals, activeThreadId],
@@ -1112,6 +1320,10 @@ export function App({ client }: { client: CounselClient }) {
     () => connectors.filter(c => !PRIMARY_CONNECTOR_IDS.has(c.id)),
     [connectors],
   );
+  const activeReadySourcesCount = useMemo(
+    () => primaryConnectors.filter(c => c.enabled && c.connected).length,
+    [primaryConnectors],
+  );
 
   const matterDocFiles = useMemo(
     () => matterFiles.filter(f => f.kind === 'file' && !f.path.endsWith('/matter.md')),
@@ -1122,82 +1334,53 @@ export function App({ client }: { client: CounselClient }) {
     [matterFiles],
   );
 
+  const showStudioPane = surface === 'matter';
+  const selectedIsWord = Boolean(selectedDocPath?.toLowerCase().endsWith('.docx'));
+
   return (
-    <div className="shell">
+    <div className="shell" data-connection-status={connStatus}>
       <header className={`topbar ${isMacDesktop ? 'topbar-macos' : ''}`}>
         <div className="brand">
           <span className="brand-mark" aria-hidden="true">
             <Scale size={14} strokeWidth={1.85} />
           </span>
           <span>Counsel OS</span>
-          <Badge tone={badgeTone} dot>{badgeLabel}</Badge>
+          {/* Only show engine connection badge when connecting/reconnecting/offline so it never reads as a privacy badge next to cloud models */}
+          {showStatusBadge && (
+            <Badge tone={connStatus === 'reconnecting' ? 'warning' : 'neutral'} dot>
+              {statusBadgeLabel}
+            </Badge>
+          )}
         </div>
 
         <div className="topbar-controls">
-          {!showOnboardingWizard && (
+          {!onboardingOpen && (
             <>
-              <select
-                className="ui-select"
-                aria-label="Active Model"
-                value={selectedProvider}
-                onChange={e => setSelectedProvider(e.target.value)}
-              >
-                {providers.length === 0 && <option value="">No model configured</option>}
-                {providers.map(p => (
-                  <option key={p.id} value={p.id}>
-                    {p.id} ({p.locality})
-                  </option>
-                ))}
-              </select>
-
-              {surface === 'matter' && activeMatter && (
-                <>
-                  <select
-                    className="ui-select"
-                    aria-label="Matter Privacy"
-                    value={activeMatter.locality}
-                    onChange={e => {
-                      const nextLocality = e.target.value as MatterLocality;
-                      if (activeMatter.locality === 'local_only' && nextLocality !== 'local_only') {
-                        setPendingPolicyConfirm({ matterId: activeMatter.id, locality: nextLocality });
-                      } else {
-                        void applyMatterLocality(activeMatter.id, nextLocality);
-                      }
-                    }}
-                  >
-                    <option value="standard">Standard Cloud</option>
-                    <option value="enterprise_only">Enterprise Cloud Only</option>
-                    <option value="local_only">Keep on My Computer (Local Only)</option>
-                  </select>
-
-                  <select
-                    className="ui-select"
-                    aria-label="Interaction Mode"
-                    value={activeMatter.interactionMode}
-                    onChange={async e => {
-                      const interactionMode = e.target.value as InteractionMode;
-                      setActionError(null);
-                      try {
-                        const updated = await client.call<MatterSummary>('matters.updatePolicy', {
-                          id: activeMatter.id,
-                          interactionMode,
-                        });
-                        setMatters(prev => prev.map(m => (m.id === updated.id ? updated : m)));
-                      } catch (err) {
-                        setActionError(err instanceof Error ? err.message : String(err));
-                      }
-                    }}
-                  >
-                    <option value="working">Working</option>
-                    <option value="supervised">Supervised Approvals</option>
-                    <option value="advisory">Read-Only Advisory</option>
-                  </select>
-                </>
+              {allowedProvidersForMatter.length > 0 ? (
+                <SelectField
+                  aria-label="Active AI model"
+                  value={
+                    allowedProvidersForMatter.some(p => p.id === selectedProvider)
+                      ? selectedProvider
+                      : allowedProvidersForMatter[0]!.id
+                  }
+                  onValueChange={setSelectedProvider}
+                  options={allowedProvidersForMatter.map(p => ({
+                    value: p.id,
+                    label: friendlyProviderLabel(p),
+                  }))}
+                />
+              ) : (
+                <Button size="sm" variant="secondary" onClick={() => setOnboardingOpen(true)}>
+                  {providers.length === 0 ? 'Connect AI Model' : 'Add Local Model'}
+                </Button>
               )}
 
-              <Button size="sm" className="studio-toggle" onClick={() => setStudioOpen(v => !v)}>
-                {studioOpen ? 'Hide Studio' : 'Studio'}
-              </Button>
+              {showStudioPane && (
+                <Button size="sm" className="studio-toggle" onClick={() => setStudioOpen(v => !v)}>
+                  {studioOpen ? 'Hide Studio' : 'Studio'}
+                </Button>
+              )}
 
               <Button size="sm" onClick={() => setSurface('models')}>
                 <Settings2 size={13} />
@@ -1208,10 +1391,12 @@ export function App({ client }: { client: CounselClient }) {
         </div>
       </header>
 
-      {showOnboardingWizard ? (
+      {onboardingOpen ? (
         <OnboardingWizard
           client={client}
           probeReports={probeReports}
+          secretStorage={secretStorage}
+          hasLocalModel={hasLocalModel}
           existingPracticeText={practiceText}
           existingPracticeVersion={practiceVersion}
           onProviderConnected={async providerId => {
@@ -1225,20 +1410,19 @@ export function App({ client }: { client: CounselClient }) {
             setPracticeLoaded(true);
           }}
           onMatterReady={async (matterId, opts) => {
-            setOnboardingOpen(false);
+            // Load matter BEFORE closing wizard so any load error stays visible (M6).
             await refreshAll();
             selectMatter(matterId, 'matter');
             await loadMatterDetail(matterId);
             if (opts?.openDocPath) {
               await loadDocumentPreview(opts.openDocPath);
             }
-          }}
-          onSkip={() => {
             setOnboardingOpen(false);
           }}
+          onSkip={() => setOnboardingOpen(false)}
         />
       ) : (
-        <div className="workbench">
+        <div className={`workbench ${showStudioPane ? '' : 'workbench-no-studio'}`}>
           <aside className="rail">
             <div>
               <div className="rail-section-title">
@@ -1251,20 +1435,27 @@ export function App({ client }: { client: CounselClient }) {
                 <Card style={{ marginBottom: 10, padding: 12 }}>
                   <form style={{ display: 'flex', flexDirection: 'column', gap: 8 }} onSubmit={handleCreateMatter}>
                     <input
+                      aria-label="Matter name"
                       className="ui-input"
                       placeholder="Matter name (e.g. Acme MSA)"
                       value={newMatterTitle}
                       onChange={e => setNewMatterTitle(e.target.value)}
                     />
                     <input
+                      aria-label="Counterparty"
                       className="ui-input"
                       placeholder="Counterparty (optional)"
                       value={newMatterCounterparty}
                       onChange={e => setNewMatterCounterparty(e.target.value)}
                     />
-                    <label style={{ fontSize: 12, display: 'flex', gap: 8, alignItems: 'center', justifyContent: 'space-between' }}>
+                    <label style={{ fontSize: 12.5, display: 'flex', gap: 8, alignItems: 'center', justifyContent: 'space-between' }}>
                       <span>Keep on my computer</span>
-                      <Switch checked={newMatterLocal} onCheckedChange={setNewMatterLocal} aria-label="Keep on my computer" />
+                      <Switch
+                        checked={hasLocalModel && newMatterLocal}
+                        disabled={!hasLocalModel}
+                        onCheckedChange={setNewMatterLocal}
+                        aria-label="Keep on my computer"
+                      />
                     </label>
                     <Button variant="primary" size="sm" type="submit">
                       Create Matter
@@ -1275,6 +1466,7 @@ export function App({ client }: { client: CounselClient }) {
               {matters.map(m => (
                 <button
                   key={m.id}
+                  title={m.title}
                   className={`rail-item ${surface === 'matter' && activeMatterId === m.id ? 'active' : ''}`}
                   onClick={() => selectMatter(m.id, 'matter')}
                 >
@@ -1283,7 +1475,7 @@ export function App({ client }: { client: CounselClient }) {
                     <span className="rail-item-text">{m.title}</span>
                   </span>
                   {m.locality === 'local_only' && <Badge tone="local">Local</Badge>}
-                  {m.locality === 'enterprise_only' && <Badge tone="enterprise">Ent</Badge>}
+                  {m.locality === 'enterprise_only' && <Badge tone="enterprise">Enterprise</Badge>}
                 </button>
               ))}
               <button
@@ -1296,6 +1488,8 @@ export function App({ client }: { client: CounselClient }) {
                 </span>
               </button>
             </div>
+
+            <Separator />
 
             <div>
               <div className="rail-section-title">
@@ -1323,6 +1517,8 @@ export function App({ client }: { client: CounselClient }) {
               </button>
             </div>
 
+            <Separator />
+
             <div>
               <div className="rail-section-title">
                 <span>Sources</span>
@@ -1332,12 +1528,15 @@ export function App({ client }: { client: CounselClient }) {
                   <Globe size={14} strokeWidth={1.7} />
                   <span className="rail-item-text">Law &amp; Cloud Sources</span>
                 </span>
-                <span className="muted">{connectors.filter(c => c.enabled).length} on</span>
+                <span className="muted" style={{ whiteSpace: 'nowrap', flexShrink: 0, fontSize: 12 }}>
+                  {activeReadySourcesCount} ready
+                </span>
               </button>
             </div>
 
             {window.counselDesktop && (
               <div className="rail-footer">
+                <Separator />
                 <div className="muted" style={{ display: 'flex', alignItems: 'center', gap: 6, overflow: 'hidden' }} title={workspaceRoot}>
                   <FolderOpen size={13} style={{ flexShrink: 0 }} />
                   <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
@@ -1370,27 +1569,6 @@ export function App({ client }: { client: CounselClient }) {
               }
             }}
           >
-            {pendingPolicyConfirm && (
-              <div className="banner banner-warn">
-                <span>
-                  Move this matter off <strong>Local Only</strong>? Future messages in this matter will be permitted to use{' '}
-                  <strong>{pendingPolicyConfirm.locality === 'enterprise_only' ? 'Enterprise Cloud' : 'Standard Cloud'}</strong> models.
-                </span>
-                <div style={{ display: 'flex', gap: 6 }}>
-                  <Button
-                    variant="primary"
-                    size="sm"
-                    onClick={() => void applyMatterLocality(pendingPolicyConfirm.matterId, pendingPolicyConfirm.locality)}
-                  >
-                    Confirm Change
-                  </Button>
-                  <Button size="sm" onClick={() => setPendingPolicyConfirm(null)}>
-                    Cancel
-                  </Button>
-                </div>
-              </div>
-            )}
-
             {actionError && (
               <div className="banner banner-danger" role="alert">
                 <span>{actionError}</span>
@@ -1419,36 +1597,81 @@ export function App({ client }: { client: CounselClient }) {
                           : 'Drop a Word (.docx) or PDF contract anywhere to open a matter'}
                     </div>
                   </div>
-                  <div style={{ display: 'flex', gap: 8 }}>
+                  <div className="pane-header-controls">
+                    {surface === 'matter' && activeMatter && (
+                      <>
+                        <SelectField
+                          aria-label="Matter Privacy"
+                          value={activeMatter.locality}
+                          onValueChange={val => {
+                            const nextLocality = val as MatterLocality;
+                            if (activeMatter.locality === 'local_only' && nextLocality !== 'local_only') {
+                              setPendingPolicyConfirm({ matterId: activeMatter.id, locality: nextLocality });
+                            } else {
+                              void applyMatterLocality(activeMatter.id, nextLocality);
+                            }
+                          }}
+                          options={[
+                            { value: 'standard', label: 'Standard Cloud' },
+                            { value: 'enterprise_only', label: 'Enterprise Cloud' },
+                            { value: 'local_only', label: 'Local Only' },
+                          ]}
+                        />
+
+                        <SelectField
+                          aria-label="Working Mode"
+                          value={activeMatter.interactionMode}
+                          onValueChange={async val => {
+                            const interactionMode = val as InteractionMode;
+                            setActionError(null);
+                            try {
+                              const updated = await client.call<MatterSummary>('matters.updatePolicy', {
+                                id: activeMatter.id,
+                                interactionMode,
+                              });
+                              setMatters(prev => prev.map(m => (m.id === updated.id ? updated : m)));
+                            } catch (err) {
+                              setActionError(err instanceof Error ? err.message : String(err));
+                            }
+                          }}
+                          options={[
+                            { value: 'working', label: 'Working' },
+                            { value: 'supervised', label: 'Supervised' },
+                            { value: 'advisory', label: 'Read-Only' },
+                          ]}
+                        />
+                      </>
+                    )}
+
                     {threads.length > 1 && (
-                      <select
-                        className="ui-select"
-                        value={activeThreadId ?? ''}
-                        onChange={e => {
-                          const tid = e.target.value;
+                      <SelectField
+                        aria-label="Conversation thread"
+                        value={activeThreadId ?? threads[0]!.id}
+                        onValueChange={tid => {
                           activeThreadIdRef.current = tid;
                           setActiveThreadId(tid);
                           void loadThreadEvents(tid);
                         }}
-                      >
-                        {threads.map(t => (
-                          <option key={t.id} value={t.id}>
-                            {t.title}
-                          </option>
-                        ))}
-                      </select>
+                        options={threads.map(t => ({ value: t.id, label: t.title }))}
+                      />
                     )}
+
                     <Button
                       size="sm"
                       onClick={async () => {
-                        const created = await client.call<ThreadSummary>('threads.create', {
-                          title: 'New conversation',
-                          ...(surface === 'matter' && activeMatterId ? { matterId: activeMatterId } : {}),
-                        });
-                        setThreads(prev => [created, ...prev]);
-                        activeThreadIdRef.current = created.id;
-                        setActiveThreadId(created.id);
-                        setChatItems([]);
+                        setActionError(null);
+                        try {
+                          const created = await client.call<ThreadSummary>('threads.create', {
+                            title: 'New conversation',
+                            ...(surface === 'matter' && activeMatterId ? { matterId: activeMatterId } : {}),
+                          });
+                          setThreads(prev => [created, ...prev]);
+                          activeThreadIdRef.current = created.id;
+                          setActiveThreadId(created.id);
+                          setChatItems([]);
+                        } catch (err) {
+                          setActionError(err instanceof Error ? err.message : String(err));
+                        }
                       }}
                     >
                       <Plus size={13} /> New Chat
@@ -1456,44 +1679,82 @@ export function App({ client }: { client: CounselClient }) {
                   </div>
                 </div>
 
-                <div className="messages">
+                <div
+                  ref={messagesScrollRef}
+                  className="messages"
+                  onScroll={e => {
+                    const el = e.currentTarget;
+                    shouldStickToBottomRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 64;
+                  }}
+                >
                   {providers.length === 0 && (
                     <Card tone="subtle" style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 16 }}>
                       <div>
-                        <strong>Connect an AI model to begin.</strong>
+                        <strong>Connect an AI model to ask your own questions</strong>
                         <div className="muted" style={{ marginTop: 4 }}>
-                          Connect OpenAI, Anthropic, Google Gemini, or a private local model in under a minute.
+                          You can explore the workspace and Sample NDA now, or connect OpenAI, Anthropic, Google Gemini, or local Ollama anytime.
                         </div>
                       </div>
-                      <Button variant="forest" onClick={() => setOnboardingOpen(true)}>
-                        Open Guided Setup
+                      <Button variant="primary" onClick={() => setOnboardingOpen(true)}>
+                        Connect AI Model
                       </Button>
                     </Card>
                   )}
 
-                  {surface === 'matter' && !activeMatter && providers.length > 0 && (
+                  {matterBlockedByNoAllowedModel && activeMatter && (
+                    <Card tone="warm" style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                        <Lock size={15} />
+                        <strong>
+                          {activeMatter.locality === 'local_only'
+                            ? 'This matter stays strictly on your computer (Local Only)'
+                            : 'This matter requires an Enterprise Cloud account'}
+                        </strong>
+                      </div>
+                      <div className="muted">
+                        {activeMatter.locality === 'local_only'
+                          ? 'No local AI model is configured yet, so cloud models are blocked to protect this matter.'
+                          : 'No Azure, Bedrock, Vertex, or local model is configured yet.'}
+                      </div>
+                      <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                        <Button variant="primary" size="sm" onClick={() => setSurface('models')}>
+                          Set Up {activeMatter.locality === 'local_only' ? 'Local AI' : 'Enterprise Account'}
+                        </Button>
+                        <Button
+                          size="sm"
+                          onClick={() => setPendingPolicyConfirm({ matterId: activeMatter.id, locality: 'standard' })}
+                        >
+                          Allow Cloud for This Matter…
+                        </Button>
+                      </div>
+                    </Card>
+                  )}
+
+                  {surface === 'matter' && !activeMatter && (
                     <Card tone="subtle" style={{ display: 'flex', flexDirection: 'column', gap: 12, padding: 22 }}>
                       <strong style={{ fontSize: 15 }}>Start your first matter</strong>
                       <div className="muted">
-                        Drop any Word (.docx) or PDF contract into this window, or open a sample Mutual NDA to test Document Studio and native Word redlining.
+                        Drop any Word (.docx) or PDF contract into this window, or open a sample Mutual NDA to inspect Document Studio and native tracked-changes redlining.
                       </div>
                       <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap' }}>
                         <Button variant="primary" onClick={() => fileInputRef.current?.click()}>
                           <Upload size={14} /> Upload a Contract
                         </Button>
-                        <Button variant="forest" onClick={() => void handleOpenSampleNdaFromEmpty()}>
-                          <Sparkles size={14} /> Open Sample Mutual NDA
+                        <Button
+                          variant="secondary"
+                          disabled={creatingSample}
+                          onClick={() => void handleOpenSampleNdaFromEmpty()}
+                        >
+                          <BookOpen size={14} /> {creatingSample ? 'Opening Sample…' : 'Open Sample Mutual NDA'}
                         </Button>
                       </div>
                     </Card>
                   )}
 
-                  {surface === 'matter' && activeMatter && chatItems.length === 0 && (
+                  {surface === 'matter' && activeMatter && chatItems.length === 0 && !matterBlockedByNoAllowedModel && (
                     <Card tone="subtle" style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
                       <div style={{ fontSize: 13.5, fontWeight: 600 }}>Ready to review {activeMatter.title}</div>
-                      <div className="muted">
-                        Choose a starting prompt or type your own instructions below.
-                      </div>
+                      <div className="muted">Choose a starting prompt or type your own instructions below.</div>
                       <div className="starter-chips">
                         <button
                           className="starter-chip"
@@ -1532,14 +1793,27 @@ export function App({ client }: { client: CounselClient }) {
                   {chatItems.map(item => {
                     if (item.role === 'artifact') {
                       const docName = item.text.split('/').pop() ?? item.text;
+                      const artKind = typeof item.meta?.['kind'] === 'string' ? item.meta['kind'] : 'docx-redline';
+                      const artTitle =
+                        artKind === 'docx-compare'
+                          ? 'Word Comparison Document'
+                          : artKind === 'docx-clean'
+                            ? 'Clean Word Draft'
+                            : 'Word Redline Document';
+                      const artBadge =
+                        artKind === 'docx-compare'
+                          ? 'Comparison'
+                          : artKind === 'docx-clean'
+                            ? 'Clean Copy'
+                            : 'Tracked Changes';
                       return (
                         <div key={item.id} className="action-card">
                           <div className="action-card-header">
                             <span style={{ display: 'inline-flex', alignItems: 'center', gap: 7 }}>
                               <FileCheck2 size={15} />
-                              Produced Word Document
+                              {artTitle}
                             </span>
-                            <Badge tone="local">Tracked Changes</Badge>
+                            <Badge tone="local">{artBadge}</Badge>
                           </div>
                           <div className="action-card-body">
                             <span className="muted">{docName}</span>
@@ -1547,7 +1821,7 @@ export function App({ client }: { client: CounselClient }) {
                               <Button size="sm" onClick={() => void loadDocumentPreview(item.text)}>
                                 Preview in Studio
                               </Button>
-                              <Button variant="forest" size="sm" onClick={() => void handleOpenOrDownload(item.text)}>
+                              <Button variant="primary" size="sm" onClick={() => void handleOpenOrDownload(item.text)}>
                                 {window.counselDesktop ? 'Open in Word' : 'Download .docx'}
                               </Button>
                             </div>
@@ -1560,7 +1834,7 @@ export function App({ client }: { client: CounselClient }) {
                       return (
                         <div key={item.id} className="citation-row">
                           <CheckCircle2 size={13} style={{ color: 'var(--forest)' }} />
-                          <span>Verified authority:</span>
+                          <span>{honestCitationLabel(item.meta)}:</span>
                           {url ? (
                             <a className="ui-ext-link" href={url} target="_blank" rel="noreferrer">
                               {item.text} <ExternalLink size={12} />
@@ -1578,6 +1852,13 @@ export function App({ client }: { client: CounselClient }) {
                         </div>
                       );
                     }
+                    if (item.role === 'assistant') {
+                      return (
+                        <div key={item.id} className="msg msg-assistant">
+                          <MarkdownContent content={item.text} />
+                        </div>
+                      );
+                    }
                     return (
                       <div key={item.id} className={`msg msg-${item.role}`}>
                         {item.text}
@@ -1585,9 +1866,16 @@ export function App({ client }: { client: CounselClient }) {
                     );
                   })}
 
+                  {activeRunId && (
+                    <div className="msg-tool" role="status" aria-live="polite">
+                      Working…
+                    </div>
+                  )}
+
                   {activeThreadApprovals.map(approval => {
                     const preview = formatApprovalPreview(approval);
                     const fb = approvalFeedback[approval.id];
+                    const busy = Boolean(decidingApprovalIds[approval.id]);
                     return (
                       <div key={approval.id} className="action-card">
                         <div className="action-card-header">
@@ -1604,22 +1892,28 @@ export function App({ client }: { client: CounselClient }) {
                           <div className="slip-actions">
                             {approval.kind === 'tool_call' ? (
                               <Button
-                                variant="forest"
+                                variant="primary"
                                 size="sm"
+                                disabled={busy}
                                 onClick={() => void handleDecideApproval(approval, 'approve', true)}
                               >
-                                Approve &amp; Continue
+                                {busy ? 'Applying…' : 'Approve & Continue'}
                               </Button>
                             ) : (
                               <Button
-                                variant="forest"
+                                variant="primary"
                                 size="sm"
+                                disabled={busy}
                                 onClick={() => void handleDecideApproval(approval, 'approve', false)}
                               >
-                                Approve &amp; Save
+                                {busy ? 'Saving…' : 'Approve & Save'}
                               </Button>
                             )}
-                            <Button size="sm" onClick={() => void handleDecideApproval(approval, 'reject', false)}>
+                            <Button
+                              size="sm"
+                              disabled={busy}
+                              onClick={() => void handleDecideApproval(approval, 'reject', false)}
+                            >
                               Reject
                             </Button>
                           </div>
@@ -1632,11 +1926,20 @@ export function App({ client }: { client: CounselClient }) {
                 <div className="composer-wrap">
                   <form className="composer" onSubmit={handleSend}>
                     <textarea
-                      placeholder="Ask Counsel OS to review a contract, draft counter-language, verify a statute, or redline a Word doc…"
+                      aria-label="Message to Counsel OS"
+                      disabled={matterBlockedByNoAllowedModel}
+                      placeholder={
+                        matterBlockedByNoAllowedModel
+                          ? 'Add a local model or allow cloud access above to message this matter…'
+                          : 'Ask Counsel OS to review a contract, draft counter-language, verify a statute, or redline a Word doc…'
+                      }
                       value={draft}
                       onChange={e => setDraft(e.target.value)}
                       onKeyDown={e => {
-                        if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) void handleSend();
+                        if (e.key === 'Enter' && !e.shiftKey) {
+                          e.preventDefault();
+                          void handleSend();
+                        }
                       }}
                     />
                     <div className="composer-bar">
@@ -1658,7 +1961,11 @@ export function App({ client }: { client: CounselClient }) {
                             </Button>
                           </>
                         )}
-                        <span className="muted">⌘↵ to send · drop .docx or .pdf anywhere</span>
+                        <span className="muted">
+                          {surface === 'matter'
+                            ? 'Enter to send · Shift+Enter for new line · drop .docx or .pdf anywhere'
+                            : 'Enter to send · Shift+Enter for new line'}
+                        </span>
                       </div>
                       {activeRunId ? (
                         <Button
@@ -1669,7 +1976,12 @@ export function App({ client }: { client: CounselClient }) {
                           <Square size={12} /> Stop
                         </Button>
                       ) : (
-                        <Button type="submit" variant="primary" size="sm" disabled={!draft.trim()}>
+                        <Button
+                          type="submit"
+                          variant="primary"
+                          size="sm"
+                          disabled={!draft.trim() || matterBlockedByNoAllowedModel}
+                        >
                           <Send size={12} /> Send
                         </Button>
                       )}
@@ -1688,7 +2000,7 @@ export function App({ client }: { client: CounselClient }) {
                       One plain-language document capturing your role, fallback positions, drafting voice, and escalation thresholds.
                     </div>
                   </div>
-                  <div style={{ display: 'flex', gap: 8 }}>
+                  <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
                     {practiceDirty && (
                       <Button
                         size="sm"
@@ -1702,7 +2014,7 @@ export function App({ client }: { client: CounselClient }) {
                       </Button>
                     )}
                     <Button
-                      variant="forest"
+                      variant="primary"
                       onClick={async () => {
                         setPracticeStatus('');
                         setPracticeConflict(false);
@@ -1726,73 +2038,103 @@ export function App({ client }: { client: CounselClient }) {
                   </div>
                 </div>
 
-                <div>
-                  <div className="muted" style={{ marginBottom: 8, fontWeight: 500 }}>
-                    Starter templates (click to load into editor):
+                <Tabs
+                  value={practiceTab}
+                  onValueChange={v => setPracticeTab(v as 'view' | 'edit')}
+                  style={{ display: 'flex', flexDirection: 'column', gap: 14, flex: 1, minHeight: 0 }}
+                >
+                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12, flexWrap: 'wrap' }}>
+                    <TabsList>
+                      <TabsTrigger value="view">Formatted View</TabsTrigger>
+                      <TabsTrigger value="edit">Edit Text</TabsTrigger>
+                    </TabsList>
+                    {practiceStatus && !practiceConflict && <span className="muted">{practiceStatus}</span>}
                   </div>
+
+                  {practiceConflict && (
+                    <Card tone="warm" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 12 }}>
+                      <span style={{ fontSize: 13 }}>
+                        Your Practice was updated on disk while you were editing. Choose how to proceed:
+                      </span>
+                      <div style={{ display: 'flex', gap: 8 }}>
+                        <Button
+                          size="sm"
+                          onClick={async () => {
+                            try {
+                              const latest = await client.getPractice();
+                              setPracticeText(latest.content);
+                              setSavedPracticeText(latest.content);
+                              setPracticeVersion(latest.version);
+                              setPracticeConflict(false);
+                              setPracticeStatus('Reloaded latest copy from disk.');
+                            } catch (err) {
+                              setPracticeStatus(err instanceof Error ? err.message : 'Reload failed');
+                            }
+                          }}
+                        >
+                          Reload Latest
+                        </Button>
+                        <Button
+                          variant="primary"
+                          size="sm"
+                          onClick={async () => {
+                            try {
+                              const latest = await client.getPractice();
+                              const saved = await client.savePractice(practiceText, latest.version);
+                              setPracticeVersion(saved.version);
+                              setSavedPracticeText(practiceText);
+                              setPracticeConflict(false);
+                              setPracticeStatus('Saved your copy.');
+                            } catch (err) {
+                              setPracticeStatus(err instanceof Error ? err.message : 'Save failed');
+                            }
+                          }}
+                        >
+                          Keep My Copy &amp; Save
+                        </Button>
+                      </div>
+                    </Card>
+                  )}
+
+                  <TabsContent value="view">
+                    <div className="practice-rendered-card">
+                      <MarkdownContent content={practiceText || '_No practice notes yet. Switch to Edit Text or load a starter template below._'} />
+                    </div>
+                  </TabsContent>
+
+                  <TabsContent value="edit">
+                    <textarea
+                      aria-label="Your Practice document"
+                      className="editor-area"
+                      value={practiceText}
+                      onChange={e => setPracticeText(e.target.value)}
+                    />
+                  </TabsContent>
+                </Tabs>
+
+                <Disclosure title="Load a starter template" subtitle="Pre-fill standard positions for commercial, M&A, litigation, or solo practice">
                   <div className="template-strip">
                     {PRACTICE_TEMPLATES.map(tpl => (
-                      <Card
+                      <button
                         key={tpl.id}
-                        interactive
-                        tone="subtle"
-                        style={{ padding: '10px 12px' }}
+                        type="button"
+                        className="template-btn"
                         onClick={() => {
-                          setPracticeText(buildPracticeMarkdown({ template: tpl }));
-                          setPracticeStatus(`Loaded "${tpl.title}" starter — click Save Practice to keep it.`);
+                          if (practiceText.trim().length > 0) {
+                            setPendingTemplateReplace(tpl);
+                          } else {
+                            setPracticeText(buildPracticeMarkdown({ template: tpl }));
+                            setPracticeTab('edit');
+                            setPracticeStatus(`Loaded "${tpl.title}" starter — click Save Practice to keep it.`);
+                          }
                         }}
                       >
                         <div style={{ fontSize: 13, fontWeight: 600 }}>{tpl.title}</div>
-                        <div className="muted" style={{ fontSize: 11.5, marginTop: 2 }}>{tpl.subtitle}</div>
-                      </Card>
+                        <div className="muted" style={{ fontSize: 12, marginTop: 2 }}>{tpl.subtitle}</div>
+                      </button>
                     ))}
                   </div>
-                </div>
-
-                {practiceConflict && (
-                  <Card tone="warm" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 12 }}>
-                    <span style={{ fontSize: 13 }}>
-                      Your Practice was updated on disk while you were editing. Choose how to proceed:
-                    </span>
-                    <div style={{ display: 'flex', gap: 8 }}>
-                      <Button
-                        size="sm"
-                        onClick={async () => {
-                          const latest = await client.getPractice();
-                          setPracticeText(latest.content);
-                          setSavedPracticeText(latest.content);
-                          setPracticeVersion(latest.version);
-                          setPracticeConflict(false);
-                          setPracticeStatus('Reloaded latest copy from disk.');
-                        }}
-                      >
-                        Reload Latest
-                      </Button>
-                      <Button
-                        variant="primary"
-                        size="sm"
-                        onClick={async () => {
-                          const latest = await client.getPractice();
-                          const saved = await client.savePractice(practiceText, latest.version);
-                          setPracticeVersion(saved.version);
-                          setSavedPracticeText(practiceText);
-                          setPracticeConflict(false);
-                          setPracticeStatus('Saved your copy.');
-                        }}
-                      >
-                        Keep My Copy &amp; Save
-                      </Button>
-                    </div>
-                  </Card>
-                )}
-
-                {practiceStatus && !practiceConflict && <div className="muted">{practiceStatus}</div>}
-
-                <textarea
-                  className="editor-area"
-                  value={practiceText}
-                  onChange={e => setPracticeText(e.target.value)}
-                />
+                </Disclosure>
               </div>
             )}
 
@@ -1806,6 +2148,11 @@ export function App({ client }: { client: CounselClient }) {
                     </div>
                   )}
                 </div>
+                {docketError && (
+                  <Card tone="danger">
+                    <div style={{ color: 'var(--danger)', fontSize: 13.5 }}>{docketError}</div>
+                  </Card>
+                )}
                 {docket &&
                   (['overdue', 'dueSoon', 'upcoming', 'malformed'] as const).map(group => (
                     <Card key={group}>
@@ -1853,6 +2200,7 @@ export function App({ client }: { client: CounselClient }) {
                 {approvals.map(a => {
                   const preview = formatApprovalPreview(a);
                   const fb = approvalFeedback[a.id];
+                  const busy = Boolean(decidingApprovalIds[a.id]);
                   return (
                     <div key={a.id} className="action-card">
                       <div className="action-card-header">
@@ -1866,7 +2214,7 @@ export function App({ client }: { client: CounselClient }) {
                                 : 'warning'
                           }
                         >
-                          {a.status}
+                          {a.status.charAt(0).toUpperCase() + a.status.slice(1)}
                         </Badge>
                       </div>
                       <div className="action-card-body">
@@ -1876,13 +2224,14 @@ export function App({ client }: { client: CounselClient }) {
                         {a.status === 'pending' && (
                           <div className="slip-actions">
                             <Button
-                              variant="forest"
+                              variant="primary"
                               size="sm"
+                              disabled={busy}
                               onClick={() => void handleDecideApproval(a, 'approve', a.kind === 'tool_call')}
                             >
-                              {a.kind === 'tool_call' ? 'Approve & Continue' : 'Approve & Save'}
+                              {busy ? 'Applying…' : a.kind === 'tool_call' ? 'Approve & Continue' : 'Approve & Save'}
                             </Button>
-                            <Button size="sm" onClick={() => void handleDecideApproval(a, 'reject', false)}>
+                            <Button size="sm" disabled={busy} onClick={() => void handleDecideApproval(a, 'reject', false)}>
                               Reject
                             </Button>
                           </div>
@@ -1900,7 +2249,7 @@ export function App({ client }: { client: CounselClient }) {
                   <h2 className="page-title">Live Law &amp; Cloud Sources</h2>
                   <div className="muted" style={{ marginTop: 4 }}>
                     Built-in federal law sources work automatically. All cloud sources pause automatically on matters marked{' '}
-                    <strong>Keep on My Computer</strong>.
+                    <strong>Local Only</strong>.
                   </div>
                 </div>
                 {connectorMsg && <div className="muted">{connectorMsg}</div>}
@@ -1918,14 +2267,20 @@ export function App({ client }: { client: CounselClient }) {
                         <div className="muted" style={{ marginTop: 4 }}>{c.description}</div>
                       </div>
                       <Switch
-                        checked={c.enabled}
+                        checked={c.enabled && (!c.requiresAuth || c.connected)}
+                        disabled={c.requiresAuth && !c.connected}
                         aria-label={`Toggle ${c.name}`}
                         onCheckedChange={async checked => {
-                          const updated = await client.call<ConnectorStatus>('connectors.toggle', {
-                            id: c.id,
-                            enabled: checked,
-                          });
-                          setConnectors(prev => prev.map(row => (row.id === updated.id ? updated : row)));
+                          setConnectorMsg('');
+                          try {
+                            const updated = await client.call<ConnectorStatus>('connectors.toggle', {
+                              id: c.id,
+                              enabled: checked,
+                            });
+                            setConnectors(prev => prev.map(row => (row.id === updated.id ? updated : row)));
+                          } catch (err) {
+                            setConnectorMsg(err instanceof Error ? err.message : String(err));
+                          }
                         }}
                       />
                     </div>
@@ -1933,10 +2288,11 @@ export function App({ client }: { client: CounselClient }) {
                     {c.id === 'courtlistener' && (
                       <div style={{ display: 'flex', gap: 8 }}>
                         <input
+                          aria-label="CourtListener API token"
                           className="ui-input"
                           style={{ flex: 1 }}
                           type="password"
-                          placeholder="Paste your free CourtListener API token (stored in OS Keychain)"
+                          placeholder="Paste your free CourtListener API token"
                           value={connectorTokens['courtlistener'] ?? ''}
                           onChange={e => setConnectorTokens(prev => ({ ...prev, courtlistener: e.target.value }))}
                         />
@@ -1946,100 +2302,46 @@ export function App({ client }: { client: CounselClient }) {
                       </div>
                     )}
 
-                    {(c.id === 'google_drive' || c.id === 'microsoft_365') && (
+                    {(c.id === 'google_drive' || c.id === 'microsoft_365') && c.connected && (
                       <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
                         <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
-                          {c.connected ? (
-                            <>
-                              <Button
-                                variant="forest"
-                                size="sm"
-                                onClick={async () => {
-                                  setConnectorMsg('');
-                                  try {
-                                    const res = await client.call<{ files: CloudFileItem[] }>('connectors.cloudList', {
-                                      id: c.id,
-                                      limit: 20,
-                                    });
-                                    setCloudBrowseId(c.id as 'google_drive' | 'microsoft_365');
-                                    setCloudFiles(res.files);
-                                  } catch (err) {
-                                    setConnectorMsg(err instanceof Error ? err.message : String(err));
-                                  }
-                                }}
-                              >
-                                Browse &amp; Import Files
-                              </Button>
-                              <Button
-                                size="sm"
-                                onClick={async () => {
-                                  const next = await client.call<ConnectorStatus[]>('connectors.disconnect', { id: c.id });
-                                  setConnectors(next);
-                                  if (cloudBrowseId === c.id) {
-                                    setCloudBrowseId(null);
-                                    setCloudFiles([]);
-                                  }
-                                  setConnectorMsg(`Disconnected ${c.name}.`);
-                                }}
-                              >
-                                Disconnect Account
-                              </Button>
-                            </>
-                          ) : (
-                            <>
-                              <input
-                                className="ui-input"
-                                style={{ flex: '1 1 180px' }}
-                                placeholder="OAuth Client ID (or env var)"
-                                value={oauthClientIds[c.id] ?? ''}
-                                onChange={e => setOauthClientIds(prev => ({ ...prev, [c.id]: e.target.value }))}
-                              />
-                              {c.id === 'google_drive' && (
-                                <input
-                                  className="ui-input"
-                                  type="password"
-                                  style={{ flex: '1 1 160px' }}
-                                  placeholder="Client Secret (optional)"
-                                  value={oauthClientSecrets[c.id] ?? ''}
-                                  onChange={e => setOauthClientSecrets(prev => ({ ...prev, [c.id]: e.target.value }))}
-                                />
-                              )}
-                              {c.id === 'microsoft_365' && (
-                                <input
-                                  className="ui-input"
-                                  style={{ width: 140 }}
-                                  placeholder="Tenant (default: common)"
-                                  value={oauthTenant}
-                                  onChange={e => setOauthTenant(e.target.value)}
-                                />
-                              )}
-                              <Button
-                                variant="primary"
-                                size="sm"
-                                onClick={async () => {
-                                  setConnectorMsg('');
-                                  try {
-                                    const res = await client.call<{ authorizeUrl: string }>('connectors.oauthStart', {
-                                      id: c.id,
-                                      ...(oauthClientIds[c.id]?.trim() ? { clientId: oauthClientIds[c.id]!.trim() } : {}),
-                                      ...(oauthClientSecrets[c.id]?.trim()
-                                        ? { clientSecret: oauthClientSecrets[c.id]!.trim() }
-                                        : {}),
-                                      ...(c.id === 'microsoft_365' && oauthTenant.trim()
-                                        ? { tenant: oauthTenant.trim() }
-                                        : {}),
-                                    });
-                                    window.open(res.authorizeUrl, '_blank', 'noopener,noreferrer');
-                                    setConnectorMsg(`Opened sign-in flow for ${c.name}.`);
-                                  } catch (err) {
-                                    setConnectorMsg(err instanceof Error ? err.message : String(err));
-                                  }
-                                }}
-                              >
-                                Sign In…
-                              </Button>
-                            </>
-                          )}
+                          <Button
+                            variant="primary"
+                            size="sm"
+                            onClick={async () => {
+                              setConnectorMsg('');
+                              try {
+                                const res = await client.call<{ files: CloudFileItem[] }>('connectors.cloudList', {
+                                  id: c.id,
+                                  limit: 20,
+                                });
+                                setCloudBrowseId(c.id as 'google_drive' | 'microsoft_365');
+                                setCloudFiles(res.files);
+                              } catch (err) {
+                                setConnectorMsg(err instanceof Error ? err.message : String(err));
+                              }
+                            }}
+                          >
+                            Browse &amp; Import Files
+                          </Button>
+                          <Button
+                            size="sm"
+                            onClick={async () => {
+                              try {
+                                const next = await client.call<ConnectorStatus[]>('connectors.disconnect', { id: c.id });
+                                setConnectors(next);
+                                if (cloudBrowseId === c.id) {
+                                  setCloudBrowseId(null);
+                                  setCloudFiles([]);
+                                }
+                                setConnectorMsg(`Disconnected ${c.name}.`);
+                              } catch (err) {
+                                setConnectorMsg(err instanceof Error ? err.message : String(err));
+                              }
+                            }}
+                          >
+                            Disconnect Account
+                          </Button>
                         </div>
 
                         {cloudBrowseId === c.id && (
@@ -2085,9 +2387,75 @@ export function App({ client }: { client: CounselClient }) {
 
                 <Disclosure
                   title="Advanced & IT Integrations"
-                  subtitle="Optional web search API keys, public web fetch, headless browser, and external MCP servers (DMS / Slack / QMD)"
+                  subtitle="Google Drive / Microsoft 365 OAuth setup, optional web search keys, headless browser, and external MCP servers"
                 >
                   <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
+                    {(['google_drive', 'microsoft_365'] as const).map(cid => {
+                      const row = connectors.find(x => x.id === cid);
+                      if (!row || row.connected) return null;
+                      return (
+                        <Card key={cid} style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+                          <strong>{row.name} — OAuth Configuration</strong>
+                          <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                            <input
+                              aria-label={`${row.name} OAuth Client ID`}
+                              className="ui-input"
+                              style={{ flex: '1 1 180px' }}
+                              placeholder="OAuth Client ID"
+                              value={oauthClientIds[cid] ?? ''}
+                              onChange={e => setOauthClientIds(prev => ({ ...prev, [cid]: e.target.value }))}
+                            />
+                            {cid === 'google_drive' && (
+                              <input
+                                aria-label="Google OAuth Client Secret"
+                                className="ui-input"
+                                type="password"
+                                style={{ flex: '1 1 160px' }}
+                                placeholder="Client Secret (optional)"
+                                value={oauthClientSecrets[cid] ?? ''}
+                                onChange={e => setOauthClientSecrets(prev => ({ ...prev, [cid]: e.target.value }))}
+                              />
+                            )}
+                            {cid === 'microsoft_365' && (
+                              <input
+                                aria-label="Microsoft 365 Tenant"
+                                className="ui-input"
+                                style={{ width: 140 }}
+                                placeholder="Tenant (default: common)"
+                                value={oauthTenant}
+                                onChange={e => setOauthTenant(e.target.value)}
+                              />
+                            )}
+                            <Button
+                              variant="primary"
+                              size="sm"
+                              onClick={async () => {
+                                setConnectorMsg('');
+                                try {
+                                  const res = await client.call<{ authorizeUrl: string }>('connectors.oauthStart', {
+                                    id: cid,
+                                    ...(oauthClientIds[cid]?.trim() ? { clientId: oauthClientIds[cid]!.trim() } : {}),
+                                    ...(oauthClientSecrets[cid]?.trim()
+                                      ? { clientSecret: oauthClientSecrets[cid]!.trim() }
+                                      : {}),
+                                    ...(cid === 'microsoft_365' && oauthTenant.trim()
+                                      ? { tenant: oauthTenant.trim() }
+                                      : {}),
+                                  });
+                                  window.open(res.authorizeUrl, '_blank', 'noopener,noreferrer');
+                                  setConnectorMsg(`Opened sign-in flow for ${row.name}.`);
+                                } catch (err) {
+                                  setConnectorMsg(err instanceof Error ? err.message : String(err));
+                                }
+                              }}
+                            >
+                              Sign In…
+                            </Button>
+                          </div>
+                        </Card>
+                      );
+                    })}
+
                     {advancedConnectors.map(c => (
                       <Card key={c.id} style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
                         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 12 }}>
@@ -2104,11 +2472,16 @@ export function App({ client }: { client: CounselClient }) {
                             checked={c.enabled}
                             aria-label={`Toggle ${c.name}`}
                             onCheckedChange={async checked => {
-                              const updated = await client.call<ConnectorStatus>('connectors.toggle', {
-                                id: c.id,
-                                enabled: checked,
-                              });
-                              setConnectors(prev => prev.map(row => (row.id === updated.id ? updated : row)));
+                              setConnectorMsg('');
+                              try {
+                                const updated = await client.call<ConnectorStatus>('connectors.toggle', {
+                                  id: c.id,
+                                  enabled: checked,
+                                });
+                                setConnectors(prev => prev.map(row => (row.id === updated.id ? updated : row)));
+                              } catch (err) {
+                                setConnectorMsg(err instanceof Error ? err.message : String(err));
+                              }
                             }}
                           />
                         </div>
@@ -2117,6 +2490,7 @@ export function App({ client }: { client: CounselClient }) {
                             {(['brave', 'tavily', 'exa'] as const).map(provider => (
                               <div key={provider} style={{ display: 'flex', gap: 6, flex: '1 1 200px' }}>
                                 <input
+                                  aria-label={`${provider} API key`}
                                   className="ui-input"
                                   style={{ flex: 1 }}
                                   type="password"
@@ -2140,30 +2514,34 @@ export function App({ client }: { client: CounselClient }) {
                         <strong>External MCP Servers</strong>
                       </div>
                       <div className="muted">
-                        Connect QMD, Slack, Gmail, NetDocuments, iManage, or any MCP server. Remote MCP tools automatically pause on Local Only matters, and mutating external tools require Review Slip approval.
+                        Connect QMD, Slack, Gmail, NetDocuments, iManage, or any MCP server. Remote MCP tools pause on Local Only matters, and mutating external tools require Review Slip approval.
                       </div>
                       <form style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }} onSubmit={handleAddMcpServer}>
                         <input
+                          aria-label="Server ID"
                           className="ui-input"
                           placeholder="ID (e.g. qmd)"
                           value={mcpId}
                           onChange={e => setMcpId(e.target.value)}
                         />
                         <input
+                          aria-label="Server Display Name"
                           className="ui-input"
                           placeholder="Display Name"
                           value={mcpName}
                           onChange={e => setMcpName(e.target.value)}
                         />
-                        <select
-                          className="ui-select"
+                        <SelectField
+                          aria-label="MCP transport"
                           value={mcpTransport}
-                          onChange={e => setMcpTransport(e.target.value as 'http' | 'stdio')}
-                        >
-                          <option value="http">HTTP / Streamable</option>
-                          <option value="stdio">Local Command (stdio)</option>
-                        </select>
+                          onValueChange={v => setMcpTransport(v as 'http' | 'stdio')}
+                          options={[
+                            { value: 'http', label: 'HTTP / Streamable' },
+                            { value: 'stdio', label: 'Local Command (stdio)' },
+                          ]}
+                        />
                         <input
+                          aria-label="Server URL or command"
                           className="ui-input"
                           style={{ flex: '1 1 220px' }}
                           placeholder={mcpTransport === 'http' ? 'https://mcp.example.com/mcp' : 'npx -y @example/mcp-server'}
@@ -2172,10 +2550,11 @@ export function App({ client }: { client: CounselClient }) {
                         />
                         {mcpTransport === 'http' && (
                           <input
+                            aria-label="Bearer token"
                             className="ui-input"
                             type="password"
                             style={{ flex: '1 1 180px' }}
-                            placeholder="Bearer Token (optional — OS Keychain)"
+                            placeholder="Bearer Token (optional)"
                             value={mcpAuthToken}
                             onChange={e => setMcpAuthToken(e.target.value)}
                           />
@@ -2221,8 +2600,13 @@ export function App({ client }: { client: CounselClient }) {
                                 <Button
                                   size="sm"
                                   onClick={async () => {
-                                    await client.call('mcp.reconnect', { id: s.id });
-                                    setMcpServers(await client.call<ExternalMcpServerItem[]>('mcp.list'));
+                                    setMcpMsg('');
+                                    try {
+                                      await client.call('mcp.reconnect', { id: s.id });
+                                      setMcpServers(await client.call<ExternalMcpServerItem[]>('mcp.list'));
+                                    } catch (err) {
+                                      setMcpMsg(err instanceof Error ? err.message : String(err));
+                                    }
                                   }}
                                 >
                                   Reconnect
@@ -2232,15 +2616,25 @@ export function App({ client }: { client: CounselClient }) {
                                 checked={s.enabled}
                                 aria-label={`Toggle ${s.name}`}
                                 onCheckedChange={async checked => {
-                                  await client.call('mcp.toggle', { id: s.id, enabled: checked, connectNow: true });
-                                  setMcpServers(await client.call<ExternalMcpServerItem[]>('mcp.list'));
+                                  setMcpMsg('');
+                                  try {
+                                    await client.call('mcp.toggle', { id: s.id, enabled: checked, connectNow: true });
+                                    setMcpServers(await client.call<ExternalMcpServerItem[]>('mcp.list'));
+                                  } catch (err) {
+                                    setMcpMsg(err instanceof Error ? err.message : String(err));
+                                  }
                                 }}
                               />
                               <Button
                                 size="sm"
                                 onClick={async () => {
-                                  await client.call('mcp.remove', { id: s.id });
-                                  setMcpServers(await client.call<ExternalMcpServerItem[]>('mcp.list'));
+                                  setMcpMsg('');
+                                  try {
+                                    await client.call('mcp.remove', { id: s.id });
+                                    setMcpServers(await client.call<ExternalMcpServerItem[]>('mcp.list'));
+                                  } catch (err) {
+                                    setMcpMsg(err instanceof Error ? err.message : String(err));
+                                  }
                                 }}
                               >
                                 Remove
@@ -2261,11 +2655,16 @@ export function App({ client }: { client: CounselClient }) {
                   <div>
                     <h2 className="page-title">Models &amp; Keys</h2>
                     <div className="muted" style={{ marginTop: 4 }}>
-                      Connect any cloud, enterprise, or private local AI model. Keys are stored encrypted in your OS Keychain.
+                      Connect any cloud, enterprise, or private local AI model.{' '}
+                      {secretStorage === 'keychain'
+                        ? 'Keys are stored encrypted in your Mac Keychain.'
+                        : secretStorage === 'libsecret'
+                          ? 'Keys are stored in your system keyring.'
+                          : 'Keys are stored in a local 0600 secrets file.'}
                     </div>
                   </div>
                   <Button variant="secondary" size="sm" onClick={() => setOnboardingOpen(true)}>
-                    <Sparkles size={13} /> Guided Setup Wizard
+                    Guided Setup Wizard
                   </Button>
                 </div>
 
@@ -2278,22 +2677,26 @@ export function App({ client }: { client: CounselClient }) {
                       <div>
                         <div className="onboard-card-title-row">
                           <strong>{detectedLocalProvider.name} ready on this computer</strong>
-                          <Badge tone="local" dot>Private · Offline</Badge>
+                          <Badge tone="local" dot>Local Model</Badge>
                         </div>
                         <div className="muted" style={{ marginTop: 3 }}>
-                          {detectedLocalProvider.models.length} local models detected ({detectedLocalProvider.models[0]!.label}).
+                          {detectedLocalProvider.models.length} local chat{' '}
+                          {detectedLocalProvider.models.length === 1 ? 'model' : 'models'} available (
+                          {detectedLocalProvider.models[0]!.label}).
                         </div>
                       </div>
                     </div>
                     <Button
-                      variant="forest"
+                      variant="primary"
                       size="sm"
                       onClick={async () => {
                         setCfgMessage('');
                         try {
                           const id = `${detectedLocalProvider.vendor}/${detectedLocalProvider.models[0]!.id}`;
+                          const baseURL = detectedLocalProvider.baseURL;
                           const res = await client.call<{ id: string; locality: string }>('providers.configure', {
                             id,
+                            ...(baseURL ? { baseURL } : {}),
                             makeDefault: true,
                           });
                           setCfgError(false);
@@ -2315,45 +2718,31 @@ export function App({ client }: { client: CounselClient }) {
                   <form style={{ display: 'flex', flexDirection: 'column', gap: 11 }} onSubmit={handleSaveProvider}>
                     <strong>Add or Update a Model</strong>
                     <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-                      <select
-                        className="ui-select"
+                      <SelectField
                         aria-label="Provider Vendor"
                         value={cfgVendor}
-                        onChange={e => {
-                          const nextVendor = e.target.value;
+                        onValueChange={nextVendor => {
                           setCfgVendor(nextVendor);
                           const report = probeReports.find(r => r.vendor === nextVendor);
                           const preset = VENDOR_PRESETS.find(v => v.prefix === nextVendor);
                           setCfgModel(report?.models[0]?.id ?? preset?.defaultModel ?? '');
+                          setCfgBaseUrl(report?.baseURL ?? '');
                           setCfgMessage('');
                         }}
-                      >
-                        {VENDOR_PRESETS.map(v => (
-                          <option key={v.prefix} value={v.prefix}>
-                            {v.label}
-                          </option>
-                        ))}
-                      </select>
+                        options={VENDOR_PRESETS.map(v => ({ value: v.prefix, label: v.label }))}
+                      />
 
                       {currentVendorReport && currentVendorReport.models.length > 0 && (
-                        <select
-                          className="ui-select"
+                        <SelectField
                           aria-label="Suggested Models"
-                          value={currentVendorReport.models.some(m => m.id === cfgModel) ? cfgModel : ''}
-                          onChange={e => {
-                            if (e.target.value) setCfgModel(e.target.value);
-                          }}
-                        >
-                          <option value="">Choose model…</option>
-                          {currentVendorReport.models.map(m => (
-                            <option key={m.id} value={m.id}>
-                              {m.label}
-                            </option>
-                          ))}
-                        </select>
+                          value={currentVendorReport.models.some(m => m.id === cfgModel) ? cfgModel : currentVendorReport.models[0]!.id}
+                          onValueChange={setCfgModel}
+                          options={currentVendorReport.models.map(m => ({ value: m.id, label: m.label ?? m.id }))}
+                        />
                       )}
 
                       <input
+                        aria-label="Model ID"
                         className="ui-input"
                         style={{ flex: 1 }}
                         placeholder="Model ID"
@@ -2365,6 +2754,7 @@ export function App({ client }: { client: CounselClient }) {
                     {cfgVendor === 'azure' && (
                       <div style={{ display: 'flex', gap: 8 }}>
                         <input
+                          aria-label="Azure Resource Name"
                           className="ui-input"
                           style={{ flex: 1 }}
                           placeholder="Azure Resource Name"
@@ -2372,6 +2762,7 @@ export function App({ client }: { client: CounselClient }) {
                           onChange={e => setCfgAzureResource(e.target.value)}
                         />
                         <input
+                          aria-label="Azure API Version"
                           className="ui-input"
                           placeholder="API Version (optional)"
                           value={cfgAzureApiVersion}
@@ -2383,12 +2774,14 @@ export function App({ client }: { client: CounselClient }) {
                     {cfgVendor === 'bedrock' && (
                       <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
                         <input
+                          aria-label="AWS Region"
                           className="ui-input"
                           placeholder="AWS Region (e.g. us-east-1)"
                           value={cfgBedrockRegion}
                           onChange={e => setCfgBedrockRegion(e.target.value)}
                         />
                         <input
+                          aria-label="AWS Access Key ID"
                           className="ui-input"
                           style={{ flex: 1 }}
                           placeholder="AWS Access Key ID"
@@ -2396,6 +2789,7 @@ export function App({ client }: { client: CounselClient }) {
                           onChange={e => setCfgBedrockAccessKey(e.target.value)}
                         />
                         <input
+                          aria-label="AWS Secret Access Key"
                           className="ui-input"
                           style={{ flex: 1 }}
                           type="password"
@@ -2409,6 +2803,7 @@ export function App({ client }: { client: CounselClient }) {
                     {cfgVendor === 'vertex' && (
                       <div style={{ display: 'flex', gap: 8 }}>
                         <input
+                          aria-label="GCP Project ID"
                           className="ui-input"
                           style={{ flex: 1 }}
                           placeholder="GCP Project ID"
@@ -2416,6 +2811,7 @@ export function App({ client }: { client: CounselClient }) {
                           onChange={e => setCfgVertexProject(e.target.value)}
                         />
                         <input
+                          aria-label="GCP Location"
                           className="ui-input"
                           placeholder="Location (default: us-central1)"
                           value={cfgVertexLocation}
@@ -2426,9 +2822,10 @@ export function App({ client }: { client: CounselClient }) {
 
                     {cfgVendor !== 'ollama' && cfgVendor !== 'lmstudio' && cfgVendor !== 'bedrock' && cfgVendor !== 'vertex' && (
                       <input
+                        aria-label="API Key"
                         className="ui-input"
                         type="password"
-                        placeholder="API Key (stored encrypted in OS Keychain)"
+                        placeholder="API Key"
                         value={cfgApiKey}
                         onChange={e => setCfgApiKey(e.target.value)}
                       />
@@ -2436,6 +2833,7 @@ export function App({ client }: { client: CounselClient }) {
 
                     {cfgVendor !== 'bedrock' && cfgVendor !== 'vertex' && (
                       <input
+                        aria-label="Custom Base URL"
                         className="ui-input"
                         placeholder={
                           cfgVendor === 'ollama'
@@ -2519,126 +2917,173 @@ export function App({ client }: { client: CounselClient }) {
             )}
           </main>
 
-          <section className={`studio-pane ${studioOpen ? 'studio-open' : ''}`}>
-            <div className="pane-header">
-              <h2>Document Studio</h2>
-              <div style={{ display: 'flex', gap: 6 }}>
-                {selectedDocPath && (
-                  <Button size="sm" onClick={() => void handleOpenOrDownload(selectedDocPath)}>
-                    {window.counselDesktop ? 'Open in Word' : 'Download'}
+          {showStudioPane && (
+            <section className={`studio-pane ${studioOpen ? 'studio-open' : ''}`}>
+              <div className="pane-header">
+                <h2>Document Studio</h2>
+                <div style={{ display: 'flex', gap: 6 }}>
+                  {selectedDocPath && (
+                    <Button size="sm" onClick={() => void handleOpenOrDownload(selectedDocPath)}>
+                      {window.counselDesktop ? (selectedIsWord ? 'Open in Word' : 'Open') : 'Download'}
+                    </Button>
+                  )}
+                  <Button size="sm" className="studio-toggle" onClick={() => setStudioOpen(false)}>
+                    Close
                   </Button>
-                )}
-                <Button size="sm" className="studio-toggle" onClick={() => setStudioOpen(false)}>
-                  Close
-                </Button>
+                </div>
               </div>
-            </div>
-            <div className="studio-body">
-              <div>
-                <div className="rail-section-title" style={{ padding: 0 }}>
-                  <span>Matter Documents</span>
-                  {activeMatterId && matterDocFiles.length >= 2 && (
-                    activeBatchId ? (
-                      <Button
-                        size="sm"
-                        variant="danger"
-                        onClick={async () => {
-                          const mid = activeMatterId;
-                          const bid = activeBatchId;
-                          const res = await client.call<{ cancelled: boolean }>('runs.cancelBatch', { batchId: bid });
-                          if (!res.cancelled && mid) {
-                            setActiveBatchByMatter(prev => {
-                              const next = { ...prev };
-                              delete next[mid];
-                              return next;
-                            });
-                            setBatchProgressByMatter(prev => {
-                              const next = { ...prev };
-                              delete next[mid];
-                              return next;
-                            });
-                          }
-                        }}
-                      >
-                        Stop Batch
-                      </Button>
-                    ) : (
-                      <Button size="sm" onClick={() => void handleBatchTriageMatterFiles()}>
-                        Batch Triage
-                      </Button>
-                    )
+              <div className="studio-body">
+                <div>
+                  <div className="rail-section-title" style={{ padding: 0 }}>
+                    <span>Matter Documents</span>
+                    {activeMatterId && matterDocFiles.length >= 2 && (
+                      activeBatchId ? (
+                        <Button
+                          size="sm"
+                          variant="danger"
+                          onClick={async () => {
+                            const mid = activeMatterId;
+                            const bid = activeBatchId;
+                            const res = await client.call<{ cancelled: boolean }>('runs.cancelBatch', { batchId: bid });
+                            if (!res.cancelled && mid) {
+                              setActiveBatchByMatter(prev => {
+                                const next = { ...prev };
+                                delete next[mid];
+                                return next;
+                              });
+                              setBatchProgressByMatter(prev => {
+                                const next = { ...prev };
+                                delete next[mid];
+                                return next;
+                              });
+                            }
+                          }}
+                        >
+                          Stop Review
+                        </Button>
+                      ) : (
+                        <Button size="sm" disabled={matterBlockedByNoAllowedModel} onClick={() => void handleBatchTriageMatterFiles()}>
+                          Review All
+                        </Button>
+                      )
+                    )}
+                  </div>
+
+                  {batchProgress && <div className="muted" style={{ marginBottom: 8 }}>{batchProgress}</div>}
+                  {batchSummary && (
+                    <Card tone="subtle" style={{ fontSize: 12.5, whiteSpace: 'pre-wrap', marginBottom: 10 }}>
+                      <strong>Parallel Document Review</strong>
+                      {'\n'}
+                      {batchSummary}
+                    </Card>
+                  )}
+
+                  {matterDocFiles.length === 0 && matterNoteFiles.length === 0 ? (
+                    <div className="muted">Upload a .docx or .pdf to inspect, check definitions, and redline it here.</div>
+                  ) : (
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
+                      {matterDocFiles.map(f => {
+                        const fmt = formatStudioFileLabel(f.path);
+                        return (
+                          <button
+                            key={f.path}
+                            title={fmt.label}
+                            className={`rail-item ${selectedDocPath === f.path ? 'active' : ''}`}
+                            onClick={() => void loadDocumentPreview(f.path)}
+                          >
+                            <span className="rail-item-label">
+                              <FileText size={14} strokeWidth={1.7} />
+                              <span className="rail-item-text">{fmt.label}</span>
+                            </span>
+                            {fmt.badge && (
+                              <Badge tone={fmt.badge === 'Redline' ? 'local' : 'neutral'}>{fmt.badge}</Badge>
+                            )}
+                          </button>
+                        );
+                      })}
+                      {matterNoteFiles.map(f => {
+                        const fmt = formatStudioFileLabel(f.path);
+                        return (
+                          <button
+                            key={f.path}
+                            title={fmt.label}
+                            className={`rail-item ${selectedDocPath === f.path ? 'active' : ''}`}
+                            onClick={() => void loadDocumentPreview(f.path)}
+                          >
+                            <span className="rail-item-label">
+                              <BookOpen size={14} strokeWidth={1.7} />
+                              <span className="rail-item-text">{fmt.label}</span>
+                            </span>
+                          </button>
+                        );
+                      })}
+                    </div>
                   )}
                 </div>
 
-                {batchProgress && <div className="muted" style={{ marginBottom: 8 }}>{batchProgress}</div>}
-                {batchSummary && (
-                  <Card tone="subtle" style={{ fontSize: 12.5, whiteSpace: 'pre-wrap', marginBottom: 10 }}>
-                    <strong>Parallel Batch Triage</strong>
-                    {'\n'}
-                    {batchSummary}
-                  </Card>
-                )}
-
-                {matterDocFiles.length === 0 && matterNoteFiles.length === 0 ? (
-                  <div className="muted">Upload a .docx or .pdf to inspect, check definitions, and redline it here.</div>
-                ) : (
-                  <div style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
-                    {matterDocFiles.map(f => {
-                      const fmt = formatStudioFileLabel(f.path);
-                      return (
-                        <button
-                          key={f.path}
-                          className={`rail-item ${selectedDocPath === f.path ? 'active' : ''}`}
-                          onClick={() => void loadDocumentPreview(f.path)}
-                        >
-                          <span className="rail-item-label">
-                            <FileText size={14} strokeWidth={1.7} />
-                            <span className="rail-item-text">{fmt.label}</span>
-                          </span>
-                          {fmt.badge && (
-                            <Badge tone={fmt.badge === 'Redline' ? 'local' : 'neutral'}>{fmt.badge}</Badge>
-                          )}
-                        </button>
-                      );
-                    })}
-                    {matterNoteFiles.map(f => {
-                      const fmt = formatStudioFileLabel(f.path);
-                      return (
-                        <button
-                          key={f.path}
-                          className={`rail-item ${selectedDocPath === f.path ? 'active' : ''}`}
-                          onClick={() => void loadDocumentPreview(f.path)}
-                        >
-                          <span className="rail-item-label">
-                            <BookOpen size={14} strokeWidth={1.7} />
-                            <span className="rail-item-text">{fmt.label}</span>
-                          </span>
-                        </button>
-                      );
-                    })}
-                  </div>
+                {selectedDocPath && (
+                  <>
+                    <div style={{ display: 'flex', gap: 8 }}>
+                      <Button size="sm" onClick={() => void runMechanicalQa(selectedDocPath)}>
+                        Check Definitions &amp; Refs
+                      </Button>
+                    </div>
+                    {qaSummary && (
+                      <Card tone="subtle" style={{ fontSize: 12.5, whiteSpace: 'pre-wrap' }}>
+                        {qaSummary}
+                      </Card>
+                    )}
+                    <RedlinePreview text={docPreview} />
+                  </>
                 )}
               </div>
-
-              {selectedDocPath && (
-                <>
-                  <div style={{ display: 'flex', gap: 8 }}>
-                    <Button size="sm" onClick={() => void runMechanicalQa(selectedDocPath)}>
-                      Run Mechanical QA
-                    </Button>
-                  </div>
-                  {qaSummary && (
-                    <Card tone="subtle" style={{ fontSize: 12.5, whiteSpace: 'pre-wrap' }}>
-                      {qaSummary}
-                    </Card>
-                  )}
-                  <div className="doc-preview">{docPreview}</div>
-                </>
-              )}
-            </div>
-          </section>
+            </section>
+          )}
         </div>
       )}
+
+      {/* Accessible Radix Dialog for lowering Local Only matter policy */}
+      <ConfirmDialog
+        open={pendingPolicyConfirm !== null}
+        onOpenChange={open => {
+          if (!open) setPendingPolicyConfirm(null);
+        }}
+        title="Allow cloud models for this matter?"
+        description={
+          pendingPolicyConfirm
+            ? `Moving this matter off Local Only allows future messages to be sent to ${
+                pendingPolicyConfirm.locality === 'enterprise_only' ? 'Enterprise Cloud' : 'Standard Cloud'
+              } models.`
+            : ''
+        }
+        confirmLabel="Confirm Privacy Change"
+        confirmVariant="danger"
+        onConfirm={async () => {
+          if (pendingPolicyConfirm) {
+            await applyMatterLocality(pendingPolicyConfirm.matterId, pendingPolicyConfirm.locality);
+          }
+        }}
+      />
+
+      {/* Accessible Radix Dialog for replacing Practice document with a starter template (M5) */}
+      <ConfirmDialog
+        open={pendingTemplateReplace !== null}
+        onOpenChange={open => {
+          if (!open) setPendingTemplateReplace(null);
+        }}
+        title={pendingTemplateReplace ? `Load "${pendingTemplateReplace.title}" template?` : ''}
+        description="This will replace the current text in the editor with the starter template. Click Save Practice afterward if you want to save it to disk."
+        confirmLabel="Load Template"
+        confirmVariant="danger"
+        onConfirm={() => {
+          if (pendingTemplateReplace) {
+            setPracticeText(buildPracticeMarkdown({ template: pendingTemplateReplace }));
+            setPracticeTab('edit');
+            setPracticeStatus(`Loaded "${pendingTemplateReplace.title}" starter — click Save Practice to keep it.`);
+            setPendingTemplateReplace(null);
+          }
+        }}
+      />
     </div>
   );
 }

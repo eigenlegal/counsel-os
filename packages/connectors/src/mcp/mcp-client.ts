@@ -189,7 +189,17 @@ export class ExternalMcpManager {
     if (cfg.transport === 'stdio' && !cfg.command?.trim()) {
       throw new Error('stdio MCP server requires a non-empty command.');
     }
-    // Mutate config & bump generation synchronously BEFORE awaiting disconnect so concurrent connect/addOrUpdate/remove calls never observe stale state (Blocker 5).
+    // Mutate config & bump generation synchronously BEFORE awaiting disconnect so concurrent connect/addOrUpdate/remove calls never observe stale state (Blocker 5, M1).
+    const prev = this.configs.get(cfg.id);
+    if (prev?.transport === 'http' && cfg.transport === 'http' && prev.url && cfg.url) {
+      try {
+        if (new URL(prev.url).origin !== new URL(cfg.url).origin) {
+          this.secrets?.delete(`mcp_creds:${cfg.id}`);
+        }
+      } catch {
+        this.secrets?.delete(`mcp_creds:${cfg.id}`);
+      }
+    }
     this.bumpGeneration(cfg.id);
     this.configs.set(cfg.id, cfg);
     this.errors.delete(cfg.id);
@@ -239,6 +249,16 @@ export class ExternalMcpManager {
 
     const myGen = this.bumpGeneration(id);
     await this.disconnect(id);
+    // Re-check generation after awaiting disconnect so a superseded connect never reads a newly saved token for an old URL (M1).
+    if (this.generations.get(id) !== myGen) {
+      return this.listStatus().find(s => s.id === id) ?? {
+        ...cfg,
+        effectiveLocality: resolveMcpServerLocality(cfg),
+        connected: false,
+        toolCount: 0,
+        hasCredentials: Boolean(this.secrets?.get(`mcp_creds:${id}`)),
+      };
+    }
     this.errors.delete(id);
 
     const stored = readStoredCredentials(this.secrets, id);

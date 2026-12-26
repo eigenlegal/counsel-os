@@ -316,6 +316,7 @@ export async function dispatchRpc(
         return ok({
           version: DAEMON_VERSION,
           workspaceRoot: engine.workspace.root,
+          secretStorage: secrets.where(),
           mattersCount: engine.db.listMatters().length,
           pendingApprovals: engine.listApprovals('pending').length,
           defaultProviderId: engine.router.getDefaultId(),
@@ -357,6 +358,7 @@ export async function dispatchRpc(
         const input = z
           .object({
             locality: MatterLocality.optional(),
+            withDemoReview: z.boolean().optional(),
           })
           .parse(req.params ?? {});
         const matter = engine.createMatter({
@@ -365,11 +367,63 @@ export async function dispatchRpc(
           locality: input.locality ?? engine.getWorkspaceLocality(),
           interactionMode: 'working',
         });
+        const docxBytes = createSampleMutualNdaDocx();
         const docxPath = `matters/${matter.id}/originals/Sample-Mutual-NDA.docx`;
-        engine.workspace.writeBytesExclusive(docxPath, createSampleMutualNdaDocx());
+        engine.workspace.writeBytesExclusive(docxPath, docxBytes);
         await engine.db.indexFile(engine.workspace, docxPath).catch(() => {});
         const thread = engine.createThread({ matterId: matter.id, title: 'Sample NDA Review' });
-        return ok({ matter, thread, samplePath: docxPath });
+
+        let redlinePath: string | undefined;
+        if (input.withDemoReview) {
+          // Pre-build a genuine tracked-changes redline so a lawyer can explore Counsel OS before entering any API key (H9).
+          const pkg = openDocx(docxBytes);
+          applyRedlines(
+            pkg,
+            [
+              {
+                current: 'five (5) years following expiration or termination of this Agreement.',
+                proposed: 'three (3) years following expiration or termination of this Agreement (except for trade secrets, which remain protected for so long as they qualify as trade secrets under applicable law).',
+                comment: 'Standard commercial SaaS NDA survival is 3 years, with trade secrets carved out.',
+              },
+              {
+                current: 'Notwithstanding anything to the contrary in Section 2, a Receiving Party may freely use and commercialize any ideas, concepts, know-how, or techniques retained in the unaided memory of its personnel who have had access to Confidential Information.',
+                proposed: 'Nothing in this Agreement grants either party any license or right to use Confidential Information except for the Purpose.',
+                comment: 'Deleted broad residual-knowledge clause, which undermines trade-secret and product protection.',
+              },
+              {
+                current: 'IN NO EVENT SHALL ACME BE LIABLE FOR ANY DAMAGES EXCEEDING FIVE THOUSAND DOLLARS ($5,000), EVEN IN THE EVENT OF A BREACH OF SECTION 2.',
+                proposed: 'NEITHER PARTY SHALL BE LIABLE FOR INDIRECT OR CONSEQUENTIAL DAMAGES, EXCEPT THAT NO CAP SHALL LIMIT LIABILITY FOR BREACH OF SECTION 2 (CONFIDENTIALITY).',
+                comment: 'Removed one-sided $5,000 cap on confidentiality breaches.',
+              },
+            ],
+            { track: true, defaultAuthor: 'Northstar Counsel' },
+          );
+          redlinePath = `matters/${matter.id}/Sample-Mutual-NDA-redline-demo.docx`;
+          engine.workspace.writeBytesExclusive(redlinePath, pkg.save());
+          await engine.db.indexFile(engine.workspace, redlinePath).catch(() => {});
+          engine.db.appendEvent(thread.id, 'user', {
+            content: 'Review Sample-Mutual-NDA.docx for Northstar Technologies and prepare a tracked-changes redline.',
+          });
+          engine.db.appendEvent(thread.id, 'assistant', {
+            content: [
+              '### Sample Review (Demonstration — no AI model required)',
+              '',
+              'Representing **Northstar Technologies Inc.** against **Acme Innovations Inc.**:',
+              '',
+              '| Section | Risk | Issue & Proposed Fix |',
+              '|---|---|---|',
+              '| **Sec. 3 — Residual Knowledge** | **Red** | Lets Acme freely commercialize anything remembered by personnel. Deleted and replaced with Purpose-only limitation. |',
+              '| **Sec. 5 — Liability Cap** | **Red** | One-sided **$5,000 cap** protecting only Acme even for confidentiality breaches. Replaced with mutual exclusion of consequential damages and uncapped confidentiality breach liability. |',
+              '| **Sec. 4 — Non-Solicitation** | **Yellow** | One-way 24-month restriction binding only Northstar. Recommend striking or making mutual and narrowing to personnel involved in the Purpose. |',
+              '| **Sec. 2 — Survival** | **Yellow** | 5-year survival shortened to **3 years**, with trade secrets protected as long as legally protected. |',
+              '',
+              'Click **Preview in Studio** below to inspect the tracked insertions and deletions, or **Open in Word** to view native Word redlines and margin comments.',
+            ].join('\n'),
+          });
+          engine.db.appendEvent(thread.id, 'artifact', { path: redlinePath, kind: 'docx-redline' });
+        }
+
+        return ok({ matter, thread, samplePath: redlinePath ?? docxPath, originalPath: docxPath, redlinePath });
       }
 
       case 'matters.updatePolicy': {
@@ -644,7 +698,7 @@ export async function dispatchRpc(
           secrets: input.secrets,
           env,
         });
-        const { prefix } = parseProviderId(input.id);
+        const { prefix, model } = parseProviderId(input.id);
         const signal = AbortSignal.timeout(6_000);
         const loopbackFetch = createLoopbackNoProxyFetch();
 
@@ -652,6 +706,11 @@ export async function dispatchRpc(
           const base = normalizeOllamaBaseURL(input.baseURL);
           const res = await loopbackFetch(`${base}/api/tags`, { signal, redirect: 'error', credentials: 'omit' });
           if (!res.ok) return fail('provider_unreachable', `Ollama returned HTTP ${res.status}. Is Ollama running?`);
+          const tags = (await res.json().catch(() => ({}))) as { models?: Array<{ name?: string }> };
+          const installed = (tags.models ?? []).map(m => m.name ?? '').filter(Boolean);
+          if (installed.length > 0 && !installed.some(n => n === model || n === `${model}:latest`)) {
+            return fail('model_not_found', `Model "${model}" is not installed in Ollama (found: ${installed.slice(0, 5).join(', ')}).`);
+          }
           return ok({ verified: true, mode: 'live', locality: driver.capabilities.locality });
         }
         if (prefix === 'lmstudio') {
@@ -675,8 +734,9 @@ export async function dispatchRpc(
           return ok({ verified: true, mode: 'live', locality: driver.capabilities.locality });
         }
         if (prefix === 'anthropic' && effectiveKey) {
-          const base = (input.baseURL ?? 'https://api.anthropic.com').replace(/\/+$/, '');
-          const res = await fetch(`${base}/v1/models`, {
+          const rawBase = (input.baseURL ?? 'https://api.anthropic.com').replace(/\/+$/, '');
+          const modelsUrl = rawBase.endsWith('/v1') ? `${rawBase}/models` : `${rawBase}/v1/models`;
+          const res = await fetch(modelsUrl, {
             headers: { 'x-api-key': effectiveKey, 'anthropic-version': '2023-06-01' },
             signal,
             redirect: 'error',
@@ -689,7 +749,8 @@ export async function dispatchRpc(
           return ok({ verified: true, mode: 'live', locality: driver.capabilities.locality });
         }
         if (prefix === 'google' && effectiveKey) {
-          const res = await fetch('https://generativelanguage.googleapis.com/v1beta/models', {
+          const base = (input.baseURL ?? 'https://generativelanguage.googleapis.com/v1beta').replace(/\/+$/, '');
+          const res = await fetch(`${base}/models`, {
             headers: { 'x-goog-api-key': effectiveKey },
             signal,
             redirect: 'error',
@@ -701,7 +762,8 @@ export async function dispatchRpc(
           if (!res.ok) return fail('provider_error', `Google Gemini returned HTTP ${res.status}.`);
           return ok({ verified: true, mode: 'live', locality: driver.capabilities.locality });
         }
-        return ok({ verified: true, mode: 'config', locality: driver.capabilities.locality });
+        // Vendors without a live check return verified: false so the UI never claims live verification (H6).
+        return ok({ verified: false, mode: 'config', locality: driver.capabilities.locality });
       }
 
       case 'providers.probe':
@@ -993,8 +1055,17 @@ export async function dispatchRpc(
 
       case 'documents.check': {
         const { path } = z.object({ path: z.string() }).parse(req.params);
-        const fmt = detectFormat(path);
         const bytes = engine.workspace.readBytes(path);
+        const ext = extname(path).slice(1).toLowerCase();
+        if (ext === 'pdf') {
+          // Extract PDF text first so we never run text QA over raw PDF binary (H3).
+          const extracted = await extractDocument(bytes, 'pdf');
+          if (!extracted.body) {
+            return fail('pdf_unreadable', 'This PDF contains no extractable text for mechanical QA.');
+          }
+          return ok(checkText(extracted.body, 'text', path));
+        }
+        const fmt = detectFormat(path);
         const report =
           fmt === 'docx'
             ? checkDocx(openDocx(bytes), path)

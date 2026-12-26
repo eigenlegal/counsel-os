@@ -2,7 +2,7 @@ import { describe, expect, test } from 'bun:test';
 import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { configFilePath, loadCounselConfig } from '@counsel-os/platform';
+import { configFilePath, loadCounselConfig, memoryStore } from '@counsel-os/platform';
 import {
   buildOAuthAuthorizeUrl,
   buildSafeMcpToolName,
@@ -89,6 +89,33 @@ describe('Phase 4: External MCP Client & Cloud OAuth Connectors', () => {
 
     const toggled = await mgr.setEnabled('qmd', false);
     expect(toggled.enabled).toBe(false);
+
+    // M1 regression: changing an HTTP MCP server's origin without new headers clears the old host's stored credentials
+    const mcpSecrets = memoryStore();
+    const httpMgr = new ExternalMcpManager([], mcpSecrets);
+    await httpMgr.addOrUpdate({
+      id: 'http-dms',
+      name: 'Firm DMS',
+      transport: 'http',
+      url: 'https://dms-a.example.com/mcp',
+      enabled: true,
+      locality: 'cloud',
+      enterpriseApproved: false,
+      mutating: false,
+    });
+    httpMgr.setCredentials('http-dms', { headers: { Authorization: 'Bearer secret-host-a' } });
+    expect(mcpSecrets.get('mcp_creds:http-dms')).toContain('secret-host-a');
+    await httpMgr.addOrUpdate({
+      id: 'http-dms',
+      name: 'Firm DMS Moved',
+      transport: 'http',
+      url: 'https://dms-b.example.com/mcp',
+      enabled: true,
+      locality: 'cloud',
+      enterpriseApproved: false,
+      mutating: false,
+    });
+    expect(mcpSecrets.get('mcp_creds:http-dms')).toBeNull();
     expect(await mgr.remove('qmd')).toBe(true);
     expect(mgr.listStatus()).toHaveLength(0);
   });

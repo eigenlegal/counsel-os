@@ -3,18 +3,24 @@ export interface PracticeTemplate {
   title: string;
   subtitle: string;
   defaultRole: string;
-  defaultSide: string;
+  defaultSide: 'Customer / Buyer' | 'Vendor / Seller' | 'Both sides (depends on deal)';
   defaultTone: string;
   positions: string[];
 }
+
+export const SIDE_CHOICES = [
+  'Customer / Buyer',
+  'Vendor / Seller',
+  'Both sides (depends on deal)',
+] as const;
 
 export const PRACTICE_TEMPLATES: PracticeTemplate[] = [
   {
     id: 'in-house-commercial',
     title: 'In-House Commercial',
     subtitle: 'MSAs, SaaS agreements, DPAs, vendor contracts, NDAs',
-    defaultRole: 'In-house Commercial Counsel at a B2B technology company',
-    defaultSide: 'Usually representing the Customer / SaaS Vendor in commercial deals',
+    defaultRole: 'In-house Commercial Counsel at a B2B company',
+    defaultSide: 'Customer / Buyer',
     defaultTone: 'Crisp, commercial, plain English — lead with business risk and surgical redlines counterparties will sign',
     positions: [
       'Limitation of Liability: Cap at 12 months fees paid. Mutual 2x supercap only for confidentiality breach and third-party IP indemnity.',
@@ -29,7 +35,7 @@ export const PRACTICE_TEMPLATES: PracticeTemplate[] = [
     title: 'Corporate & M&A',
     subtitle: 'Purchase agreements, diligence, financings, governance',
     defaultRole: 'Corporate & M&A Counsel advising companies and investors',
-    defaultSide: 'Representing buyers, sellers, and emerging growth companies',
+    defaultSide: 'Both sides (depends on deal)',
     defaultTone: 'Precise, structured, deal-oriented — distinguish market norms from walk-away issues',
     positions: [
       'Representations & Warranties: Qualify broad knowledge and materiality scrapes carefully; flag fundamental rep carveouts.',
@@ -43,10 +49,10 @@ export const PRACTICE_TEMPLATES: PracticeTemplate[] = [
     title: 'Litigation & Disputes',
     subtitle: 'Pleadings, demand letters, discovery, deadlines & privilege',
     defaultRole: 'Litigation Counsel managing commercial disputes and investigations',
-    defaultSide: 'Representing corporate and individual clients in federal and state courts',
-    defaultTone: 'Measured, persuasive, citation-verified — verify every statute and case before citing',
+    defaultSide: 'Both sides (depends on deal)',
+    defaultTone: 'Measured, persuasive, citation-checked — verify every statute and case before citing',
     positions: [
-      'Citations & Authority: Never cite a statute, rule, or opinion without verifying text and currency via primary-law connectors.',
+      'Citations & Authority: Never cite a statute, rule, or opinion without checking text and currency via primary-law connectors.',
       'Deadlines & Docket: Extract all court, statutory, and contractual notice dates into matter frontmatter immediately.',
       'Privilege & Confidentiality: Mark sensitive investigations Local Only; preserve work-product and attorney-client labels.',
       'Settlement & Releases: Check carveouts for unknown claims, mutual non-disparagement, and fee-shifting.',
@@ -57,7 +63,7 @@ export const PRACTICE_TEMPLATES: PracticeTemplate[] = [
     title: 'Solo / Outside GC',
     subtitle: 'Broad day-to-day advisory, employment, leases, commercial',
     defaultRole: 'Outside General Counsel advising growing businesses and founders',
-    defaultSide: 'Representing small-to-midsize companies across commercial, employment, and corporate matters',
+    defaultSide: 'Customer / Buyer',
     defaultTone: 'Practical, clear, executive-ready — give concrete recommendations instead of hedging',
     positions: [
       'Risk Posture: Prioritize high-dollar exposure, IP ownership, auto-renewal traps, and one-sided indemnities.',

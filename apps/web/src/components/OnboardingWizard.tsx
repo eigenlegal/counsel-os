@@ -1,28 +1,40 @@
-import React, { useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  ArrowLeft,
   ArrowRight,
+  BookOpen,
   Building2,
   CheckCircle2,
   ExternalLink,
   FileText,
   Laptop,
   Lock,
-  Scale,
   ShieldCheck,
-  Sparkles,
   Upload,
 } from 'lucide-react';
 import type { MatterLocality, ProviderCapabilityReport } from '@counsel-os/contracts';
 import type { CounselClient } from '../client';
-import { Badge, Button, Card, Disclosure, Switch } from './ui/primitives';
-import { buildPracticeMarkdown, PRACTICE_TEMPLATES } from './practiceTemplates';
+import {
+  Badge,
+  Button,
+  Card,
+  ConfirmDialog,
+  Disclosure,
+  RadioCard,
+  RadioCardGroup,
+  SelectField,
+  Switch,
+} from './ui/primitives';
+import { buildPracticeMarkdown, PRACTICE_TEMPLATES, SIDE_CHOICES } from './practiceTemplates';
 
 interface OnboardingWizardProps {
   client: CounselClient;
   probeReports: ProviderCapabilityReport[];
+  secretStorage: 'keychain' | 'libsecret' | 'file';
+  hasLocalModel: boolean;
   existingPracticeText: string;
   existingPracticeVersion: string | null;
-  onProviderConnected: (providerId: string) => Promise<void>;
+  onProviderConnected: (providerId: string, isLocal: boolean) => Promise<void>;
   onPracticeSaved: (content: string, version: string) => void;
   onMatterReady: (matterId: string, opts?: { openDocPath?: string; threadId?: string }) => Promise<void>;
   onSkip: () => void;
@@ -32,35 +44,57 @@ const SIMPLE_CLOUD_PROVIDERS = [
   {
     prefix: 'openai',
     name: 'OpenAI',
+    recommended: true,
     model: 'gpt-5',
     modelLabel: 'GPT-5',
     tagline: 'Fast, reliable all-around contract review and redlining.',
     keyUrl: 'https://platform.openai.com/api-keys',
     keyPlaceholder: 'sk-...',
+    steps: [
+      'Open platform.openai.com and sign in (or create an API account).',
+      'Add a payment method under Billing and click "Create new secret key".',
+      'Copy the key starting with sk- and paste it below.',
+    ],
   },
   {
     prefix: 'anthropic',
     name: 'Anthropic',
+    recommended: false,
     model: 'claude-sonnet-4-5',
     modelLabel: 'Claude Sonnet 4.5',
     tagline: 'Nuanced legal reasoning, prose drafting, and surgical markups.',
     keyUrl: 'https://console.anthropic.com/settings/keys',
     keyPlaceholder: 'sk-ant-...',
+    steps: [
+      'Open console.anthropic.com and sign in to your API Console.',
+      'Add credits under Plans & Billing and click "Create Key".',
+      'Copy the key starting with sk-ant- and paste it below.',
+    ],
   },
   {
     prefix: 'google',
     name: 'Google Gemini',
+    recommended: false,
     model: 'gemini-2.5-pro',
     modelLabel: 'Gemini 2.5 Pro',
     tagline: '1M-token context window for massive closing sets and data rooms.',
     keyUrl: 'https://aistudio.google.com/apikey',
     keyPlaceholder: 'AIza...',
+    steps: [
+      'Open aistudio.google.com and sign in with your Google account.',
+      'Click "Create API key" (free tier available for testing).',
+      'Copy the key starting with AIza and paste it below.',
+    ],
   },
 ] as const;
+
+const ALLOWED_DROP_EXTS = new Set(['.docx', '.pdf', '.md', '.txt']);
 
 export function OnboardingWizard({
   client,
   probeReports,
+  secretStorage,
+  hasLocalModel,
   existingPracticeText,
   existingPracticeVersion,
   onProviderConnected,
@@ -69,13 +103,29 @@ export function OnboardingWizard({
   onSkip,
 }: OnboardingWizardProps) {
   const [step, setStep] = useState<1 | 2 | 3>(1);
+  const headingRef = useRef<HTMLHeadingElement | null>(null);
 
-  // Step 1: AI Provider
+  // Local AI detection (strictly local chat models — never `-cloud` or embeddings, C2)
+  const detectedLocal = useMemo(
+    () => probeReports.find(r => r.locality === 'local' && r.configured && r.models.length > 0) ?? null,
+    [probeReports],
+  );
+  const [selectedLocalModel, setSelectedLocalModel] = useState<string>('');
+  useEffect(() => {
+    if (detectedLocal && !selectedLocalModel && detectedLocal.models[0]) {
+      setSelectedLocalModel(detectedLocal.models[0].id);
+    }
+  }, [detectedLocal, selectedLocalModel]);
+
+  // Step 1: Cloud & Enterprise state (errors scoped to their own panel!)
   const [chosenCloud, setChosenCloud] = useState<'openai' | 'anthropic' | 'google'>('openai');
   const [apiKey, setApiKey] = useState('');
   const [connecting, setConnecting] = useState(false);
-  const [step1Error, setStep1Error] = useState('');
-  const [connectedModelLabel, setConnectedModelLabel] = useState('');
+  const [localError, setLocalError] = useState('');
+  const [cloudError, setCloudError] = useState('');
+  const [entError, setEntError] = useState('');
+  const [connectedSummary, setConnectedSummary] = useState('');
+  const [connectedLocalInWizard, setConnectedLocalInWizard] = useState(false);
 
   // Enterprise / Advanced inside Disclosure
   const [entVendor, setEntVendor] = useState<'azure' | 'bedrock' | 'vertex' | 'openai-compatible'>('azure');
@@ -91,40 +141,60 @@ export function OnboardingWizard({
   // Step 2: Practice profile
   const [selectedTemplateId, setSelectedTemplateId] = useState<string>('in-house-commercial');
   const [roleText, setRoleText] = useState('');
-  const [sideText, setSideText] = useState('');
+  const [sideChoice, setSideChoice] = useState<string>('Customer / Buyer');
   const [toneText, setToneText] = useState('');
   const [savingPractice, setSavingPractice] = useState(false);
   const [step2Error, setStep2Error] = useState('');
+  const [confirmOverwritePractice, setConfirmOverwritePractice] = useState(false);
 
   // Step 3: First matter
+  const canUseLocalOnly = hasLocalModel || connectedLocalInWizard;
   const [firstMatterLocalOnly, setFirstMatterLocalOnly] = useState(false);
   const [dragOver, setDragOver] = useState(false);
   const [creatingMatter, setCreatingMatter] = useState(false);
   const [step3Error, setStep3Error] = useState('');
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
-  const detectedLocal = useMemo(
-    () => probeReports.find(r => r.locality === 'local' && r.configured && r.models.length > 0) ?? null,
-    [probeReports],
-  );
+  // Move focus cleanly to step heading on step transitions for keyboard/screen-reader accessibility.
+  useEffect(() => {
+    headingRef.current?.focus();
+  }, [step]);
 
   const activeCloud = SIMPLE_CLOUD_PROVIDERS.find(p => p.prefix === chosenCloud)!;
   const activeTemplate = PRACTICE_TEMPLATES.find(t => t.id === selectedTemplateId) ?? PRACTICE_TEMPLATES[0]!;
 
+  const storageDescription =
+    secretStorage === 'keychain'
+      ? 'Stored encrypted in your Mac Keychain.'
+      : secretStorage === 'libsecret'
+        ? 'Stored securely in your system keyring.'
+        : 'Stored in a local owner-only (0600) secrets file on your computer.';
+
+  const practiceAlreadyCustomized =
+    existingPracticeText.trim().length > 160 && !existingPracticeText.includes('Describe your role, organization');
+
   async function handleConnectLocalOneClick() {
     if (!detectedLocal) return;
+    const modelId = selectedLocalModel || detectedLocal.models[0]?.id;
+    if (!modelId) return;
     setConnecting(true);
-    setStep1Error('');
+    setLocalError('');
     try {
-      const modelId = detectedLocal.models[0]!.id;
       const fullId = `${detectedLocal.vendor}/${modelId}`;
-      await client.call('providers.test', { id: fullId });
-      const res = await client.call<{ id: string }>('providers.configure', { id: fullId, makeDefault: true });
-      setConnectedModelLabel(`${detectedLocal.name} (${modelId})`);
-      await onProviderConnected(res.id);
+      const baseURL = detectedLocal.baseURL;
+      await client.call('providers.test', { id: fullId, ...(baseURL ? { baseURL } : {}) });
+      const res = await client.call<{ id: string }>('providers.configure', {
+        id: fullId,
+        ...(baseURL ? { baseURL } : {}),
+        makeDefault: true,
+      });
+      setConnectedLocalInWizard(true);
+      setFirstMatterLocalOnly(true);
+      setConnectedSummary(`${detectedLocal.name} · ${modelId}`);
+      await onProviderConnected(res.id, true);
       setStep(2);
     } catch (err) {
-      setStep1Error(err instanceof Error ? err.message : String(err));
+      setLocalError(err instanceof Error ? err.message : String(err));
     } finally {
       setConnecting(false);
     }
@@ -133,11 +203,11 @@ export function OnboardingWizard({
   async function handleConnectCloud(e: React.FormEvent) {
     e.preventDefault();
     if (!apiKey.trim()) {
-      setStep1Error(`Paste your ${activeCloud.name} API key to continue.`);
+      setCloudError(`Paste your ${activeCloud.name} API key to continue.`);
       return;
     }
     setConnecting(true);
-    setStep1Error('');
+    setCloudError('');
     const fullId = `${activeCloud.prefix}/${activeCloud.model}`;
     try {
       await client.call('providers.test', { id: fullId, apiKey: apiKey.trim() });
@@ -147,11 +217,11 @@ export function OnboardingWizard({
         makeDefault: true,
       });
       setApiKey('');
-      setConnectedModelLabel(`${activeCloud.name} ${activeCloud.modelLabel}`);
-      await onProviderConnected(res.id);
+      setConnectedSummary(`${activeCloud.name} · ${activeCloud.modelLabel}`);
+      await onProviderConnected(res.id, false);
       setStep(2);
     } catch (err) {
-      setStep1Error(err instanceof Error ? err.message : String(err));
+      setCloudError(err instanceof Error ? err.message : String(err));
     } finally {
       setConnecting(false);
     }
@@ -160,12 +230,15 @@ export function OnboardingWizard({
   async function handleConnectEnterprise(e: React.FormEvent) {
     e.preventDefault();
     setConnecting(true);
-    setStep1Error('');
+    setEntError('');
     const fullId = `${entVendor}/${entModel.trim()}`;
     const extra: Record<string, string> = {};
     const secrets: Record<string, string> = {};
+    let topLevelKey: string | undefined;
+
     if (entVendor === 'azure') {
       if (entResource.trim()) extra['resourceName'] = entResource.trim();
+      // Store Azure API key once (no duplicate apiKey + secrets.apiKey).
       if (entKey.trim()) secrets['apiKey'] = entKey.trim();
     } else if (entVendor === 'bedrock') {
       if (entRegion.trim()) extra['region'] = entRegion.trim();
@@ -173,71 +246,106 @@ export function OnboardingWizard({
       if (entSecretKey.trim()) secrets['secretAccessKey'] = entSecretKey.trim();
     } else if (entVendor === 'vertex') {
       if (entProject.trim()) extra['project'] = entProject.trim();
+    } else if (entVendor === 'openai-compatible') {
+      if (entKey.trim()) topLevelKey = entKey.trim();
     }
+
     try {
-      const res = await client.call<{ id: string }>('providers.configure', {
+      const testRes = await client.call<{ verified: boolean; mode: string; locality: string }>('providers.test', {
         id: fullId,
-        ...(entKey.trim() ? { apiKey: entKey.trim() } : {}),
+        ...(topLevelKey ? { apiKey: topLevelKey } : {}),
+        ...(entBaseUrl.trim() ? { baseURL: entBaseUrl.trim() } : {}),
+        ...(Object.keys(extra).length > 0 ? { extra } : {}),
+        ...(Object.keys(secrets).length > 0 ? { secrets } : {}),
+      });
+      const res = await client.call<{ id: string; locality: string }>('providers.configure', {
+        id: fullId,
+        ...(topLevelKey ? { apiKey: topLevelKey } : {}),
         ...(entBaseUrl.trim() ? { baseURL: entBaseUrl.trim() } : {}),
         ...(Object.keys(extra).length > 0 ? { extra } : {}),
         ...(Object.keys(secrets).length > 0 ? { secrets } : {}),
         makeDefault: true,
       });
-      setConnectedModelLabel(res.id);
-      await onProviderConnected(res.id);
+      const isLoc = res.locality === 'local';
+      if (isLoc) {
+        setConnectedLocalInWizard(true);
+        setFirstMatterLocalOnly(true);
+      }
+      setConnectedSummary(testRes.verified ? res.id : `${res.id} (saved, not live-verified)`);
+      await onProviderConnected(res.id, isLoc);
       setStep(2);
     } catch (err) {
-      setStep1Error(err instanceof Error ? err.message : String(err));
+      setEntError(err instanceof Error ? err.message : String(err));
     } finally {
       setConnecting(false);
     }
   }
 
-  async function handleSavePracticeStep() {
+  async function savePracticeTemplateNow() {
     setSavingPractice(true);
     setStep2Error('');
     try {
       const content = buildPracticeMarkdown({
         template: activeTemplate,
         role: roleText,
-        side: sideText,
+        side: sideChoice,
         tone: toneText,
       });
+      // Never bypass optimistic-lock 409 conflicts silently (C1).
       const saved = await client.savePractice(content, existingPracticeVersion);
       onPracticeSaved(content, saved.version);
       setStep(3);
     } catch (err) {
-      // If disk version changed, fetch latest version once and save cleanly.
-      try {
-        const latest = await client.getPractice();
-        const content = buildPracticeMarkdown({
-          template: activeTemplate,
-          role: roleText,
-          side: sideText,
-          tone: toneText,
-        });
-        const saved = await client.savePractice(content, latest.version);
-        onPracticeSaved(content, saved.version);
-        setStep(3);
-      } catch (err2) {
-        setStep2Error(err2 instanceof Error ? err2.message : err instanceof Error ? err.message : String(err));
-      }
+      setStep2Error(
+        err instanceof Error
+          ? err.message
+          : 'Your Practice changed on disk while you were in setup. Click "Keep existing Your Practice" to preserve your file.',
+      );
     } finally {
       setSavingPractice(false);
     }
   }
 
+  async function handleExploreDemoWithoutKey() {
+    if (creatingMatter) return;
+    setCreatingMatter(true);
+    setLocalError('');
+    setCloudError('');
+    try {
+      const res = await client.call<{
+        matter: { id: string };
+        thread: { id: string };
+        samplePath: string;
+      }>('matters.createSample', { withDemoReview: true });
+      await onMatterReady(res.matter.id, { openDocPath: res.samplePath, threadId: res.thread.id });
+    } catch (err) {
+      setCloudError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setCreatingMatter(false);
+    }
+  }
+
   async function handleFirstUpload(files: FileList | null) {
-    if (!files || files.length === 0) return;
+    if (!files || files.length === 0 || creatingMatter) return;
+    const validFiles = Array.from(files).filter(f => {
+      const dot = f.name.lastIndexOf('.');
+      const ext = dot >= 0 ? f.name.slice(dot).toLowerCase() : '';
+      return ALLOWED_DROP_EXTS.has(ext);
+    });
+    if (validFiles.length === 0) {
+      setStep3Error('Please choose a Word (.docx), PDF (.pdf), Markdown (.md), or text (.txt) file.');
+      return;
+    }
+
     setCreatingMatter(true);
     setStep3Error('');
     try {
-      const first = files[0]!;
+      const first = validFiles[0]!;
       const title = first.name.replace(/\.[^.]+$/, '').replace(/[_-]+/g, ' ').trim() || 'New Matter';
-      const locality: MatterLocality = firstMatterLocalOnly ? 'local_only' : 'standard';
+      const locality: MatterLocality = canUseLocalOnly && firstMatterLocalOnly ? 'local_only' : 'standard';
       const created = await client.call<{ id: string }>('matters.create', { title, locality });
       let lastPath: string | undefined;
-      for (const f of Array.from(files)) {
+      for (const f of validFiles) {
         const up = await client.uploadFile(created.id, f);
         lastPath = up.path;
       }
@@ -250,6 +358,7 @@ export function OnboardingWizard({
   }
 
   async function handleStartSampleNda() {
+    if (creatingMatter) return;
     setCreatingMatter(true);
     setStep3Error('');
     try {
@@ -258,7 +367,8 @@ export function OnboardingWizard({
         thread: { id: string };
         samplePath: string;
       }>('matters.createSample', {
-        locality: firstMatterLocalOnly ? 'local_only' : 'standard',
+        locality: canUseLocalOnly && firstMatterLocalOnly ? 'local_only' : 'standard',
+        withDemoReview: true,
       });
       await onMatterReady(res.matter.id, { openDocPath: res.samplePath, threadId: res.thread.id });
     } catch (err) {
@@ -268,51 +378,144 @@ export function OnboardingWizard({
     }
   }
 
-  const practiceAlreadyCustomized =
-    existingPracticeText.trim().length > 160 && !existingPracticeText.includes('Describe your role, organization');
+  const cloudSetupBody = (
+    <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
+      <RadioCardGroup
+        value={chosenCloud}
+        onValueChange={v => {
+          setChosenCloud(v as 'openai' | 'anthropic' | 'google');
+          setCloudError('');
+        }}
+        aria-label="Choose a cloud AI provider"
+        className="onboard-grid-3"
+      >
+        {SIMPLE_CLOUD_PROVIDERS.map(p => (
+          <RadioCard key={p.prefix} value={p.prefix} className="onboard-provider-card">
+            <div className="onboard-card-title-row">
+              <strong>{p.name}</strong>
+              {p.recommended ? (
+                <Badge tone="local">Recommended</Badge>
+              ) : (
+                <Badge tone="neutral">{p.modelLabel}</Badge>
+              )}
+            </div>
+            <p className="muted" style={{ margin: '6px 0 0', lineHeight: 1.45 }}>
+              {p.tagline}
+            </p>
+          </RadioCard>
+        ))}
+      </RadioCardGroup>
+
+      <Card className="onboard-key-panel">
+        <form onSubmit={handleConnectCloud} style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+          <div className="onboard-key-header">
+            <div>
+              <strong>
+                Connect {activeCloud.name} ({activeCloud.modelLabel})
+              </strong>
+              <div className="muted" style={{ marginTop: 3 }}>
+                API keys are separate from a ChatGPT Plus or Claude Pro subscription and bill only for what you use.{' '}
+                {storageDescription}
+              </div>
+            </div>
+            <a className="ui-ext-link" href={activeCloud.keyUrl} target="_blank" rel="noreferrer">
+              Get API Key <ExternalLink size={13} />
+            </a>
+          </div>
+
+          <ol className="onboard-mini-steps">
+            {activeCloud.steps.map((s, idx) => (
+              <li key={idx}>{s}</li>
+            ))}
+          </ol>
+
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+            <label htmlFor="onboard-cloud-key" className="ui-label">
+              {activeCloud.name} API Key
+            </label>
+            <div style={{ display: 'flex', gap: 10 }}>
+              <input
+                id="onboard-cloud-key"
+                className="ui-input"
+                style={{ flex: 1 }}
+                type="password"
+                placeholder={`Paste your ${activeCloud.name} API key (${activeCloud.keyPlaceholder})`}
+                value={apiKey}
+                onChange={e => setApiKey(e.target.value)}
+              />
+              <Button variant="primary" size="lg" type="submit" disabled={connecting || !apiKey.trim()}>
+                {connecting ? 'Verifying…' : 'Verify & Connect'}
+                <ArrowRight size={15} />
+              </Button>
+            </div>
+          </div>
+
+          {cloudError && (
+            <div className="onboard-error" role="alert">
+              {cloudError}
+            </div>
+          )}
+        </form>
+      </Card>
+    </div>
+  );
 
   return (
     <div className="onboard-backdrop">
       <div className="onboard-shell">
         <div className="onboard-header">
-          <div className="onboard-brand-row">
-            <div className="onboard-mark" aria-hidden="true">
-              <Scale size={18} strokeWidth={1.75} />
-            </div>
-            <div>
-              <div className="onboard-eyebrow">Counsel OS</div>
-              <h1 className="onboard-title">
-                {step === 1 && 'Connect your AI assistant'}
-                {step === 2 && 'Tailor to your practice'}
-                {step === 3 && 'Open your first matter'}
-              </h1>
-            </div>
+          <div>
+            <h1 ref={headingRef} tabIndex={-1} className="onboard-title">
+              {step === 1 && 'Connect your AI assistant'}
+              {step === 2 && 'Tailor to your practice'}
+              {step === 3 && 'Open your first matter'}
+            </h1>
           </div>
 
-          <div className="onboard-steps" aria-label="Setup progress">
+          <ol className="onboard-steps" aria-label="Setup steps">
             {[
               { n: 1, label: 'AI Model' },
               { n: 2, label: 'Your Practice' },
               { n: 3, label: 'First Matter' },
             ].map(item => (
-              <div
+              <li
                 key={item.n}
+                aria-current={step === item.n ? 'step' : undefined}
                 className={`onboard-step ${step === item.n ? 'is-current' : step > item.n ? 'is-done' : ''}`}
               >
-                <span className="onboard-step-num">
+                <span className="onboard-step-num" aria-hidden="true">
                   {step > item.n ? <CheckCircle2 size={14} /> : item.n}
                 </span>
                 <span>{item.label}</span>
-              </div>
+              </li>
             ))}
-          </div>
+          </ol>
         </div>
 
         {step === 1 && (
           <div className="onboard-body">
             <p className="onboard-lead">
-              Your documents stay as ordinary Word and Markdown files on your computer. Choose which AI model should help review, draft, and redline.
+              Your documents stay as ordinary Word and Markdown files on your computer. Connect an AI model below, or explore a sample redlined NDA right away with no API key required.
             </p>
+
+            {/* Zero-friction sample preview card so non-technical lawyers can see value immediately (H9) */}
+            <Card tone="subtle" className="onboard-demo-strip">
+              <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
+                <div className="onboard-local-icon">
+                  <BookOpen size={17} strokeWidth={1.75} />
+                </div>
+                <div>
+                  <div style={{ fontSize: 13.5, fontWeight: 600 }}>Want to see Counsel OS first?</div>
+                  <div className="muted">
+                    Open a prepared Mutual NDA review with tracked Word redlines in Document Studio — no API key needed.
+                  </div>
+                </div>
+              </div>
+              <Button variant="secondary" disabled={creatingMatter} onClick={() => void handleExploreDemoWithoutKey()}>
+                <FileText size={14} />
+                {creatingMatter ? 'Opening…' : 'Explore Sample NDA'}
+              </Button>
+            </Card>
 
             {detectedLocal && (
               <Card tone="forest" className="onboard-local-hero">
@@ -320,19 +523,34 @@ export function OnboardingWizard({
                   <div className="onboard-local-icon">
                     <Laptop size={18} strokeWidth={1.75} />
                   </div>
-                  <div>
+                  <div style={{ flex: 1 }}>
                     <div className="onboard-card-title-row">
-                      <strong>Private AI detected on this computer</strong>
-                      <Badge tone="local" dot>100% Offline · Free</Badge>
+                      <strong>Private AI ready on this computer</strong>
+                      <Badge tone="local" dot>Local Model</Badge>
                     </div>
                     <p className="muted" style={{ margin: '4px 0 0' }}>
-                      {detectedLocal.name} is running with {detectedLocal.models.length}{' '}
-                      {detectedLocal.models.length === 1 ? 'model' : 'models'} ready ({detectedLocal.models[0]!.label}). No data ever leaves your computer.
+                      The AI model runs locally on this computer via {detectedLocal.name} ({detectedLocal.models.length}{' '}
+                      local chat {detectedLocal.models.length === 1 ? 'model' : 'models'}).
                     </p>
+                    {detectedLocal.models.length > 1 && (
+                      <div style={{ marginTop: 10, maxWidth: 280 }}>
+                        <SelectField
+                          aria-label="Choose local model"
+                          value={selectedLocalModel}
+                          onValueChange={setSelectedLocalModel}
+                          options={detectedLocal.models.map(m => ({ value: m.id, label: m.label ?? m.id }))}
+                        />
+                      </div>
+                    )}
+                    {localError && (
+                      <div className="onboard-error" role="alert" style={{ marginTop: 10 }}>
+                        {localError}
+                      </div>
+                    )}
                   </div>
                 </div>
                 <Button
-                  variant="forest"
+                  variant="primary"
                   size="lg"
                   disabled={connecting}
                   onClick={() => void handleConnectLocalOneClick()}
@@ -343,71 +561,17 @@ export function OnboardingWizard({
               </Card>
             )}
 
-            <div className="onboard-grid-3">
-              {SIMPLE_CLOUD_PROVIDERS.map(p => (
-                <Card
-                  key={p.prefix}
-                  interactive
-                  selected={chosenCloud === p.prefix}
-                  onClick={() => {
-                    setChosenCloud(p.prefix);
-                    setStep1Error('');
-                  }}
-                  className="onboard-provider-card"
-                >
-                  <div className="onboard-card-title-row">
-                    <strong>{p.name}</strong>
-                    <Badge tone="neutral">{p.modelLabel}</Badge>
-                  </div>
-                  <p className="muted" style={{ margin: '6px 0 0', lineHeight: 1.45 }}>
-                    {p.tagline}
-                  </p>
-                </Card>
-              ))}
-            </div>
-
-            <Card className="onboard-key-panel">
-              <form onSubmit={handleConnectCloud} style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
-                <div className="onboard-key-header">
-                  <div>
-                    <strong>Connect {activeCloud.name} ({activeCloud.modelLabel})</strong>
-                    <div className="muted" style={{ marginTop: 3 }}>
-                      API keys are separate from a ChatGPT Plus or Claude Pro login and bill only pennies per contract. Stored encrypted in your OS Keychain.
-                    </div>
-                  </div>
-                  <a
-                    className="ui-ext-link"
-                    href={activeCloud.keyUrl}
-                    target="_blank"
-                    rel="noreferrer"
-                  >
-                    Get API Key <ExternalLink size={13} />
-                  </a>
-                </div>
-
-                <div style={{ display: 'flex', gap: 10 }}>
-                  <input
-                    className="ui-input"
-                    style={{ flex: 1 }}
-                    type="password"
-                    autoFocus
-                    placeholder={`Paste your ${activeCloud.name} API key (${activeCloud.keyPlaceholder})`}
-                    value={apiKey}
-                    onChange={e => setApiKey(e.target.value)}
-                  />
-                  <Button variant="primary" size="lg" type="submit" disabled={connecting || !apiKey.trim()}>
-                    {connecting ? 'Verifying…' : 'Verify & Connect'}
-                    <ArrowRight size={15} />
-                  </Button>
-                </div>
-
-                {step1Error && (
-                  <div className="onboard-error" role="alert">
-                    {step1Error}
-                  </div>
-                )}
-              </form>
-            </Card>
+            {/* If local AI is already running, tuck cloud setup into a Disclosure so there is ONE clear primary CTA */}
+            {detectedLocal ? (
+              <Disclosure
+                title="Or connect a cloud model (OpenAI, Anthropic, Google)"
+                subtitle="Use GPT-5, Claude Sonnet 4.5, or Gemini 2.5 Pro for standard matters"
+              >
+                {cloudSetupBody}
+              </Disclosure>
+            ) : (
+              cloudSetupBody
+            )}
 
             <Disclosure
               title="Firm IT & Enterprise Cloud Accounts"
@@ -415,27 +579,30 @@ export function OnboardingWizard({
             >
               <form onSubmit={handleConnectEnterprise} className="onboard-ent-form">
                 <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-                  <select
-                    className="ui-select"
+                  <SelectField
+                    aria-label="Enterprise provider"
                     value={entVendor}
-                    onChange={e => {
-                      const v = e.target.value as typeof entVendor;
-                      setEntVendor(v);
+                    onValueChange={v => {
+                      const next = v as typeof entVendor;
+                      setEntVendor(next);
                       setEntModel(
-                        v === 'bedrock'
+                        next === 'bedrock'
                           ? 'us.anthropic.claude-sonnet-4-5-v1:0'
-                          : v === 'vertex'
+                          : next === 'vertex'
                             ? 'gemini-2.5-pro'
                             : 'gpt-5',
                       );
+                      setEntError('');
                     }}
-                  >
-                    <option value="azure">Azure OpenAI</option>
-                    <option value="bedrock">Amazon Bedrock</option>
-                    <option value="vertex">Google Vertex AI</option>
-                    <option value="openai-compatible">Private OpenAI-Compatible Gateway</option>
-                  </select>
+                    options={[
+                      { value: 'azure', label: 'Azure OpenAI' },
+                      { value: 'bedrock', label: 'Amazon Bedrock' },
+                      { value: 'vertex', label: 'Google Vertex AI' },
+                      { value: 'openai-compatible', label: 'Private OpenAI-Compatible Gateway' },
+                    ]}
+                  />
                   <input
+                    aria-label="Deployment or model ID"
                     className="ui-input"
                     style={{ flex: 1 }}
                     placeholder="Deployment / model ID"
@@ -447,6 +614,7 @@ export function OnboardingWizard({
                 {entVendor === 'azure' && (
                   <div style={{ display: 'flex', gap: 8 }}>
                     <input
+                      aria-label="Azure Resource Name"
                       className="ui-input"
                       style={{ flex: 1 }}
                       placeholder="Azure Resource Name"
@@ -454,6 +622,7 @@ export function OnboardingWizard({
                       onChange={e => setEntResource(e.target.value)}
                     />
                     <input
+                      aria-label="Azure OpenAI API Key"
                       className="ui-input"
                       style={{ flex: 1 }}
                       type="password"
@@ -467,12 +636,14 @@ export function OnboardingWizard({
                 {entVendor === 'bedrock' && (
                   <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
                     <input
+                      aria-label="AWS Region"
                       className="ui-input"
                       placeholder="AWS Region (e.g. us-east-1)"
                       value={entRegion}
                       onChange={e => setEntRegion(e.target.value)}
                     />
                     <input
+                      aria-label="AWS Access Key ID"
                       className="ui-input"
                       style={{ flex: 1 }}
                       placeholder="AWS Access Key ID"
@@ -480,6 +651,7 @@ export function OnboardingWizard({
                       onChange={e => setEntAccessKey(e.target.value)}
                     />
                     <input
+                      aria-label="AWS Secret Access Key"
                       className="ui-input"
                       style={{ flex: 1 }}
                       type="password"
@@ -492,6 +664,7 @@ export function OnboardingWizard({
 
                 {entVendor === 'vertex' && (
                   <input
+                    aria-label="Google Cloud Project ID"
                     className="ui-input"
                     placeholder="Google Cloud Project ID"
                     value={entProject}
@@ -502,6 +675,7 @@ export function OnboardingWizard({
                 {entVendor === 'openai-compatible' && (
                   <div style={{ display: 'flex', gap: 8 }}>
                     <input
+                      aria-label="Gateway Base URL"
                       className="ui-input"
                       style={{ flex: 1 }}
                       placeholder="Gateway Base URL (https://... or http://127.0.0.1:...)"
@@ -509,20 +683,27 @@ export function OnboardingWizard({
                       onChange={e => setEntBaseUrl(e.target.value)}
                     />
                     <input
+                      aria-label="Gateway API Key"
                       className="ui-input"
                       style={{ flex: 1 }}
                       type="password"
-                      placeholder="API Key (optional for local)"
+                      placeholder="API Key (optional for loopback)"
                       value={entKey}
                       onChange={e => setEntKey(e.target.value)}
                     />
                   </div>
                 )}
 
+                {entError && (
+                  <div className="onboard-error" role="alert">
+                    {entError}
+                  </div>
+                )}
+
                 <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
                   <Button variant="primary" type="submit" disabled={connecting || !entModel.trim()}>
                     <Building2 size={14} />
-                    Connect Enterprise Account
+                    Save Enterprise Account
                   </Button>
                 </div>
               </form>
@@ -531,7 +712,7 @@ export function OnboardingWizard({
             <div className="onboard-footer">
               <div className="muted" style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
                 <ShieldCheck size={14} />
-                Sensitive matters can be locked to this computer at any time.
+                Sensitive matters can be locked to local models at any time.
               </div>
               <Button variant="ghost" size="sm" onClick={onSkip}>
                 Skip setup for now
@@ -542,50 +723,72 @@ export function OnboardingWizard({
 
         {step === 2 && (
           <div className="onboard-body">
-            <div className="onboard-connected-pill">
-              <CheckCircle2 size={15} />
-              Connected to <strong>{connectedModelLabel || 'your AI model'}</strong>
-            </div>
+            {connectedSummary && (
+              <div className="onboard-connected-pill">
+                <CheckCircle2 size={15} />
+                Connected to <strong>{connectedSummary}</strong>
+              </div>
+            )}
 
             <p className="onboard-lead">
-              Choose a starting profile so Counsel OS reviews contracts using your risk posture and voice. You can edit this plain-language document anytime.
+              {practiceAlreadyCustomized
+                ? 'You already have a customized Your Practice document. You can keep it as-is, or choose a starter template below to replace it.'
+                : 'Choose a starting profile so Counsel OS reviews contracts using your risk posture and voice. You can edit this plain-language document anytime.'}
             </p>
 
-            <div className="onboard-grid-2">
+            <RadioCardGroup
+              value={selectedTemplateId}
+              onValueChange={v => {
+                setSelectedTemplateId(v);
+                const tpl = PRACTICE_TEMPLATES.find(t => t.id === v);
+                if (tpl) setSideChoice(tpl.defaultSide);
+              }}
+              aria-label="Choose a practice profile"
+              className="onboard-grid-2"
+            >
               {PRACTICE_TEMPLATES.map(tpl => (
-                <Card
-                  key={tpl.id}
-                  interactive
-                  selected={selectedTemplateId === tpl.id}
-                  onClick={() => setSelectedTemplateId(tpl.id)}
-                  className="onboard-template-card"
-                >
+                <RadioCard key={tpl.id} value={tpl.id} className="onboard-template-card">
                   <strong>{tpl.title}</strong>
                   <div className="muted" style={{ marginTop: 4 }}>{tpl.subtitle}</div>
-                </Card>
+                </RadioCard>
               ))}
-            </div>
+            </RadioCardGroup>
 
-            <Card tone="subtle" style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-              <div style={{ fontSize: 13, fontWeight: 600 }}>Optional quick customization</div>
-              <input
-                className="ui-input"
-                placeholder={`Your role (default: ${activeTemplate.defaultRole})`}
-                value={roleText}
-                onChange={e => setRoleText(e.target.value)}
-              />
-              <input
-                className="ui-input"
-                placeholder={`Typical side (default: ${activeTemplate.defaultSide})`}
-                value={sideText}
-                onChange={e => setSideText(e.target.value)}
-              />
-              <input
-                className="ui-input"
-                placeholder="Drafting tone (optional — e.g. concise, formal, commercial)"
-                value={toneText}
-                onChange={e => setToneText(e.target.value)}
-              />
+            <Card tone="subtle" style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+              <div style={{ fontSize: 13.5, fontWeight: 600 }}>Optional quick customization</div>
+              <div className="ui-field">
+                <label htmlFor="onboard-role" className="ui-label">
+                  Your role &amp; organization
+                </label>
+                <input
+                  id="onboard-role"
+                  className="ui-input"
+                  placeholder={activeTemplate.defaultRole}
+                  value={roleText}
+                  onChange={e => setRoleText(e.target.value)}
+                />
+              </div>
+              <div className="ui-field">
+                <label className="ui-label">Which side do you usually represent?</label>
+                <SelectField
+                  aria-label="Which side do you usually represent"
+                  value={sideChoice}
+                  onValueChange={setSideChoice}
+                  options={SIDE_CHOICES.map(s => ({ value: s, label: s }))}
+                />
+              </div>
+              <div className="ui-field">
+                <label htmlFor="onboard-tone" className="ui-label">
+                  Drafting tone
+                </label>
+                <input
+                  id="onboard-tone"
+                  className="ui-input"
+                  placeholder="e.g. concise, commercial, formal, executive-ready"
+                  value={toneText}
+                  onChange={e => setToneText(e.target.value)}
+                />
+              </div>
             </Card>
 
             {step2Error && (
@@ -595,50 +798,113 @@ export function OnboardingWizard({
             )}
 
             <div className="onboard-footer">
-              <Button variant="ghost" onClick={() => setStep(3)}>
-                {practiceAlreadyCustomized ? 'Keep existing Your Practice' : 'Skip for now'}
+              <Button variant="ghost" onClick={() => setStep(1)}>
+                <ArrowLeft size={14} /> Back
               </Button>
-              <Button variant="primary" size="lg" disabled={savingPractice} onClick={() => void handleSavePracticeStep()}>
-                {savingPractice ? 'Saving…' : 'Save Practice & Continue'}
-                <ArrowRight size={15} />
-              </Button>
+              <div style={{ display: 'flex', gap: 10 }}>
+                {practiceAlreadyCustomized ? (
+                  <>
+                    <Button variant="secondary" disabled={savingPractice} onClick={() => setConfirmOverwritePractice(true)}>
+                      Replace with Template…
+                    </Button>
+                    <Button variant="primary" size="lg" onClick={() => setStep(3)}>
+                      Keep Existing Your Practice
+                      <ArrowRight size={15} />
+                    </Button>
+                  </>
+                ) : (
+                  <>
+                    <Button variant="ghost" onClick={() => setStep(3)}>
+                      Skip for now
+                    </Button>
+                    <Button
+                      variant="primary"
+                      size="lg"
+                      disabled={savingPractice}
+                      onClick={() => void savePracticeTemplateNow()}
+                    >
+                      {savingPractice ? 'Saving…' : 'Save Practice & Continue'}
+                      <ArrowRight size={15} />
+                    </Button>
+                  </>
+                )}
+              </div>
             </div>
+
+            <ConfirmDialog
+              open={confirmOverwritePractice}
+              onOpenChange={setConfirmOverwritePractice}
+              title="Replace your existing Practice document?"
+              description="This will replace practice/practice.md with the selected starter template. Your previous notes will be overwritten."
+              confirmLabel="Replace Your Practice"
+              confirmVariant="danger"
+              onConfirm={savePracticeTemplateNow}
+            />
           </div>
         )}
 
         {step === 3 && (
           <div className="onboard-body">
             <p className="onboard-lead">
-              Start with a real contract from your computer, or test-drive Counsel OS right away with a built-in sample Mutual NDA.
+              Start with a real contract from your computer, or explore Counsel OS right away with a built-in sample Mutual NDA.
             </p>
+
+            {/* Privacy switch ABOVE the two cards it governs (Fable UX fix + H5 local-only guard) */}
+            <Card tone="subtle" className="onboard-privacy-row">
+              <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+                <Lock size={16} strokeWidth={1.75} />
+                <div>
+                  <label htmlFor="onboard-local-only" style={{ fontSize: 13.5, fontWeight: 600, display: 'block' }}>
+                    Keep this matter strictly on my computer (Local Only)
+                  </label>
+                  <div className="muted">
+                    {canUseLocalOnly
+                      ? 'Blocks all cloud AI models and external connectors for this matter.'
+                      : 'Requires a local AI model on this computer (such as Ollama). Go back to Step 1 to add one.'}
+                  </div>
+                </div>
+              </div>
+              <Switch
+                id="onboard-local-only"
+                checked={canUseLocalOnly && firstMatterLocalOnly}
+                disabled={!canUseLocalOnly}
+                onCheckedChange={setFirstMatterLocalOnly}
+                aria-label="Keep this matter strictly on my computer"
+              />
+            </Card>
 
             <div className="onboard-grid-2">
               <Card
                 className={`onboard-drop-card ${dragOver ? 'is-dragover' : ''}`}
                 onDragOver={e => {
                   e.preventDefault();
-                  setDragOver(true);
+                  if (!creatingMatter) setDragOver(true);
                 }}
                 onDragLeave={() => setDragOver(false)}
                 onDrop={e => {
                   e.preventDefault();
                   setDragOver(false);
-                  void handleFirstUpload(e.dataTransfer.files);
+                  if (!creatingMatter) void handleFirstUpload(e.dataTransfer.files);
                 }}
               >
-                <div className="onboard-drop-icon">
-                  <Upload size={22} strokeWidth={1.6} />
+                <div className="onboard-drop-top">
+                  <div className="onboard-drop-icon">
+                    <Upload size={22} strokeWidth={1.6} />
+                  </div>
+                  <strong>Drop a Word (.docx) or PDF contract</strong>
+                  <p className="muted" style={{ margin: '6px 0 0', textAlign: 'center' }}>
+                    Counsel OS never overwrites your original file. Redlines are saved as new dated copies.
+                  </p>
                 </div>
-                <strong>Drop a Word (.docx) or PDF contract</strong>
-                <p className="muted" style={{ margin: '4px 0 12px', textAlign: 'center' }}>
-                  Counsel OS never overwrites your original file. Redlines are saved as new dated copies.
-                </p>
                 <input
                   ref={fileInputRef}
                   type="file"
                   accept=".docx,.pdf,.md,.txt"
                   style={{ display: 'none' }}
-                  onChange={e => void handleFirstUpload(e.target.files)}
+                  onChange={e => {
+                    void handleFirstUpload(e.target.files);
+                    e.target.value = '';
+                  }}
                 />
                 <Button
                   variant="primary"
@@ -651,15 +917,17 @@ export function OnboardingWizard({
               </Card>
 
               <Card tone="subtle" className="onboard-sample-card">
-                <div className="onboard-drop-icon">
-                  <Sparkles size={22} strokeWidth={1.6} />
+                <div className="onboard-drop-top">
+                  <div className="onboard-drop-icon">
+                    <BookOpen size={22} strokeWidth={1.6} />
+                  </div>
+                  <strong>Open a Sample Mutual NDA</strong>
+                  <p className="muted" style={{ margin: '6px 0 0', textAlign: 'center' }}>
+                    Inspect a realistic Mutual NDA with a prepared review and native Word redline in Document Studio right away.
+                  </p>
                 </div>
-                <strong>Try a Sample Mutual NDA</strong>
-                <p className="muted" style={{ margin: '4px 0 14px', textAlign: 'center' }}>
-                  Open a ready-to-review Mutual NDA with real trap clauses (residual knowledge, 5-year survival, $5k cap) to see Document Studio and Word redlining in 15 seconds.
-                </p>
                 <Button
-                  variant="forest"
+                  variant="secondary"
                   disabled={creatingMatter}
                   onClick={() => void handleStartSampleNda()}
                 >
@@ -669,23 +937,6 @@ export function OnboardingWizard({
               </Card>
             </div>
 
-            <Card tone="subtle" className="onboard-privacy-row">
-              <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
-                <Lock size={16} strokeWidth={1.75} />
-                <div>
-                  <div style={{ fontSize: 13.5, fontWeight: 600 }}>Keep this matter strictly on my computer</div>
-                  <div className="muted">
-                    Blocks all cloud AI models and external connectors for this matter (requires a local model like Ollama).
-                  </div>
-                </div>
-              </div>
-              <Switch
-                checked={firstMatterLocalOnly}
-                onCheckedChange={setFirstMatterLocalOnly}
-                aria-label="Keep this matter strictly on my computer"
-              />
-            </Card>
-
             {step3Error && (
               <div className="onboard-error" role="alert">
                 {step3Error}
@@ -694,7 +945,7 @@ export function OnboardingWizard({
 
             <div className="onboard-footer">
               <Button variant="ghost" onClick={() => setStep(2)}>
-                Back
+                <ArrowLeft size={14} /> Back
               </Button>
               <Button variant="ghost" onClick={onSkip}>
                 Go straight to empty workspace

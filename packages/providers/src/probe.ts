@@ -1,6 +1,11 @@
 import { isLoopbackURL, type ProviderCapabilityReport, type VendorModel } from '@counsel-os/contracts';
 import { keyStateFor, type SecretStore } from '@counsel-os/platform';
-import { createLoopbackNoProxyFetch, normalizeOllamaBaseURL, VENDOR_CATALOG } from './catalog';
+import {
+  createLoopbackNoProxyFetch,
+  isOllamaCloudModel,
+  normalizeOllamaBaseURL,
+  VENDOR_CATALOG,
+} from './catalog';
 
 export interface ProbeOptions {
   secrets?: SecretStore;
@@ -9,10 +14,20 @@ export interface ProbeOptions {
   timeoutMs?: number;
 }
 
+const EMBEDDING_MODEL_RE = /(?:^|[-_/:])(embed|embedding|minilm|bge|e5|rerank|nomic-embed|mxbai-embed)(?:$|[-_/:.])/i;
+
+function isLocalChatModel(id: string): boolean {
+  return !isOllamaCloudModel(id) && !EMBEDDING_MODEL_RE.test(id);
+}
+
 /**
  * Provider-neutral capability probe. Discovers local servers (Ollama, LM Studio),
  * Keychain/env API keys across all hosted vendors, and enterprise cloud configs
  * without assuming Claude or any single vendor.
+ *
+ * Strictly filters out Ollama `-cloud` / `:cloud` forwarded models and embedding
+ * models from local chat candidates so the app NEVER labels a cloud model as
+ * running locally on this computer (C2).
  */
 export async function probeProviders(opts: ProbeOptions = {}): Promise<ProviderCapabilityReport[]> {
   const env = opts.env ?? process.env;
@@ -23,10 +38,20 @@ export async function probeProviders(opts: ProbeOptions = {}): Promise<ProviderC
   const ollamaHostUrl = normalizeOllamaBaseURL(ollamaHostRaw.startsWith('http') ? ollamaHostRaw : `http://${ollamaHostRaw}`);
   const ollamaIsLocal = isLoopbackURL(ollamaHostUrl);
 
-  const [ollamaModels, lmStudioModels] = await Promise.all([
+  const [ollamaRawModels, lmStudioRawModels] = await Promise.all([
     probeOllama(ollamaHostUrl, doFetch, timeoutMs),
     probeOpenAiModels('http://127.0.0.1:1234/v1', doFetch, timeoutMs),
   ]);
+
+  const ollamaChatModels = ollamaRawModels === null ? null : ollamaRawModels.filter(m => isLocalChatModel(m.id));
+  const lmStudioChatModels = lmStudioRawModels === null ? null : lmStudioRawModels.filter(m => !EMBEDDING_MODEL_RE.test(m.id));
+
+  const storageLabel =
+    opts.secrets?.where() === 'keychain'
+      ? 'OS Keychain'
+      : opts.secrets?.where() === 'libsecret'
+        ? 'system keyring'
+        : 'local secret store';
 
   const reports: ProviderCapabilityReport[] = [];
   for (const vendor of VENDOR_CATALOG) {
@@ -35,16 +60,17 @@ export async function probeProviders(opts: ProbeOptions = {}): Promise<ProviderC
         vendor: vendor.prefix,
         name: ollamaIsLocal ? vendor.name : 'Ollama (Remote)',
         group: ollamaIsLocal ? vendor.group : 'hosted',
-        available: ollamaModels !== null,
-        configured: ollamaModels !== null && ollamaModels.length > 0,
+        available: ollamaChatModels !== null,
+        configured: ollamaChatModels !== null && ollamaChatModels.length > 0,
         locality: ollamaIsLocal ? 'local' : 'cloud',
-        models: ollamaModels ?? vendor.curatedModels,
+        baseURL: ollamaHostUrl,
+        models: ollamaChatModels ?? vendor.curatedModels,
         statusMessage:
-          ollamaModels === null
+          ollamaChatModels === null
             ? 'Not running'
-            : ollamaModels.length === 0
-              ? 'Running (no models pulled)'
-              : `${ollamaIsLocal ? 'Running' : 'Remote server'} · ${ollamaModels.length} model${ollamaModels.length === 1 ? '' : 's'}`,
+            : ollamaChatModels.length === 0
+              ? 'Running (no local chat models installed)'
+              : `${ollamaIsLocal ? 'Running' : 'Remote server'} · ${ollamaChatModels.length} local chat model${ollamaChatModels.length === 1 ? '' : 's'}`,
       });
       continue;
     }
@@ -53,14 +79,17 @@ export async function probeProviders(opts: ProbeOptions = {}): Promise<ProviderC
         vendor: vendor.prefix,
         name: vendor.name,
         group: vendor.group,
-        available: lmStudioModels !== null,
-        configured: lmStudioModels !== null && lmStudioModels.length > 0,
+        available: lmStudioChatModels !== null,
+        configured: lmStudioChatModels !== null && lmStudioChatModels.length > 0,
         locality: 'local',
-        models: lmStudioModels ?? [],
+        baseURL: 'http://127.0.0.1:1234/v1',
+        models: lmStudioChatModels ?? [],
         statusMessage:
-          lmStudioModels === null
+          lmStudioChatModels === null
             ? 'Not running'
-            : `Running · ${lmStudioModels.length} local model${lmStudioModels.length === 1 ? '' : 's'}`,
+            : lmStudioChatModels.length === 0
+              ? 'Running (no chat models loaded)'
+              : `Running · ${lmStudioChatModels.length} local model${lmStudioChatModels.length === 1 ? '' : 's'}`,
       });
       continue;
     }
@@ -77,7 +106,7 @@ export async function probeProviders(opts: ProbeOptions = {}): Promise<ProviderC
       models: vendor.curatedModels,
       statusMessage:
         keyState === true
-          ? 'API key saved in Keychain'
+          ? `API key saved in ${storageLabel}`
           : keyState === 'env'
             ? `Configured via ${vendor.keyEnv}`
             : 'Add API key to connect',
