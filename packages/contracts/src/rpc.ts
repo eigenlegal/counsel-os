@@ -51,6 +51,8 @@ export const RPC_METHODS = [
   'documents.restraint',
   'documents.executionPackage',
   'documents.exportBrief',
+  'documents.dealsetCheck',
+  'documents.provenance',
   'ledger.list',
   'ledger.record',
   'ledger.updateObligation',

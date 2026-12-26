@@ -66,6 +66,9 @@ export const InlineCardKind = z.enum([
   'obligation_ledger',
   'portfolio_summary',
   'client_brief',
+  'dealset_crosscheck',
+  'provenance_receipt',
+  'intake_verdict',
 ]);
 export type InlineCardKind = z.infer<typeof InlineCardKind>;
 

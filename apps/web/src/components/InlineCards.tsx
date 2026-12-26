@@ -7,15 +7,18 @@ import {
   CalendarClock,
   Check,
   CheckCircle2,
+  ClipboardCheck,
   Copy,
   Download,
   FileCheck2,
   FileText,
   FolderOpen,
   GitCompareArrows,
+  Layers,
   PhoneCall,
   Scale,
   Send,
+  ShieldCheck,
   Sparkles,
 } from 'lucide-react';
 import type { InlineCardKind } from '@counsel-os/contracts';
@@ -338,6 +341,255 @@ export function InlineLegalCard({
   onOpenDocket,
   onExportBriefPdf,
 }: InlineCardProps) {
+  if (cardKind === 'dealset_crosscheck') {
+    const status = asString(data['status'], 'aligned');
+    const documentCount = asNumber(data['documentCount']);
+    const conflictCount = asNumber(data['conflictCount']);
+    const warningCount = asNumber(data['warningCount']);
+    const alignedCount = asNumber(data['alignedCount']);
+    const docs = (Array.isArray(data['docs']) ? data['docs'] : []) as Array<{
+      path: string;
+      name: string;
+      roleGuess: string;
+      openBracketsCount: number;
+    }>;
+    const findings = (Array.isArray(data['findings']) ? data['findings'] : []) as Array<{
+      id: string;
+      severity: 'conflict' | 'warning' | 'aligned';
+      title: string;
+      detail: string;
+      docs: Array<{ name: string; value: string }>;
+    }>;
+    const statusTone = status === 'conflicts_found' ? 'danger' : status === 'needs_review' ? 'warning' : 'local';
+    const statusLabel =
+      status === 'conflicts_found' ? 'Conflicts Found' : status === 'needs_review' ? 'Needs Review' : 'Aligned';
+
+    return (
+      <div className="action-card">
+        <div className="action-card-header">
+          <span style={{ display: 'inline-flex', alignItems: 'center', gap: 7 }}>
+            <Layers size={15} />
+            {title}
+          </span>
+          <Badge tone={statusTone}>{statusLabel}</Badge>
+        </div>
+        <div className="action-card-body">
+          <div style={{ fontSize: 13.5, lineHeight: 1.5 }}>{summary}</div>
+
+          <div className="inline-stat-row">
+            <span className="inline-stat"><strong>{documentCount}</strong> documents</span>
+            <span className="inline-stat"><strong>{conflictCount}</strong> conflicts</span>
+            <span className="inline-stat"><strong>{warningCount}</strong> warnings</span>
+            <span className="inline-stat"><strong>{alignedCount}</strong> aligned</span>
+          </div>
+
+          {docs.length > 0 && (
+            <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
+              {docs.map(d => (
+                <Button
+                  key={d.path}
+                  size="sm"
+                  variant="ghost"
+                  onClick={() => onPreviewPath?.(d.path)}
+                >
+                  {d.name} <Badge tone="neutral">{d.roleGuess}</Badge>
+                </Button>
+              ))}
+            </div>
+          )}
+
+          {findings.length > 0 && (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+              {findings.map(f => (
+                <div key={f.id} className="brief-decision-item">
+                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+                    <strong style={{ fontSize: 13 }}>{f.title}</strong>
+                    <Badge tone={f.severity === 'conflict' ? 'danger' : f.severity === 'warning' ? 'warning' : 'local'}>
+                      {f.severity}
+                    </Badge>
+                  </div>
+                  <div className="muted" style={{ fontSize: 12.5, lineHeight: 1.45 }}>{f.detail}</div>
+                  {f.docs.length > 0 && (
+                    <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, marginTop: 2 }}>
+                      {f.docs.map((item, idx) => (
+                        <span key={idx} className="inline-stat" style={{ fontSize: 12 }}>
+                          <strong>{item.name}:</strong> {item.value}
+                        </span>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      </div>
+    );
+  }
+
+  if (cardKind === 'provenance_receipt') {
+    const receipts = (Array.isArray(data['receipts']) ? data['receipts'] : []) as Array<{
+      receipt: {
+        id: string;
+        createdAt: string;
+        artifactPath: string;
+        artifactKind: string;
+        artifactSha256: string;
+        tool: string;
+        providerId?: string;
+        matterLocality?: string;
+        sourceInputs?: Array<{ path: string; sha256: string }>;
+        gates?: {
+          appliedEdits?: number;
+          skippedEdits?: number;
+          openBrackets?: number;
+          cleanCommentsStripped?: boolean;
+          readyToSign?: boolean;
+        };
+      };
+      artifactIntegrity: 'verified' | 'modified_after_generation' | 'missing';
+      receiptTampered: boolean;
+    }>;
+
+    return (
+      <div className="action-card">
+        <div className="action-card-header">
+          <span style={{ display: 'inline-flex', alignItems: 'center', gap: 7 }}>
+            <ShieldCheck size={15} />
+            {title}
+          </span>
+          <Badge tone="neutral">{receipts.length} {receipts.length === 1 ? 'receipt' : 'receipts'}</Badge>
+        </div>
+        <div className="action-card-body">
+          <div style={{ fontSize: 13.5, lineHeight: 1.5 }}>{summary}</div>
+
+          {receipts.length > 0 && (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+              {receipts.map(item => {
+                const r = item.receipt;
+                const intact = item.artifactIntegrity === 'verified' && !item.receiptTampered;
+                const badgeLabel = item.receiptTampered
+                  ? 'Receipt Tampered'
+                  : item.artifactIntegrity === 'verified'
+                    ? 'Verified Intact'
+                    : item.artifactIntegrity === 'modified_after_generation'
+                      ? 'Edited Since Generation'
+                      : 'File Missing';
+                return (
+                  <div key={r.id} className="brief-decision-item">
+                    <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
+                      <strong style={{ fontSize: 13 }}>{r.artifactPath.split('/').pop()}</strong>
+                      <Badge tone={intact ? 'local' : item.receiptTampered ? 'danger' : 'warning'}>{badgeLabel}</Badge>
+                    </div>
+                    <div className="muted" style={{ fontSize: 12, fontFamily: 'var(--font-mono)' }}>
+                      SHA-256: {r.artifactSha256.slice(0, 16)}… · {r.tool}
+                      {r.matterLocality ? ` · ${r.matterLocality}` : ''}
+                    </div>
+                    {r.sourceInputs && r.sourceInputs.length > 0 && (
+                      <div className="muted" style={{ fontSize: 12 }}>
+                        Base: {r.sourceInputs.map(s => `${s.path.split('/').pop()} (${s.sha256.slice(0, 8)}…)`).join(', ')}
+                      </div>
+                    )}
+                    <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginTop: 2 }}>
+                      {r.gates?.cleanCommentsStripped && <Badge tone="local">0 Clean Comments</Badge>}
+                      {r.gates?.openBrackets === 0 && <Badge tone="local">0 Brackets</Badge>}
+                      {onOpenFile && item.artifactIntegrity !== 'missing' && (
+                        <Button size="sm" variant="ghost" onClick={() => onOpenFile(r.artifactPath)}>
+                          Open
+                        </Button>
+                      )}
+                      {onRevealInFolder && item.artifactIntegrity !== 'missing' && (
+                        <Button size="sm" variant="ghost" onClick={() => onRevealInFolder(r.artifactPath)}>
+                          <FolderOpen size={12} /> Reveal
+                        </Button>
+                      )}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      </div>
+    );
+  }
+
+  if (cardKind === 'intake_verdict') {
+    const verdict = asString(data['verdict'], 'YELLOW');
+    const disposition = asString(data['disposition'], 'Counsel Review Recommended');
+    const checksEvaluated = asNumber(data['checksEvaluated']);
+    const stakeholderHandoff = asString(data['stakeholderHandoff']);
+    const redTriggers = (Array.isArray(data['redTriggers']) ? data['redTriggers'] : []) as Array<{
+      id: string;
+      rule: string;
+      plainEnglishExplanation: string;
+      recommendedAction: string;
+    }>;
+    const yellowTriggers = (Array.isArray(data['yellowTriggers']) ? data['yellowTriggers'] : []) as Array<{
+      id: string;
+      rule: string;
+      plainEnglishExplanation: string;
+      recommendedAction: string;
+    }>;
+    const tone = verdict === 'GREEN' ? 'local' : verdict === 'RED' ? 'danger' : 'warning';
+
+    return (
+      <div className="action-card">
+        <div className="action-card-header">
+          <span style={{ display: 'inline-flex', alignItems: 'center', gap: 7 }}>
+            <ClipboardCheck size={15} />
+            {title}
+          </span>
+          <Badge tone={tone}>{verdict} · {disposition}</Badge>
+        </div>
+        <div className="action-card-body">
+          <div style={{ fontSize: 13.5, lineHeight: 1.5 }}>{summary}</div>
+          <div className="inline-stat-row">
+            <span className="inline-stat"><strong>{checksEvaluated}</strong> guardrails checked</span>
+            <span className="inline-stat"><strong>{redTriggers.length}</strong> mandatory escalations</span>
+            <span className="inline-stat"><strong>{yellowTriggers.length}</strong> review items</span>
+          </div>
+
+          {redTriggers.length > 0 && (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+              <div style={{ fontSize: 12.5, fontWeight: 600, color: 'var(--danger)' }}>
+                Mandatory Legal Escalations
+              </div>
+              {redTriggers.map(r => (
+                <div key={r.id} className="brief-decision-item">
+                  <strong style={{ fontSize: 13 }}>{r.rule}</strong>
+                  <div className="muted" style={{ fontSize: 12.5 }}>{r.plainEnglishExplanation}</div>
+                  <div style={{ fontSize: 12.5 }}><strong>Action:</strong> {r.recommendedAction}</div>
+                </div>
+              ))}
+            </div>
+          )}
+
+          {yellowTriggers.length > 0 && (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+              <div style={{ fontSize: 12.5, fontWeight: 600, color: 'var(--brass)' }}>
+                Recommended Counsel Adjustments
+              </div>
+              {yellowTriggers.map(y => (
+                <div key={y.id} className="brief-decision-item">
+                  <strong style={{ fontSize: 13 }}>{y.rule}</strong>
+                  <div className="muted" style={{ fontSize: 12.5 }}>{y.plainEnglishExplanation}</div>
+                  <div style={{ fontSize: 12.5 }}><strong>Action:</strong> {y.recommendedAction}</div>
+                </div>
+              ))}
+            </div>
+          )}
+
+          {stakeholderHandoff && (
+            <div className="slip-actions">
+              <CopyButton label="Copy Stakeholder Handoff" text={stakeholderHandoff} onCopyText={onCopyText} variant="primary" />
+            </div>
+          )}
+        </div>
+      </div>
+    );
+  }
+
   if (cardKind === 'client_brief') {
     return (
       <ClientBriefCard

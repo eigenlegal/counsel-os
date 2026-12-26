@@ -611,4 +611,121 @@ describe('Milestone A: Bracket Scanner, Restraint Check, Round Intelligence & Cl
     expect(briefRes.presented).toBe(true);
     expect(cards.some(c => c.cardKind === 'client_brief')).toBe(true);
   });
+
+  test('Milestone D tools: dealset_crosscheck, verify_provenance, client_intake_triage & privacy enforcement', async () => {
+    const stdMatter = db.createMatter({ title: 'Acme Deal Set', locality: 'standard' });
+    const secretMatter = db.createMatter({ title: 'Secret Deal', locality: 'local_only' });
+    workspace.writeText(`matters/${secretMatter.id}/matter.md`, '---\nlocality: local_only\nstays_local: true\n---\n');
+    const secretDoc = `matters/${secretMatter.id}/originals/Secret.docx`;
+    workspace.writeBytesExclusive(secretDoc, buildDocx({ blocks: [{ runs: ['Secret local deal.'] }] }));
+
+    const msaPath = `matters/${stdMatter.id}/originals/Acme-MSA.docx`;
+    const sowPath = `matters/${stdMatter.id}/originals/Acme-SOW.docx`;
+    const cleanNdaPath = `matters/${stdMatter.id}/originals/Clean-NDA.docx`;
+    const riskyNdaPath = `matters/${stdMatter.id}/originals/Risky-NDA.docx`;
+
+    workspace.writeBytesExclusive(
+      msaPath,
+      buildDocx({
+        blocks: [
+          { runs: ['MSA between Acme Inc. and Northstar Inc. Payment Net 30. Governed by the laws of the State of Delaware.'] },
+        ],
+      }),
+    );
+    workspace.writeBytesExclusive(
+      sowPath,
+      buildDocx({
+        blocks: [
+          { runs: ['SOW between Acme LLC and Northstar Inc. Payment Net 60. Governed by the laws of the State of California.'] },
+        ],
+      }),
+    );
+    workspace.writeBytesExclusive(
+      cleanNdaPath,
+      buildDocx({
+        blocks: [
+          { runs: ['MUTUAL NDA. Confidentiality obligations survive for three (3) years. Governed by Delaware law.'] },
+        ],
+      }),
+    );
+    workspace.writeBytesExclusive(
+      riskyNdaPath,
+      buildDocx({
+        blocks: [
+          { runs: ['NDA with residual knowledge unaided memory clause and liability capped at $5,000.'] },
+        ],
+      }),
+    );
+    workspace.writeText('practice/practice.md', '# Your Practice\n\n## Red Lines & Escalation\n- Escalate any "perpetual license" grant.\n');
+
+    const cloudDriver: ProviderDriver = {
+      id: 'openai/gpt-5',
+      kind: 'direct',
+      vendor: 'openai',
+      capabilities: {
+        locality: 'cloud',
+        auth: 'apikey',
+        tools: true,
+        caching: false,
+        thinking: false,
+        vision: false,
+        webSearch: false,
+        contextTokens: 128_000,
+      },
+      async *runTurn() {
+        yield { type: 'done', output: {}, usage: { inputTokens: 1, outputTokens: 1 } };
+      },
+    };
+    const cards: Array<{ cardKind: string; title: string; data: Record<string, unknown> }> = [];
+    const tools = buildEngineTools({
+      workspace,
+      db,
+      driver: cloudDriver,
+      policy: { locality: 'standard', interactionMode: 'working', source: 'matter', matterId: stdMatter.id },
+      activeMatterId: stdMatter.id,
+      threadId: 't-d',
+      runId: 'r-d',
+      onCard: c => cards.push({ cardKind: c.cardKind, title: c.title, data: c.data }),
+    });
+    const sig = { signal: new AbortController().signal };
+
+    // 1. dealset_crosscheck detects MSA vs SOW conflicts & blocks local_only files
+    const dsTool = tools.find(t => t.name === 'dealset_crosscheck')!;
+    const dsReport = (await dsTool.execute({ paths: [msaPath, sowPath] }, sig)) as {
+      status: string;
+      conflictCount: number;
+    };
+    expect(dsReport.status).toBe('conflicts_found');
+    expect(dsReport.conflictCount).toBeGreaterThanOrEqual(2);
+    expect(cards.some(c => c.cardKind === 'dealset_crosscheck')).toBe(true);
+    await expect(dsTool.execute({ paths: [msaPath, secretDoc] }, sig)).rejects.toThrow();
+
+    // 2. docx_create_execution_package records provenance -> verify_provenance confirms intact SHA-256!
+    const execTool = tools.find(t => t.name === 'docx_create_execution_package')!;
+    const execRes = (await execTool.execute(
+      { original: msaPath, items: [{ current: 'Net 30', proposed: 'Net 45' }], author: 'Counsel OS' },
+      sig,
+    )) as { redlinePath: string; cleanPath: string };
+
+    const provTool = tools.find(t => t.name === 'verify_provenance')!;
+    const provRes = (await provTool.execute({}, sig)) as {
+      receipts: Array<{ artifactIntegrity: string; receiptTampered: boolean; receipt: { artifactPath: string } }>;
+    };
+    expect(provRes.receipts.length).toBe(2);
+    expect(provRes.receipts.every(r => r.artifactIntegrity === 'verified' && !r.receiptTampered)).toBe(true);
+    expect(provRes.receipts.some(r => r.receipt.artifactPath === execRes.cleanPath)).toBe(true);
+    expect(cards.some(c => c.cardKind === 'provenance_receipt')).toBe(true);
+
+    // 3. client_intake_triage: Clean NDA -> GREEN; Risky NDA -> RED; local_only -> blocked!
+    const intakeTool = tools.find(t => t.name === 'client_intake_triage')!;
+    const green = (await intakeTool.execute({ path: cleanNdaPath }, sig)) as { verdict: string; selfServiceAllowed: boolean };
+    expect(green.verdict).toBe('GREEN');
+    expect(green.selfServiceAllowed).toBe(true);
+
+    const red = (await intakeTool.execute({ path: riskyNdaPath }, sig)) as { verdict: string; redTriggers: unknown[] };
+    expect(red.verdict).toBe('RED');
+    expect(red.redTriggers.length).toBeGreaterThanOrEqual(2);
+    expect(cards.some(c => c.cardKind === 'intake_verdict')).toBe(true);
+    await expect(intakeTool.execute({ path: secretDoc }, sig)).rejects.toThrow();
+  });
 });

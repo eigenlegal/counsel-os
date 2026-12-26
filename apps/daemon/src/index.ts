@@ -29,6 +29,7 @@ import {
   type OAuthTokens,
 } from '@counsel-os/connectors';
 import {
+  analyzeDealSet,
   analyzeRedlineRestraint,
   applyRedlines,
   briefFileName,
@@ -95,8 +96,10 @@ import {
   queryPortfolio,
   readMatterLedger,
   recordExecutedContract,
+  recordProvenanceReceipt,
   updateContractStatus,
   updateObligationStatus,
+  verifyMatterProvenance,
 } from '@counsel-os/storage';
 
 export const DAEMON_VERSION = '2.0.0-alpha.0';
@@ -1415,7 +1418,8 @@ export async function dispatchRpc(
         if (info.kind !== 'matter' || !info.matterId || !normalizedOrig.toLowerCase().endsWith('.docx')) {
           return fail('invalid_path', 'Execution package requires a .docx document inside matters/<id>/.');
         }
-        const pkgRes = buildExecutionPackage(engine.workspace.readBytes(normalizedOrig), input.items, {
+        const origBytes = engine.workspace.readBytes(normalizedOrig);
+        const pkgRes = buildExecutionPackage(origBytes, input.items, {
           originalPath: normalizedOrig,
           author: input.author,
           externalBaseName: input.externalBaseName,
@@ -1456,6 +1460,47 @@ export async function dispatchRpc(
           recordGeneratedRedlineSnapshot(engine.workspace, redlinePath, pkgRes.redlineBytes, {
             matterId: info.matterId,
             basePath: normalizedOrig,
+          });
+        } catch {
+          /* non-fatal */
+        }
+        try {
+          const m = engine.db.getMatter(info.matterId);
+          const qaErrs = pkgRes.qa.findings.filter(f => f.severity === 'error').length;
+          recordProvenanceReceipt(engine.workspace, {
+            matterId: info.matterId,
+            artifactPath: redlinePath,
+            artifactKind: 'docx-redline',
+            artifactBytes: pkgRes.redlineBytes,
+            sourceInputs: [{ path: normalizedOrig, bytes: origBytes }],
+            tool: 'documents.executionPackage',
+            author: input.author,
+            matterLocality: m?.locality,
+            gates: {
+              appliedEdits: pkgRes.applied,
+              skippedEdits: pkgRes.skipped.length,
+              openBrackets: pkgRes.brackets.count,
+              qaErrors: qaErrs,
+              readyToSign: pkgRes.readyToSign,
+            },
+          });
+          recordProvenanceReceipt(engine.workspace, {
+            matterId: info.matterId,
+            artifactPath: cleanPath,
+            artifactKind: 'docx-clean',
+            artifactBytes: pkgRes.cleanBytes,
+            sourceInputs: [{ path: normalizedOrig, bytes: origBytes }],
+            tool: 'documents.executionPackage',
+            author: input.author,
+            matterLocality: m?.locality,
+            gates: {
+              appliedEdits: pkgRes.applied,
+              skippedEdits: pkgRes.skipped.length,
+              openBrackets: pkgRes.brackets.count,
+              qaErrors: qaErrs,
+              cleanCommentsStripped: pkgRes.cleanCommentsCount === 0,
+              readyToSign: pkgRes.readyToSign,
+            },
           });
         } catch {
           /* non-fatal */
@@ -1508,12 +1553,63 @@ export async function dispatchRpc(
           return fail('conflict', 'Could not allocate unique PDF filename.');
         }
         engine.workspace.writeBytesExclusive(targetPath, pdfBytes);
+        try {
+          recordProvenanceReceipt(engine.workspace, {
+            matterId: matter.id,
+            artifactPath: targetPath,
+            artifactKind: 'brief',
+            artifactBytes: pdfBytes,
+            tool: 'documents.exportBrief',
+            matterLocality: matter.locality,
+          });
+        } catch {
+          /* non-fatal */
+        }
         await engine.db.indexFile(engine.workspace, targetPath).catch(() => {});
         return ok({
           path: targetPath,
           fileName: targetPath.split('/').pop() ?? baseName,
           bytes: pdfBytes.byteLength,
         });
+      }
+
+      case 'documents.dealsetCheck': {
+        const { paths } = z.object({ paths: z.array(z.string().min(1)).min(2).max(12) }).parse(req.params);
+        const inputs: Array<{ path: string; bytes: Uint8Array }> = [];
+        let matterId: string | null = null;
+        const seen = new Set<string>();
+        for (const raw of paths) {
+          const { abs, normalized } = engine.workspace.resolveSafe(raw);
+          const info = engine.workspace.classifyPath(normalized);
+          if (info.kind !== 'matter' || !info.matterId) {
+            return fail('invalid_path', `Deal Set Cross-Check requires documents inside matters/<id>/ ("${raw}").`);
+          }
+          if (matterId && info.matterId.normalize('NFKC').toLowerCase() !== matterId.normalize('NFKC').toLowerCase()) {
+            return fail('cross_matter', 'All documents in a Deal Set Cross-Check must belong to the same matter.');
+          }
+          matterId = info.matterId;
+          if (!engine.workspace.exists(normalized) || !statSync(abs).isFile()) {
+            return fail('not_found', `Document not found or is a directory: "${raw}".`);
+          }
+          if (!seen.has(normalized.toLowerCase())) {
+            seen.add(normalized.toLowerCase());
+            inputs.push({ path: normalized, bytes: engine.workspace.readBytes(normalized) });
+          }
+        }
+        if (inputs.length < 2) {
+          return fail('invalid_input', 'Provide at least 2 distinct documents to cross-check.');
+        }
+        return ok(await analyzeDealSet(inputs));
+      }
+
+      case 'documents.provenance': {
+        const input = z
+          .object({ matterId: z.string().min(1), artifactPath: z.string().optional() })
+          .parse(req.params);
+        if (input.matterId === '.' || input.matterId === '..' || /[/\\]/.test(input.matterId)) {
+          return fail('invalid_matter', 'Invalid matter ID.');
+        }
+        return ok(verifyMatterProvenance(engine.workspace, input.matterId, input.artifactPath));
       }
 
       case 'ledger.list': {

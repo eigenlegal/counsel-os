@@ -4,6 +4,7 @@ export * from './brackets';
 export * from './restraint';
 export * from './execution';
 export * from './brief';
+export * from './dealset';
 export * from './extract';
 export * from './images';
 export * from './image-types';

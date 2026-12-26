@@ -29,6 +29,7 @@ import {
   searchEdgar,
 } from '@counsel-os/connectors';
 import {
+  analyzeDealSet,
   analyzeRedlineRestraint,
   applyRedlines,
   buildExecutionPackage,
@@ -65,9 +66,12 @@ import {
   parseFrontmatter,
   queryPortfolio,
   recordExecutedContract,
+  recordProvenanceReceipt,
   stricterLocality,
   sweepDocket,
+  verifyMatterProvenance,
 } from '@counsel-os/storage';
+import { evaluateClientIntake } from './intake';
 import {
   addCustomEvalCase,
   analyzeMatterRounds,
@@ -645,7 +649,8 @@ export function buildEngineTools(ctx: ToolAssemblyContext): ToolDef[] {
           baseWarning = `Note: "${roundsBefore.recommendedBasePath}" is a newer counterparty return in this matter than "${normalizedOrig}". Verify you intended to redline "${normalizedOrig}".`;
         }
 
-        const pkg = openDocx(ctx.workspace.readBytes(original));
+        const origBytes = ctx.workspace.readBytes(original);
+        const pkg = openDocx(origBytes);
         const result = applyRedlines(pkg, items, { track, defaultAuthor: author });
         if (result.applied.length === 0) {
           throw new Error(
@@ -666,8 +671,28 @@ export function buildEngineTools(ctx: ToolAssemblyContext): ToolDef[] {
             /* redline file is already saved; never report failure due to snapshot write */
           }
         }
-        await ctx.db.indexFile(ctx.workspace, finalPath);
         const kind: ArtifactKind = track ? 'docx-redline' : 'docx-clean';
+        try {
+          recordProvenanceReceipt(ctx.workspace, {
+            matterId: targetMatterId,
+            artifactPath: finalPath,
+            artifactKind: kind,
+            artifactBytes: bytes,
+            sourceInputs: [{ path: normalizedOrig, bytes: origBytes }],
+            tool: 'docx_apply_redlines',
+            providerId: ctx.driver.id,
+            modelLocality: ctx.driver.capabilities.locality,
+            author,
+            matterLocality: ctx.policy.locality,
+            gates: {
+              appliedEdits: result.applied.length,
+              skippedEdits: result.skipped.length,
+            },
+          });
+        } catch {
+          /* non-fatal */
+        }
+        await ctx.db.indexFile(ctx.workspace, finalPath);
         const summary: ArtifactSummary = {
           changes: result.stats.regions,
           comments: result.stats.comments,
@@ -1108,7 +1133,8 @@ export function buildEngineTools(ctx: ToolAssemblyContext): ToolDef[] {
           baseWarning = `Note: "${roundsBefore.recommendedBasePath}" is a newer counterparty return than "${normalizedOrig}".`;
         }
 
-        const pkgResult = buildExecutionPackage(ctx.workspace.readBytes(normalizedOrig), items, {
+        const origBytes = ctx.workspace.readBytes(normalizedOrig);
+        const pkgResult = buildExecutionPackage(origBytes, items, {
           originalPath: normalizedOrig,
           author,
           externalBaseName,
@@ -1157,6 +1183,50 @@ export function buildEngineTools(ctx: ToolAssemblyContext): ToolDef[] {
           recordGeneratedRedlineSnapshot(ctx.workspace, finalRedlinePath, pkgResult.redlineBytes, {
             matterId,
             basePath: normalizedOrig,
+          });
+        } catch {
+          /* non-fatal */
+        }
+        try {
+          const qaErrCount = pkgResult.qa.findings.filter(f => f.severity === 'error').length;
+          recordProvenanceReceipt(ctx.workspace, {
+            matterId,
+            artifactPath: finalRedlinePath,
+            artifactKind: 'docx-redline',
+            artifactBytes: pkgResult.redlineBytes,
+            sourceInputs: [{ path: normalizedOrig, bytes: origBytes }],
+            tool: 'docx_create_execution_package',
+            providerId: ctx.driver.id,
+            modelLocality: ctx.driver.capabilities.locality,
+            author,
+            matterLocality: ctx.policy.locality,
+            gates: {
+              appliedEdits: pkgResult.applied,
+              skippedEdits: pkgResult.skipped.length,
+              openBrackets: pkgResult.brackets.count,
+              qaErrors: qaErrCount,
+              readyToSign: pkgResult.readyToSign,
+            },
+          });
+          recordProvenanceReceipt(ctx.workspace, {
+            matterId,
+            artifactPath: finalCleanPath,
+            artifactKind: 'docx-clean',
+            artifactBytes: pkgResult.cleanBytes,
+            sourceInputs: [{ path: normalizedOrig, bytes: origBytes }],
+            tool: 'docx_create_execution_package',
+            providerId: ctx.driver.id,
+            modelLocality: ctx.driver.capabilities.locality,
+            author,
+            matterLocality: ctx.policy.locality,
+            gates: {
+              appliedEdits: pkgResult.applied,
+              skippedEdits: pkgResult.skipped.length,
+              openBrackets: pkgResult.brackets.count,
+              qaErrors: qaErrCount,
+              cleanCommentsStripped: pkgResult.cleanCommentsCount === 0,
+              readyToSign: pkgResult.readyToSign,
+            },
           });
         } catch {
           /* non-fatal */
@@ -1250,11 +1320,35 @@ export function buildEngineTools(ctx: ToolAssemblyContext): ToolDef[] {
         const target = output ?? compareOutputName(original, new Date());
         const { normalized } = assertTargetMatterWritable(ctx, target, [original, revised], disallowed);
 
-        const pkg = openDocx(ctx.workspace.readBytes(original));
-        const result = compareDocuments(pkg, openDocx(ctx.workspace.readBytes(revised)), { author });
+        const origBytes = ctx.workspace.readBytes(original);
+        const revBytes = ctx.workspace.readBytes(revised);
+        const pkg = openDocx(origBytes);
+        const result = compareDocuments(pkg, openDocx(revBytes), { author });
         const bytes = pkg.save();
         const finalPath = pickUniquePath(ctx.workspace, normalized);
         ctx.workspace.writeBytesExclusive(finalPath, bytes);
+        try {
+          const cmpMatterId = ctx.workspace.classifyPath(finalPath).matterId;
+          if (cmpMatterId) {
+            recordProvenanceReceipt(ctx.workspace, {
+              matterId: cmpMatterId,
+              artifactPath: finalPath,
+              artifactKind: 'docx-compare',
+              artifactBytes: bytes,
+              sourceInputs: [
+                { path: ctx.workspace.resolveSafe(original).normalized, bytes: origBytes },
+                { path: ctx.workspace.resolveSafe(revised).normalized, bytes: revBytes },
+              ],
+              tool: 'docx_compare',
+              providerId: ctx.driver.id,
+              modelLocality: ctx.driver.capabilities.locality,
+              author,
+              matterLocality: ctx.policy.locality,
+            });
+          }
+        } catch {
+          /* non-fatal */
+        }
         await ctx.db.indexFile(ctx.workspace, finalPath);
         const summary: ArtifactSummary = {
           changes: result.stats.regions,
@@ -1468,6 +1562,165 @@ export function buildEngineTools(ctx: ToolAssemblyContext): ToolDef[] {
           },
         });
         return { presented: true, title: brief.title, recommendation: brief.recommendation };
+      },
+    },
+    {
+      name: 'dealset_crosscheck',
+      locality: 'local',
+      mutating: false,
+      enterpriseApproved: true,
+      description:
+        'Cross-check 2 to 12 documents in the active matter (e.g., MSA + SOW + Order Form + DPA) for cross-document conflicts: governing law mismatches, payment term conflicts, liability cap divergences, confidentiality survival mismatches, party legal entity name inconsistencies, orphaned Exhibit/Schedule references, and open [brackets].',
+      inputSchema: z.object({
+        paths: z.array(z.string().min(1)).min(2).max(12),
+      }),
+      execute: async ({ paths }: { paths: string[] }) => {
+        const disallowed = freshDisallowed();
+        const inputs: Array<{ path: string; bytes: Uint8Array }> = [];
+        let commonMatterId: string | null = ctx.activeMatterId;
+        const seen = new Set<string>();
+
+        for (const raw of paths) {
+          assertPathReadableByDriver(ctx.workspace, raw, disallowed);
+          const { abs, normalized } = ctx.workspace.resolveSafe(raw);
+          const info = ctx.workspace.classifyPath(normalized);
+          if (info.kind !== 'matter' || !info.matterId) {
+            throw new Error(`Deal Set Cross-Check requires documents inside a matter folder ("${raw}" is outside matters/).`);
+          }
+          if (commonMatterId && info.matterId.normalize('NFKC').toLowerCase() !== commonMatterId.normalize('NFKC').toLowerCase()) {
+            throw new Error(
+              `Cross-matter Deal Set Cross-Check refused: "${raw}" belongs to "${info.matterId}", not "${commonMatterId}".`,
+            );
+          }
+          commonMatterId = info.matterId;
+          if (!ctx.workspace.exists(normalized) || !statSync(abs).isFile()) {
+            throw new Error(`Document not found or is a directory: "${raw}".`);
+          }
+          if (!seen.has(normalized.toLowerCase())) {
+            seen.add(normalized.toLowerCase());
+            inputs.push({ path: normalized, bytes: ctx.workspace.readBytes(normalized) });
+          }
+        }
+        if (inputs.length < 2) {
+          throw new Error('Provide at least 2 distinct documents to cross-check.');
+        }
+
+        const report = await analyzeDealSet(inputs);
+        ctx.onCard?.({
+          cardKind: 'dealset_crosscheck',
+          title: `Deal Set Cross-Check · ${report.documentCount} Documents`,
+          summary: report.summary,
+          data: {
+            status: report.status,
+            documentCount: report.documentCount,
+            conflictCount: report.conflictCount,
+            warningCount: report.warningCount,
+            alignedCount: report.alignedCount,
+            docs: report.docs,
+            findings: report.findings,
+          },
+        });
+        return report;
+      },
+    },
+    {
+      name: 'verify_provenance',
+      locality: 'local',
+      mutating: false,
+      enterpriseApproved: true,
+      description:
+        'Inspect and live-verify cryptographic SHA-256 Provenance Receipts for work-product artifacts generated in the active matter (proving source contract hash, privacy posture, Pre-Send Gate status, and whether the file is intact or edited since generation).',
+      inputSchema: z.object({
+        artifactPath: z.string().optional(),
+      }),
+      execute: async ({ artifactPath }: { artifactPath?: string }) => {
+        if (!ctx.activeMatterId) {
+          throw new Error('verify_provenance must be called inside an active matter.');
+        }
+        const disallowed = freshDisallowed();
+        if (disallowed.has(foldSegment(ctx.activeMatterId))) {
+          throw new PrivacyViolationError(
+            `Matter "${ctx.activeMatterId}" is not permitted for the active provider.`,
+          );
+        }
+        if (artifactPath) {
+          assertPathReadableByDriver(ctx.workspace, artifactPath, disallowed);
+          const { normalized } = ctx.workspace.resolveSafe(artifactPath);
+          const info = ctx.workspace.classifyPath(normalized);
+          if (info.kind !== 'matter' || !info.matterId || foldSegment(info.matterId) !== foldSegment(ctx.activeMatterId)) {
+            throw new Error('verify_provenance artifactPath must belong to the active matter.');
+          }
+        }
+        const result = verifyMatterProvenance(ctx.workspace, ctx.activeMatterId, artifactPath);
+        const verifiedCount = result.receipts.filter(r => r.artifactIntegrity === 'verified' && !r.receiptTampered).length;
+        const modifiedCount = result.receipts.filter(r => r.artifactIntegrity === 'modified_after_generation').length;
+
+        ctx.onCard?.({
+          cardKind: 'provenance_receipt',
+          title:
+            result.receipts.length === 0
+              ? 'Provenance Audit Trail · No Receipts Yet'
+              : `Provenance Receipts · ${verifiedCount}/${result.receipts.length} Verified Intact`,
+          summary:
+            result.parseError ??
+            (result.receipts.length === 0
+              ? 'No generated work-product receipts recorded in this matter yet.'
+              : `${verifiedCount} artifact${verifiedCount === 1 ? '' : 's'} verified intact via SHA-256` +
+                (modifiedCount > 0 ? ` · ${modifiedCount} edited since generation` : '') +
+                '.'),
+          data: {
+            matterId: ctx.activeMatterId,
+            receipts: result.receipts.slice(0, 12),
+            totalReceipts: result.receipts.length,
+            ...(result.parseError ? { parseError: result.parseError } : {}),
+          },
+        });
+        return result;
+      },
+    },
+    {
+      name: 'client_intake_triage',
+      locality: 'local',
+      mutating: false,
+      enterpriseApproved: true,
+      description:
+        'Run Playbook-Governed Client Intake Triage on a routine agreement in the active matter to classify GREEN (Self-Service Ready), YELLOW (Counsel Review Recommended), or RED (Mandatory Legal Escalation) against Your Practice and standard guardrails.',
+      inputSchema: z.object({
+        path: z.string().min(1),
+        requesterContext: z.string().max(400).optional(),
+      }),
+      execute: async ({ path, requesterContext }: { path: string; requesterContext?: string }) => {
+        const disallowed = freshDisallowed();
+        assertPathReadableByDriver(ctx.workspace, path, disallowed);
+        const { abs, normalized } = ctx.workspace.resolveSafe(path);
+        const info = ctx.workspace.classifyPath(normalized);
+        if (info.kind !== 'matter' || !info.matterId) {
+          throw new Error('client_intake_triage requires a document inside a matter.');
+        }
+        if (ctx.activeMatterId && foldSegment(info.matterId) !== foldSegment(ctx.activeMatterId)) {
+          throw new Error(`Cross-matter intake triage refused: "${path}" belongs to "${info.matterId}".`);
+        }
+        if (!ctx.workspace.exists(normalized) || !statSync(abs).isFile()) {
+          throw new Error(`Document not found or is a directory: "${path}".`);
+        }
+
+        const practiceText = ctx.workspace.exists('practice/practice.md')
+          ? ctx.workspace.readText('practice/practice.md')
+          : null;
+        const report = await evaluateClientIntake({
+          path: normalized,
+          bytes: ctx.workspace.readBytes(normalized),
+          practiceText,
+          requesterContext,
+        });
+
+        ctx.onCard?.({
+          cardKind: 'intake_verdict',
+          title: `Governed Intake · ${report.documentName}`,
+          summary: `${report.verdict} — ${report.disposition} (${report.redTriggers.length} escalation, ${report.yellowTriggers.length} review item${report.yellowTriggers.length === 1 ? '' : 's'} across ${report.checksEvaluated} checks).`,
+          data: { ...report },
+        });
+        return report;
       },
     },
     {

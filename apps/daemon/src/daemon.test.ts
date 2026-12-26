@@ -584,6 +584,19 @@ describe('@counsel-os/daemon', () => {
       const extractedBrief = await rpc('documents.extract', { path: exportedPdf.path });
       expect(extractedBrief.ok).toBe(true);
       expect((extractedBrief.result as { body: string }).body).toContain('SIGN WITH MINOR EDITS');
+
+      // Milestone D RPCs: documents.provenance (verifies receipts from executionPackage + exportBrief) & documents.dealsetCheck
+      const provList = await rpc('documents.provenance', { matterId: sampleRes.matter.id });
+      expect(provList.ok).toBe(true);
+      const provReceipts = (provList.result as { receipts: Array<{ artifactIntegrity: string; receiptTampered: boolean }> }).receipts;
+      expect(provReceipts.length).toBeGreaterThanOrEqual(3); // redline + clean + brief PDF
+      expect(provReceipts.every(r => r.artifactIntegrity === 'verified' && !r.receiptTampered)).toBe(true);
+
+      const dealsetRes = await rpc('documents.dealsetCheck', {
+        paths: [originalSamplePath, execPkg.cleanPath],
+      });
+      expect(dealsetRes.ok).toBe(true);
+      expect((dealsetRes.result as { documentCount: number }).documentCount).toBe(2);
     } finally {
       await d.stop();
       rmSync(homeDir, { recursive: true, force: true });

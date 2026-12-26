@@ -14,6 +14,7 @@ import {
   nativeImage,
   session,
   shell,
+  systemPreferences,
   Tray,
   type IpcMainInvokeEvent,
 } from 'electron';
@@ -704,6 +705,28 @@ ipcMain.handle('counsel:voiceStop', (event, opts?: unknown) => {
   const discard = Boolean(opts && typeof opts === 'object' && (opts as { discard?: unknown }).discard);
   stopVoiceHelper(discard);
   return { ok: true };
+});
+
+ipcMain.handle('counsel:confirmTouchId', async (event, payload?: unknown) => {
+  assertAuthorizedSender(event);
+  if (process.platform !== 'darwin' || typeof systemPreferences.canPromptTouchID !== 'function' || !systemPreferences.canPromptTouchID()) {
+    return { supported: false, verified: false };
+  }
+  const rawReason =
+    payload && typeof payload === 'object' && typeof (payload as { reason?: unknown }).reason === 'string'
+      ? (payload as { reason: string }).reason.trim()
+      : 'allow cloud AI access for this Local Only matter';
+  const reason = (rawReason || 'allow cloud AI access for this Local Only matter').slice(0, 160);
+  try {
+    await systemPreferences.promptTouchID(reason);
+    return { supported: true, verified: true };
+  } catch (err) {
+    return {
+      supported: true,
+      verified: false,
+      error: err instanceof Error ? err.message : 'Touch ID verification cancelled.',
+    };
+  }
 });
 
 ipcMain.handle('counsel:chooseWorkspace', async event => {

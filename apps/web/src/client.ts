@@ -14,6 +14,7 @@ export interface DesktopBridge {
   voiceStatus?: () => Promise<{ available: boolean; onDevice: boolean; engine: string; reason?: string; locale?: string }>;
   voiceStart?: () => Promise<{ ok: boolean; sessionId?: number; error?: string }>;
   voiceStop?: (opts?: { discard?: boolean }) => Promise<{ ok: boolean }>;
+  confirmTouchId?: (payload: { reason: string }) => Promise<{ supported: boolean; verified: boolean; error?: string }>;
   onVoiceEvent?: (cb: (ev: { type: string; text?: string; message?: string; sessionId?: number }) => void) => () => void;
 }
 

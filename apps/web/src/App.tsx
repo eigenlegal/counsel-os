@@ -230,6 +230,9 @@ const TOOL_FRIENDLY_LABELS: Record<string, string> = {
   record_executed_contract: 'Recording executed contract & obligations',
   portfolio_query: 'Querying executed contract portfolio',
   prepare_client_decision_brief: 'Preparing Plain-English Client Decision Brief',
+  dealset_crosscheck: 'Cross-checking multi-document deal set',
+  verify_provenance: 'Verifying SHA-256 provenance receipts',
+  client_intake_triage: 'Running governed client intake triage',
   docket_sweep: 'Checking matter deadlines',
   ecfr_lookup: 'Checking eCFR regulations',
   uscode_lookup: 'Checking U.S. Code',
@@ -1453,6 +1456,17 @@ export function App({ client }: { client: CounselClient }) {
   async function applyMatterLocality(matterId: string, locality: MatterLocality) {
     setActionError(null);
     setPendingPolicyConfirm(null);
+    const current = matters.find(m => m.id === matterId);
+    // Milestone D: When relaxing a `local_only` matter to cloud/enterprise on macOS, require Touch ID if enrolled!
+    if (current?.locality === 'local_only' && locality !== 'local_only' && window.counselDesktop?.confirmTouchId) {
+      const touch = await window.counselDesktop.confirmTouchId({
+        reason: `relax Local Only privacy on "${current.title}" to allow ${locality === 'enterprise_only' ? 'Enterprise Cloud' : 'Cloud'} AI`,
+      });
+      if (touch.supported && !touch.verified) {
+        setActionError(touch.error ?? 'Touch ID confirmation cancelled — matter remains Local Only.');
+        return;
+      }
+    }
     try {
       const updated = await client.call<MatterSummary>('matters.updatePolicy', {
         id: matterId,
@@ -1630,7 +1644,13 @@ export function App({ client }: { client: CounselClient }) {
   async function handleBatchTriageMatterFiles() {
     const targetMatterId = activeMatterIdRef.current;
     if (!targetMatterId || activeBatchByMatter[targetMatterId] || matterBlockedByNoAllowedModel) return;
-    const docs = matterFiles.filter(f => f.kind === 'file' && !f.path.endsWith('/matter.md'));
+    const docs = matterFiles.filter(
+      f =>
+        f.kind === 'file' &&
+        !f.path.endsWith('/matter.md') &&
+        !f.path.endsWith('/obligations.json') &&
+        !f.path.endsWith('/provenance.json'),
+    );
     if (docs.length === 0) return;
     setBatchSummaryByMatter(prev => ({ ...prev, [targetMatterId]: '' }));
     setBatchProgressByMatter(prev => ({ ...prev, [targetMatterId]: 'Starting batch review…' }));
@@ -1735,7 +1755,14 @@ export function App({ client }: { client: CounselClient }) {
   );
 
   const matterDocFiles = useMemo(
-    () => matterFiles.filter(f => f.kind === 'file' && !f.path.endsWith('/matter.md')),
+    () =>
+      matterFiles.filter(
+        f =>
+          f.kind === 'file' &&
+          !f.path.endsWith('/matter.md') &&
+          !f.path.endsWith('/obligations.json') &&
+          !f.path.endsWith('/provenance.json'),
+      ),
     [matterFiles],
   );
   const matterNoteFiles = useMemo(
@@ -2198,6 +2225,16 @@ export function App({ client }: { client: CounselClient }) {
                           }
                         >
                           Extract deadlines &amp; renewal traps
+                        </button>
+                        <button
+                          className="starter-chip"
+                          onClick={() =>
+                            void sendPromptToThread(
+                              'Run governed client intake triage on this contract and tell me if it is GREEN (self-service ready), YELLOW (counsel review), or RED (mandatory escalation).',
+                            )
+                          }
+                        >
+                          Run governed intake triage
                         </button>
                       </div>
                     </Card>
