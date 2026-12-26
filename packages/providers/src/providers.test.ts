@@ -1,0 +1,57 @@
+import { describe, expect, test } from 'bun:test';
+import { PrivacyViolationError } from '@counsel-os/contracts';
+import { memoryStore } from '@counsel-os/platform';
+import { FakeDriver, probeProviders, ProviderRouter } from './index';
+
+describe('@counsel-os/providers', () => {
+  test('router strictly enforces local_only and enterprise_only locality policies', () => {
+    const cloud = new FakeDriver([], { id: 'openai/gpt-5', capabilities: { locality: 'cloud', auth: 'apikey' } });
+    const bedrock = new FakeDriver([], { id: 'bedrock/claude', capabilities: { locality: 'cloud', auth: 'sigv4' } });
+    const local = new FakeDriver([], { id: 'ollama/qwen3:14b', capabilities: { locality: 'local', auth: 'local' } });
+
+    const router = new ProviderRouter([cloud, bedrock, local], 'openai/gpt-5');
+
+    // Explicit cloud request on local_only fails closed
+    expect(() => router.route({ requestedId: 'openai/gpt-5', locality: 'local_only' })).toThrow(PrivacyViolationError);
+
+    // Implicit route on local_only selects local model even when cloud is default and higher scored
+    const localRoute = router.route({
+      task: 'review',
+      locality: 'local_only',
+      scores: [
+        { providerId: 'openai/gpt-5', meanScore: 0.99, meanCostUsd: 0.05, medianMs: 1000 },
+        { providerId: 'ollama/qwen3:14b', meanScore: 0.85, meanCostUsd: 0, medianMs: 2000 },
+      ],
+    });
+    expect(localRoute.driver.id).toBe('ollama/qwen3:14b');
+
+    // enterprise_only allows bedrock + local, refuses consumer openai
+    expect(() => router.route({ requestedId: 'openai/gpt-5', locality: 'enterprise_only' })).toThrow(
+      PrivacyViolationError,
+    );
+    expect(router.route({ requestedId: 'bedrock/claude', locality: 'enterprise_only' }).driver.id).toBe(
+      'bedrock/claude',
+    );
+  });
+
+  test('provider-neutral probe discovers local Ollama and Keychain keys without assuming Claude', async () => {
+    const store = memoryStore({ openai: 'sk-test' });
+    const fakeFetch = (async (url: string) => {
+      if (url.includes('11434/api/tags')) {
+        return Response.json({ models: [{ name: 'qwen3:14b' }] });
+      }
+      throw new Error('offline');
+    }) as unknown as typeof fetch;
+
+    const reports = await probeProviders({ secrets: store, env: {}, fetch: fakeFetch });
+    const ollama = reports.find(r => r.vendor === 'ollama')!;
+    const openai = reports.find(r => r.vendor === 'openai')!;
+    const anthropic = reports.find(r => r.vendor === 'anthropic')!;
+
+    expect(ollama.available).toBe(true);
+    expect(ollama.configured).toBe(true);
+    expect(ollama.models.map(m => m.id)).toEqual(['qwen3:14b']);
+    expect(openai.configured).toBe(true);
+    expect(anthropic.configured).toBe(false);
+  });
+});
