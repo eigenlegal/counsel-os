@@ -60,4 +60,51 @@ describe('@counsel-os/web CounselClient', () => {
       client.disconnect();
     }
   });
+
+  test('H6: deduplicates overlapping connect(), settles invalid requests via echoed id, and reconnects after multi-second outage', async () => {
+    const fixedPort = daemon.port;
+    const token = daemon.token;
+    const client = new CounselClient({ url: daemon.url, wsUrl: daemon.wsUrl, token }, 3000);
+    const statuses: string[] = [];
+    client.onStatusChange(s => statuses.push(s));
+
+    // Overlapping connect() calls share a single WebSocket (no duplicate notifications)
+    await Promise.all([client.connect(), client.connect(), client.connect()]);
+    expect(client.getStatus()).toBe('connected');
+
+    // Invalid RPC method echoes request id and rejects immediately (no hang)
+    await expect(client.call('nonexistent.method' as never)).rejects.toThrow();
+
+    // Simulate >1.5s daemon outage and verify automatic backoff reconnect succeeds
+    await daemon.stop();
+    await new Promise(r => setTimeout(r, 1200));
+    expect(statuses).toContain('reconnecting');
+
+    daemon = await startDaemon({
+      workspaceRoot: root,
+      port: fixedPort,
+      token,
+      drivers: [new FakeDriver([{ text: 'Recovered!' }])],
+      secrets: memoryStore(),
+    });
+
+    const reconnected = await new Promise<boolean>(resolve => {
+      if (client.getStatus() === 'connected') {
+        resolve(true);
+        return;
+      }
+      const timer = setTimeout(() => resolve(false), 6000);
+      const unsub = client.onStatusChange(s => {
+        if (s === 'connected') {
+          clearTimeout(timer);
+          unsub();
+          resolve(true);
+        }
+      });
+    });
+    expect(reconnected).toBe(true);
+    const info = await client.call<{ version: string }>('workspace.info');
+    expect(info.version).toBeTruthy();
+    client.disconnect();
+  }, 15_000);
 });

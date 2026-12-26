@@ -1,5 +1,5 @@
 import { Output, stepCountIs, streamText, tool, type LanguageModel, type ModelMessage } from 'ai';
-import type { ProviderCapabilities, RunEvent } from '@counsel-os/contracts';
+import { isLoopbackURL, type ProviderCapabilities, type RunEvent } from '@counsel-os/contracts';
 import { findVendor, parseProviderId, resolveLocality, validateProviderBaseURL } from './catalog';
 import { runToolSafely, type ProviderDriver, type TurnMessage, type TurnRequest } from './types';
 
@@ -153,6 +153,39 @@ export function createDirectDriver(
     opts.baseURL.trim().replace(/\/+$/, '') !== (vendor.defaultBaseURL ?? '').trim().replace(/\/+$/, '');
   const resolvedApiKey =
     opts.apiKey ?? (!customEndpoint && vendor.keyEnv ? env[vendor.keyEnv] : undefined);
+
+  // Enforce required credentials up front so configuration never reports false success (H9).
+  if (vendor.auth === 'apikey') {
+    const isLocalCompat = vendor.prefix === 'openai-compatible' && isLoopbackURL(effectiveBaseURL);
+    if (!isLocalCompat && (!resolvedApiKey || !resolvedApiKey.trim())) {
+      throw new Error(
+        `${vendor.name} requires an API key (provide apiKey or set ${vendor.keyEnv ?? 'an API key'}).`,
+      );
+    }
+  } else if (vendor.auth === 'azure') {
+    const azureKey = opts.secrets?.['apiKey'] ?? resolvedApiKey;
+    const hasEndpoint = Boolean(opts.extra?.['resourceName']?.trim() || effectiveBaseURL?.trim());
+    if (!hasEndpoint) {
+      throw new Error('Azure OpenAI requires a resourceName or baseURL.');
+    }
+    if (!azureKey || !azureKey.trim()) {
+      throw new Error('Azure OpenAI requires an API key (AZURE_OPENAI_API_KEY).');
+    }
+  } else if (vendor.auth === 'sigv4') {
+    const hasRegion = Boolean(
+      opts.extra?.['region']?.trim() || env['AWS_REGION']?.trim() || env['AWS_DEFAULT_REGION']?.trim(),
+    );
+    const hasCreds = Boolean(
+      (opts.secrets?.['accessKeyId']?.trim() && opts.secrets?.['secretAccessKey']?.trim()) ||
+        (env['AWS_ACCESS_KEY_ID']?.trim() && env['AWS_SECRET_ACCESS_KEY']?.trim()) ||
+        env['AWS_PROFILE']?.trim(),
+    );
+    if (!hasRegion) throw new Error('Amazon Bedrock requires an AWS region (e.g. us-east-1).');
+    if (!hasCreds) throw new Error('Amazon Bedrock requires AWS credentials (accessKeyId + secretAccessKey or AWS_PROFILE).');
+  } else if (vendor.auth === 'gcp') {
+    const hasProject = Boolean(opts.extra?.['project']?.trim() || env['GOOGLE_CLOUD_PROJECT']?.trim());
+    if (!hasProject) throw new Error('Google Vertex AI requires a GCP project ID (extra.project or GOOGLE_CLOUD_PROJECT).');
+  }
 
   const sdkModel = vendor.make({
     model,

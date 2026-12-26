@@ -17,6 +17,7 @@ export const RPC_METHODS = [
   'providers.configure',
   'connectors.list',
   'connectors.toggle',
+  'connectors.setSecret',
   'documents.extract',
   'documents.redline',
   'documents.compare',

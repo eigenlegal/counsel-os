@@ -45,6 +45,58 @@ function parsePositiveInt(raw: string, flag: string): number {
   return n;
 }
 
+function parsePort(raw: string): number {
+  if (!/^\d+$/.test(raw)) throw new Error(`--port must be an integer between 0 and 65535 (got "${raw}")`);
+  const n = Number(raw);
+  if (!Number.isSafeInteger(n) || n < 0 || n > 65535) {
+    throw new Error(`--port must be an integer between 0 and 65535 (got "${raw}")`);
+  }
+  return n;
+}
+
+async function readInitialTokenFromStdin(timeoutMs = 5000): Promise<string> {
+  return new Promise<string>((resolveToken, rejectToken) => {
+    let buf = '';
+    const timer = setTimeout(() => {
+      cleanup();
+      rejectToken(new Error('Timed out waiting for daemon auth token on stdin.'));
+    }, timeoutMs);
+    const onData = (chunk: Buffer | string) => {
+      buf += typeof chunk === 'string' ? chunk : chunk.toString('utf8');
+      const nl = buf.indexOf('\n');
+      if (nl !== -1) {
+        const line = buf.slice(0, nl).trim();
+        cleanup();
+        try {
+          const parsed = JSON.parse(line) as { token?: unknown };
+          if (typeof parsed.token === 'string' && parsed.token.length >= 16) {
+            resolveToken(parsed.token);
+            return;
+          }
+        } catch {
+          if (line.length >= 16) {
+            resolveToken(line);
+            return;
+          }
+        }
+        rejectToken(new Error('Invalid daemon token received on stdin.'));
+      }
+    };
+    const onEnd = () => {
+      cleanup();
+      rejectToken(new Error('stdin closed before daemon token was received.'));
+    };
+    const cleanup = () => {
+      clearTimeout(timer);
+      process.stdin.off('data', onData);
+      process.stdin.off('end', onEnd);
+    };
+    process.stdin.resume();
+    process.stdin.on('data', onData);
+    process.stdin.once('end', onEnd);
+  });
+}
+
 function nextFreeOutputPath(makeName: (n: number) => string): string {
   for (let n = 1; n < 1000; n++) {
     const candidate = makeName(n);
@@ -75,6 +127,7 @@ export async function runCli(argv: string[]): Promise<number> {
         days: { type: 'string' },
         json: { type: 'boolean' },
         fake: { type: 'boolean' },
+        'stdin-token': { type: 'boolean' },
         'allow-local-matters': { type: 'boolean' },
         'read-only': { type: 'boolean' },
         out: { type: 'string' },
@@ -167,30 +220,40 @@ export async function runCli(argv: string[]): Promise<number> {
   }
 
   if (cmd === 'serve') {
-    const port = values.port ? parsePositiveInt(values.port, 'port') : 7431;
-    if (port > 65535) {
-      console.error('--port must be between 1 and 65535');
-      return 2;
+    const port = values.port !== undefined ? parsePort(values.port) : 7431;
+    let token = process.env['COUNSEL_OS_DAEMON_TOKEN'];
+    const watchParentStdin = values['stdin-token'] === true;
+    if (watchParentStdin) {
+      token = await readInitialTokenFromStdin();
     }
-    const envToken = process.env['COUNSEL_OS_DAEMON_TOKEN'];
     const envWebDist = process.env['COUNSEL_OS_WEB_DIST'];
     const daemon = await startDaemon({
       workspaceRoot,
       port,
       writeStateFile: true,
-      ...(envToken ? { token: envToken } : {}),
+      ...(token ? { token } : {}),
       ...(envWebDist ? { webDistDir: envWebDist } : {}),
       ...(values.fake ? { drivers: [new FakeDriver([{ text: 'Counsel OS daemon running in fake mode.' }])] } : {}),
     });
+    console.log(`COUNSEL_DAEMON_READY ${JSON.stringify({ port: daemon.port, url: daemon.url, wsUrl: daemon.wsUrl })}`);
     console.log(`Counsel OS daemon ${DAEMON_VERSION} listening on ${daemon.url}`);
     console.log(`Workspace: ${daemon.engine.workspace.root}`);
     await new Promise<void>(resolveStop => {
+      let stopping = false;
       const shutdown = async () => {
+        if (stopping) return;
+        stopping = true;
         await daemon.stop();
         resolveStop();
       };
       process.once('SIGINT', shutdown);
       process.once('SIGTERM', shutdown);
+      if (watchParentStdin) {
+        // If parent desktop process crashes or is SIGKILLed, stdin reaches EOF -> stop cleanly with zero orphans (H4).
+        process.stdin.resume();
+        process.stdin.once('end', shutdown);
+        process.stdin.once('close', shutdown);
+      }
     });
     return 0;
   }

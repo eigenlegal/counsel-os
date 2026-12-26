@@ -1,13 +1,17 @@
 import { spawn, type ChildProcess } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { existsSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { app, BrowserWindow, dialog, ipcMain, shell } from 'electron';
-import { isSafeExternalUrl, resolveSafeDesktopOpenPath } from './security';
+import { app, BrowserWindow, dialog, ipcMain, session, shell, type IpcMainInvokeEvent } from 'electron';
+import { counselHome, writeFileAtomic } from '@counsel-os/platform';
+import { isAllowedAppOrigin, isSafeExternalUrl, resolveSafeDesktopOpenPath } from './security';
 
 let mainWindow: BrowserWindow | null = null;
 let daemonProc: ChildProcess | null = null;
+let intentionallyStoppingDaemon = false;
+let isQuitting = false;
+const daemonLogs: string[] = [];
 
 interface DaemonConnection {
   url: string;
@@ -18,65 +22,281 @@ interface DaemonConnection {
 
 let activeConn: DaemonConnection | null = null;
 
-function defaultWorkspace(): string {
-  return process.env['COUNSEL_OS_WORKSPACE'] ?? join(homedir(), 'Documents', 'Counsel OS');
+function desktopStatePath(): string {
+  return join(counselHome(), 'desktop-state.json');
 }
 
-async function waitForHealth(url: string, timeoutMs = 15_000): Promise<void> {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    try {
-      const res = await fetch(`${url}/health`, { signal: AbortSignal.timeout(1000) });
-      if (res.ok) return;
-    } catch {
-      /* retry */
+function loadSavedWorkspace(): string | null {
+  try {
+    const raw = readFileSync(desktopStatePath(), 'utf8');
+    const parsed = JSON.parse(raw) as { workspaceRoot?: unknown };
+    if (typeof parsed.workspaceRoot === 'string' && parsed.workspaceRoot.trim()) {
+      return parsed.workspaceRoot.trim();
     }
-    await new Promise(r => setTimeout(r, 150));
+  } catch {
+    /* first run */
   }
-  throw new Error('Timed out waiting for local Counsel OS daemon to start.');
+  return null;
+}
+
+function saveWorkspace(workspaceRoot: string): void {
+  try {
+    writeFileAtomic(desktopStatePath(), JSON.stringify({ workspaceRoot }, null, 2), { mode: 0o600, dirMode: 0o700 });
+  } catch {
+    /* non-fatal */
+  }
+}
+
+function defaultWorkspace(): string {
+  return process.env['COUNSEL_OS_WORKSPACE'] ?? loadSavedWorkspace() ?? join(homedir(), 'Documents', 'Counsel OS');
+}
+
+function activeDevOrigin(): string | undefined {
+  if (app.isPackaged) return undefined;
+  const raw = process.env['COUNSEL_DESKTOP_DEV_URL'];
+  if (!raw) return undefined;
+  try {
+    return new URL(raw).origin;
+  } catch {
+    return undefined;
+  }
+}
+
+function assertAuthorizedSender(event: IpcMainInvokeEvent): void {
+  if (!activeConn) throw new Error('Daemon not initialized');
+  const senderUrl = event.senderFrame?.url ?? '';
+  if (!isAllowedAppOrigin(senderUrl, activeConn.url, activeDevOrigin())) {
+    throw new Error(`Rejected IPC call from unauthorized origin: ${senderUrl || '(empty)'}`);
+  }
+}
+
+function pushDaemonLog(line: string): void {
+  daemonLogs.push(line);
+  if (daemonLogs.length > 200) daemonLogs.shift();
+}
+
+function runtimeDir(): string {
+  // Use Electron's runtime app.getAppPath() so bundlers never inline a build-time `src/` directory.
+  return join(app.getAppPath(), 'dist');
+}
+
+function resolveRuntimeAssets(): { cmd: string; argsPrefix: string[]; webDistDir: string } {
+  const exeName = process.platform === 'win32' ? 'counsel-os.exe' : 'counsel-os';
+  const resources = process.resourcesPath ?? '';
+
+  if (app.isPackaged) {
+    const packagedBin = existsSync(join(resources, 'bin', exeName))
+      ? join(resources, 'bin', exeName)
+      : join(resources, exeName);
+    if (!existsSync(packagedBin)) {
+      throw new Error(`Packaged Counsel OS daemon binary not found at ${packagedBin}`);
+    }
+    const packagedWeb = join(resources, 'web-dist');
+    return {
+      cmd: packagedBin,
+      argsPrefix: [],
+      webDistDir: existsSync(packagedWeb) ? packagedWeb : '',
+    };
+  }
+
+  // Dev / unpacked mode: prefer explicit COUNSEL_OS_BIN or compiled dist/bin/counsel-os, else bun + CLI source.
+  const baseDir = runtimeDir();
+  const webDistDir = resolve(baseDir, '../../web/dist');
+  const overrideBin = process.env['COUNSEL_OS_BIN'];
+  const localCompiled = resolve(baseDir, 'bin', exeName);
+  const cliEntry = resolve(baseDir, '../../cli/src/index.ts');
+
+  if (overrideBin && existsSync(overrideBin)) {
+    return { cmd: overrideBin, argsPrefix: [], webDistDir: existsSync(webDistDir) ? webDistDir : '' };
+  }
+  if (existsSync(localCompiled)) {
+    return { cmd: localCompiled, argsPrefix: [], webDistDir: existsSync(webDistDir) ? webDistDir : '' };
+  }
+  const bunBin = process.env['COUNSEL_OS_BUN'] ?? 'bun';
+  return {
+    cmd: bunBin,
+    argsPrefix: [cliEntry],
+    webDistDir: existsSync(webDistDir) ? webDistDir : '',
+  };
+}
+
+async function verifyDaemonIdentity(url: string, token: string): Promise<void> {
+  const res = await fetch(`${url}/rpc`, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${token}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({ id: 'desktop-ping', method: 'workspace.info' }),
+    signal: AbortSignal.timeout(5000),
+  });
+  if (!res.ok) {
+    throw new Error(`Local daemon failed authentication handshake (HTTP ${res.status}).`);
+  }
+  const body = (await res.json()) as { ok?: boolean };
+  if (!body.ok) {
+    throw new Error('Local daemon rejected desktop authentication handshake.');
+  }
 }
 
 async function startLocalDaemon(workspaceRoot: string): Promise<DaemonConnection> {
   const token = randomBytes(32).toString('hex');
-  const port = Number(process.env['COUNSEL_OS_PORT'] ?? 7431);
-  const webDistDir = resolve(import.meta.dirname, '../../web/dist');
-  const cliEntry = resolve(import.meta.dirname, '../../cli/src/index.ts');
-  const packagedBin = join(process.resourcesPath ?? '', 'counsel-os');
+  const requestedPort = process.env['COUNSEL_OS_PORT'] ?? '0';
+  const { cmd, argsPrefix, webDistDir } = resolveRuntimeAssets();
 
-  const cmd = existsSync(packagedBin) ? packagedBin : 'bun';
-  const args = existsSync(packagedBin)
-    ? ['serve', '--workspace', workspaceRoot, '--port', String(port)]
-    : [cliEntry, 'serve', '--workspace', workspaceRoot, '--port', String(port)];
+  const args = [
+    ...argsPrefix,
+    'serve',
+    '--workspace',
+    workspaceRoot,
+    '--port',
+    requestedPort,
+    '--stdin-token',
+    ...(process.env['COUNSEL_OS_FAKE_DAEMON'] === '1' ? ['--fake'] : []),
+  ];
 
-  // Pass token & webDistDir via environment (never CLI argv so `ps` cannot read the token).
-  daemonProc = spawn(cmd, args, {
-    stdio: ['ignore', 'pipe', 'pipe'],
+  intentionallyStoppingDaemon = false;
+  // Pass token exclusively over stdin (never argv or env) and keep stdin open so OS EOF kills daemon on crash (H4, L6).
+  const proc = spawn(cmd, args, {
+    stdio: ['pipe', 'pipe', 'pipe'],
     env: {
       ...process.env,
-      COUNSEL_OS_DAEMON_TOKEN: token,
-      COUNSEL_OS_WEB_DIST: existsSync(webDistDir) ? webDistDir : '',
+      COUNSEL_OS_WEB_DIST: webDistDir,
     },
   });
+  daemonProc = proc;
 
-  const url = `http://127.0.0.1:${port}`;
-  await waitForHealth(url);
-  return { url, wsUrl: `ws://127.0.0.1:${port}/ws`, token, workspaceRoot };
+  const readyInfo = await new Promise<{ port: number; url: string; wsUrl: string }>((resolveReady, rejectReady) => {
+    let stdoutBuf = '';
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (!settled) {
+        settled = true;
+        rejectReady(new Error(`Timed out waiting for local Counsel OS daemon to start.\n${daemonLogs.slice(-10).join('\n')}`));
+      }
+    }, 15_000);
+
+    const fail = (err: Error) => {
+      if (!settled) {
+        settled = true;
+        clearTimeout(timer);
+        rejectReady(err);
+      }
+    };
+
+    proc.on('error', err => {
+      pushDaemonLog(`[spawn error] ${err.message}`);
+      fail(new Error(`Failed to launch Counsel OS engine (${cmd}): ${err.message}`));
+    });
+
+    proc.stdout?.on('data', (chunk: Buffer) => {
+      const text = chunk.toString('utf8');
+      stdoutBuf += text;
+      const lines = stdoutBuf.split('\n');
+      stdoutBuf = lines.pop() ?? '';
+      for (const line of lines) {
+        pushDaemonLog(line);
+        if (!settled && line.startsWith('COUNSEL_DAEMON_READY ')) {
+          try {
+            const parsed = JSON.parse(line.slice('COUNSEL_DAEMON_READY '.length)) as {
+              port: number;
+              url: string;
+              wsUrl: string;
+            };
+            settled = true;
+            clearTimeout(timer);
+            resolveReady(parsed);
+          } catch (err) {
+            fail(err instanceof Error ? err : new Error(String(err)));
+          }
+        }
+      }
+    });
+
+    proc.stderr?.on('data', (chunk: Buffer) => {
+      const text = chunk.toString('utf8').trim();
+      if (text) {
+        pushDaemonLog(`[stderr] ${text}`);
+        console.error(`[counsel-daemon] ${text}`);
+      }
+    });
+
+    proc.on('exit', (code, signal) => {
+      const detail = `code=${code ?? 'null'} signal=${signal ?? 'null'}`;
+      pushDaemonLog(`[exit] ${detail}`);
+      if (!settled) {
+        fail(new Error(`Counsel OS daemon exited before ready (${detail}).\n${daemonLogs.slice(-8).join('\n')}`));
+      } else if (!intentionallyStoppingDaemon && !isQuitting) {
+        console.error(`[counsel-desktop] Daemon exited unexpectedly (${detail}); attempting recovery.`);
+        daemonProc = null;
+        if (activeConn) {
+          const prevRoot = activeConn.workspaceRoot;
+          void startLocalDaemon(prevRoot)
+            .then(conn => {
+              activeConn = conn;
+              if (mainWindow && !mainWindow.isDestroyed()) {
+                void mainWindow.loadURL(activeDevOrigin() ? process.env['COUNSEL_DESKTOP_DEV_URL']! : conn.url);
+              }
+            })
+            .catch(err => {
+              dialog.showErrorBox(
+                'Counsel OS Engine Stopped',
+                err instanceof Error ? err.message : String(err),
+              );
+            });
+        }
+      }
+    });
+
+    // Deliver auth token via stdin pipe without closing stdin (open pipe acts as parent liveness monitor).
+    proc.stdin?.write(`${JSON.stringify({ token })}\n`);
+  });
+
+  // Prove the bound server owns our exact token before pointing BrowserWindow at it (H4).
+  await verifyDaemonIdentity(readyInfo.url, token);
+  return { url: readyInfo.url, wsUrl: readyInfo.wsUrl, token, workspaceRoot };
 }
 
-function stopLocalDaemon(): void {
-  if (daemonProc && !daemonProc.killed) {
-    daemonProc.kill('SIGTERM');
-    daemonProc = null;
-  }
+async function stopLocalDaemon(): Promise<void> {
+  const proc = daemonProc;
+  if (!proc) return;
+  intentionallyStoppingDaemon = true;
+  daemonProc = null;
+  if (proc.exitCode !== null || proc.killed) return;
+  await new Promise<void>(resolveStop => {
+    const killTimer = setTimeout(() => {
+      try {
+        proc.kill('SIGKILL');
+      } catch {
+        /* ignore */
+      }
+      resolveStop();
+    }, 3000);
+    proc.once('exit', () => {
+      clearTimeout(killTimer);
+      resolveStop();
+    });
+    try {
+      proc.stdin?.end();
+      proc.kill('SIGTERM');
+    } catch {
+      clearTimeout(killTimer);
+      resolveStop();
+    }
+  });
 }
 
 async function createMainWindow(conn: DaemonConnection): Promise<void> {
-  const preloadPath = resolve(import.meta.dirname, 'preload.js');
+  const preloadPath = resolve(runtimeDir(), 'preload.cjs');
+  const devOrigin = activeDevOrigin();
+
+  const smokeMode = process.env['COUNSEL_OS_SMOKE_QUIT_AFTER_LOAD'] === '1';
   mainWindow = new BrowserWindow({
     width: 1360,
     height: 860,
     minWidth: 960,
     minHeight: 640,
+    show: !smokeMode,
     title: 'Counsel OS',
     titleBarStyle: 'hiddenInset',
     webPreferences: {
@@ -88,31 +308,53 @@ async function createMainWindow(conn: DaemonConnection): Promise<void> {
     },
   });
 
-  // Block untrusted navigations; open http(s) links safely in the OS browser.
+  // Block untrusted navigations and redirects using exact origin matching (H3).
   mainWindow.webContents.setWindowOpenHandler(({ url }) => {
     if (isSafeExternalUrl(url)) void shell.openExternal(url);
     return { action: 'deny' };
   });
-  mainWindow.webContents.on('will-navigate', (event, targetUrl) => {
-    if (!targetUrl.startsWith(conn.url) && !targetUrl.startsWith('http://127.0.0.1:5173')) {
+  const guardNavigation = (event: Electron.Event, targetUrl: string) => {
+    const currentOrigin = activeConn?.url ?? conn.url;
+    if (!isAllowedAppOrigin(targetUrl, currentOrigin, devOrigin)) {
       event.preventDefault();
       if (isSafeExternalUrl(targetUrl)) void shell.openExternal(targetUrl);
     }
-  });
+  };
+  mainWindow.webContents.on('will-navigate', guardNavigation);
+  mainWindow.webContents.on('will-redirect', guardNavigation);
 
-  const devUrl = process.env['COUNSEL_DESKTOP_DEV_URL'];
-  await mainWindow.loadURL(devUrl || conn.url);
+  const loadTarget = !app.isPackaged && process.env['COUNSEL_DESKTOP_DEV_URL'] ? process.env['COUNSEL_DESKTOP_DEV_URL'] : conn.url;
+  await mainWindow.loadURL(loadTarget);
   mainWindow.on('closed', () => {
     mainWindow = null;
   });
+
+  if (smokeMode) {
+    const ok = await mainWindow.webContents.executeJavaScript(
+      `new Promise((resolve) => {
+        const deadline = Date.now() + 8000;
+        const tick = () => {
+          const hasBridge = typeof window.counselDesktop?.getConnection === 'function';
+          const connected = document.body.innerText.includes('Local Engine Connected');
+          if (hasBridge && connected) return resolve({ hasBridge, connected });
+          if (Date.now() > deadline) return resolve({ hasBridge, connected, text: document.body.innerText.slice(0, 300) });
+          setTimeout(tick, 100);
+        };
+        tick();
+      })`,
+    );
+    console.log(`COUNSEL_ELECTRON_SMOKE_OK ${JSON.stringify({ ...ok, daemonPid: daemonProc?.pid ?? null, url: conn.url })}`);
+    app.quit();
+  }
 }
 
-ipcMain.handle('counsel:getConnection', () => {
-  if (!activeConn) throw new Error('Daemon not initialized');
-  return activeConn;
+ipcMain.handle('counsel:getConnection', event => {
+  assertAuthorizedSender(event);
+  return activeConn!;
 });
 
-ipcMain.handle('counsel:openFile', async (_event, relPath: unknown) => {
+ipcMain.handle('counsel:openFile', async (event, relPath: unknown) => {
+  assertAuthorizedSender(event);
   if (!activeConn || typeof relPath !== 'string') {
     return { ok: false, error: 'Invalid path' };
   }
@@ -125,7 +367,8 @@ ipcMain.handle('counsel:openFile', async (_event, relPath: unknown) => {
   }
 });
 
-ipcMain.handle('counsel:chooseWorkspace', async () => {
+ipcMain.handle('counsel:chooseWorkspace', async event => {
+  assertAuthorizedSender(event);
   if (!mainWindow) return { path: null };
   const picked = await dialog.showOpenDialog(mainWindow, {
     title: 'Choose Counsel OS Workspace Folder',
@@ -134,16 +377,80 @@ ipcMain.handle('counsel:chooseWorkspace', async () => {
   return { path: picked.canceled ? null : picked.filePaths[0] ?? null };
 });
 
-app.whenReady().then(async () => {
-  activeConn = await startLocalDaemon(defaultWorkspace());
-  await createMainWindow(activeConn);
+ipcMain.handle('counsel:switchWorkspace', async event => {
+  assertAuthorizedSender(event);
+  if (!mainWindow) return { ok: false, error: 'No window' };
+  const picked = await dialog.showOpenDialog(mainWindow, {
+    title: 'Switch Counsel OS Workspace Folder',
+    properties: ['openDirectory', 'createDirectory'],
+  });
+  const nextPath = picked.canceled ? null : picked.filePaths[0] ?? null;
+  if (!nextPath) return { ok: false, canceled: true };
+  try {
+    await stopLocalDaemon();
+    const nextConn = await startLocalDaemon(nextPath);
+    activeConn = nextConn;
+    saveWorkspace(nextPath);
+    const loadTarget = !app.isPackaged && process.env['COUNSEL_DESKTOP_DEV_URL'] ? process.env['COUNSEL_DESKTOP_DEV_URL'] : nextConn.url;
+    await mainWindow.loadURL(loadTarget);
+    return { ok: true, workspaceRoot: nextPath };
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    dialog.showErrorBox('Failed to Switch Workspace', msg);
+    return { ok: false, error: msg };
+  }
 });
 
-app.on('before-quit', () => {
-  stopLocalDaemon();
-});
+const singleInstance =
+  process.env['COUNSEL_OS_ALLOW_MULTI_INSTANCE'] === '1' ? true : app.requestSingleInstanceLock();
 
-app.on('window-all-closed', () => {
-  stopLocalDaemon();
-  if (process.platform !== 'darwin') app.quit();
-});
+if (!singleInstance) {
+  app.quit();
+} else {
+  app.on('second-instance', () => {
+    if (mainWindow) {
+      if (mainWindow.isMinimized()) mainWindow.restore();
+      mainWindow.focus();
+    } else if (activeConn) {
+      void createMainWindow(activeConn);
+    }
+  });
+
+  app.whenReady().then(async () => {
+    // Deny all browser permissions (camera, microphone, geolocation, notifications) by default (M2).
+    session.defaultSession.setPermissionRequestHandler((_wc, _permission, callback) => callback(false));
+    session.defaultSession.setPermissionCheckHandler(() => false);
+
+    try {
+      activeConn = await startLocalDaemon(defaultWorkspace());
+      await createMainWindow(activeConn);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      console.error('[counsel-desktop] startup failed:', msg);
+      dialog.showErrorBox('Counsel OS Failed to Start', msg);
+      app.quit();
+    }
+  });
+
+  app.on('activate', () => {
+    if (BrowserWindow.getAllWindows().length === 0 && activeConn) {
+      void createMainWindow(activeConn);
+    }
+  });
+
+  app.on('before-quit', event => {
+    if (isQuitting) return;
+    isQuitting = true;
+    if (daemonProc) {
+      event.preventDefault();
+      void stopLocalDaemon().finally(() => app.quit());
+    }
+  });
+
+  app.on('window-all-closed', () => {
+    // On macOS keep the app & daemon alive until explicit Cmd+Q so clicking Dock icon reopens cleanly (H4).
+    if (process.platform !== 'darwin') {
+      app.quit();
+    }
+  });
+}

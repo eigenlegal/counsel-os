@@ -25,7 +25,7 @@ import {
   type ThreadRecord,
 } from '@counsel-os/storage';
 import { classifyTaskByRules } from './classify';
-import { buildEngineTools, type PolicyScopedTool } from './tools';
+import { buildEngineTools, resolveMatterPolicyLive, type PolicyScopedTool } from './tools';
 
 export interface EngineNotification {
   event: string;
@@ -327,7 +327,10 @@ export class CounselEngine {
 
     let policy;
     try {
-      policy = this.db.policyForMatter(thread.matterId, this.workspaceLocality, this.workspace);
+      policy =
+        thread.matterId !== null
+          ? resolveMatterPolicyLive(this.db, this.workspace, thread.matterId, this.workspaceLocality)
+          : this.db.policyForMatter(null, this.workspaceLocality, this.workspace);
     } catch (err) {
       const errId = randomUUID();
       yield { type: 'error', message: err instanceof Error ? err.message : String(err), runId: errId };
@@ -501,6 +504,7 @@ export class CounselEngine {
             this.db.appendEvent(thread.id, 'assistant', { content: assistantText, partial: true }, runId);
           }
           this.db.appendRunEvent(thread.id, runId, ev);
+          this.emit('run.event', { threadId: thread.id, runId, event: ev });
           const status = ac.signal.aborted ? 'cancelled' : 'failed';
           const finished = this.db.updateRun(runId, {
             status,
@@ -530,6 +534,7 @@ export class CounselEngine {
         const status = ac.signal.aborted ? 'cancelled' : 'failed';
         const errEv: RunEvent = { type: 'error', message: msg };
         this.db.appendRunEvent(thread.id, runId, errEv);
+        this.emit('run.event', { threadId: thread.id, runId, event: errEv });
         const finished = this.db.updateRun(runId, { status, error: msg, finishedAt: new Date().toISOString() });
         finalized = true;
         this.emit('run.finished', finished);
@@ -543,6 +548,7 @@ export class CounselEngine {
       const status = ac.signal.aborted && !timedOut ? 'cancelled' : 'failed';
       const errEv: RunEvent = { type: 'error', message: msg };
       this.db.appendRunEvent(thread.id, runId, errEv);
+      this.emit('run.event', { threadId: thread.id, runId, event: errEv });
       const finished = this.db.updateRun(runId, { status, error: msg, finishedAt: new Date().toISOString() });
       finalized = true;
       this.emit('run.finished', finished);

@@ -64,6 +64,10 @@ export class ProviderRouter {
     this.defaultId = id;
   }
 
+  getDefaultId(): string | null {
+    return this.defaultId;
+  }
+
   route(opts: {
     requestedId?: string;
     task?: TaskId;

@@ -493,8 +493,18 @@ export class StateDb {
       let locality = stricterLocality(m.locality, workspaceDefault);
       let interactionMode = m.interactionMode;
       if (workspace) {
-        const mdPath = `matters/${matterId}/matter.md`;
-        if (workspace.exists(mdPath)) {
+        const folded = foldSegment(matterId);
+        const candidates: string[] = [];
+        for (const entry of workspace.list('matters')) {
+          const entryId = foldSegment(entry.path.slice('matters/'.length).replace(/\.md$/i, ''));
+          if (entryId !== folded) continue;
+          if (entry.kind === 'dir' && workspace.exists(`${entry.path}/matter.md`)) {
+            candidates.push(`${entry.path}/matter.md`);
+          } else if (entry.kind === 'file' && entry.path.toLowerCase().endsWith('.md')) {
+            candidates.push(entry.path);
+          }
+        }
+        for (const mdPath of candidates) {
           const { frontmatter } = parseFrontmatter(workspace.readText(mdPath));
           const parsedLoc = MatterLocality.safeParse(frontmatter['locality']);
           const staysLocalFlag =

@@ -149,4 +149,118 @@ describe('@counsel-os/daemon', () => {
       rmSync(homeDir, { recursive: true, force: true });
     }
   });
+
+  test('Gate 3 regressions: reusePort=false (H5), matter_mismatch (C3), error run.event (H1), credential check (H9), text preview (M6), upload sanitization (M5), defaultProviderId (M7), connector secret (M11)', async () => {
+    const headers = { Authorization: `Bearer ${daemon.token}`, 'Content-Type': 'application/json' };
+    const rpc = async (method: string, params?: unknown) =>
+      (await (
+        await fetch(`${daemon.url}/rpc`, {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({ id: `req-${Math.random()}`, method, params }),
+        })
+      ).json()) as { ok: boolean; code?: string; message?: string; result?: unknown };
+
+    // H5: second daemon on the exact same port fails with EADDRINUSE instead of sharing port
+    let secondBindFailed = false;
+    try {
+      const d2 = await startDaemon({ workspaceRoot: root, port: daemon.port, secrets: memoryStore() });
+      await d2.stop();
+    } catch {
+      secondBindFailed = true;
+    }
+    expect(secondBindFailed).toBe(true);
+
+    // M7: workspace.info exposes defaultProviderId
+    const info = await rpc('workspace.info');
+    expect(info.ok).toBe(true);
+    expect((info.result as { defaultProviderId: string | null }).defaultProviderId).toBeTruthy();
+
+    // C3: runs.start rejects when expectedMatterId disagrees with thread.matterId
+    const mA = (await rpc('matters.create', { title: 'Alpha Standard' })).result as { id: string };
+    const mB = (await rpc('matters.create', { title: 'Beta Local', locality: 'local_only' })).result as { id: string };
+    const tA = (await rpc('threads.create', { matterId: mA.id, title: 'Alpha thread' })).result as { id: string };
+    const mismatch = await rpc('runs.start', {
+      threadId: tA.id,
+      message: 'Secret local prompt',
+      expectedMatterId: mB.id,
+    });
+    expect(mismatch.ok).toBe(false);
+    expect(mismatch.code).toBe('matter_mismatch');
+
+    // H9: providers.configure refuses openai/gpt-5 without an API key and azure/gpt-5 without resourceName
+    const noOpenAiKey = await rpc('providers.configure', { id: 'openai/gpt-5' });
+    expect(noOpenAiKey.ok).toBe(false);
+    const noAzureRes = await rpc('providers.configure', { id: 'azure/gpt-5', apiKey: 'az-key' });
+    expect(noAzureRes.ok).toBe(false);
+
+    // M5: NDA~1.docx and >140-char .docx upload cleanly preserving .docx extension
+    const docx = buildDocx({ blocks: [{ runs: ['Short body.'] }] });
+    const tildeRes = await fetch(`${daemon.url}/files/upload?matterId=${encodeURIComponent(mA.id)}&name=${encodeURIComponent('NDA~1.docx')}`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${daemon.token}` },
+      body: docx,
+    });
+    expect(tildeRes.status).toBe(200);
+    const tildeBody = (await tildeRes.json()) as { path: string };
+    expect(tildeBody.path.endsWith('NDA-1.docx')).toBe(true);
+
+    const longName = `${'a'.repeat(180)}.docx`;
+    const longRes = await fetch(`${daemon.url}/files/upload?matterId=${encodeURIComponent(mA.id)}&name=${encodeURIComponent(longName)}`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${daemon.token}` },
+      body: docx,
+    });
+    expect(longRes.status).toBe(200);
+    const longBody = (await longRes.json()) as { path: string };
+    expect(longBody.path.endsWith('.docx')).toBe(true);
+
+    // M6: documents.extract reads .md files cleanly
+    const mdPreview = await rpc('documents.extract', { path: `matters/${mA.id}/matter.md` });
+    expect(mdPreview.ok).toBe(true);
+    expect((mdPreview.result as { body: string }).body).toContain('Alpha Standard');
+
+    // M11: connectors.setSecret updates CourtListener live status to connected
+    const setSec = await rpc('connectors.setSecret', { id: 'courtlistener', secret: 'cl-token-test' });
+    expect(setSec.ok).toBe(true);
+    const clRow = (setSec.result as Array<{ id: string; connected: boolean }>).find(c => c.id === 'courtlistener');
+    expect(clRow?.connected).toBe(true);
+
+    // H1: failing run emits run.event { type: 'error' } before run.finished
+    const errDaemon = await startDaemon({
+      workspaceRoot: root,
+      drivers: [new FakeDriver([{ error: '401 Unauthorized API key' }])],
+      secrets: memoryStore(),
+    });
+    try {
+      const ws = new WebSocket(errDaemon.wsUrl);
+      const seen: Array<{ event?: string; payload?: unknown }> = [];
+      await new Promise<void>((resolve, reject) => {
+        ws.onopen = () => ws.send(JSON.stringify({ type: 'auth', token: errDaemon.token }));
+        ws.onerror = reject;
+        ws.onmessage = ev => {
+          const msg = JSON.parse(String(ev.data)) as { event?: string; id?: string; ok?: boolean; result?: { id: string }; payload?: unknown };
+          seen.push(msg);
+          if (msg.event === 'auth.ok') {
+            ws.send(JSON.stringify({ id: 'th', method: 'threads.create', params: { title: 'Err Thread' } }));
+          } else if (msg.id === 'th' && msg.ok) {
+            ws.send(JSON.stringify({ id: 'rn', method: 'runs.start', params: { threadId: msg.result!.id, message: 'Hi' } }));
+          } else if (msg.event === 'run.finished') {
+            resolve();
+          }
+        };
+      });
+      ws.close();
+      expect(
+        seen.some(
+          m =>
+            m.event === 'run.event' &&
+            (m.payload as { event?: { type?: string; message?: string } })?.event?.type === 'error' &&
+            (m.payload as { event?: { message?: string } })?.event?.message?.includes('401'),
+        ),
+      ).toBe(true);
+    } finally {
+      await errDaemon.stop();
+    }
+  });
 });

@@ -3,11 +3,15 @@
   "version": "2.0.0-alpha.0",
   "private": true,
   "type": "module",
-  "main": "./dist/main.js",
+  "main": "./dist/main.cjs",
   "scripts": {
     "typecheck": "tsc --noEmit -p tsconfig.json",
     "test": "bun test src",
-    "build": "bun build src/main.ts --target=node --external electron --outdir dist && bun build src/preload.ts --target=node --external electron --outdir dist",
+    "build:app": "bun build src/main.ts --target=node --format=cjs --external electron --outfile dist/main.cjs && bun build src/preload.ts --target=node --format=cjs --external electron --outfile dist/preload.cjs",
+    "build:daemon": "bun build ../cli/src/index.ts --compile --outfile dist/bin/counsel-os",
+    "build": "bun run build:app",
+    "package:mac": "bun run --cwd ../web build && bun run build:app && bun run build:daemon && electron-builder --mac",
+    "package:win": "bun run --cwd ../web build && bun run build:app && bun build ../cli/src/index.ts --compile --outfile dist/bin/counsel-os.exe && electron-builder --win",
     "start": "electron ."
   },
   "dependencies": {
@@ -15,6 +19,7 @@
     "@counsel-os/platform": "workspace:*"
   },
   "devDependencies": {
-    "electron": "^35.2.0"
+    "electron": "^35.2.0",
+    "electron-builder": "^26.0.12"
   }
 }

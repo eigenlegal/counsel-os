@@ -25,7 +25,7 @@ import {
   openDocx,
   redlineOutputName,
 } from '@counsel-os/documents';
-import { CounselEngine } from '@counsel-os/engine';
+import { CounselEngine, resolveMatterPolicyLive } from '@counsel-os/engine';
 import {
   counselHome,
   keyIdFor,
@@ -37,7 +37,7 @@ import {
   type SecretStore,
 } from '@counsel-os/platform';
 import { createDirectDriver, probeProviders, type ProviderDriver } from '@counsel-os/providers';
-import { WorkspaceConflictError } from '@counsel-os/storage';
+import { WorkspaceConflictError, WorkspaceStore } from '@counsel-os/storage';
 
 export const DAEMON_VERSION = '2.0.0-alpha.0';
 const MAX_UPLOAD_BYTES = 25_000_000;
@@ -81,11 +81,18 @@ export function loadPersistedRuntimeConfig(
   for (const entry of cfg.providers) {
     try {
       const apiKey = readKey(secrets, entry.id, { baseURL: entry.baseURL }) ?? undefined;
+      const baseKeyId = keyIdFor(entry.id, { baseURL: entry.baseURL });
+      const extraSecrets: Record<string, string> = {};
+      for (const field of ['apiKey', 'accessKeyId', 'secretAccessKey', 'sessionToken']) {
+        const val = secrets.get(`${baseKeyId}:${field}`);
+        if (val) extraSecrets[field] = val;
+      }
       drivers.push(
         createDirectDriver(entry.id, {
           apiKey,
           baseURL: entry.baseURL,
           extra: entry.extra,
+          ...(Object.keys(extraSecrets).length > 0 ? { secrets: extraSecrets } : {}),
           env,
         }),
       );
@@ -97,6 +104,11 @@ export function loadPersistedRuntimeConfig(
     env,
     initialEnabled: cfg.connectors,
     courtListenerToken: secrets.get('courtlistener') ?? undefined,
+    webSearch: {
+      braveApiKey: secrets.get('brave') ?? undefined,
+      tavilyApiKey: secrets.get('tavily') ?? undefined,
+      exaApiKey: secrets.get('exa') ?? undefined,
+    },
   });
   return {
     drivers,
@@ -162,15 +174,20 @@ function mimeForExt(ext: string): string {
   }
 }
 
-/** Preserves Unicode letters/digits while preventing path separators, control chars, and overly long filenames (M8). */
+/** Preserves Unicode letters/digits and file extension while preventing path separators, 8.3 tilde names, control chars, and overly long filenames (M5, M8). */
 function sanitizeFilename(raw: string): string {
   const base = raw.split(/[/\\]/).pop() ?? 'document.bin';
   const cleaned = base
     .normalize('NFC')
     .replace(/[\u0000-\u001f\u007f<>:"|?*]/g, '_')
-    .replace(/^[. ]+|[. ]+$/g, '')
-    .slice(0, 140);
-  return cleaned || 'document.bin';
+    .replace(/~/g, '-')
+    .replace(/^[. ]+|[. ]+$/g, '');
+  if (!cleaned) return 'document.bin';
+  if (cleaned.length <= 140) return cleaned;
+  const ext = extname(cleaned).slice(0, 20);
+  const stemBudget = Math.max(1, 140 - ext.length);
+  const stem = cleaned.slice(0, cleaned.length - ext.length).slice(0, stemBudget).replace(/[. ]+$/g, '') || 'document';
+  return `${stem}${ext}`;
 }
 
 function contentDispositionHeader(name: string): string {
@@ -199,6 +216,7 @@ export async function dispatchRpc(
           workspaceRoot: engine.workspace.root,
           mattersCount: engine.db.listMatters().length,
           pendingApprovals: engine.listApprovals('pending').length,
+          defaultProviderId: engine.router.getDefaultId(),
           providers: engine.router.list().map(d => ({
             id: d.id,
             vendor: d.vendor,
@@ -273,13 +291,23 @@ export async function dispatchRpc(
             message: z.string().min(1),
             providerId: z.string().optional(),
             task: TaskId.optional(),
+            expectedMatterId: z.string().nullable().optional(),
           })
           .parse(req.params);
 
-        // Validate thread + pre-dispatch policy synchronously so we return runId IMMEDIATELY without waiting for the first model token (M1).
+        // Validate thread + expectedMatterId + live policy synchronously so we return runId IMMEDIATELY without waiting for the first model token (C3, H7, M1).
         const thread = engine.db.getThread(input.threadId);
         if (!thread) return fail('not_found', `unknown thread: ${input.threadId}`);
-        const policy = engine.db.policyForMatter(thread.matterId, engine.getWorkspaceLocality(), engine.workspace);
+        if (input.expectedMatterId !== undefined && thread.matterId !== input.expectedMatterId) {
+          return fail(
+            'matter_mismatch',
+            `Active matter changed before message was sent (expected ${input.expectedMatterId ?? 'none'}, thread belongs to ${thread.matterId ?? 'none'}).`,
+          );
+        }
+        const policy =
+          thread.matterId !== null
+            ? resolveMatterPolicyLive(engine.db, engine.workspace, thread.matterId, engine.getWorkspaceLocality())
+            : engine.db.policyForMatter(null, engine.getWorkspaceLocality(), engine.workspace);
         // Verify provider routing up front so policy errors fail synchronously.
         engine.router.route({ requestedId: input.providerId, task: input.task, locality: policy.locality });
 
@@ -351,22 +379,35 @@ export async function dispatchRpc(
             apiKey: z.string().optional(),
             baseURL: z.string().optional(),
             extra: z.record(z.string(), z.string()).optional(),
+            secrets: z.record(z.string(), z.string()).optional(),
             makeDefault: z.boolean().optional(),
           })
           .parse(req.params);
 
-        // Use exact keyIdFor scoping & validate/build driver BEFORE persisting key or config (H4, H5).
+        // Use exact keyIdFor scoping & validate/build driver BEFORE persisting key or config (H4, H5, H9).
+        const baseKeyId = keyIdFor(input.id, { baseURL: input.baseURL });
         const existingKey = readKey(secrets, input.id, { baseURL: input.baseURL }) ?? undefined;
         const effectiveKey = input.apiKey ?? existingKey;
+        const mergedSecrets: Record<string, string> = {};
+        for (const field of ['apiKey', 'accessKeyId', 'secretAccessKey', 'sessionToken']) {
+          const val = input.secrets?.[field] ?? secrets.get(`${baseKeyId}:${field}`) ?? undefined;
+          if (val) mergedSecrets[field] = val;
+        }
         const driver = createDirectDriver(input.id, {
           apiKey: effectiveKey,
           baseURL: input.baseURL,
           extra: input.extra,
+          ...(Object.keys(mergedSecrets).length > 0 ? { secrets: mergedSecrets } : {}),
           env,
         });
 
         if (input.apiKey) {
-          secrets.set(keyIdFor(input.id, { baseURL: input.baseURL }), input.apiKey);
+          secrets.set(baseKeyId, input.apiKey);
+        }
+        if (input.secrets) {
+          for (const [k, v] of Object.entries(input.secrets)) {
+            if (v.trim()) secrets.set(`${baseKeyId}:${k}`, v.trim());
+          }
         }
         engine.router.register(driver);
         if (input.makeDefault) engine.router.setDefault(driver.id);
@@ -401,6 +442,25 @@ export async function dispatchRpc(
         return ok(updated);
       }
 
+      case 'connectors.setSecret': {
+        const { id, secret } = z
+          .object({ id: z.enum(['courtlistener', 'brave', 'tavily', 'exa']), secret: z.string() })
+          .parse(req.params);
+        const trimmed = secret.trim();
+        if (trimmed) secrets.set(id, trimmed);
+        else secrets.delete(id);
+        if (id === 'courtlistener') {
+          connectors.setCourtListenerToken(trimmed || undefined);
+        } else if (id === 'brave') {
+          connectors.setWebSearchConfig({ braveApiKey: trimmed || undefined });
+        } else if (id === 'tavily') {
+          connectors.setWebSearchConfig({ tavilyApiKey: trimmed || undefined });
+        } else if (id === 'exa') {
+          connectors.setWebSearchConfig({ exaApiKey: trimmed || undefined });
+        }
+        return ok(connectors.list());
+      }
+
       case 'docket.sweep': {
         const { windowDays } = z.object({ windowDays: z.number().int().min(1).max(365).optional() }).parse(req.params ?? {});
         return ok(engine.docket(windowDays ?? 60));
@@ -411,6 +471,15 @@ export async function dispatchRpc(
         const bytes = engine.workspace.readBytes(path);
         const ext = extname(path).slice(1).toLowerCase();
         if (isImageName(path)) return ok(extractImage(Buffer.from(bytes), path));
+        if (WorkspaceStore.isTextFile(path)) {
+          const text = new TextDecoder('utf-8').decode(bytes);
+          return ok({
+            body: text,
+            textStatus: text.trim() ? 'ready' : 'unavailable',
+            mediaType: ext === 'md' ? 'text/markdown; charset=utf-8' : 'text/plain; charset=utf-8',
+            extraction: { parser: 'plain-text', notes: [], sections: [] },
+          });
+        }
         return ok(await extractDocument(bytes, ext));
       }
 
@@ -532,6 +601,7 @@ export async function startDaemon(opts: DaemonOptions): Promise<RunningDaemon> {
     server = Bun.serve<WsData>({
       hostname: '127.0.0.1',
       port: opts.port ?? 0,
+      reusePort: false,
       development: false,
       maxRequestBodySize: MAX_UPLOAD_BYTES,
       error(err) {
@@ -617,6 +687,10 @@ export async function startDaemon(opts: DaemonOptions): Promise<RunningDaemon> {
 
         if (url.pathname === '/files/upload' && req.method === 'POST') {
           if (!authOk(req)) return Response.json({ error: 'unauthorized' }, { status: 401, headers: cors });
+          const contentLen = Number(req.headers.get('content-length') ?? '0');
+          if (Number.isFinite(contentLen) && contentLen > MAX_UPLOAD_BYTES) {
+            return Response.json({ error: 'File exceeds the 25 MB upload limit.' }, { status: 413, headers: cors });
+          }
           const matterId = url.searchParams.get('matterId');
           const rawName = url.searchParams.get('name') ?? 'upload.docx';
           if (!matterId || !engine.db.getMatter(matterId)) {
@@ -624,14 +698,24 @@ export async function startDaemon(opts: DaemonOptions): Promise<RunningDaemon> {
           }
           const buf = new Uint8Array(await req.arrayBuffer());
           if (buf.byteLength === 0 || buf.byteLength > MAX_UPLOAD_BYTES) {
-            return Response.json({ error: 'file must be between 1 byte and 25 MB' }, { status: 400, headers: cors });
+            return Response.json(
+              { error: 'File must be between 1 byte and 25 MB.' },
+              { status: buf.byteLength > MAX_UPLOAD_BYTES ? 413 : 400, headers: cors },
+            );
           }
           const safeName = sanitizeFilename(rawName);
           let relPath = `matters/${matterId}/originals/${safeName}`;
-          if (engine.workspace.exists(relPath)) {
-            relPath = `matters/${matterId}/originals/${Date.now()}-${safeName}`;
+          try {
+            if (engine.workspace.exists(relPath)) {
+              relPath = `matters/${matterId}/originals/${Date.now()}-${safeName}`;
+            }
+            engine.workspace.writeBytesExclusive(relPath, buf);
+          } catch (err) {
+            return Response.json(
+              { error: err instanceof Error ? err.message : 'Could not save uploaded file.' },
+              { status: 400, headers: cors },
+            );
           }
-          engine.workspace.writeBytesExclusive(relPath, buf);
           await engine.db.indexFile(engine.workspace, relPath).catch(() => {});
           return Response.json({ path: relPath, bytes: buf.byteLength }, { headers: cors });
         }
@@ -658,6 +742,23 @@ export async function startDaemon(opts: DaemonOptions): Promise<RunningDaemon> {
 
         if (opts.webDistDir && req.method === 'GET') {
           const distRoot = realpathSync(resolve(opts.webDistDir));
+          const boundPort = srv.port;
+          const securityHeaders: Record<string, string> = {
+            'Content-Security-Policy': [
+              "default-src 'self'",
+              "script-src 'self'",
+              "style-src 'self' 'unsafe-inline'",
+              "img-src 'self' data: blob:",
+              "font-src 'self' data:",
+              `connect-src 'self' http://127.0.0.1:${boundPort} ws://127.0.0.1:${boundPort}`,
+              "frame-ancestors 'none'",
+              "base-uri 'self'",
+              "form-action 'self'",
+            ].join('; '),
+            'X-Frame-Options': 'DENY',
+            'X-Content-Type-Options': 'nosniff',
+            'Referrer-Policy': 'no-referrer',
+          };
           const rel = url.pathname === '/' ? 'index.html' : url.pathname.replace(/^\/+/, '');
           const candidate = resolve(distRoot, rel);
           if (
@@ -668,14 +769,18 @@ export async function startDaemon(opts: DaemonOptions): Promise<RunningDaemon> {
             const realCandidate = realpathSync(candidate);
             if (realCandidate === distRoot || realCandidate.startsWith(`${distRoot}${sep}`)) {
               return new Response(Bun.file(realCandidate), {
-                headers: { 'Content-Type': mimeForExt(extname(realCandidate)), 'X-Content-Type-Options': 'nosniff' },
+                headers: { ...securityHeaders, 'Content-Type': mimeForExt(extname(realCandidate)) },
               });
             }
+          }
+          // Missing asset paths or files with extensions must return 404, not index.html (L5).
+          if (url.pathname.startsWith('/assets/') || Boolean(extname(url.pathname))) {
+            return new Response('Not found', { status: 404, headers: securityHeaders });
           }
           const fallback = join(distRoot, 'index.html');
           if (existsSync(fallback)) {
             return new Response(Bun.file(fallback), {
-              headers: { 'Content-Type': 'text/html; charset=utf-8' },
+              headers: { ...securityHeaders, 'Content-Type': 'text/html; charset=utf-8' },
             });
           }
         }
@@ -722,13 +827,17 @@ export async function startDaemon(opts: DaemonOptions): Promise<RunningDaemon> {
             }
             return;
           }
+          const reqId =
+            parsed && typeof parsed === 'object' && typeof (parsed as { id?: unknown }).id === 'string'
+              ? (parsed as { id: string }).id
+              : '';
           if (!ws.data.authenticated) {
-            ws.send(JSON.stringify({ id: '', ok: false, code: 'unauthorized', message: 'authenticate first' }));
+            ws.send(JSON.stringify({ id: reqId, ok: false, code: 'unauthorized', message: 'authenticate first' }));
             return;
           }
           const req = RpcRequest.safeParse(parsed);
           if (!req.success) {
-            ws.send(JSON.stringify({ id: '', ok: false, code: 'bad_request', message: req.error.message }));
+            ws.send(JSON.stringify({ id: reqId, ok: false, code: 'bad_request', message: req.error.message }));
             return;
           }
           const resp = await dispatchRpc(req.data, { engine, connectors, secrets, env });

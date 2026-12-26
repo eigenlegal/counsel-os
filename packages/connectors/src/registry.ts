@@ -31,6 +31,23 @@ export class ConnectorRegistry {
     }
   }
 
+  setCourtListenerToken(token: string | undefined): void {
+    this.opts.courtListenerToken = token?.trim() || undefined;
+  }
+
+  getCourtListenerToken(): string | undefined {
+    const env = this.opts.env ?? process.env;
+    return this.opts.courtListenerToken ?? env['COURTLISTENER_API_TOKEN'];
+  }
+
+  setWebSearchConfig(cfg: Partial<WebSearchConfig>): void {
+    this.opts.webSearch = { ...(this.opts.webSearch ?? {}), ...cfg };
+  }
+
+  getWebSearchConfig(): WebSearchConfig {
+    return this.opts.webSearch ?? {};
+  }
+
   snapshot(): Record<string, boolean> {
     return Object.fromEntries(this.enabled.entries());
   }

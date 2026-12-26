@@ -699,7 +699,9 @@ export function buildEngineTools(ctx: ToolAssemblyContext): ToolDef[] {
       description: 'Search U.S. federal and state court opinions via Free Law Project / CourtListener.',
       inputSchema: CourtListenerQuery,
       execute: async (input: z.infer<typeof CourtListenerQuery>, execCtx) => {
-        const res = await searchCourtListener(input, execCtx.signal);
+        const res = await searchCourtListener(input, execCtx.signal, {
+          apiToken: ctx.connectors?.getCourtListenerToken(),
+        });
         for (const hit of res.hits.slice(0, 3)) {
           ctx.onCitation?.({ sourceId: `courtlistener:${hit.url}`, title: hit.caseName, url: hit.url });
         }
@@ -756,7 +758,8 @@ export function buildEngineTools(ctx: ToolAssemblyContext): ToolDef[] {
       connectorId: 'web_search',
       description: 'Search the public web for current regulatory guidance or legal developments.',
       inputSchema: WebSearchQuery,
-      execute: async (input: z.infer<typeof WebSearchQuery>, execCtx) => runWebSearch(input, execCtx.signal),
+      execute: async (input: z.infer<typeof WebSearchQuery>, execCtx) =>
+        runWebSearch(input, execCtx.signal, ctx.connectors?.getWebSearchConfig()),
     },
     ...(ctx.extraTools ?? []),
   ];
@@ -801,14 +804,29 @@ export function buildEngineTools(ctx: ToolAssemblyContext): ToolDef[] {
             }
           }
 
-          // Supervised mode: check for a single-use approved tool_call grant; otherwise create pending approval (H6, M4).
+          // Supervised mode: check for a single-use approved tool_call grant; otherwise create pending approval (H6, M4, M12).
           if (
             effectiveMode === 'supervised' &&
             tool.name !== 'propose_update' &&
             (tool.mutating || tool.locality === 'cloud')
           ) {
-            const signature = JSON.stringify({ tool: tool.name, input });
-            if (!ctx.db.consumeApprovedToolCall(ctx.threadId, signature)) {
+            const canonicalize = (v: unknown): unknown => {
+              if (Array.isArray(v)) return v.map(canonicalize);
+              if (v && typeof v === 'object') {
+                return Object.fromEntries(
+                  Object.keys(v as Record<string, unknown>)
+                    .sort()
+                    .map(k => [k, canonicalize((v as Record<string, unknown>)[k])]),
+                );
+              }
+              return v;
+            };
+            const signature = JSON.stringify({ tool: tool.name, input: canonicalize(input) });
+            const toolOnlySig = JSON.stringify({ tool: tool.name });
+            if (
+              !ctx.db.consumeApprovedToolCall(ctx.threadId, signature) &&
+              !ctx.db.consumeApprovedToolCall(ctx.threadId, toolOnlySig)
+            ) {
               const approval = ctx.db.createApproval({
                 threadId: ctx.threadId,
                 runId: ctx.runId,

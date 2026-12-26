@@ -314,4 +314,26 @@ describe('@counsel-os/engine', () => {
       engine.close();
     }
   });
+
+  test('H7: single-file matter switched live to stays_local refuses cloud dispatch immediately', async () => {
+    const cloud = new FakeDriver([{ text: 'cloud answer' }], { id: 'openai/gpt-5', capabilities: { locality: 'cloud' } });
+    const engine = new CounselEngine({ workspaceRoot: root, drivers: [cloud] });
+    try {
+      // Create a single-file matter on disk and sync it into DB
+      engine.workspace.writeText('matters/solo.md', '---\ntitle: Solo Matter\nlocality: standard\n---\nInitial notes.\n');
+      engine.db.syncMattersFromWorkspace(engine.workspace);
+      const thread = engine.createThread({ matterId: 'solo' });
+
+      // Lawyer flips the single-file matter to stays_local: true on disk while engine is running
+      engine.workspace.writeText('matters/solo.md', '---\ntitle: Solo Matter\nstays_local: true\n---\nConfidential.\n');
+
+      const events = [];
+      for await (const ev of engine.runTurn({ threadId: thread.id, message: 'Summarize' })) {
+        events.push(ev);
+      }
+      expect(events.some(e => e.type === 'error' && e.message.includes('local_only'))).toBe(true);
+    } finally {
+      engine.close();
+    }
+  });
 });

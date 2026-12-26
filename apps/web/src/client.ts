@@ -4,6 +4,7 @@ export interface DesktopBridge {
   getConnection(): Promise<{ url: string; wsUrl: string; token: string; workspaceRoot: string }>;
   openFile(relPath: string): Promise<{ ok: boolean; error?: string }>;
   chooseWorkspace(): Promise<{ path: string | null }>;
+  switchWorkspace(): Promise<{ ok: boolean; canceled?: boolean; workspaceRoot?: string; error?: string }>;
 }
 
 declare global {
@@ -19,48 +20,125 @@ export interface ConnectionInfo {
   workspaceRoot?: string;
 }
 
+export type ConnectionStatus = 'connecting' | 'connected' | 'reconnecting' | 'disconnected';
+
 type NotificationHandler = (notif: RpcNotification) => void;
+type StatusHandler = (status: ConnectionStatus) => void;
+
+const DEFAULT_RPC_TIMEOUT_MS = 30_000;
+const BASE_RECONNECT_MS = 500;
+const MAX_RECONNECT_MS = 8_000;
 
 /**
  * Typed client over Counsel OS daemon's HTTP + WebSocket JSON-RPC transport.
- * Works identically inside Electron (`window.counselDesktop`) and in a browser.
+ * Deduplicates concurrent connect() calls, retries with exponential backoff
+ * across outages, tracks connection state, and enforces per-request timeouts (H6).
  */
 export class CounselClient {
   private ws: WebSocket | null = null;
+  private connectPromise: Promise<void> | null = null;
+  private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  private reconnectAttempt = 0;
   private reqCounter = 0;
-  private readonly pending = new Map<string, { resolve: (v: unknown) => void; reject: (e: Error) => void }>();
+  private status: ConnectionStatus = 'disconnected';
+  private readonly pending = new Map<
+    string,
+    { resolve: (v: unknown) => void; reject: (e: Error) => void; timer: ReturnType<typeof setTimeout> }
+  >();
   private readonly listeners = new Set<NotificationHandler>();
+  private readonly statusListeners = new Set<StatusHandler>();
   private closed = false;
 
-  constructor(readonly conn: ConnectionInfo) {}
+  constructor(
+    readonly conn: ConnectionInfo,
+    private readonly rpcTimeoutMs: number = DEFAULT_RPC_TIMEOUT_MS,
+  ) {}
+
+  getStatus(): ConnectionStatus {
+    return this.status;
+  }
+
+  onStatusChange(handler: StatusHandler): () => void {
+    this.statusListeners.add(handler);
+    return () => this.statusListeners.delete(handler);
+  }
+
+  private setStatus(next: ConnectionStatus): void {
+    if (this.status === next) return;
+    this.status = next;
+    for (const h of this.statusListeners) h(next);
+  }
 
   onNotification(handler: NotificationHandler): () => void {
     this.listeners.add(handler);
     return () => this.listeners.delete(handler);
   }
 
+  private scheduleReconnect(): void {
+    if (this.closed || this.reconnectTimer) return;
+    const delay = Math.min(BASE_RECONNECT_MS * 2 ** this.reconnectAttempt, MAX_RECONNECT_MS);
+    this.reconnectAttempt += 1;
+    this.setStatus('reconnecting');
+    this.reconnectTimer = setTimeout(() => {
+      this.reconnectTimer = null;
+      if (this.closed) return;
+      void this.connect().catch(() => {
+        if (!this.closed) this.scheduleReconnect();
+      });
+    }, delay);
+  }
+
   async connect(): Promise<void> {
-    if (this.ws && this.ws.readyState === WebSocket.OPEN) return;
-    await new Promise<void>((resolve, reject) => {
+    if (this.closed) throw new Error('Client is disconnected.');
+    if (this.ws && this.ws.readyState === WebSocket.OPEN && this.status === 'connected') return;
+    if (this.connectPromise) return this.connectPromise;
+
+    this.setStatus(this.reconnectAttempt > 0 ? 'reconnecting' : 'connecting');
+
+    this.connectPromise = new Promise<void>((resolve, reject) => {
       const ws = new WebSocket(this.conn.wsUrl);
       this.ws = ws;
       let authed = false;
-      ws.onopen = () => {
-        ws.send(JSON.stringify({ type: 'auth', token: this.conn.token }));
-      };
-      ws.onerror = () => {
-        if (!authed) reject(new Error('Could not connect to local Counsel OS engine.'));
-      };
-      ws.onclose = () => {
-        for (const p of this.pending.values()) p.reject(new Error('Connection closed'));
-        this.pending.clear();
-        if (!this.closed && authed) {
-          setTimeout(() => {
-            if (!this.closed) void this.connect().catch(() => {});
-          }, 1500);
+      let settled = false;
+
+      const finishReject = (err: Error) => {
+        if (!settled) {
+          settled = true;
+          reject(err);
         }
       };
+
+      ws.onopen = () => {
+        if (this.ws !== ws) {
+          ws.close();
+          return;
+        }
+        ws.send(JSON.stringify({ type: 'auth', token: this.conn.token }));
+      };
+
+      ws.onerror = () => {
+        if (!authed) finishReject(new Error('Could not connect to local Counsel OS engine.'));
+      };
+
+      ws.onclose = () => {
+        if (this.ws === ws) this.ws = null;
+        for (const p of this.pending.values()) {
+          clearTimeout(p.timer);
+          p.reject(new Error('Connection closed'));
+        }
+        this.pending.clear();
+        if (!authed) {
+          finishReject(new Error('Connection closed before authentication completed.'));
+        }
+        if (!this.closed) {
+          this.scheduleReconnect();
+        } else {
+          this.setStatus('disconnected');
+        }
+      };
+
       ws.onmessage = ev => {
+        if (this.ws !== ws) return;
         let msg: Record<string, unknown>;
         try {
           msg = JSON.parse(String(ev.data)) as Record<string, unknown>;
@@ -69,16 +147,24 @@ export class CounselClient {
         }
         if (msg['event'] === 'auth.ok') {
           authed = true;
-          resolve();
+          this.reconnectAttempt = 0;
+          this.setStatus('connected');
+          if (!settled) {
+            settled = true;
+            resolve();
+          }
           return;
         }
         if (msg['event'] === 'auth.error') {
-          reject(new Error('Daemon rejected authentication token.'));
+          this.closed = true;
+          this.setStatus('disconnected');
+          finishReject(new Error('Daemon rejected authentication token.'));
           return;
         }
         if (typeof msg['id'] === 'string' && this.pending.has(msg['id'])) {
           const entry = this.pending.get(msg['id'])!;
           this.pending.delete(msg['id']);
+          clearTimeout(entry.timer);
           const resp = msg as unknown as RpcResponse;
           if (resp.ok) entry.resolve(resp.result);
           else entry.reject(new Error(resp.message));
@@ -89,21 +175,46 @@ export class CounselClient {
           for (const listener of this.listeners) listener(notif);
         }
       };
+    }).finally(() => {
+      this.connectPromise = null;
     });
+
+    return this.connectPromise;
   }
 
   disconnect(): void {
     this.closed = true;
-    this.ws?.close();
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+    for (const p of this.pending.values()) {
+      clearTimeout(p.timer);
+      p.reject(new Error('Client disconnected'));
+    }
+    this.pending.clear();
+    const ws = this.ws;
     this.ws = null;
+    ws?.close();
+    this.setStatus('disconnected');
   }
 
   async call<T = unknown>(method: RpcMethod, params?: unknown): Promise<T> {
-    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+    if (this.ws && this.ws.readyState === WebSocket.OPEN && this.status === 'connected') {
       const id = `req-${++this.reqCounter}`;
       return new Promise<T>((resolve, reject) => {
-        this.pending.set(id, { resolve: v => resolve(v as T), reject });
-        this.ws!.send(JSON.stringify({ id, method, params }));
+        const timer = setTimeout(() => {
+          this.pending.delete(id);
+          reject(new Error(`RPC request "${method}" timed out.`));
+        }, this.rpcTimeoutMs);
+        this.pending.set(id, { resolve: v => resolve(v as T), reject, timer });
+        try {
+          this.ws!.send(JSON.stringify({ id, method, params }));
+        } catch (err) {
+          clearTimeout(timer);
+          this.pending.delete(id);
+          reject(err instanceof Error ? err : new Error(String(err)));
+        }
       });
     }
     const res = await fetch(`${this.conn.url}/rpc`, {
@@ -113,6 +224,7 @@ export class CounselClient {
         'Content-Type': 'application/json',
       },
       body: JSON.stringify({ id: `http-${++this.reqCounter}`, method, params }),
+      signal: AbortSignal.timeout(this.rpcTimeoutMs),
     });
     const data = (await res.json()) as RpcResponse;
     if (!data.ok) throw new Error(data.message);
@@ -122,12 +234,16 @@ export class CounselClient {
   async getPractice(): Promise<{ content: string; version: string | null }> {
     const res = await fetch(`${this.conn.url}/practice`, {
       headers: { Authorization: `Bearer ${this.conn.token}` },
+      signal: AbortSignal.timeout(this.rpcTimeoutMs),
     });
     if (!res.ok) throw new Error(`Failed to load Your Practice (${res.status})`);
     return (await res.json()) as { content: string; version: string | null };
   }
 
-  async savePractice(content: string, expectedVersion: string | null): Promise<{ version: string }> {
+  async savePractice(
+    content: string,
+    expectedVersion: string | null,
+  ): Promise<{ version: string }> {
     const res = await fetch(`${this.conn.url}/practice`, {
       method: 'PUT',
       headers: {
@@ -135,7 +251,13 @@ export class CounselClient {
         'Content-Type': 'application/json',
       },
       body: JSON.stringify({ content, expectedVersion }),
+      signal: AbortSignal.timeout(this.rpcTimeoutMs),
     });
+    if (res.status === 409) {
+      const err = new Error('Your Practice was updated on disk while you were editing.');
+      (err as Error & { status?: number }).status = 409;
+      throw err;
+    }
     if (!res.ok) {
       const err = (await res.json().catch(() => ({}))) as { error?: string };
       throw new Error(err.error ?? `Save failed (${res.status})`);
@@ -150,6 +272,7 @@ export class CounselClient {
         method: 'POST',
         headers: { Authorization: `Bearer ${this.conn.token}` },
         body: await file.arrayBuffer(),
+        signal: AbortSignal.timeout(60_000),
       },
     );
     if (!res.ok) {
@@ -162,6 +285,7 @@ export class CounselClient {
   async downloadFile(relPath: string): Promise<Blob> {
     const res = await fetch(`${this.conn.url}/files/download?path=${encodeURIComponent(relPath)}`, {
       headers: { Authorization: `Bearer ${this.conn.token}` },
+      signal: AbortSignal.timeout(60_000),
     });
     if (!res.ok) throw new Error(`Download failed (${res.status})`);
     return res.blob();

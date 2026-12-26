@@ -5,8 +5,21 @@
     "output": "release"
   },
   "files": [
-    "dist/**/*",
+    "dist/main.cjs",
+    "dist/preload.cjs",
     "package.json"
+  ],
+  "extraResources": [
+    {
+      "from": "dist/bin",
+      "to": "bin",
+      "filter": ["counsel-os", "counsel-os.exe"]
+    },
+    {
+      "from": "../web/dist",
+      "to": "web-dist",
+      "filter": ["**/*"]
+    }
   ],
   "mac": {
     "category": "public.app-category.productivity",
