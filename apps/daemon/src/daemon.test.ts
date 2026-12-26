@@ -373,6 +373,19 @@ describe('@counsel-os/daemon', () => {
       const badCallback = await fetch(`${d.url}/oauth/callback?state=forged&code=123`);
       expect(badCallback.status).toBe(400);
       expect(badCallback.headers.get('x-frame-options')).toBe('DENY');
+
+      // 5. Onboarding RPCs: matters.createSample creates a real extractable .docx NDA
+      const sample = await rpc('matters.createSample', {});
+      expect(sample.ok).toBe(true);
+      const sampleRes = sample.result as { matter: { id: string; title: string }; samplePath: string };
+      expect(sampleRes.matter.title).toBe('Sample Mutual NDA');
+      const extractedSample = await rpc('documents.extract', { path: sampleRes.samplePath });
+      expect(extractedSample.ok).toBe(true);
+      expect((extractedSample.result as { body: string }).body).toContain('Residual Knowledge');
+
+      // 6. providers.test rejects missing key cleanly
+      const badTest = await rpc('providers.test', { id: 'openai/gpt-5' });
+      expect(badTest.ok).toBe(false);
     } finally {
       await d.stop();
       rmSync(homeDir, { recursive: true, force: true });

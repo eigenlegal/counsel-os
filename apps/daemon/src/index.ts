@@ -33,6 +33,7 @@ import {
   checkText,
   compareDocuments,
   compareOutputName,
+  createSampleMutualNdaDocx,
   detectFormat,
   diffRounds,
   extractDocument,
@@ -53,7 +54,14 @@ import {
   writeFileAtomic,
   type SecretStore,
 } from '@counsel-os/platform';
-import { createDirectDriver, probeProviders, type ProviderDriver } from '@counsel-os/providers';
+import {
+  createDirectDriver,
+  createLoopbackNoProxyFetch,
+  normalizeOllamaBaseURL,
+  parseProviderId,
+  probeProviders,
+  type ProviderDriver,
+} from '@counsel-os/providers';
 import { WorkspaceConflictError, WorkspaceStore } from '@counsel-os/storage';
 
 export const DAEMON_VERSION = '2.0.0-alpha.0';
@@ -345,6 +353,25 @@ export async function dispatchRpc(
         return ok(engine.createMatter(input));
       }
 
+      case 'matters.createSample': {
+        const input = z
+          .object({
+            locality: MatterLocality.optional(),
+          })
+          .parse(req.params ?? {});
+        const matter = engine.createMatter({
+          title: 'Sample Mutual NDA',
+          counterparty: 'Acme Innovations Inc.',
+          locality: input.locality ?? engine.getWorkspaceLocality(),
+          interactionMode: 'working',
+        });
+        const docxPath = `matters/${matter.id}/originals/Sample-Mutual-NDA.docx`;
+        engine.workspace.writeBytesExclusive(docxPath, createSampleMutualNdaDocx());
+        await engine.db.indexFile(engine.workspace, docxPath).catch(() => {});
+        const thread = engine.createThread({ matterId: matter.id, title: 'Sample NDA Review' });
+        return ok({ matter, thread, samplePath: docxPath });
+      }
+
       case 'matters.updatePolicy': {
         const input = z
           .object({
@@ -595,6 +622,86 @@ export async function dispatchRpc(
       case 'approvals.decide': {
         const { id, decision } = z.object({ id: z.string(), decision: z.enum(['approve', 'reject']) }).parse(req.params);
         return ok(await engine.decideApproval(id, decision));
+      }
+
+      case 'providers.test': {
+        const input = z
+          .object({
+            id: z.string(),
+            apiKey: z.string().optional(),
+            baseURL: z.string().optional(),
+            extra: z.record(z.string(), z.string()).optional(),
+            secrets: z.record(z.string(), z.string()).optional(),
+          })
+          .parse(req.params);
+        const existingKey = readKey(secrets, input.id, { baseURL: input.baseURL }) ?? undefined;
+        const effectiveKey = input.apiKey ?? existingKey;
+        // Validate credentials & URL rules first.
+        const driver = createDirectDriver(input.id, {
+          apiKey: effectiveKey,
+          baseURL: input.baseURL,
+          extra: input.extra,
+          secrets: input.secrets,
+          env,
+        });
+        const { prefix } = parseProviderId(input.id);
+        const signal = AbortSignal.timeout(6_000);
+        const loopbackFetch = createLoopbackNoProxyFetch();
+
+        if (prefix === 'ollama') {
+          const base = normalizeOllamaBaseURL(input.baseURL);
+          const res = await loopbackFetch(`${base}/api/tags`, { signal, redirect: 'error', credentials: 'omit' });
+          if (!res.ok) return fail('provider_unreachable', `Ollama returned HTTP ${res.status}. Is Ollama running?`);
+          return ok({ verified: true, mode: 'live', locality: driver.capabilities.locality });
+        }
+        if (prefix === 'lmstudio') {
+          const base = (input.baseURL ?? 'http://127.0.0.1:1234/v1').replace(/\/+$/, '');
+          const res = await loopbackFetch(`${base}/models`, { signal, redirect: 'error', credentials: 'omit' });
+          if (!res.ok) return fail('provider_unreachable', `LM Studio returned HTTP ${res.status}.`);
+          return ok({ verified: true, mode: 'live', locality: driver.capabilities.locality });
+        }
+        if (prefix === 'openai' && effectiveKey) {
+          const base = (input.baseURL ?? 'https://api.openai.com/v1').replace(/\/+$/, '');
+          const res = await fetch(`${base}/models`, {
+            headers: { Authorization: `Bearer ${effectiveKey}` },
+            signal,
+            redirect: 'error',
+            credentials: 'omit',
+          });
+          if (res.status === 401 || res.status === 403) {
+            return fail('invalid_key', 'OpenAI rejected this API key. Check that you copied the full key.');
+          }
+          if (!res.ok) return fail('provider_error', `OpenAI returned HTTP ${res.status}.`);
+          return ok({ verified: true, mode: 'live', locality: driver.capabilities.locality });
+        }
+        if (prefix === 'anthropic' && effectiveKey) {
+          const base = (input.baseURL ?? 'https://api.anthropic.com').replace(/\/+$/, '');
+          const res = await fetch(`${base}/v1/models`, {
+            headers: { 'x-api-key': effectiveKey, 'anthropic-version': '2023-06-01' },
+            signal,
+            redirect: 'error',
+            credentials: 'omit',
+          });
+          if (res.status === 401 || res.status === 403) {
+            return fail('invalid_key', 'Anthropic rejected this API key. Check that you copied the full key.');
+          }
+          if (!res.ok) return fail('provider_error', `Anthropic returned HTTP ${res.status}.`);
+          return ok({ verified: true, mode: 'live', locality: driver.capabilities.locality });
+        }
+        if (prefix === 'google' && effectiveKey) {
+          const res = await fetch('https://generativelanguage.googleapis.com/v1beta/models', {
+            headers: { 'x-goog-api-key': effectiveKey },
+            signal,
+            redirect: 'error',
+            credentials: 'omit',
+          });
+          if (res.status === 400 || res.status === 401 || res.status === 403) {
+            return fail('invalid_key', 'Google Gemini rejected this API key. Check that you copied the full key.');
+          }
+          if (!res.ok) return fail('provider_error', `Google Gemini returned HTTP ${res.status}.`);
+          return ok({ verified: true, mode: 'live', locality: driver.capabilities.locality });
+        }
+        return ok({ verified: true, mode: 'config', locality: driver.capabilities.locality });
       }
 
       case 'providers.probe':

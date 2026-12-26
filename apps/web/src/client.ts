@@ -1,6 +1,7 @@
 import type { RpcMethod, RpcNotification, RpcResponse } from '@counsel-os/contracts';
 
 export interface DesktopBridge {
+  platform?: string;
   getConnection(): Promise<{ url: string; wsUrl: string; token: string; workspaceRoot: string }>;
   openFile(relPath: string): Promise<{ ok: boolean; error?: string }>;
   chooseWorkspace(): Promise<{ path: string | null }>;
