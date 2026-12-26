@@ -46,6 +46,7 @@ import {
   StateDb,
   WorkspaceStore,
   foldSegment,
+  isEvalPath,
   isMatterPath,
   isProtectedKnowledgePath,
   parseFrontmatter,
@@ -191,6 +192,11 @@ function assertPathReadableByDriver(
   disallowedMatters: ReadonlySet<string>,
 ): void {
   const { normalized } = workspace.resolveSafe(relPath);
+  if (isEvalPath(normalized)) {
+    throw new PrivacyViolationError(
+      'Access denied: evals/ benchmark artifacts are isolated from chat workspace tools.',
+    );
+  }
   const { kind, matterId } = workspace.classifyPath(normalized);
   if (kind === 'matter' && matterId && disallowedMatters.has(foldSegment(matterId))) {
     throw new PrivacyViolationError(
@@ -356,6 +362,7 @@ export function buildEngineTools(ctx: ToolAssemblyContext): ToolDef[] {
         const disallowed = freshDisallowed();
         assertPathReadableByDriver(ctx.workspace, dir, disallowed);
         return ctx.workspace.list(dir).filter(entry => {
+          if (isEvalPath(entry.path)) return false;
           const { kind, matterId } = ctx.workspace.classifyPath(entry.path);
           return !(kind === 'matter' && matterId && disallowed.has(foldSegment(matterId)));
         });

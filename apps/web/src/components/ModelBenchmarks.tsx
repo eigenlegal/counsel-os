@@ -18,13 +18,14 @@ export interface BenchmarkProviderItem {
   id: string;
   vendor: string;
   locality: string;
+  capabilities?: { auth?: string };
 }
 
 export interface ModelBenchmarksProps {
   client: CounselClient;
   providers: BenchmarkProviderItem[];
   defaultProviderId: string | null;
-  friendlyLabel: (p: { id: string; locality: string }) => string;
+  friendlyLabel: (p: { id: string; locality: string; capabilities?: { auth?: string } }) => string;
   onDefaultChanged: (nextDefaultId: string) => Promise<void> | void;
   onScoresUpdated: () => Promise<void> | void;
 }
@@ -36,7 +37,7 @@ function formatDuration(ms: number | null): string {
 }
 
 function formatCost(costUsd: number | null, locality: 'local' | 'cloud'): string {
-  if (locality === 'local') return 'Free (Local)';
+  if (locality === 'local') return 'Free';
   if (costUsd === null) return '—';
   if (costUsd === 0) return '$0.00';
   return `$${costUsd.toFixed(costUsd < 0.01 ? 4 : 3)}`;
@@ -73,7 +74,21 @@ export function ModelBenchmarks({
   const onScoresUpdatedRef = useRef(onScoresUpdated);
   onScoresUpdatedRef.current = onScoresUpdated;
 
-  // Keep default selection synced to configured providers when providers list loads/changes
+  const providerCapsById = useMemo(() => {
+    const map = new Map<string, BenchmarkProviderItem>();
+    for (const p of providers) map.set(p.id, p);
+    return map;
+  }, [providers]);
+
+  const labelForProvider = (providerId: string, fallbackLocality: string): string => {
+    const live = providerCapsById.get(providerId);
+    return friendlyLabel({
+      id: providerId,
+      locality: live?.locality ?? fallbackLocality,
+      capabilities: live?.capabilities,
+    });
+  };
+
   useEffect(() => {
     setSelectedIds(prev => {
       const valid = prev.filter(id => providers.some(p => p.id === id));
@@ -84,6 +99,24 @@ export function ModelBenchmarks({
 
   useEffect(() => {
     let cancelled = false;
+
+    async function syncLastRun() {
+      try {
+        const lastRes = await client.call<{ report: EvalRunReport | null; activeRunId: string | null }>('evals.lastRun');
+        if (cancelled) return;
+        setReport(lastRes.report);
+        // Guard against stale initial load restoring an already-finished runId (M5)
+        if (lastRes.activeRunId && !finishedRunsRef.current.has(lastRes.activeRunId)) {
+          setActiveRunId(lastRes.activeRunId);
+        } else {
+          setActiveRunId(null);
+          setProgress(null);
+        }
+      } catch {
+        /* ignore transient resync error */
+      }
+    }
+
     async function load() {
       setLoading(true);
       setError(null);
@@ -96,7 +129,7 @@ export function ModelBenchmarks({
         setSuite(suiteRes.suite);
         setPracticeOutdated(suiteRes.practiceOutdated);
         setReport(lastRes.report);
-        if (lastRes.activeRunId) {
+        if (lastRes.activeRunId && !finishedRunsRef.current.has(lastRes.activeRunId)) {
           setActiveRunId(lastRes.activeRunId);
         }
       } catch (err) {
@@ -106,6 +139,13 @@ export function ModelBenchmarks({
       }
     }
     void load();
+
+    // Resync after WebSocket reconnect so missed eval.finished events never leave UI stuck (M5)
+    const offStatus = client.onStatusChange(status => {
+      if (status === 'connected') {
+        void syncLastRun();
+      }
+    });
 
     const off = client.onNotification(notif => {
       if (notif.event === 'eval.suite.updated') {
@@ -121,7 +161,13 @@ export function ModelBenchmarks({
           totalSteps: number;
           latest?: EvalCaseRunResult;
         };
-        if (activeRunIdRef.current && p.runId !== activeRunIdRef.current) return;
+        if (finishedRunsRef.current.has(p.runId)) return;
+        // Adopt runId if started by another window/tab so Run disables cleanly (M5)
+        if (!activeRunIdRef.current) {
+          setActiveRunId(p.runId);
+        } else if (p.runId !== activeRunIdRef.current) {
+          return;
+        }
         setProgress({
           completed: p.completedSteps,
           total: p.totalSteps,
@@ -141,7 +187,7 @@ export function ModelBenchmarks({
           setNotice(
             p.report.status === 'cancelled'
               ? 'Benchmark stopped.'
-              : `Benchmark complete (${p.report.completedSteps} checks scored).`,
+              : `Benchmark complete (${p.report.completedSteps} test ${p.report.completedSteps === 1 ? 'run' : 'runs'} completed).`,
           );
           void onScoresUpdatedRef.current();
         }
@@ -150,6 +196,7 @@ export function ModelBenchmarks({
 
     return () => {
       cancelled = true;
+      offStatus();
       off();
     };
   }, [client]);
@@ -165,11 +212,37 @@ export function ModelBenchmarks({
     return counts;
   }, [suite]);
 
-  const bestProviderId = useMemo(() => {
-    if (!report) return null;
-    const scored = report.summaries.filter(s => s.overallScore !== null && s.completedCases > 0);
-    if (scored.length === 0) return null;
-    return scored.reduce((a, b) => ((b.overallScore ?? 0) > (a.overallScore ?? 0) ? b : a)).providerId;
+  // Rank fairly: award Top Score to ALL tied leaders that have >= 1 completed case
+  // and evaluated at least as many cases as any other comparable provider (H5, L5).
+  const topProviderIds = useMemo(() => {
+    const winners = new Set<string>();
+    if (!report || report.summaries.length <= 1) return winners;
+    const eligible = report.summaries.filter(s => s.overallScore !== null && s.completedCases > 0);
+    if (eligible.length === 0) return winners;
+    const maxAttempted = Math.max(...eligible.map(s => s.completedCases + s.failedCases));
+    const comparable = eligible.filter(s => s.completedCases + s.failedCases === maxAttempted);
+    if (comparable.length === 0) return winners;
+    const maxScore = Math.max(...comparable.map(s => s.overallScore ?? -1));
+    if (maxScore <= 0) return winners;
+    for (const s of comparable) {
+      if (Math.abs((s.overallScore ?? 0) - maxScore) < 1e-6) {
+        winners.add(s.providerId);
+      }
+    }
+    return winners;
+  }, [report]);
+
+  // Dynamic task columns present in this report (keeps core order + supports extra tasks — L6)
+  const taskColumns = useMemo(() => {
+    const core = ['review', 'redline', 'draft', 'research'];
+    if (!report) return core;
+    const extras = new Set<string>();
+    for (const s of report.summaries) {
+      for (const task of Object.keys(s.byTask)) {
+        if (!core.includes(task)) extras.add(task);
+      }
+    }
+    return [...core, ...extras];
   }, [report]);
 
   const resultsByCase = useMemo(() => {
@@ -191,17 +264,25 @@ export function ModelBenchmarks({
     setError(null);
     setNotice(null);
     try {
-      const res = await client.call<{ suite: EvalSuite; practiceOutdated: boolean }>('evals.generate', {
-        includeCounterparties: true,
-        useModel,
-      });
+      const res = await client.call<{ suite: EvalSuite; practiceOutdated: boolean; modelCasesAdded?: number }>(
+        'evals.generate',
+        {
+          includeCounterparties: true,
+          useModel,
+        },
+      );
       setSuite(res.suite);
       setPracticeOutdated(false);
-      setNotice(
-        useModel
-          ? `Generated ${res.suite.cases.length} benchmark cases (including AI-tailored edge cases from Your Practice).`
-          : `Refreshed ${res.suite.cases.length} benchmark cases from Your Practice and workspace history.`,
-      );
+      if (useModel) {
+        const added = res.modelCasesAdded ?? 0;
+        setNotice(
+          added > 0
+            ? `Generated ${res.suite.cases.length} benchmark cases (added ${added} AI-tailored edge ${added === 1 ? 'case' : 'cases'} from Your Practice).`
+            : `Refreshed ${res.suite.cases.length} benchmark cases (no additional AI edge cases were returned).`,
+        );
+      } else {
+        setNotice(`Refreshed ${res.suite.cases.length} benchmark cases from Your Practice and workspace history.`);
+      }
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -233,6 +314,11 @@ export function ModelBenchmarks({
       if (!res.cancelled) {
         setActiveRunId(null);
         setProgress(null);
+        // Reload last run so finished report appears immediately if finish event was missed (M5)
+        const last = await client
+          .call<{ report: EvalRunReport | null }>('evals.lastRun')
+          .catch(() => ({ report: null }));
+        if (last.report) setReport(last.report);
       }
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
@@ -244,8 +330,12 @@ export function ModelBenchmarks({
     setError(null);
     try {
       await client.call('providers.setDefault', { id: providerId });
-      await onDefaultChanged(providerId);
-      setNotice(`Switched default AI model to ${providerId}.`);
+      setNotice(`Switched default AI model to ${labelForProvider(providerId, 'cloud')}.`);
+      try {
+        await onDefaultChanged(providerId);
+      } catch {
+        /* default already persisted cleanly; ignore secondary refresh error (M7) */
+      }
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -281,11 +371,19 @@ export function ModelBenchmarks({
             </div>
             <div className="muted" style={{ marginTop: 4 }}>
               Built automatically from{' '}
-              <strong>{sourceCounts.builtin} core legal checks</strong>
-              {sourceCounts.practice > 0 ? ` · ${sourceCounts.practice} rules from Your Practice` : ''}
-              {sourceCounts.counterparty > 0 ? ` · ${sourceCounts.counterparty} counterparty histories` : ''}
-              {sourceCounts.model > 0 ? ` · ${sourceCounts.model} AI edge cases` : ''}. Saved as plain JSON in{' '}
-              <code>evals/suite.json</code>.
+              <strong>
+                {sourceCounts.builtin} core legal {sourceCounts.builtin === 1 ? 'case' : 'cases'}
+              </strong>
+              {sourceCounts.practice > 0
+                ? ` · ${sourceCounts.practice} ${sourceCounts.practice === 1 ? 'rule' : 'rules'} from Your Practice`
+                : ''}
+              {sourceCounts.counterparty > 0
+                ? ` · ${sourceCounts.counterparty} counterparty ${sourceCounts.counterparty === 1 ? 'history' : 'histories'}`
+                : ''}
+              {sourceCounts.model > 0
+                ? ` · ${sourceCounts.model} AI edge ${sourceCounts.model === 1 ? 'case' : 'cases'}`
+                : ''}
+              . Saved in <code>evals/suite.json</code>.
             </div>
           </div>
           <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
@@ -420,6 +518,7 @@ export function ModelBenchmarks({
                 >
                   <input
                     type="checkbox"
+                    className="eval-checkbox"
                     checked={checked}
                     disabled={Boolean(activeRunId)}
                     onChange={() => toggleProviderSelection(p.id)}
@@ -442,7 +541,7 @@ export function ModelBenchmarks({
         <div className="muted" style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
           <Shield size={13} style={{ color: 'var(--forest)', flexShrink: 0 }} />
           <span>
-            Privacy boundary enforced automatically: any Local Only test case is skipped on cloud models and never leaves your computer.
+            Privacy boundary enforced automatically: any Local Only case (including counterparties linked to Local Only matters) is skipped on cloud models.
           </span>
         </div>
 
@@ -450,7 +549,7 @@ export function ModelBenchmarks({
           <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }} role="status" aria-live="polite">
             <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 13 }}>
               <span>
-                Running benchmark: <strong>{progress.completed}</strong> of <strong>{progress.total}</strong> checks
+                Running benchmark: <strong>{progress.completed}</strong> of <strong>{progress.total}</strong> test runs
               </span>
               {progress.latestLabel && <span className="muted">{progress.latestLabel}</span>}
             </div>
@@ -474,7 +573,7 @@ export function ModelBenchmarks({
               <strong>Side-by-Side Model Comparison</strong>
               <div className="muted" style={{ marginTop: 2 }}>
                 Last run {new Date(report.finishedAt ?? report.startedAt).toLocaleString()} ·{' '}
-                {report.completedSteps} checks evaluated
+                {report.completedSteps} of {report.totalSteps} test runs
               </div>
             </div>
             <Badge tone={report.status === 'completed' ? 'local' : 'warning'}>
@@ -488,26 +587,30 @@ export function ModelBenchmarks({
                 <tr>
                   <th>Model</th>
                   <th>Overall</th>
-                  <th>Review</th>
-                  <th>Redline</th>
-                  <th>Draft</th>
-                  <th>Research</th>
-                  <th>Speed</th>
-                  <th>Est. Cost</th>
+                  {taskColumns.map(t => (
+                    <th key={t}>{t.charAt(0).toUpperCase() + t.slice(1)}</th>
+                  ))}
+                  <th>Speed &amp; Cost</th>
                   <th style={{ textAlign: 'right' }}>Action</th>
                 </tr>
               </thead>
               <tbody>
                 {report.summaries.map(row => {
                   const isDefault = row.providerId === defaultProviderId;
-                  const isBest = row.providerId === bestProviderId && report.summaries.length > 1;
+                  const isTop = topProviderIds.has(row.providerId);
                   const isConnected = providers.some(p => p.id === row.providerId);
+                  const attempted = row.completedCases + row.failedCases;
                   return (
                     <tr key={row.providerId}>
                       <td>
                         <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
-                          <strong>{friendlyLabel({ id: row.providerId, locality: row.locality })}</strong>
-                          {isBest && <Badge tone="local">Top Score</Badge>}
+                          <strong>{labelForProvider(row.providerId, row.locality)}</strong>
+                          {isTop && <Badge tone="local">Top Score</Badge>}
+                          {row.failedCases > 0 && (
+                            <Badge tone="danger">
+                              {row.failedCases}/{attempted} failed
+                            </Badge>
+                          )}
                           {row.skippedPrivacyCases > 0 && (
                             <Badge tone="neutral">{row.skippedPrivacyCases} privacy-skipped</Badge>
                           )}
@@ -526,12 +629,12 @@ export function ModelBenchmarks({
                           )}
                         </div>
                       </td>
-                      <td>{pct(row.byTask['review']?.meanScore ?? null)}</td>
-                      <td>{pct(row.byTask['redline']?.meanScore ?? null)}</td>
-                      <td>{pct(row.byTask['draft']?.meanScore ?? null)}</td>
-                      <td>{pct(row.byTask['research']?.meanScore ?? null)}</td>
-                      <td>{formatDuration(row.medianMs)}</td>
-                      <td>{formatCost(row.totalCostUsd, row.locality)}</td>
+                      {taskColumns.map(t => (
+                        <td key={t}>{pct(row.byTask[t]?.meanScore ?? null)}</td>
+                      ))}
+                      <td>
+                        {formatDuration(row.medianMs)} · {formatCost(row.totalCostUsd, row.locality)}
+                      </td>
                       <td style={{ textAlign: 'right' }}>
                         {isDefault ? (
                           <span className="muted" style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
@@ -540,11 +643,11 @@ export function ModelBenchmarks({
                         ) : isConnected ? (
                           <Button
                             size="sm"
-                            variant={isBest ? 'primary' : 'secondary'}
+                            variant={isTop ? 'primary' : 'secondary'}
                             disabled={switchingId === row.providerId}
                             onClick={() => void handleSetDefault(row.providerId)}
                           >
-                            {switchingId === row.providerId ? 'Switching…' : 'Set as Default'}
+                            {switchingId === row.providerId ? 'Switching…' : 'Set Default'}
                           </Button>
                         ) : (
                           <span className="muted">Not connected</span>
@@ -576,11 +679,10 @@ export function ModelBenchmarks({
                         <div key={`${group.caseId}-${r.providerId}`} className="eval-case-col">
                           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
                             <strong style={{ fontSize: 13 }}>
-                              {friendlyLabel({
-                                id: r.providerId,
-                                locality:
-                                  report.summaries.find(s => s.providerId === r.providerId)?.locality ?? 'cloud',
-                              })}
+                              {labelForProvider(
+                                r.providerId,
+                                report.summaries.find(s => s.providerId === r.providerId)?.locality ?? 'cloud',
+                              )}
                             </strong>
                             <Badge
                               tone={
@@ -590,7 +692,9 @@ export function ModelBenchmarks({
                                     : (r.score ?? 0) >= 0.5
                                       ? 'warning'
                                       : 'danger'
-                                  : 'neutral'
+                                  : r.status === 'failed'
+                                    ? 'danger'
+                                    : 'neutral'
                               }
                             >
                               {r.status === 'completed'

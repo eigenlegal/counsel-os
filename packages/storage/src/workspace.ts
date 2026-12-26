@@ -84,6 +84,12 @@ export function isMatterPath(path: string): boolean {
   return normalized.startsWith('matters/');
 }
 
+/** True when `path` is inside the internal benchmark directory (`evals/...`). */
+export function isEvalPath(path: string): boolean {
+  const normalized = normalizeWorkspacePath(path).normalize('NFKC').toLowerCase();
+  return normalized === 'evals' || normalized.startsWith('evals/');
+}
+
 /** True for filenames skipped during workspace walks and listings. */
 export function isSkippedName(name: string): boolean {
   const folded = foldSegment(name);

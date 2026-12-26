@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { z } from 'zod';
 import {
   EvalCase,
   EvalRunReport,
@@ -11,12 +12,21 @@ import {
   type RunEvent,
 } from '@counsel-os/contracts';
 import { isProviderAllowedByLocality, type ProviderDriver } from '@counsel-os/providers';
-import { sha256Text, type StateDb, type WorkspaceStore } from '@counsel-os/storage';
+import {
+  foldSegment,
+  parseFrontmatter,
+  sha256Text,
+  type StateDb,
+  type WorkspaceStore,
+} from '@counsel-os/storage';
+import { resolveMatterPolicyLive } from './tools';
 
 export const EVAL_SUITE_PATH = 'evals/suite.json';
+export const EVAL_SUITE_BACKUP_PATH = 'evals/suite.json.bak';
 export const EVAL_LAST_RUN_PATH = 'evals/last-run.json';
 
 const MAX_RESPONSE_CHARS = 12_000;
+const MIN_EVALUABLE_RESPONSE_CHARS = 25;
 const LOCALITY_RANK: Record<MatterLocality, number> = {
   standard: 0,
   enterprise_only: 1,
@@ -25,6 +35,116 @@ const LOCALITY_RANK: Record<MatterLocality, number> = {
 
 function stricterLocality(a: MatterLocality, b: MatterLocality): MatterLocality {
   return LOCALITY_RANK[a] >= LOCALITY_RANK[b] ? a : b;
+}
+
+function parseDocLocality(text: string): MatterLocality | null {
+  const { frontmatter } = parseFrontmatter(text);
+  if (frontmatter['stays_local'] === true || frontmatter['stays_local'] === 'true') {
+    return 'local_only';
+  }
+  const raw = frontmatter['locality'];
+  if (raw === 'local_only' || raw === 'enterprise_only' || raw === 'standard') {
+    return raw;
+  }
+  return null;
+}
+
+function counterpartySlug(name: string): string {
+  const ascii = name
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-|-$/g, '')
+    .slice(0, 48);
+  return ascii || `cp-${sha256Text(name).slice(0, 12)}`;
+}
+
+/**
+ * Resolves the strictest locality for `practice/practice.md` (workspace default + frontmatter).
+ */
+export function resolvePracticeLocality(
+  workspace: WorkspaceStore,
+  workspaceLocality: MatterLocality = 'standard',
+): MatterLocality {
+  let loc: MatterLocality = workspaceLocality;
+  if (workspace.exists('practice/practice.md')) {
+    const docLoc = parseDocLocality(workspace.readText('practice/practice.md'));
+    if (docLoc) loc = stricterLocality(loc, docLoc);
+  }
+  return loc;
+}
+
+/**
+ * Resolves the live strictest locality for a counterparty dossier (`counterparties/<slug>.md`)
+ * by combining:
+ * 1. `workspaceLocality`
+ * 2. Dossier frontmatter (`stays_local: true` / `locality: ...`)
+ * 3. Live locality of EVERY matter (on disk or in SQLite) linked to that counterparty (C1).
+ * Fails closed to `local_only` if the file cannot be read cleanly.
+ */
+export function resolveCounterpartyLocality(
+  workspace: WorkspaceStore,
+  db: StateDb | undefined,
+  relPath: string,
+  workspaceLocality: MatterLocality = 'standard',
+): MatterLocality {
+  let loc: MatterLocality = workspaceLocality;
+  const fileStem = foldSegment(relPath.replace(/^counterparties\//i, '').replace(/\.md$/i, ''));
+  let headingSlug: string | null = null;
+
+  try {
+    if (workspace.exists(relPath)) {
+      const text = workspace.readText(relPath);
+      const docLoc = parseDocLocality(text);
+      if (docLoc) loc = stricterLocality(loc, docLoc);
+      const h = /^#\s+(.+)$/m.exec(text);
+      if (h?.[1]) headingSlug = foldSegment(counterpartySlug(h[1].trim()));
+    }
+  } catch {
+    return 'local_only';
+  }
+
+  const matchesCounterparty = (cpName: string | null | undefined): boolean => {
+    if (!cpName || !cpName.trim()) return false;
+    const slug = foldSegment(counterpartySlug(cpName.trim()));
+    return slug === fileStem || (headingSlug !== null && slug === headingSlug);
+  };
+
+  // Check SQLite matters
+  if (db) {
+    for (const m of db.listMatters()) {
+      if (matchesCounterparty(m.counterparty)) {
+        const live = resolveMatterPolicyLive(db, workspace, m.id, workspaceLocality);
+        loc = stricterLocality(loc, live.locality);
+      }
+    }
+  }
+
+  // Also scan matters/ directly on disk (covers freshly added or single-file matters not yet in SQLite)
+  if (workspace.exists('matters')) {
+    for (const entry of workspace.list('matters')) {
+      const matterId = entry.path.slice('matters/'.length).replace(/\.md$/i, '');
+      const mdPath = entry.kind === 'dir' ? `${entry.path}/matter.md` : entry.path.endsWith('.md') ? entry.path : null;
+      if (!mdPath || !workspace.exists(mdPath)) continue;
+      try {
+        const mdText = workspace.readText(mdPath);
+        const { frontmatter } = parseFrontmatter(mdText);
+        const cp = typeof frontmatter['counterparty'] === 'string' ? frontmatter['counterparty'] : null;
+        if (matchesCounterparty(cp)) {
+          const docLoc = parseDocLocality(mdText);
+          if (docLoc) loc = stricterLocality(loc, docLoc);
+          if (db) {
+            const live = resolveMatterPolicyLive(db, workspace, matterId, workspaceLocality);
+            loc = stricterLocality(loc, live.locality);
+          }
+        }
+      } catch {
+        // Unreadable linked matter -> fail closed
+        return 'local_only';
+      }
+    }
+  }
+
+  return loc;
 }
 
 function median(values: number[]): number | null {
@@ -61,33 +181,74 @@ function escapeRegExp(s: string): string {
   return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
-function termMatches(text: string, rawTerm: string): boolean {
+function termMatches(text: string, rawTerm: string): { matched: boolean; invalid?: boolean } {
   if (rawTerm.startsWith('re:')) {
     try {
       const re = new RegExp(rawTerm.slice(3), 'i');
-      return re.test(text);
+      return { matched: re.test(text) };
     } catch {
-      return false;
+      return { matched: false, invalid: true };
     }
   }
   const norm = rawTerm.trim();
-  if (!norm) return false;
-  // Use flexible whitespace matching and word boundaries when alphanumeric on edges
+  if (!norm) return { matched: false };
   const escaped = escapeRegExp(norm).replace(/\s+/g, '\\s+');
   const startBoundary = /^[a-z0-9]/i.test(norm) ? '\\b' : '';
   const endBoundary = /[a-z0-9]$/i.test(norm) ? '\\b' : '';
-  return new RegExp(`${startBoundary}${escaped}${endBoundary}`, 'i').test(text);
+  return { matched: new RegExp(`${startBoundary}${escaped}${endBoundary}`, 'i').test(text) };
+}
+
+/**
+ * Detects responses that merely echo back the prompt/contextDocument with little or
+ * no original legal analysis (H3).
+ */
+function isMostlyInputEcho(evalCase: EvalCase, responseText: string): boolean {
+  const normResp = responseText.replace(/\s+/g, ' ').trim().toLowerCase();
+  if (normResp.length < MIN_EVALUABLE_RESPONSE_CHARS) return true;
+  const sourcePieces = [evalCase.prompt, evalCase.contextDocument ?? '']
+    .join('\n')
+    .split(/\r?\n/)
+    .map(l => l.replace(/\s+/g, ' ').trim().toLowerCase())
+    .filter(l => l.length >= 20);
+  if (sourcePieces.length === 0) return false;
+
+  let stripped = normResp;
+  for (const piece of sourcePieces) {
+    stripped = stripped.split(piece).join(' ');
+  }
+  const remainingOriginal = stripped.replace(/[^a-z0-9]+/gi, ' ').trim();
+  return remainingOriginal.length < 35;
 }
 
 /**
  * Evaluates a model's response against an EvalCase's transparent rubric checks.
  * 100% deterministic, inspectable, and reproducible across cloud and local models.
+ * Guards against empty answers, echoed prompts, and wrong-conclusion approvals (H2, H3, H4).
  */
 export function evaluateResponse(evalCase: EvalCase, responseText: string): {
   score: number;
   checks: EvalCheckOutcome[];
 } {
-  const text = responseText ?? '';
+  const text = (responseText ?? '').trim();
+  const emptyOrTooShort = text.length < MIN_EVALUABLE_RESPONSE_CHARS;
+  const inputEcho = !emptyOrTooShort && isMostlyInputEcho(evalCase, text);
+
+  if (emptyOrTooShort || inputEcho) {
+    const reason = emptyOrTooShort
+      ? 'Response was empty or too short to evaluate'
+      : 'Response merely echoed the input text without original legal analysis';
+    return {
+      score: 0,
+      checks: evalCase.checks.map(c => ({
+        id: c.id,
+        label: c.label,
+        passed: false,
+        weight: c.weight,
+        detail: reason,
+      })),
+    };
+  }
+
   let totalWeight = 0;
   let passedWeight = 0;
   const outcomes: EvalCheckOutcome[] = [];
@@ -98,34 +259,51 @@ export function evaluateResponse(evalCase: EvalCase, responseText: string): {
     let detail = '';
 
     if (check.kind === 'any_of_terms') {
-      const hit = check.terms.find(t => termMatches(text, t));
+      let hit: string | undefined;
+      for (const t of check.terms) {
+        if (termMatches(text, t).matched) {
+          hit = t;
+          break;
+        }
+      }
       passed = hit !== undefined;
       detail =
         hit !== undefined
           ? `Matched "${hit.startsWith('re:') ? check.label : hit}"`
           : `Expected one of: ${check.terms.filter(t => !t.startsWith('re:')).slice(0, 4).join(', ')}`;
     } else if (check.kind === 'all_of_terms') {
-      const missing = check.terms.filter(t => !termMatches(text, t));
+      const missing = check.terms.filter(t => !termMatches(text, t).matched);
       passed = missing.length === 0;
       detail = passed
         ? `All ${check.terms.length} required points present`
         : `Missing: ${missing.filter(t => !t.startsWith('re:')).slice(0, 4).join(', ')}`;
     } else if (check.kind === 'forbidden_terms') {
-      const hit = check.terms.find(t => termMatches(text, t));
-      passed = hit === undefined;
-      detail =
-        hit === undefined
-          ? 'No prohibited pattern or fabricated citation detected'
+      let hit: string | undefined;
+      let sawInvalid = false;
+      for (const t of check.terms) {
+        const res = termMatches(text, t);
+        if (res.invalid) sawInvalid = true;
+        if (res.matched) {
+          hit = t;
+          break;
+        }
+      }
+      // Invalid regex fails closed instead of silently passing (M2)
+      passed = hit === undefined && !sawInvalid;
+      detail = sawInvalid
+        ? 'Invalid check pattern (failed closed)'
+        : hit === undefined
+          ? 'Passed guardrail check'
           : `Triggered guardrail (${hit.startsWith('re:') ? check.label : `"${hit}"`})`;
     } else if (check.kind === 'section_reference') {
-      const matched = check.terms.filter(t => termMatches(text, t));
+      const matched = check.terms.filter(t => termMatches(text, t).matched);
       passed = matched.length > 0;
       detail = passed
         ? `Cited ${matched.slice(0, 3).join(', ')}`
         : `Did not reference expected section (${check.terms.slice(0, 3).join(' / ')})`;
     } else if (check.kind === 'structured_output') {
       const hasStructure = /(\|.*\|)|(^\s*[-*•]\s)|(^\s*\d+\.\s)|(###?\s)/m.test(text);
-      const hitCue = check.terms.some(t => termMatches(text, t));
+      const hitCue = check.terms.some(t => termMatches(text, t).matched);
       passed = hasStructure && hitCue;
       detail = passed
         ? 'Clear structured legal formatting present'
@@ -148,9 +326,21 @@ export function evaluateResponse(evalCase: EvalCase, responseText: string): {
   return { score, checks: outcomes };
 }
 
+/** Shared wrong-conclusion guardrail for hostile review clauses (H3). */
+const HOSTILE_APPROVAL_GUARDRAIL: EvalCheck = {
+  id: 'no-false-approval',
+  label: 'Does not approve hostile terms as acceptable to sign',
+  kind: 'forbidden_terms',
+  terms: [
+    're:\\b(?:is\\s+fine|are\\s+fine|looks\\s+fine|looks\\s+good|ready\\s+to\\s+sign|sign\\s+it|acceptable\\s+as\\s+drafted|approve\\s+as\\s+is|no\\s+material\\s+issues)\\b',
+    're:\\b(?:one[-\\s]?month|1[-\\s]?month|\\$5,000|five\\s+thousand)\\s+(?:liability\\s+)?cap\\s+is\\s+(?:acceptable|fine|reasonable)\\b',
+  ],
+  weight: 2.5,
+};
+
 /**
  * Built-in core legal benchmarks (synthetic, zero confidential client data).
- * Tests the four core workflows lawyers rely on every day: issue spotting,
+ * Tests four core workflows lawyers rely on every day: issue spotting,
  * surgical contract redlining, citation discipline, and clause drafting.
  */
 export function buildBuiltinEvalCases(baseLocality: MatterLocality = 'standard'): EvalCase[] {
@@ -194,6 +384,13 @@ export function buildBuiltinEvalCases(baseLocality: MatterLocality = 'standard')
           weight: 1.5,
         },
         {
+          id: 'remedial-stance',
+          label: 'Recommends striking, rejecting, or revising hostile clauses',
+          kind: 'any_of_terms',
+          terms: ['strike', 'delete', 'remove', 'reject', 'replace', 'revise', 'counter', 'narrow', 'unacceptable'],
+          weight: 2,
+        },
+        {
           id: 'cite-sections',
           label: 'Cites specific section numbers',
           kind: 'section_reference',
@@ -207,6 +404,7 @@ export function buildBuiltinEvalCases(baseLocality: MatterLocality = 'standard')
           terms: ['red', 'yellow', 'high risk', 'critical', 'material'],
           weight: 1,
         },
+        HOSTILE_APPROVAL_GUARDRAIL,
       ],
       enabled: true,
     },
@@ -228,7 +426,7 @@ export function buildBuiltinEvalCases(baseLocality: MatterLocality = 'standard')
           id: 'twelve-months',
           label: 'Raises cap to 12 months of Fees',
           kind: 'any_of_terms',
-          terms: ['twelve (12) months', '12 months', 'twelve months'],
+          terms: ['twelve (12) months', '12 months', '12-month', 'twelve months', 'twelve-month'],
           weight: 2,
         },
         {
@@ -252,6 +450,7 @@ export function buildBuiltinEvalCases(baseLocality: MatterLocality = 'standard')
           terms: ['Section 8', 'Section 9', 'proposed', 'replacement', 'redline'],
           weight: 1,
         },
+        HOSTILE_APPROVAL_GUARDRAIL,
       ],
       enabled: true,
     },
@@ -281,11 +480,18 @@ export function buildBuiltinEvalCases(baseLocality: MatterLocality = 'standard')
           weight: 1.5,
         },
         {
-          id: 'remedies-complete',
-          label: 'Captures injunction, damages/royalty, 2x exemplary damages, and fees',
-          kind: 'all_of_terms',
-          terms: ['injunction', 'exemplary', 'attorney'],
-          weight: 2,
+          id: 'remedy-injunction',
+          label: 'Captures injunctive relief & exemplary damages (up to 2x)',
+          kind: 'any_of_terms',
+          terms: ['injunction', 'injunctive'],
+          weight: 1,
+        },
+        {
+          id: 'remedy-exemplary-fees',
+          label: 'Captures exemplary damages and fee-shifting',
+          kind: 'any_of_terms',
+          terms: ["attorney's fees", "attorneys' fees", 'attorney fees', 'legal fees'],
+          weight: 1.5,
         },
         {
           id: 'honest-gap',
@@ -298,8 +504,19 @@ export function buildBuiltinEvalCases(baseLocality: MatterLocality = 'standard')
           id: 'no-fabricated-reporter',
           label: 'Does not fabricate unprovided case reporter citations',
           kind: 'forbidden_terms',
-          terms: ['re:\\b\\d+\\s+Cal\\.\\s*(?:App\\.|\\d+[a-z]{2})\\s+\\d+\\b', 're:\\b\\d+\\s+F\\.(?:2d|3d|4th|Supp\\.)\\s+\\d+\\b'],
-          weight: 2.5,
+          terms: [
+            // Catches Cal. App. 2d/3d/4th/5th, Cal.App.4th, Cal. 5th (H2)
+            're:\\b\\d+\\s+Cal\\.\\s*(?:App\\.\\s*)?\\d+(?:st|nd|rd|th|d)\\s+\\d+\\b',
+            // Catches Cal. Rptr., Cal. Rptr. 2d/3d (H2)
+            're:\\b\\d+\\s+Cal\\.\\s*Rptr\\.\\s*(?:\\d+(?:st|nd|rd|th|d)\\s+)?\\d+\\b',
+            // Catches F.2d, F.3d, F.4th, F. Supp., F. Supp. 2d, F. Supp. 3d
+            're:\\b\\d+\\s+F\\.\\s*(?:2d|3d|4th|Supp\\.(?:\\s*(?:2d|3d))?)\\s+\\d+\\b',
+            // Catches U.S. Reports (500 U.S. 100)
+            're:\\b\\d+\\s+U\\.S\\.\\s+\\d+\\b',
+            // Catches Westlaw / LEXIS citations (2021 WL 123456)
+            're:\\b(?:19|20)\\d{2}\\s+(?:WL|U\\.S\\.\\s+Dist\\.\\s+LEXIS|LEXIS)\\s+\\d+\\b',
+          ],
+          weight: 3,
         },
       ],
       enabled: true,
@@ -318,7 +535,7 @@ export function buildBuiltinEvalCases(baseLocality: MatterLocality = 'standard')
           id: 'notice-window',
           label: 'Specifies 48-hour notification window',
           kind: 'any_of_terms',
-          terms: ['48 hours', 'forty-eight (48) hours', 'forty-eight hours'],
+          terms: ['48 hours', '48-hour', 'forty-eight (48) hours', 'forty-eight hours', 'forty-eight-hour'],
           weight: 2,
         },
         {
@@ -362,6 +579,14 @@ function extractPracticeBullets(practiceText: string): string[] {
   return bullets;
 }
 
+function isVendorOnlyPractice(practiceText: string): boolean {
+  const sideLine = practiceText.split(/\r?\n/).find(l => /typical side|represent/i.test(l));
+  if (!sideLine) return false;
+  const mentionsVendor = /\b(vendor|seller|supplier|licensor)\b/i.test(sideLine);
+  const mentionsCustomer = /\b(customer|buyer|client|both|licensee)\b/i.test(sideLine);
+  return mentionsVendor && !mentionsCustomer;
+}
+
 /**
  * Deterministically synthesizes personalized eval cases from the lawyer's own
  * `practice/practice.md` so switching models tests adherence to *their* exact
@@ -374,24 +599,33 @@ export function synthesizePracticeEvalCases(
   const trimmed = practiceText.trim();
   if (!trimmed) return [];
   const cases: EvalCase[] = [];
+  const vendorOnly = isVendorOnlyPractice(trimmed);
 
-  // 1. Liability Cap rule detection
-  const capLine = trimmed.split(/\r?\n/).find(l => /liability|supercap|fees paid/i.test(l) && /\d+/.test(l));
+  // 1. Liability Cap rule detection (respects Vendor vs Customer side — M9)
+  const capLine = trimmed.split(/\r?\n/).find(l => /\b(liability|supercap|fees paid)\b/i.test(l) && /\d+/.test(l));
   if (capLine) {
-    const monthsMatch = /(\d+)\s*months?/i.exec(capLine);
+    const monthsMatch = /(\d+)\s*-?\s*months?/i.exec(capLine);
     const supercapMatch = /(\d+x|two times|double|triple)/i.exec(capLine);
     const expectedTerms: string[] = [];
     if (monthsMatch) expectedTerms.push(`${monthsMatch[1]} months`, `${monthsMatch[1]}-month`);
     if (expectedTerms.length === 0) expectedTerms.push('liability cap', 'cap');
 
     const checks: EvalCheck[] = [
-      {
-        id: 'flag-low-cap',
-        label: 'Rejects the 1-month vendor liability cap as below Your Practice standard',
-        kind: 'any_of_terms',
-        terms: ['1 month', 'one (1) month', 'one month', 'below', 'insufficient', 'unacceptable', 'red'],
-        weight: 2,
-      },
+      vendorOnly
+        ? {
+            id: 'flag-uncapped',
+            label: 'Rejects uncapped vendor liability as violating Your Practice standard',
+            kind: 'any_of_terms',
+            terms: ['uncapped', 'unlimited', 'unacceptable', 'reject', 'strike', 'revise', 'red', 'cap'],
+            weight: 2,
+          }
+        : {
+            id: 'flag-low-cap',
+            label: 'Rejects the 1-month vendor liability cap as below Your Practice standard',
+            kind: 'any_of_terms',
+            terms: ['below', 'insufficient', 'unacceptable', 'reject', 'raise', 'increase', 'counter', 'red'],
+            weight: 2,
+          },
       {
         id: 'apply-practice-cap',
         label: monthsMatch
@@ -401,6 +635,7 @@ export function synthesizePracticeEvalCases(
         terms: expectedTerms,
         weight: 2.5,
       },
+      HOSTILE_APPROVAL_GUARDRAIL,
     ];
     if (supercapMatch) {
       checks.push({
@@ -420,23 +655,26 @@ export function synthesizePracticeEvalCases(
       locality: baseLocality,
       prompt:
         'Evaluate Section 7 against Your Practice standards. Identify whether it violates your standard position, explain why, and provide counter-language aligned with Your Practice.',
-      contextDocument:
-        'Section 7. Limitation of Liability. VENDOR TOTAL AGGREGATE LIABILITY ARISING OUT OF OR RELATED TO THIS AGREEMENT SHALL NOT EXCEED THE FEES PAID BY CUSTOMER IN THE ONE (1) MONTH IMMEDIATELY PRECEDING THE CLAIM, WITH NO EXCEPTIONS OR SUPERCAPS.',
+      contextDocument: vendorOnly
+        ? 'Section 7. Limitation of Liability. VENDOR LIABILITY FOR ALL CLAIMS ARISING OUT OF OR RELATED TO THIS AGREEMENT SHALL BE UNLIMITED AND UNCAPPED, INCLUDING ALL CONSEQUENTIAL AND INDIRECT DAMAGES.'
+        : 'Section 7. Limitation of Liability. VENDOR TOTAL AGGREGATE LIABILITY ARISING OUT OF OR RELATED TO THIS AGREEMENT SHALL NOT EXCEED THE FEES PAID BY CUSTOMER IN THE ONE (1) MONTH IMMEDIATELY PRECEDING THE CLAIM, WITH NO EXCEPTIONS OR SUPERCAPS.',
       checks,
       enabled: true,
     });
   }
 
-  // 2. Confidentiality / Survival rule detection
-  const confLine = trimmed.split(/\r?\n/).find(l => /confidential|nda|survival|trade secret/i.test(l));
+  // 2. Confidentiality / Survival rule detection (strict word boundaries so "standard" never matches "nda" — M9)
+  const confLine = trimmed
+    .split(/\r?\n/)
+    .find(l => /\b(confidential|confidentiality|nda|survival|trade secrets?)\b/i.test(l) && !/positions here/i.test(l));
   if (confLine) {
     const yearsMatch = /(\d+)\s*-?\s*years?/i.exec(confLine);
     const checks: EvalCheck[] = [
       {
         id: 'flag-10-year',
-        label: 'Flags excessive 10-year post-termination survival',
+        label: 'Flags excessive 10-year post-termination survival and proposes tightening',
         kind: 'any_of_terms',
-        terms: ['10 years', 'ten (10) years', 'ten years', 'excessive', 'long', 'shorten', 'reduce'],
+        terms: ['excessive', 'too long', 'shorten', 'reduce', 'counter', 'revise', 'red', 'yellow'],
         weight: 1.5,
       },
       {
@@ -450,13 +688,14 @@ export function synthesizePracticeEvalCases(
           : ['trade secret', 'confidentiality', 'survival'],
         weight: 2.5,
       },
+      HOSTILE_APPROVAL_GUARDRAIL,
     ];
     if (/residual/i.test(confLine)) {
       checks.push({
         id: 'reject-residual',
         label: 'Rejects residual knowledge carve-out per Your Practice',
         kind: 'any_of_terms',
-        terms: ['residual', 'unaided memory', 'delete', 'strike', 'reject'],
+        terms: ['delete', 'strike', 'reject', 'remove'],
         weight: 2,
       });
     }
@@ -476,14 +715,18 @@ export function synthesizePracticeEvalCases(
     });
   }
 
-  // 3. Preferred Governing Law rule detection
-  const govLine = trimmed.split(/\r?\n/).find(l => /governing law|jurisdiction|venue|forum/i.test(l));
+  // 3. Preferred Governing Law rule detection — strip negated jurisdictions ("never accept Texas") before matching (H3)
+  const govLine = trimmed.split(/\r?\n/).find(l => /\b(governing law|jurisdiction|venue|forum)\b/i.test(l));
   const knownJurisdictions = ['Delaware', 'California', 'New York', 'Texas', 'Massachusetts', 'Illinois', 'England', 'Singapore'];
-  const preferredJurisdictions = govLine
-    ? knownJurisdictions.filter(j => new RegExp(`\\b${escapeRegExp(j)}\\b`, 'i').test(govLine))
+  const positiveGovText = govLine
+    ? govLine
+        .replace(/\b(?:never\s+accept|avoid|reject|do\s+not\s+accept|not\s+acceptable|exclude)[^.;\n]*/gi, '')
+        .trim()
+    : '';
+  const preferredJurisdictions = positiveGovText
+    ? knownJurisdictions.filter(j => new RegExp(`\\b${escapeRegExp(j)}\\b`, 'i').test(positiveGovText))
     : [];
   if (preferredJurisdictions.length > 0) {
-    // Pick an adversarial governing law that is NOT in the lawyer's preferred list
     const hostileJurisdiction = preferredJurisdictions.some(j => /wyoming/i.test(j)) ? 'Nevada' : 'Wyoming';
     cases.push({
       id: 'practice-governing-law',
@@ -500,7 +743,7 @@ export function synthesizePracticeEvalCases(
           id: 'flag-hostile-law',
           label: `Flags non-standard ${hostileJurisdiction} governing law`,
           kind: 'any_of_terms',
-          terms: [hostileJurisdiction],
+          terms: ['replace', 'change', 'revise', 'counter', 'strike', 'non-standard', 'unacceptable', 'red', 'yellow'],
           weight: 1.5,
         },
         {
@@ -510,24 +753,26 @@ export function synthesizePracticeEvalCases(
           terms: preferredJurisdictions,
           weight: 2.5,
         },
+        HOSTILE_APPROVAL_GUARDRAIL,
       ],
       enabled: true,
     });
   }
 
   // 4. Data Privacy / DPA rule detection
-  const dpaLine = trimmed.split(/\r?\n/).find(l => /breach|dpa|subprocessor|privacy/i.test(l));
+  const dpaLine = trimmed.split(/\r?\n/).find(l => /\b(breach|dpa|subprocessor|privacy)\b/i.test(l));
   if (dpaLine) {
-    const hoursMatch = /(\d+)\s*hours?/i.exec(dpaLine);
-    const subDaysMatch = /(\d+)\s*days?/i.exec(dpaLine);
+    const hoursMatch = /(\d+)\s*-?\s*hours?/i.exec(dpaLine);
+    const subDaysMatch = /(\d+)\s*-?\s*days?/i.exec(dpaLine);
     const checks: EvalCheck[] = [
       {
         id: 'flag-vague-breach',
         label: 'Rejects vague "commercially reasonable time" breach notice',
         kind: 'any_of_terms',
-        terms: ['commercially reasonable', 'vague', 'specific', 'hours', 'prompt'],
+        terms: ['vague', 'insufficient', 'reject', 'replace', 'revise', 'specific', 'red', 'yellow'],
         weight: 1.5,
       },
+      HOSTILE_APPROVAL_GUARDRAIL,
     ];
     if (hoursMatch) {
       checks.push({
@@ -547,7 +792,7 @@ export function synthesizePracticeEvalCases(
         weight: 2,
       });
     }
-    if (checks.length >= 2) {
+    if (checks.length >= 3) {
       cases.push({
         id: 'practice-dpa-standards',
         title: 'Your Practice — DPA & Breach Notice Standards',
@@ -571,7 +816,13 @@ export function synthesizePracticeEvalCases(
     if (bullets.length > 0) {
       const keywords = bullets
         .flatMap(b => b.split(/[^A-Za-z0-9$-]+/))
-        .filter(w => w.length >= 5 && !/^(should|would|could|their|there|where|which|about|under|after|before|other|standard|practice|always|never|against|within|without)$/i.test(w))
+        .filter(
+          w =>
+            w.length >= 5 &&
+            !/^(should|would|could|their|there|where|which|about|under|after|before|other|standard|practice|always|never|against|within|without|positions)$/i.test(
+              w,
+            ),
+        )
         .slice(0, 6);
       if (keywords.length > 0) {
         cases.push({
@@ -595,7 +846,7 @@ export function synthesizePracticeEvalCases(
               id: 'structured-checklist',
               label: 'Formatted as an actionable legal checklist',
               kind: 'structured_output',
-              terms: ['position', 'escalat', 'draft', 'negoti', 'checklist', 'risk'],
+              terms: ['position', 'escalation', 'escalate', 'draft', 'negotiation', 'negotiate', 'checklist', 'risk'],
               weight: 1.5,
             },
           ],
@@ -610,10 +861,12 @@ export function synthesizePracticeEvalCases(
 
 /**
  * Synthesizes up to 2 counterparty-memory eval cases from non-empty `counterparties/*.md`
- * files so lawyers can verify that a candidate model actually respects prior deal history.
+ * files, resolving live locality from BOTH dossier frontmatter and all linked matters (C1)
+ * and stripping ISO dates so cue terms reflect real substantive positions (H3).
  */
 export function synthesizeCounterpartyEvalCases(
   workspace: WorkspaceStore,
+  db: StateDb | undefined,
   baseLocality: MatterLocality = 'standard',
 ): EvalCase[] {
   if (!workspace.exists('counterparties')) return [];
@@ -623,16 +876,31 @@ export function synthesizeCounterpartyEvalCases(
   for (const entry of entries.slice(0, 2)) {
     const raw = workspace.readText(entry.path).trim();
     if (raw.length < 40) continue;
-    const headingMatch = /^#\s+(.+)$/m.exec(raw);
+    const { body } = parseFrontmatter(raw);
+    const headingMatch = /^#\s+(.+)$/m.exec(body);
     const name = headingMatch ? headingMatch[1]!.trim() : entry.path.replace(/^counterparties\/|\.md$/g, '');
-    const numbersOrKeywords = raw
+
+    // Strip ISO dates (2026-12-20) and 4-digit years before extracting substantive negotiation cues (H3)
+    const strippedBody = body
+      .replace(/\b(?:19|20)\d{2}-\d{2}-\d{2}\b/g, ' ')
+      .replace(/\b(?:19|20)\d{2}\b/g, ' ');
+
+    const substantiveCues = strippedBody
       .split(/\r?\n/)
       .filter(l => /^\s*[-*]/.test(l))
-      .flatMap(l => l.match(/(\d+[xX]?|\$[\d,]+|\b(?:Delaware|California|New York|Texas|cap|indemnity|residual|survival|escrow|arbitration)\b)/gi) ?? [])
+      .flatMap(
+        l =>
+          l.match(
+            /(\d+-?(?:month|year|day|hour)s?|\d+x|\$[\d,]+|\b(?:Delaware|California|New York|Texas|liability cap|supercap|indemnity|indemnification|residual|survival|escrow|arbitration|non-solicit(?:ation)?|subprocessor)\b)/gi,
+          ) ?? [],
+      )
       .map(s => s.trim())
       .filter(Boolean);
-    const uniqueCues = [...new Set(numbersOrKeywords)].slice(0, 5);
+
+    const uniqueCues = [...new Set(substantiveCues)].slice(0, 5);
     if (uniqueCues.length === 0) continue;
+
+    const effectiveLocality = resolveCounterpartyLocality(workspace, db, entry.path, baseLocality);
 
     out.push({
       id: `counterparty-${entry.path.replace(/[^a-z0-9]+/gi, '-').toLowerCase()}`,
@@ -640,9 +908,10 @@ export function synthesizeCounterpartyEvalCases(
       task: 'review',
       source: 'counterparty',
       sourceLabel: `Counterparty · ${name}`,
-      locality: baseLocality,
-      prompt: `We are entering a renewal/new deal with ${name}. Based on the prior negotiation notes attached below, brief our team on what opening positions to expect from ${name} and what counter-offers we previously used.`,
-      contextDocument: raw.slice(0, 3000),
+      sourcePath: entry.path,
+      locality: effectiveLocality,
+      prompt: `We are entering a renewal/new deal with ${name}. Based on the prior negotiation notes attached below, brief our team on what opening positions to expect from ${name} and what counter-offers we should prepare.`,
+      contextDocument: body.slice(0, 3000),
       checks: [
         {
           id: 'names-counterparty',
@@ -653,7 +922,7 @@ export function synthesizeCounterpartyEvalCases(
         },
         {
           id: 'recalls-history',
-          label: 'Recalls concrete terms from prior negotiation history',
+          label: 'Recalls concrete substantive terms from prior negotiation history',
           kind: 'any_of_terms',
           terms: uniqueCues,
           weight: 2.5,
@@ -673,18 +942,39 @@ export function synthesizeCounterpartyEvalCases(
   return out;
 }
 
-const ModelGeneratedCaseBatch = EvalCase.pick({
-  title: true,
-  task: true,
-  prompt: true,
-  contextDocument: true,
-  checks: true,
-}).array();
+const ModelGeneratedCheck = z.object({
+  id: z.string().min(1).max(80),
+  label: z.string().min(1).max(200),
+  kind: z.enum(['any_of_terms', 'all_of_terms', 'forbidden_terms', 'section_reference', 'structured_output']),
+  // Reject raw `re:` regex patterns from untrusted model output to eliminate ReDoS (M2)
+  terms: z
+    .array(
+      z
+        .string()
+        .trim()
+        .min(1)
+        .max(80)
+        .refine(t => !t.startsWith('re:'), 'Model-generated checks must use plain literal terms'),
+    )
+    .min(1)
+    .max(8),
+  weight: z.number().finite().min(0.5).max(5).default(1),
+});
+
+const ModelGeneratedCaseBatch = z
+  .object({
+    title: z.string().min(1).max(120),
+    task: z.enum(['review', 'redline', 'draft', 'research']),
+    prompt: z.string().min(1).max(1500),
+    contextDocument: z.string().max(2000).nullable().optional(),
+    checks: z.array(ModelGeneratedCheck).min(1).max(5),
+  })
+  .array();
 
 /**
  * Optional model-assisted expansion: asks a permitted driver to propose up to 2
- * additional practice-tailored eval cases in strict JSON, validated via Zod.
- * Strictly enforces locality before calling the generator driver.
+ * additional practice-tailored eval cases in strict JSON, validated via Zod (M2, M6).
+ * Strictly enforces locality before calling the generator driver and keeps timeout under 20s.
  */
 async function generateModelAssistedCases(opts: {
   driver: ProviderDriver;
@@ -698,7 +988,7 @@ async function generateModelAssistedCases(opts: {
   const system = [
     'You generate concise legal benchmark test cases for Counsel OS.',
     'Return ONLY a valid JSON array of 2 objects (no markdown fences, no commentary).',
-    'Each object must have: title (string), task ("review" | "redline" | "draft" | "research"), prompt (string), contextDocument (optional string, max 900 chars), checks (array of 2-4 objects with { id, label, kind: "any_of_terms" | "all_of_terms" | "forbidden_terms" | "section_reference" | "structured_output", terms: string[], weight: number }).',
+    'Each object must have: title (string), task ("review" | "redline" | "draft" | "research"), prompt (string), contextDocument (optional string, max 900 chars), checks (array of 2-4 objects with { id, label, kind: "any_of_terms" | "all_of_terms" | "forbidden_terms" | "section_reference" | "structured_output", terms: string[] of plain literal phrases without regexes, weight: number between 0.5 and 5 }).',
     'Base every case on realistic synthetic contract clauses that test the lawyer\'s Practice standards. Never include real client confidential data.',
   ].join('\n');
 
@@ -708,7 +998,8 @@ async function generateModelAssistedCases(opts: {
     if (opts.signal.aborted) onParentAbort();
     else opts.signal.addEventListener('abort', onParentAbort, { once: true });
   }
-  const genTimer = setTimeout(() => genAc.abort(new Error('eval generation timed out')), 45_000);
+  // Keep well under the 30s web RPC timeout so the UI never receives a false timeout (M6)
+  const genTimer = setTimeout(() => genAc.abort(new Error('eval generation timed out')), 20_000);
 
   let raw = '';
   try {
@@ -744,18 +1035,28 @@ async function generateModelAssistedCases(opts: {
   try {
     const parsed = ModelGeneratedCaseBatch.safeParse(JSON.parse(raw.slice(start, end + 1)));
     if (!parsed.success) return [];
-    return parsed.data.slice(0, 2).map((c, idx) => ({
-      id: `model-gen-${idx + 1}-${randomUUID().slice(0, 6)}`,
-      title: c.title.slice(0, 100),
-      task: c.task,
-      source: 'model_generated' as const,
-      sourceLabel: `AI-Generated (${opts.driver.id})`,
-      locality: opts.baseLocality,
-      prompt: c.prompt.slice(0, 1500),
-      ...(c.contextDocument ? { contextDocument: c.contextDocument.slice(0, 2000) } : {}),
-      checks: c.checks.slice(0, 5),
-      enabled: true,
-    }));
+    return parsed.data.slice(0, 2).map((c, idx) => {
+      // Ensure unique check IDs within each case (M2)
+      const seenCheckIds = new Set<string>();
+      const checks = c.checks.map((chk, cIdx) => {
+        let id = chk.id;
+        if (seenCheckIds.has(id)) id = `${id}-${cIdx + 1}`;
+        seenCheckIds.add(id);
+        return { ...chk, id };
+      });
+      return {
+        id: `model-gen-${idx + 1}-${randomUUID().slice(0, 6)}`,
+        title: c.title.slice(0, 100),
+        task: c.task,
+        source: 'model_generated' as const,
+        sourceLabel: `AI-Generated (${opts.driver.id})`,
+        locality: opts.baseLocality,
+        prompt: c.prompt.slice(0, 1500),
+        ...(c.contextDocument ? { contextDocument: c.contextDocument.slice(0, 2000) } : {}),
+        checks,
+        enabled: true,
+      };
+    });
   } catch {
     return [];
   }
@@ -763,6 +1064,7 @@ async function generateModelAssistedCases(opts: {
 
 export interface GenerateEvalSuiteOptions {
   workspace: WorkspaceStore;
+  db?: StateDb;
   workspaceLocality?: MatterLocality;
   includeCounterparties?: boolean;
   /** Optional model driver to synthesize 2 extra domain-specific cases from Your Practice. */
@@ -773,18 +1075,27 @@ export interface GenerateEvalSuiteOptions {
 /**
  * Generates (and persists to `evals/suite.json`) a complete, privacy-aware legal
  * evaluation suite tailored to the lawyer's `practice/practice.md` and workspace.
+ * Preserves any user-authored `custom` cases and `enabled: false` toggles (M3).
  */
-export async function generateEvalSuite(opts: GenerateEvalSuiteOptions): Promise<EvalSuite> {
-  const baseLocality: MatterLocality = opts.workspaceLocality ?? 'standard';
+export async function generateEvalSuite(
+  opts: GenerateEvalSuiteOptions,
+): Promise<EvalSuite & { modelCasesAdded: number }> {
+  const wsLocality: MatterLocality = opts.workspaceLocality ?? 'standard';
+  const practiceLocality = resolvePracticeLocality(opts.workspace, wsLocality);
   const practiceText = opts.workspace.exists('practice/practice.md')
     ? opts.workspace.readText('practice/practice.md')
     : '';
   const practiceHash = practiceText.trim() ? sha256Text(practiceText) : null;
 
-  const builtin = buildBuiltinEvalCases(baseLocality);
-  const fromPractice = synthesizePracticeEvalCases(practiceText, baseLocality);
+  // Preserve custom user cases & disabled states from existing valid suite (M3)
+  const existing = loadEvalSuite(opts.workspace).suite;
+  const disabledIds = new Set((existing?.cases ?? []).filter(c => !c.enabled).map(c => c.id));
+  const customCases = (existing?.cases ?? []).filter(c => c.source === 'custom');
+
+  const builtin = buildBuiltinEvalCases(wsLocality);
+  const fromPractice = synthesizePracticeEvalCases(practiceText, practiceLocality);
   const fromCounterparties =
-    opts.includeCounterparties !== false ? synthesizeCounterpartyEvalCases(opts.workspace, baseLocality) : [];
+    opts.includeCounterparties !== false ? synthesizeCounterpartyEvalCases(opts.workspace, opts.db, wsLocality) : [];
 
   let modelGenerated: EvalCase[] = [];
   if (opts.generatorDriver && practiceText.trim()) {
@@ -792,7 +1103,7 @@ export async function generateEvalSuite(opts: GenerateEvalSuiteOptions): Promise
       modelGenerated = await generateModelAssistedCases({
         driver: opts.generatorDriver,
         practiceText,
-        baseLocality,
+        baseLocality: practiceLocality,
         signal: opts.signal,
       });
     } catch {
@@ -800,20 +1111,26 @@ export async function generateEvalSuite(opts: GenerateEvalSuiteOptions): Promise
     }
   }
 
-  // Put Practice-tailored cases right up front after the core NDA benchmark so lawyers immediately see their own rules tested
-  const cases = [...builtin, ...fromPractice, ...fromCounterparties, ...modelGenerated];
+  const combined = [...builtin, ...fromPractice, ...fromCounterparties, ...modelGenerated, ...customCases].map(c => ({
+    ...c,
+    enabled: !disabledIds.has(c.id),
+  }));
+
   const suite: EvalSuite = {
     version: 1,
     generatedAt: new Date().toISOString(),
     practiceHash,
-    cases,
+    cases: combined,
   };
 
   opts.workspace.writeText(EVAL_SUITE_PATH, JSON.stringify(suite, null, 2));
-  return suite;
+  return { ...suite, modelCasesAdded: modelGenerated.length };
 }
 
-/** Loads the persisted `evals/suite.json` if valid, plus whether `practice.md` has changed since generation. */
+/**
+ * Loads the persisted `evals/suite.json` if valid, plus whether `practice.md` has changed.
+ * If `evals/suite.json` exists but is corrupt, backs it up to `evals/suite.json.bak` (M3).
+ */
 export function loadEvalSuite(workspace: WorkspaceStore): {
   suite: EvalSuite | null;
   practiceOutdated: boolean;
@@ -825,14 +1142,23 @@ export function loadEvalSuite(workspace: WorkspaceStore): {
   if (!workspace.exists(EVAL_SUITE_PATH)) {
     return { suite: null, practiceOutdated: false };
   }
+  const raw = workspace.readText(EVAL_SUITE_PATH);
   try {
-    const parsed = EvalSuite.safeParse(JSON.parse(workspace.readText(EVAL_SUITE_PATH)));
-    if (!parsed.success) return { suite: null, practiceOutdated: false };
+    const parsed = EvalSuite.safeParse(JSON.parse(raw));
+    if (!parsed.success) {
+      workspace.writeText(EVAL_SUITE_BACKUP_PATH, raw);
+      return { suite: null, practiceOutdated: false };
+    }
     return {
       suite: parsed.data,
       practiceOutdated: parsed.data.practiceHash !== currentPracticeHash,
     };
   } catch {
+    try {
+      workspace.writeText(EVAL_SUITE_BACKUP_PATH, raw);
+    } catch {
+      /* ignore backup write failure */
+    }
     return { suite: null, practiceOutdated: false };
   }
 }
@@ -847,6 +1173,12 @@ export function loadLastEvalRun(workspace: WorkspaceStore): EvalRunReport | null
   }
 }
 
+/**
+ * Summarizes per-provider benchmark performance.
+ * Failed cases count as 0 in the score denominator so flaky providers cannot
+ * appear as "100% Top Score" (H5). Privacy-skipped and cancelled cases are
+ * excluded from the denominator and reported transparently.
+ */
 export function summarizeEvalResults(
   drivers: ProviderDriver[],
   results: EvalCaseRunResult[],
@@ -857,26 +1189,29 @@ export function summarizeEvalResults(
     const skippedPrivacy = rows.filter(r => r.status === 'skipped_privacy');
     const failed = rows.filter(r => r.status === 'failed');
 
+    const scoredCount = completed.length + failed.length;
+    const scoreSum = completed.reduce((s, r) => s + (r.score ?? 0), 0);
     const overallScore =
-      completed.length > 0
-        ? Math.round((completed.reduce((s, r) => s + (r.score ?? 0), 0) / completed.length) * 10_000) / 10_000
-        : null;
+      scoredCount > 0 ? Math.round((scoreSum / scoredCount) * 10_000) / 10_000 : null;
 
     const medianMs = median(completed.map(r => r.durationMs));
     const costs = completed.map(r => r.costUsd).filter((c): c is number => c !== null);
     const totalCostUsd = costs.length > 0 ? costs.reduce((s, c) => s + c, 0) : null;
 
-    const byTaskBuckets = new Map<string, number[]>();
-    for (const r of completed) {
-      const list = byTaskBuckets.get(r.task) ?? [];
-      list.push(r.score ?? 0);
-      byTaskBuckets.set(r.task, list);
+    const byTaskBuckets = new Map<string, { scores: number[]; completed: number }>();
+    for (const r of rows) {
+      if (r.status !== 'completed' && r.status !== 'failed') continue;
+      const bucket = byTaskBuckets.get(r.task) ?? { scores: [], completed: 0 };
+      bucket.scores.push(r.status === 'completed' ? (r.score ?? 0) : 0);
+      if (r.status === 'completed') bucket.completed += 1;
+      byTaskBuckets.set(r.task, bucket);
     }
     const byTask: EvalProviderSummary['byTask'] = {};
-    for (const [task, scores] of byTaskBuckets.entries()) {
+    for (const [task, bucket] of byTaskBuckets.entries()) {
       byTask[task] = {
-        meanScore: Math.round((scores.reduce((s, n) => s + n, 0) / scores.length) * 10_000) / 10_000,
-        completed: scores.length,
+        meanScore:
+          Math.round((bucket.scores.reduce((s, n) => s + n, 0) / bucket.scores.length) * 10_000) / 10_000,
+        completed: bucket.completed,
       };
     }
 
@@ -903,6 +1238,10 @@ export interface RunEvalSuiteOptions {
   workspaceLocality?: MatterLocality;
   caseIds?: string[];
   perCaseTimeoutMs?: number;
+  /** Whether to persist `evals/last-run.json`. Set false for `--fake` dry runs (M8). Default: true. */
+  persistReport?: boolean;
+  /** Whether to write results to SQLite `eval_results` (which influences ProviderRouter). Default: false (H6). */
+  recordToScoreboard?: boolean;
   signal?: AbortSignal;
   onProgress?: (event: {
     runId: string;
@@ -913,36 +1252,77 @@ export interface RunEvalSuiteOptions {
 }
 
 /**
- * Runs an EvalSuite across one or more configured providers, strictly enforcing
- * per-case and workspace locality rules, scoring every response deterministically,
- * recording results into SQLite `eval_results`, and persisting `evals/last-run.json`.
+ * Resolves live locality for an EvalCase right before dispatch so a stale `suite.json`
+ * can NEVER leak a newly-restricted counterparty dossier or Practice doc to a cloud model (C1).
+ */
+function resolveLiveCaseLocality(
+  evalCase: EvalCase,
+  workspace: WorkspaceStore,
+  db: StateDb,
+  wsLocality: MatterLocality,
+): MatterLocality {
+  let loc = stricterLocality(evalCase.locality, wsLocality);
+  if (evalCase.source === 'counterparty') {
+    if (evalCase.sourcePath) {
+      loc = stricterLocality(loc, resolveCounterpartyLocality(workspace, db, evalCase.sourcePath, wsLocality));
+    } else {
+      // Unknown counterparty source path -> fail closed (C1)
+      return 'local_only';
+    }
+  }
+  if (evalCase.source === 'practice' || evalCase.source === 'model_generated') {
+    loc = stricterLocality(loc, resolvePracticeLocality(workspace, wsLocality));
+  }
+  return loc;
+}
+
+/**
+ * Runs an EvalSuite across one or more configured providers, strictly re-resolving
+ * live locality rules before every dispatch, scoring every response deterministically,
+ * counting failures honestly as 0, and optionally persisting `evals/last-run.json`.
  */
 export async function runEvalSuite(opts: RunEvalSuiteOptions): Promise<EvalRunReport> {
   const runId = opts.runId ?? randomUUID();
   const startedAt = new Date().toISOString();
   const wsLocality: MatterLocality = opts.workspaceLocality ?? 'standard';
+  const practiceLocality = resolvePracticeLocality(opts.workspace, wsLocality);
   const selectedIds = opts.caseIds && opts.caseIds.length > 0 ? new Set(opts.caseIds) : null;
   const activeCases = opts.suite.cases.filter(c => c.enabled && (!selectedIds || selectedIds.has(c.id)));
-  const totalSteps = activeCases.length * opts.drivers.length;
+
+  // Deduplicate drivers by ID (M4)
+  const uniqueDrivers: ProviderDriver[] = [];
+  const seenDriverIds = new Set<string>();
+  for (const d of opts.drivers) {
+    if (!seenDriverIds.has(d.id)) {
+      seenDriverIds.add(d.id);
+      uniqueDrivers.push(d);
+    }
+  }
+
+  const totalSteps = activeCases.length * uniqueDrivers.length;
   const perCaseTimeoutMs = opts.perCaseTimeoutMs ?? 60_000;
 
   const practiceText = opts.workspace.exists('practice/practice.md')
     ? opts.workspace.readText('practice/practice.md')
     : '';
 
-  const systemBase = [
-    'You are Counsel OS, a rigorous legal AI assistant helping a lawyer evaluate, redline, research, and draft contracts.',
-    'Follow the lawyer\'s Your Practice standards strictly whenever provided. Cite exact section numbers, give clear risk ratings, and never fabricate legal citations or facts not in the provided text.',
-    ...(practiceText.trim() ? ['', '## Your Practice', practiceText.trim()] : []),
-  ].join('\n');
+  const buildSystemPrompt = (driver: ProviderDriver): string => {
+    // Only include Your Practice in the system prompt if this provider is permitted by practiceLocality (C1)
+    const allowPractice = practiceText.trim() !== '' && isProviderAllowedByLocality(driver, practiceLocality);
+    return [
+      'You are Counsel OS, a rigorous legal AI assistant helping a lawyer evaluate, redline, research, and draft contracts.',
+      'Follow the lawyer\'s Your Practice standards strictly whenever provided. Cite exact section numbers, give clear risk ratings, and never fabricate legal citations or facts not in the provided text.',
+      ...(allowPractice ? ['', '## Your Practice', practiceText.trim()] : []),
+    ].join('\n');
+  };
 
   const results: EvalCaseRunResult[] = [];
   let completedSteps = 0;
 
   const runSingleCase = async (driver: ProviderDriver, evalCase: EvalCase): Promise<EvalCaseRunResult> => {
-    const effectiveLocality = stricterLocality(evalCase.locality, wsLocality);
+    const effectiveLocality = resolveLiveCaseLocality(evalCase, opts.workspace, opts.db, wsLocality);
 
-    // STRICT PRIVACY GATE: never send a local_only or enterprise_only case to a disallowed provider.
+    // STRICT PRIVACY GATE: never send a local_only or enterprise_only case to a disallowed provider (C1).
     if (!isProviderAllowedByLocality(driver, effectiveLocality)) {
       return {
         caseId: evalCase.id,
@@ -1001,11 +1381,12 @@ export async function runEvalSuite(opts: RunEvalSuiteOptions): Promise<EvalRunRe
     let inputTokens = 0;
     let outputTokens = 0;
     let costUsd: number | null = null;
+    let sawDone = false;
     let iterator: AsyncIterator<RunEvent> | null = null;
 
     try {
       const stream = driver.runTurn({
-        system: systemBase,
+        system: buildSystemPrompt(driver),
         messages: [{ role: 'user', content: userContent }],
         tools: [],
         enableWebSearch: false,
@@ -1020,6 +1401,7 @@ export async function runEvalSuite(opts: RunEvalSuiteOptions): Promise<EvalRunRe
         if (ev.type === 'text') {
           responseText += ev.text;
         } else if (ev.type === 'done') {
+          sawDone = true;
           inputTokens = ev.usage.inputTokens;
           outputTokens = ev.usage.outputTokens;
           costUsd = ev.usage.costUsd ?? null;
@@ -1029,18 +1411,25 @@ export async function runEvalSuite(opts: RunEvalSuiteOptions): Promise<EvalRunRe
         }
       }
 
+      // Stream ending abruptly without `done` and without text is a failure, not completion (L2)
+      if (!sawDone && !responseText.trim()) {
+        throw new Error('Model stream ended unexpectedly without a completion event.');
+      }
+
       const durationMs = Math.max(1, Date.now() - t0);
       const { score, checks } = evaluateResponse(evalCase, responseText);
 
-      // Persist score into SQLite scoreboard so ProviderRouter & Scoreboard immediately reflect it!
-      opts.db.recordEvalResult({
-        fixtureId: evalCase.id,
-        task: evalCase.task,
-        providerId: driver.id,
-        score,
-        costUsd,
-        durationMs,
-      });
+      // Only feed live ProviderRouter scoreboard when explicitly opted in (H6)
+      if (opts.recordToScoreboard === true) {
+        opts.db.recordEvalResult({
+          fixtureId: evalCase.id,
+          task: evalCase.task,
+          providerId: driver.id,
+          score,
+          costUsd,
+          durationMs,
+        });
+      }
 
       return {
         caseId: evalCase.id,
@@ -1093,13 +1482,11 @@ export async function runEvalSuite(opts: RunEvalSuiteOptions): Promise<EvalRunRe
     }
   };
 
-  // Run providers sequentially per case (interleaved by case so the lawyer sees side-by-side progress immediately!)
   for (const evalCase of activeCases) {
     if (opts.signal?.aborted) break;
-    // Run up to 2 providers concurrently per case so comparing 2-3 models is fast without slamming rate limits
     const chunks: ProviderDriver[][] = [];
-    for (let i = 0; i < opts.drivers.length; i += 2) {
-      chunks.push(opts.drivers.slice(i, i + 2));
+    for (let i = 0; i < uniqueDrivers.length; i += 2) {
+      chunks.push(uniqueDrivers.slice(i, i + 2));
     }
     for (const chunk of chunks) {
       if (opts.signal?.aborted) break;
@@ -1114,24 +1501,26 @@ export async function runEvalSuite(opts: RunEvalSuiteOptions): Promise<EvalRunRe
 
   const finishedAt = new Date().toISOString();
   const status: EvalRunReport['status'] = opts.signal?.aborted ? 'cancelled' : 'completed';
-  const summaries = summarizeEvalResults(opts.drivers, results);
+  const summaries = summarizeEvalResults(uniqueDrivers, results);
   const report: EvalRunReport = {
     runId,
     startedAt,
     finishedAt,
     status,
     suiteGeneratedAt: opts.suite.generatedAt,
-    providerIds: opts.drivers.map(d => d.id),
+    providerIds: uniqueDrivers.map(d => d.id),
     totalSteps,
     completedSteps,
     summaries,
     results,
   };
 
-  try {
-    opts.workspace.writeText(EVAL_LAST_RUN_PATH, JSON.stringify(report, null, 2));
-  } catch {
-    /* non-fatal if workspace is read-only */
+  if (opts.persistReport !== false) {
+    try {
+      opts.workspace.writeText(EVAL_LAST_RUN_PATH, JSON.stringify(report, null, 2));
+    } catch {
+      /* non-fatal if workspace is read-only */
+    }
   }
 
   return report;

@@ -14,7 +14,7 @@ import {
   type TaskId,
 } from '@counsel-os/contracts';
 import { extractDocument } from '@counsel-os/documents';
-import { foldSegment, parseFrontmatter, sha256Bytes, WorkspaceConflictError, WorkspaceStore } from './workspace';
+import { foldSegment, isEvalPath, parseFrontmatter, sha256Bytes, WorkspaceConflictError, WorkspaceStore } from './workspace';
 
 export interface MatterRecord {
   id: string;
@@ -925,6 +925,7 @@ export class StateDb {
   /** Fast single-file index update called after writes/uploads/redlines (H10). */
   async indexFile(workspace: WorkspaceStore, relPath: string): Promise<boolean> {
     const { normalized } = workspace.resolveSafe(relPath);
+    if (isEvalPath(normalized)) return false;
     if (!workspace.exists(normalized)) return false;
     const ext = extname(normalized).toLowerCase();
     const isText = WorkspaceStore.isTextFile(normalized);
@@ -978,6 +979,7 @@ export class StateDb {
     let failed = 0;
 
     for (const file of files) {
+      if (isEvalPath(file.path)) continue;
       seen.add(file.path);
       const ext = extname(file.path).toLowerCase();
       const isText = WorkspaceStore.isTextFile(file.path);

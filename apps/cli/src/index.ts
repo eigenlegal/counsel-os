@@ -177,20 +177,27 @@ export async function runCli(argv: string[]): Promise<number> {
   }
 
   if (cmd === 'eval') {
+    if (values.workspace && !existsSync(workspaceRoot)) {
+      console.error(`Workspace not found: ${workspaceRoot}`);
+      return 1;
+    }
     const sub = rest[0] ?? 'run';
     const secrets = openSecretStore();
     const persisted = loadPersistedRuntimeConfig(secrets);
-    const drivers = [...persisted.drivers];
-    if (values.fake) {
-      drivers.unshift(
-        new FakeDriver(
-          Array.from({ length: 12 }, () => ({
-            text: 'Red: Section 3 residual knowledge and Section 5 $5,000 liability cap; Section 4 24-month non-solicitation. Replace with 12 months of Fees for Customer and Vendor IP infringement indemnity. Per 18 U.S.C. § 1836 (injunction, exemplary damages, attorney fees); no California cases are attached and need verification. 48 hours security incident notice with cooperation and no admission of fault.',
-          })),
-          { id: 'fake/default' },
-        ),
-      );
-    }
+    // H1: --fake runs ONLY the fake driver and NEVER touches real configured providers!
+    const fakeDriver = new FakeDriver(
+      Array.from({ length: 16 }, () => ({
+        text: [
+          '### Triage & Counter-Proposals',
+          '- Red: Strike Section 3 residual knowledge carve-out and Section 5 asymmetric $5,000 liability cap; strike Section 4 24-month non-solicitation.',
+          '- Section 8 & Section 9 redline: Raise cap to 12 months of Fees for Customer and Vendor, add Vendor third-party IP infringement indemnity.',
+          '- Research (18 U.S.C. § 1836 / DTSA): Injunction, damages/royalty, up to 2x exemplary damages, and attorneys\' fees. No California cases are attached and require verification.',
+          '- DPA draft: Notify within 48 hours of confirmation, cooperate on remediation, notice is not an admission of fault or liability.',
+        ].join('\n'),
+      })),
+      { id: 'fake/default' },
+    );
+    const drivers = values.fake ? [fakeDriver] : [...persisted.drivers];
     const engine = new CounselEngine({
       workspaceRoot,
       drivers,
@@ -199,11 +206,17 @@ export async function runCli(argv: string[]): Promise<number> {
     });
     try {
       if (sub === 'generate') {
-        const generatorDriver = values['use-model']
-          ? engine.router.get(engine.router.getDefaultId() ?? '') ?? engine.router.list()[0]
-          : undefined;
+        let generatorDriver;
+        if (values['use-model']) {
+          generatorDriver = engine.router.get(engine.router.getDefaultId() ?? '') ?? engine.router.list()[0];
+          if (!generatorDriver) {
+            console.error('--use-model requires at least one configured provider (or pass --fake).');
+            return 1;
+          }
+        }
         const suite = await generateEvalSuite({
           workspace: engine.workspace,
+          db: engine.db,
           workspaceLocality: engine.getWorkspaceLocality(),
           ...(generatorDriver ? { generatorDriver } : {}),
         });
@@ -212,7 +225,7 @@ export async function runCli(argv: string[]): Promise<number> {
         } else {
           console.log(`Generated ${suite.cases.length} eval cases -> evals/suite.json`);
           for (const c of suite.cases) {
-            console.log(`  - [${c.task}] ${c.title} (${c.sourceLabel}, ${c.checks.length} checks)`);
+            console.log(`  - [${c.task}] ${c.title} (${c.sourceLabel}, ${c.checks.length} rubric checks)`);
           }
         }
         return 0;
@@ -223,11 +236,12 @@ export async function runCli(argv: string[]): Promise<number> {
         if (!suite) {
           suite = await generateEvalSuite({
             workspace: engine.workspace,
+            db: engine.db,
             workspaceLocality: engine.getWorkspaceLocality(),
           });
         }
         const wantedIds = values.providers
-          ? values.providers.split(',').map(s => s.trim()).filter(Boolean)
+          ? [...new Set(values.providers.split(',').map(s => s.trim()).filter(Boolean))]
           : null;
         const selectedDrivers = wantedIds
           ? wantedIds.map(id => {
@@ -246,19 +260,27 @@ export async function runCli(argv: string[]): Promise<number> {
           workspace: engine.workspace,
           db: engine.db,
           workspaceLocality: engine.getWorkspaceLocality(),
+          // M8: --fake never overwrites evals/last-run.json or SQLite scoreboard
+          persistReport: !values.fake,
+          recordToScoreboard: false,
         });
         if (values.json) {
           console.log(JSON.stringify(report, null, 2));
         } else {
-          console.log(`Counsel OS Legal Benchmark (${report.completedSteps}/${report.totalSteps} checks)`);
+          console.log(`Counsel OS Legal Benchmark (${report.completedSteps}/${report.totalSteps} test runs)`);
           for (const s of report.summaries) {
             const pct = s.overallScore !== null ? `${Math.round(s.overallScore * 100)}%` : 'n/a';
             const speed = s.medianMs !== null ? `${Math.round(s.medianMs)}ms` : 'n/a';
             const cost = s.totalCostUsd !== null ? `$${s.totalCostUsd.toFixed(4)}` : 'local/n/a';
-            console.log(`  ${s.providerId} [${s.locality}] — ${pct} · ${speed} · ${cost} (${s.completedCases} passed/scored, ${s.skippedPrivacyCases} skipped privacy, ${s.failedCases} failed)`);
+            console.log(
+              `  ${s.providerId} [${s.locality}] — ${pct} · ${speed} · ${cost} (${s.completedCases} completed, ${s.skippedPrivacyCases} skipped privacy, ${s.failedCases} failed)`,
+            );
           }
         }
-        return 0;
+        // M8: non-zero exit when any attempted run failed and nothing succeeded
+        const anyFailed = report.results.some(r => r.status === 'failed');
+        const anyCompleted = report.results.some(r => r.status === 'completed');
+        return anyFailed && !anyCompleted ? 1 : 0;
       }
 
       console.error(`Unknown eval subcommand: ${sub}. Use "generate" or "run".`);

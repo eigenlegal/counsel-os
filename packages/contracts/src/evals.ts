@@ -12,11 +12,11 @@ export const EvalCheckKind = z.enum([
 export type EvalCheckKind = z.infer<typeof EvalCheckKind>;
 
 export const EvalCheck = z.object({
-  id: z.string().min(1),
-  label: z.string().min(1),
+  id: z.string().min(1).max(120),
+  label: z.string().min(1).max(240),
   kind: EvalCheckKind,
-  terms: z.array(z.string().min(1)).min(1),
-  weight: z.number().positive().default(1),
+  terms: z.array(z.string().min(1).max(200)).min(1).max(20),
+  weight: z.number().finite().positive().max(100).default(1),
 });
 export type EvalCheck = z.infer<typeof EvalCheck>;
 
@@ -36,6 +36,8 @@ export const EvalCase = z.object({
   task: TaskId,
   source: EvalCaseSource,
   sourceLabel: z.string().min(1),
+  /** Optional workspace-relative source file (e.g. counterparties/acme.md) for live locality re-resolution at run time. */
+  sourcePath: z.string().optional(),
   /** Privacy boundary inherited from source data. Enforced strictly before calling any provider. */
   locality: MatterLocality.default('standard'),
   prompt: z.string().min(1),

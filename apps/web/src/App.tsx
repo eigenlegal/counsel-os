@@ -738,6 +738,12 @@ export function App({ client }: { client: CounselClient }) {
         void client.call<MatterSummary[]>('matters.list').then(list => setMatters(dedupeMatters(list)));
       } else if (notif.event === 'connector.updated') {
         setConnectors(notif.payload as ConnectorStatus[]);
+      } else if (notif.event === 'providers.updated') {
+        const pu = notif.payload as { defaultProviderId?: string };
+        if (pu?.defaultProviderId) {
+          setDefaultProviderId(pu.defaultProviderId);
+          setSelectedProvider(pu.defaultProviderId);
+        }
       } else if (notif.event === 'batch.progress') {
         const bp = notif.payload as {
           batchId: string;

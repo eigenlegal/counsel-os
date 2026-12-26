@@ -679,11 +679,12 @@ export async function dispatchRpc(
         if (loaded.suite) {
           return ok({ suite: loaded.suite, practiceOutdated: loaded.practiceOutdated });
         }
-        const suite = await generateEvalSuite({
+        const generated = await generateEvalSuite({
           workspace: engine.workspace,
+          db: engine.db,
           workspaceLocality: engine.getWorkspaceLocality(),
         });
-        return ok({ suite, practiceOutdated: false });
+        return ok({ suite: generated, practiceOutdated: false });
       }
 
       case 'evals.generate': {
@@ -694,19 +695,31 @@ export async function dispatchRpc(
             generatorProviderId: z.string().optional(),
           })
           .parse(req.params ?? {});
-        const generatorDriver = input.useModel
-          ? (input.generatorProviderId
-              ? engine.router.get(input.generatorProviderId)
-              : engine.router.get(engine.router.getDefaultId() ?? '') ?? engine.router.list()[0])
-          : undefined;
-        const suite = await generateEvalSuite({
+        let generatorDriver;
+        if (input.useModel) {
+          if (input.generatorProviderId) {
+            generatorDriver = engine.router.get(input.generatorProviderId);
+            if (!generatorDriver) {
+              return fail('unknown_provider', `Unknown generator provider: ${input.generatorProviderId}`);
+            }
+          } else {
+            generatorDriver =
+              engine.router.get(engine.router.getDefaultId() ?? '') ?? engine.router.list()[0];
+            if (!generatorDriver) {
+              return fail('no_providers', 'Connect at least one AI model to generate AI edge cases.');
+            }
+          }
+        }
+        const generated = await generateEvalSuite({
           workspace: engine.workspace,
+          db: engine.db,
           workspaceLocality: engine.getWorkspaceLocality(),
           includeCounterparties: input.includeCounterparties,
           ...(generatorDriver ? { generatorDriver } : {}),
         });
+        const { modelCasesAdded, ...suite } = generated;
         broadcast({ event: 'eval.suite.updated', payload: { suite } });
-        return ok({ suite, practiceOutdated: false });
+        return ok({ suite, practiceOutdated: false, modelCasesAdded });
       }
 
       case 'evals.lastRun': {
@@ -718,6 +731,14 @@ export async function dispatchRpc(
       }
 
       case 'evals.run': {
+        // Prevent overlapping benchmark runs from clobbering evals/last-run.json (M4)
+        if (activeEvalRuns.size > 0) {
+          return fail(
+            'eval_in_progress',
+            'A benchmark run is already in progress. Wait for it to finish or stop it first.',
+          );
+        }
+
         const input = z
           .object({
             providerIds: z.array(z.string().min(1)).optional(),
@@ -730,11 +751,13 @@ export async function dispatchRpc(
         if (!suite) {
           suite = await generateEvalSuite({
             workspace: engine.workspace,
+            db: engine.db,
             workspaceLocality: engine.getWorkspaceLocality(),
           });
         }
 
-        const requestedIds = input.providerIds && input.providerIds.length > 0 ? input.providerIds : null;
+        const requestedIds =
+          input.providerIds && input.providerIds.length > 0 ? [...new Set(input.providerIds)] : null;
         const drivers = requestedIds
           ? requestedIds.map(id => {
               const d = engine.router.get(id);
@@ -769,6 +792,7 @@ export async function dispatchRpc(
               workspaceLocality: engine.getWorkspaceLocality(),
               caseIds: input.caseIds,
               perCaseTimeoutMs: input.perCaseTimeoutMs,
+              recordToScoreboard: false,
               signal: ac.signal,
               onProgress: progress => {
                 broadcast({ event: 'eval.progress', payload: progress });
@@ -905,9 +929,13 @@ export async function dispatchRpc(
 
       case 'providers.setDefault': {
         const { id } = z.object({ id: z.string().min(1) }).parse(req.params);
-        engine.router.setDefault(id);
+        if (!engine.router.get(id)) {
+          return fail('unknown_provider', `Unknown provider: ${id}`);
+        }
+        // Persist to disk BEFORE mutating in-memory router so failed saves leave state atomic (M7)
         const cfg = loadCounselConfig(env);
         saveCounselConfig({ ...cfg, defaultProvider: id }, env);
+        engine.router.setDefault(id);
         broadcast({ event: 'providers.updated', payload: { defaultProviderId: id } });
         return ok({ defaultProviderId: id });
       }
