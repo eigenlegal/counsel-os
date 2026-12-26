@@ -1,14 +1,20 @@
-import React from 'react';
+import React, { useState } from 'react';
 import {
   AlertCircle,
   Brackets,
+  Check,
   CheckCircle2,
+  Copy,
+  FileCheck2,
+  FolderOpen,
   GitCompareArrows,
+  PhoneCall,
   Scale,
+  Send,
   Sparkles,
 } from 'lucide-react';
 import type { InlineCardKind } from '@counsel-os/contracts';
-import { Badge, Button, Disclosure } from './ui/primitives';
+import { Badge, Button, Disclosure, Tabs, TabsContent, TabsList, TabsTrigger } from './ui/primitives';
 
 export interface InlineCardProps {
   cardKind: InlineCardKind;
@@ -16,6 +22,9 @@ export interface InlineCardProps {
   summary: string;
   data: Record<string, unknown>;
   onPreviewPath?: (path: string) => void;
+  onOpenFile?: (path: string) => void;
+  onRevealInFolder?: (path: string) => void;
+  onCopyText?: (text: string, html?: string) => Promise<void> | void;
 }
 
 function asString(v: unknown, fallback = ''): string {
@@ -26,12 +35,474 @@ function asNumber(v: unknown, fallback = 0): number {
   return typeof v === 'number' && Number.isFinite(v) ? v : fallback;
 }
 
+function asStringArray(v: unknown): string[] {
+  return Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string' && x.trim().length > 0) : [];
+}
+
+function escapeHtml(raw: string): string {
+  return raw
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function formatInlineBold(escaped: string): string {
+  return escaped.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
+}
+
+/**
+ * Converts plain/light-markdown lawyer prose into clean, email- & Slack-safe HTML
+ * (no raw tags, scripts, or external assets) for rich clipboard paste.
+ */
+export function plainTextToSafeHtml(text: string): string {
+  const blocks = text.replace(/\r\n/g, '\n').split(/\n{2,}/);
+  const parts: string[] = [];
+  for (const block of blocks) {
+    const lines = block.split('\n').map(l => l.trimEnd());
+    const bulletLines = lines.filter(l => /^[-•*]\s+/.test(l.trim()));
+    if (bulletLines.length === lines.length && bulletLines.length > 0) {
+      const items = lines
+        .map(l => `<li>${formatInlineBold(escapeHtml(l.trim().replace(/^[-•*]\s+/, '')))}</li>`)
+        .join('');
+      parts.push(`<ul>${items}</ul>`);
+    } else {
+      const joined = lines.map(l => formatInlineBold(escapeHtml(l))).join('<br/>');
+      parts.push(`<p>${joined}</p>`);
+    }
+  }
+  return parts.join('\n');
+}
+
+function CopyButton({
+  label,
+  text,
+  onCopyText,
+  variant = 'secondary',
+}: {
+  label: string;
+  text: string;
+  onCopyText?: (text: string, html?: string) => Promise<void> | void;
+  variant?: 'primary' | 'secondary' | 'ghost';
+}) {
+  const [copied, setCopied] = useState(false);
+
+  async function handleClick() {
+    try {
+      const html = plainTextToSafeHtml(text);
+      if (onCopyText) {
+        await onCopyText(text, html);
+      } else if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(text);
+      }
+      setCopied(true);
+      setTimeout(() => setCopied(false), 1800);
+    } catch {
+      /* ignore clipboard refusal */
+    }
+  }
+
+  return (
+    <Button size="sm" variant={variant} onClick={() => void handleClick()}>
+      {copied ? <Check size={12} /> : <Copy size={12} />}
+      {copied ? 'Copied' : label}
+    </Button>
+  );
+}
+
 /**
  * Calm, full-perimeter editorial cards rendered inline inside the chat stream
- * when Counsel OS's deterministic analyzers run (round convergence, bracket scan,
- * markup restraint, closed-loop learning). Deliberately avoids colored left borders.
+ * when Counsel OS's deterministic analyzers and communication generators run.
+ * Deliberately avoids colored left borders.
  */
-export function InlineLegalCard({ cardKind, title, summary, data, onPreviewPath }: InlineCardProps) {
+export function InlineLegalCard({
+  cardKind,
+  title,
+  summary,
+  data,
+  onPreviewPath,
+  onOpenFile,
+  onRevealInFolder,
+  onCopyText,
+}: InlineCardProps) {
+  if (cardKind === 'outbound_kit') {
+    const slackClient = asString(data['slackClient']).trim();
+    const emailClient =
+      data['emailClient'] && typeof data['emailClient'] === 'object'
+        ? (data['emailClient'] as { subject?: unknown; body?: unknown })
+        : null;
+    const emailSubject = emailClient ? asString(emailClient.subject).trim() : '';
+    const emailBody = emailClient ? asString(emailClient.body).trim() : '';
+
+    const forwardCounterparty =
+      data['forwardCounterparty'] && typeof data['forwardCounterparty'] === 'object'
+        ? (data['forwardCounterparty'] as { subject?: unknown; body?: unknown })
+        : null;
+    const cpSubject = forwardCounterparty ? asString(forwardCounterparty.subject).trim() : '';
+    const cpBody = forwardCounterparty ? asString(forwardCounterparty.body).trim() : '';
+
+    const attachments = (Array.isArray(data['attachments']) ? data['attachments'] : []) as Array<{
+      path?: string;
+      name?: string;
+    }>;
+    const validAttachments = attachments.filter(
+      (a): a is { path: string; name: string } => typeof a?.path === 'string' && a.path.length > 0,
+    );
+    const openQuestions = asStringArray(data['openQuestions']);
+
+    const tabs: Array<{ id: string; label: string }> = [];
+    if (slackClient) tabs.push({ id: 'slack', label: 'Slack to Client' });
+    if (emailBody) tabs.push({ id: 'email', label: 'Email to Client' });
+    if (cpBody) tabs.push({ id: 'counterparty', label: 'Forward to Counterparty' });
+    const defaultTab = tabs[0]?.id ?? 'slack';
+
+    return (
+      <div className="action-card">
+        <div className="action-card-header">
+          <span style={{ display: 'inline-flex', alignItems: 'center', gap: 7 }}>
+            <Send size={15} />
+            {title}
+          </span>
+          <Badge tone="local">
+            {tabs.length} {tabs.length === 1 ? 'draft' : 'drafts'} ready
+          </Badge>
+        </div>
+        <div className="action-card-body">
+          {tabs.length > 0 && (
+            <Tabs defaultValue={defaultTab}>
+              <TabsList>
+                {tabs.map(t => (
+                  <TabsTrigger key={t.id} value={t.id}>
+                    {t.label}
+                  </TabsTrigger>
+                ))}
+              </TabsList>
+
+              {slackClient && (
+                <TabsContent value="slack" style={{ marginTop: 10 }}>
+                  <div className="outbound-body">{slackClient}</div>
+                  <div className="slip-actions" style={{ marginTop: 8 }}>
+                    <CopyButton label="Copy Slack Message" text={slackClient} onCopyText={onCopyText} variant="primary" />
+                  </div>
+                </TabsContent>
+              )}
+
+              {emailBody && (
+                <TabsContent value="email" style={{ marginTop: 10 }}>
+                  {emailSubject && (
+                    <div className="outbound-subject">
+                      <span>
+                        <span className="muted">Subject: </span>
+                        <strong>{emailSubject}</strong>
+                      </span>
+                      <CopyButton label="Copy Subject" text={emailSubject} onCopyText={onCopyText} variant="ghost" />
+                    </div>
+                  )}
+                  <div className="outbound-body">{emailBody}</div>
+                  <div className="slip-actions" style={{ marginTop: 8 }}>
+                    <CopyButton label="Copy Email Body" text={emailBody} onCopyText={onCopyText} variant="primary" />
+                    {emailSubject && (
+                      <CopyButton
+                        label="Copy Subject + Body"
+                        text={`Subject: ${emailSubject}\n\n${emailBody}`}
+                        onCopyText={onCopyText}
+                      />
+                    )}
+                  </div>
+                </TabsContent>
+              )}
+
+              {cpBody && (
+                <TabsContent value="counterparty" style={{ marginTop: 10 }}>
+                  {cpSubject && (
+                    <div className="outbound-subject">
+                      <span>
+                        <span className="muted">Subject: </span>
+                        <strong>{cpSubject}</strong>
+                      </span>
+                      <CopyButton label="Copy Subject" text={cpSubject} onCopyText={onCopyText} variant="ghost" />
+                    </div>
+                  )}
+                  <div className="outbound-body">{cpBody}</div>
+                  <div className="slip-actions" style={{ marginTop: 8 }}>
+                    <CopyButton label="Copy Forward Note" text={cpBody} onCopyText={onCopyText} variant="primary" />
+                    {cpSubject && (
+                      <CopyButton
+                        label="Copy Subject + Body"
+                        text={`Subject: ${cpSubject}\n\n${cpBody}`}
+                        onCopyText={onCopyText}
+                      />
+                    )}
+                  </div>
+                </TabsContent>
+              )}
+            </Tabs>
+          )}
+
+          {openQuestions.length > 0 && (
+            <div className="outbound-checklist">
+              <div className="muted" style={{ fontWeight: 600, marginBottom: 4 }}>
+                Confirm with client before sending
+              </div>
+              <ul className="inline-detail-list">
+                {openQuestions.map((q, idx) => (
+                  <li key={idx}>
+                    <AlertCircle size={13} style={{ color: 'var(--brass)', flexShrink: 0, marginTop: 2 }} />
+                    <span>{q}</span>
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
+
+          {validAttachments.length > 0 && (
+            <div className="outbound-attachments">
+              <div className="muted" style={{ fontWeight: 600, marginBottom: 6 }}>
+                Attachments ({validAttachments.length})
+              </div>
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                {validAttachments.map(att => (
+                  <div key={att.path} className="exec-file-row">
+                    <span style={{ fontSize: 13, fontWeight: 500, wordBreak: 'break-word' }}>
+                      {att.name || att.path.split('/').pop()}
+                    </span>
+                    <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                      {onPreviewPath && (
+                        <Button size="sm" variant="ghost" onClick={() => onPreviewPath(att.path)}>
+                          Preview
+                        </Button>
+                      )}
+                      {onOpenFile && (
+                        <Button size="sm" variant="secondary" onClick={() => onOpenFile(att.path)}>
+                          Open
+                        </Button>
+                      )}
+                      {onRevealInFolder && (
+                        <Button size="sm" variant="ghost" onClick={() => onRevealInFolder(att.path)}>
+                          <FolderOpen size={12} /> Reveal
+                        </Button>
+                      )}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+        </div>
+      </div>
+    );
+  }
+
+  if (cardKind === 'precall_brief') {
+    const bottomLine = asString(data['bottomLine'], summary);
+    const whatChanged = asStringArray(data['whatChanged']);
+    const openDecisions = asStringArray(data['openDecisions']);
+    const talkingPoints = asStringArray(data['talkingPoints']);
+
+    const fullBriefText = [
+      title,
+      '',
+      `Bottom Line: ${bottomLine}`,
+      ...(whatChanged.length > 0 ? ['', 'What Changed:', ...whatChanged.map(x => `- ${x}`)] : []),
+      ...(openDecisions.length > 0 ? ['', 'Open Decisions:', ...openDecisions.map(x => `- ${x}`)] : []),
+      ...(talkingPoints.length > 0 ? ['', 'Talking Points:', ...talkingPoints.map(x => `- ${x}`)] : []),
+    ].join('\n');
+
+    return (
+      <div className="action-card">
+        <div className="action-card-header">
+          <span style={{ display: 'inline-flex', alignItems: 'center', gap: 7 }}>
+            <PhoneCall size={15} />
+            {title}
+          </span>
+          <Badge tone="neutral">60-Sec Brief</Badge>
+        </div>
+        <div className="action-card-body">
+          <div style={{ fontSize: 14, fontWeight: 500, lineHeight: 1.5 }}>{bottomLine}</div>
+
+          {whatChanged.length > 0 && (
+            <div>
+              <div className="muted" style={{ fontWeight: 600, marginBottom: 4 }}>
+                What Changed
+              </div>
+              <ul className="inline-detail-list">
+                {whatChanged.map((item, idx) => (
+                  <li key={idx}>
+                    <CheckCircle2 size={13} style={{ color: 'var(--forest)', flexShrink: 0, marginTop: 2 }} />
+                    <span>{item}</span>
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
+
+          {openDecisions.length > 0 && (
+            <div>
+              <div className="muted" style={{ fontWeight: 600, marginBottom: 4 }}>
+                Open Client Decisions
+              </div>
+              <ul className="inline-detail-list">
+                {openDecisions.map((item, idx) => (
+                  <li key={idx}>
+                    <AlertCircle size={13} style={{ color: 'var(--brass)', flexShrink: 0, marginTop: 2 }} />
+                    <span>{item}</span>
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
+
+          {talkingPoints.length > 0 && (
+            <div>
+              <div className="muted" style={{ fontWeight: 600, marginBottom: 4 }}>
+                Talking Points
+              </div>
+              <ul className="inline-detail-list">
+                {talkingPoints.map((item, idx) => (
+                  <li key={idx}>
+                    <span className="inline-point-num">{idx + 1}.</span>
+                    <span>{item}</span>
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
+
+          <div className="slip-actions">
+            <CopyButton label="Copy Pre-Call Brief" text={fullBriefText} onCopyText={onCopyText} />
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  if (cardKind === 'execution_package') {
+    const redlinePath = asString(data['redlinePath']);
+    const cleanPath = asString(data['cleanPath']);
+    const redlineName = asString(data['redlineName'], redlinePath.split('/').pop() ?? 'Redline.docx');
+    const cleanName = asString(data['cleanName'], cleanPath.split('/').pop() ?? 'Clean.docx');
+    const applied = asNumber(data['applied']);
+    const readyToSign = Boolean(data['readyToSign']);
+    const openBracketsCount = asNumber(data['openBracketsCount']);
+    const qaErrorsCount = asNumber(data['qaErrorsCount']);
+    const baseWarning = asString(data['baseWarning']);
+    const openBrackets = (Array.isArray(data['openBrackets']) ? data['openBrackets'] : []) as Array<{
+      text: string;
+      section?: string;
+      context?: string;
+    }>;
+
+    return (
+      <div className="action-card">
+        <div className="action-card-header">
+          <span style={{ display: 'inline-flex', alignItems: 'center', gap: 7 }}>
+            <FileCheck2 size={15} />
+            {title}
+          </span>
+          <Badge tone={readyToSign ? 'local' : 'warning'}>
+            {readyToSign ? 'Pre-Send Gate Clear' : 'Review Before Sending'}
+          </Badge>
+        </div>
+        <div className="action-card-body">
+          <div style={{ fontSize: 13.5, lineHeight: 1.5 }}>{summary}</div>
+
+          {baseWarning && (
+            <div className="muted" style={{ color: 'var(--brass)', fontSize: 12.5 }}>
+              {baseWarning}
+            </div>
+          )}
+
+          <div className="inline-stat-row">
+            <span className="inline-stat">
+              <strong>{applied}</strong> {applied === 1 ? 'edit' : 'edits'} applied
+            </span>
+            <span className="inline-stat">
+              <strong>{openBracketsCount}</strong> open [brackets]
+            </span>
+            <span className="inline-stat">
+              <strong>{qaErrorsCount}</strong> QA {qaErrorsCount === 1 ? 'error' : 'errors'}
+            </span>
+          </div>
+
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+            {redlinePath && (
+              <div className="exec-file-row">
+                <div>
+                  <div style={{ fontSize: 13, fontWeight: 600 }}>{redlineName}</div>
+                  <div className="muted" style={{ fontSize: 12 }}>
+                    Tracked-changes redline for review
+                  </div>
+                </div>
+                <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                  {onPreviewPath && (
+                    <Button size="sm" variant="ghost" onClick={() => onPreviewPath(redlinePath)}>
+                      Preview
+                    </Button>
+                  )}
+                  {onOpenFile && (
+                    <Button size="sm" variant="secondary" onClick={() => onOpenFile(redlinePath)}>
+                      Open Redline
+                    </Button>
+                  )}
+                  {onRevealInFolder && (
+                    <Button size="sm" variant="ghost" onClick={() => onRevealInFolder(redlinePath)}>
+                      <FolderOpen size={12} /> Reveal
+                    </Button>
+                  )}
+                </div>
+              </div>
+            )}
+
+            {cleanPath && (
+              <div className="exec-file-row">
+                <div>
+                  <div style={{ fontSize: 13, fontWeight: 600 }}>{cleanName}</div>
+                  <div className="muted" style={{ fontSize: 12 }}>
+                    Clean execution copy (0 tracked revisions)
+                  </div>
+                </div>
+                <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                  {onPreviewPath && (
+                    <Button size="sm" variant="ghost" onClick={() => onPreviewPath(cleanPath)}>
+                      Preview
+                    </Button>
+                  )}
+                  {onOpenFile && (
+                    <Button size="sm" variant="primary" onClick={() => onOpenFile(cleanPath)}>
+                      Open Clean Copy
+                    </Button>
+                  )}
+                  {onRevealInFolder && (
+                    <Button size="sm" variant="ghost" onClick={() => onRevealInFolder(cleanPath)}>
+                      <FolderOpen size={12} /> Reveal
+                    </Button>
+                  )}
+                </div>
+              </div>
+            )}
+          </div>
+
+          {openBrackets.length > 0 && (
+            <Disclosure title={`Inspect ${openBracketsCount} open [brackets] before signing`}>
+              <ul className="inline-detail-list">
+                {openBrackets.map((b, idx) => (
+                  <li key={idx}>
+                    <code className="inline-bracket-chip">{b.text}</code>
+                    <span className="muted">
+                      {b.section ? `${b.section} — ` : ''}
+                      {b.context ?? ''}
+                    </span>
+                  </li>
+                ))}
+              </ul>
+            </Disclosure>
+          )}
+        </div>
+      </div>
+    );
+  }
+
   if (cardKind === 'round_convergence') {
     const conv = data['convergence'] as
       | {

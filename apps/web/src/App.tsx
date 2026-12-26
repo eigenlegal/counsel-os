@@ -12,6 +12,7 @@ import {
   Laptop,
   Lock,
   MessageSquare,
+  Mic,
   Paperclip,
   Plug,
   Plus,
@@ -187,6 +188,9 @@ const TOOL_FRIENDLY_LABELS: Record<string, string> = {
   matter_round_triage: 'Analyzing negotiation rounds & convergence',
   docx_restraint_check: 'Reviewing markup restraint',
   learn_from_sent_doc: 'Learning from your final Word edits',
+  prepare_outbound_kit: 'Preparing outbound client & counterparty kit',
+  prepare_precall_brief: 'Preparing 60-second pre-call brief',
+  docx_create_execution_package: 'Building Redline + Clean Execution package',
   docket_sweep: 'Checking matter deadlines',
   ecfr_lookup: 'Checking eCFR regulations',
   uscode_lookup: 'Checking U.S. Code',
@@ -356,6 +360,9 @@ export function App({ client }: { client: CounselClient }) {
   const dismissedWordBannerKeysRef = useRef<Set<string>>(new Set());
   const [chatItems, setChatItems] = useState<ChatItem[]>([]);
   const [draft, setDraft] = useState('');
+  const [voiceStatus, setVoiceStatus] = useState<{ available: boolean; onDevice: boolean; reason?: string } | null>(null);
+  const [voiceListening, setVoiceListening] = useState(false);
+  const [voiceError, setVoiceError] = useState<string | null>(null);
   const [runningByThread, setRunningByThread] = useState<Record<string, string>>({});
   const [dragOver, setDragOver] = useState(false);
   const [creatingSample, setCreatingSample] = useState(false);
@@ -427,6 +434,10 @@ export function App({ client }: { client: CounselClient }) {
   const [cfgError, setCfgError] = useState(false);
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const composerInputRef = useRef<HTMLTextAreaElement | null>(null);
+  const voiceBaseDraftRef = useRef<string>('');
+  const voiceListeningRef = useRef<boolean>(false);
+  const draftRef = useRef<string>('');
   const messagesScrollRef = useRef<HTMLDivElement | null>(null);
   const shouldStickToBottomRef = useRef(true);
   const activeMatterIdRef = useRef<string | null>(null);
@@ -449,6 +460,8 @@ export function App({ client }: { client: CounselClient }) {
   activeMatterIdRef.current = activeMatterId;
   activeThreadIdRef.current = activeThreadId;
   surfaceRef.current = surface;
+  draftRef.current = draft;
+  voiceListeningRef.current = voiceListening;
 
   const isMacDesktop = useMemo(() => {
     if (!window.counselDesktop) return false;
@@ -516,6 +529,10 @@ export function App({ client }: { client: CounselClient }) {
   function selectMatter(nextMatterId: string | null, nextSurface: ActiveSurface = 'matter') {
     if (nextMatterId === activeMatterIdRef.current && nextSurface === surfaceRef.current) {
       return;
+    }
+    if (voiceListeningRef.current) {
+      setVoiceListening(false);
+      void window.counselDesktop?.voiceStop?.();
     }
     matterLoadSeqRef.current += 1;
     threadLoadSeqRef.current += 1;
@@ -903,6 +920,42 @@ export function App({ client }: { client: CounselClient }) {
       enqueueExternalDrop(payload);
     });
 
+    const unsubFocusComposer = window.counselDesktop?.onFocusComposer?.(() => {
+      if (!mounted) return;
+      setOnboardingOpen(false);
+      if (surfaceRef.current !== 'matter' && surfaceRef.current !== 'general') {
+        setSurface('matter');
+      }
+      setTimeout(() => composerInputRef.current?.focus(), 0);
+    });
+
+    const unsubVoiceEvent = window.counselDesktop?.onVoiceEvent?.(ev => {
+      if (!mounted) return;
+      if (ev.type === 'ready') {
+        setVoiceError(null);
+        setVoiceListening(true);
+      } else if (ev.type === 'partial' || ev.type === 'final') {
+        const spoken = (ev.text ?? '').trim();
+        if (spoken) {
+          const base = voiceBaseDraftRef.current.trimEnd();
+          const combined = base ? `${base} ${spoken}` : spoken;
+          setDraft(combined);
+          if (ev.type === 'final') {
+            voiceBaseDraftRef.current = combined;
+          }
+        }
+      } else if (ev.type === 'error') {
+        setVoiceError(ev.message ?? 'Voice dictation error.');
+        setVoiceListening(false);
+      } else if (ev.type === 'stopped') {
+        setVoiceListening(false);
+      }
+    });
+
+    void window.counselDesktop?.voiceStatus?.().then(status => {
+      if (mounted) setVoiceStatus(status);
+    });
+
     client
       .connect()
       .then(() => {
@@ -928,6 +981,11 @@ export function App({ client }: { client: CounselClient }) {
       unsubStatus();
       unsubNotif();
       unsubExternalFile?.();
+      unsubFocusComposer?.();
+      unsubVoiceEvent?.();
+      if (voiceListeningRef.current) {
+        void window.counselDesktop?.voiceStop?.();
+      }
     };
   }, [client]);
 
@@ -1054,8 +1112,52 @@ export function App({ client }: { client: CounselClient }) {
     }
   }
 
+  function stopVoiceIfActive() {
+    if (!voiceListeningRef.current) return;
+    setVoiceListening(false);
+    void window.counselDesktop?.voiceStop?.();
+  }
+
+  async function toggleVoiceDictation() {
+    setVoiceError(null);
+    if (voiceListeningRef.current) {
+      stopVoiceIfActive();
+      return;
+    }
+    if (!window.counselDesktop?.voiceStart) return;
+    voiceBaseDraftRef.current = draftRef.current;
+    const res = await window.counselDesktop.voiceStart();
+    if (!res.ok) {
+      setVoiceError(res.error ?? 'Could not start on-device voice dictation.');
+      setVoiceListening(false);
+    } else {
+      setVoiceListening(true);
+      composerInputRef.current?.focus();
+    }
+  }
+
+  async function handleCopyText(text: string, html?: string) {
+    if (window.counselDesktop?.copyRichText) {
+      const res = await window.counselDesktop.copyRichText({ text, html });
+      if (res.ok) return;
+    }
+    if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(text);
+    }
+  }
+
+  async function handleRevealInFolder(path: string) {
+    setActionError(null);
+    if (!window.counselDesktop?.revealInFolder) return;
+    const res = await window.counselDesktop.revealInFolder(path);
+    if (!res.ok && res.error) {
+      setActionError(res.error);
+    }
+  }
+
   async function handleSend(e?: React.FormEvent) {
     e?.preventDefault();
+    stopVoiceIfActive();
     const message = draft.trim();
     if (!message || activeRunId || matterBlockedByNoAllowedModel) return;
     setDraft('');
@@ -1947,6 +2049,11 @@ export function App({ client }: { client: CounselClient }) {
                               <Button variant="primary" size="sm" onClick={() => void handleOpenOrDownload(item.text)}>
                                 {window.counselDesktop ? 'Open in Word' : 'Download .docx'}
                               </Button>
+                              {window.counselDesktop?.revealInFolder && (
+                                <Button size="sm" variant="ghost" onClick={() => void handleRevealInFolder(item.text)}>
+                                  <FolderOpen size={12} /> Reveal
+                                </Button>
+                              )}
                             </div>
                           </div>
                         </div>
@@ -1967,6 +2074,13 @@ export function App({ client }: { client: CounselClient }) {
                             setStudioOpen(true);
                             void loadDocumentPreview(p);
                           }}
+                          onOpenFile={p => void handleOpenOrDownload(p)}
+                          onRevealInFolder={
+                            window.counselDesktop?.revealInFolder
+                              ? p => void handleRevealInFolder(p)
+                              : undefined
+                          }
+                          onCopyText={handleCopyText}
                         />
                       );
                     }
@@ -2067,12 +2181,15 @@ export function App({ client }: { client: CounselClient }) {
                 <div className="composer-wrap">
                   <form className="composer" onSubmit={handleSend}>
                     <textarea
+                      ref={composerInputRef}
                       aria-label="Message to Counsel OS"
                       disabled={matterBlockedByNoAllowedModel}
                       placeholder={
                         matterBlockedByNoAllowedModel
                           ? 'Add a local model or allow cloud access above to message this matter…'
-                          : 'Ask Counsel OS to review a contract, draft counter-language, verify a statute, or redline a Word doc…'
+                          : voiceListening
+                            ? 'Listening on-device (audio stays on this Mac)… speak naturally, then click Stop or press Enter.'
+                            : 'Ask Counsel OS to review a contract, draft counter-language, verify a statute, or redline a Word doc…'
                       }
                       value={draft}
                       onChange={e => setDraft(e.target.value)}
@@ -2083,8 +2200,13 @@ export function App({ client }: { client: CounselClient }) {
                         }
                       }}
                     />
+                    {voiceError && (
+                      <div className="muted" style={{ color: 'var(--crimson)', fontSize: 12, padding: '2px 2px 4px' }}>
+                        {voiceError}
+                      </div>
+                    )}
                     <div className="composer-bar">
-                      <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+                      <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
                         {surface === 'matter' && (
                           <>
                             <input
@@ -2101,6 +2223,23 @@ export function App({ client }: { client: CounselClient }) {
                               <Paperclip size={13} /> Attach Document
                             </Button>
                           </>
+                        )}
+                        {window.counselDesktop?.voiceStart && (
+                          <Button
+                            size="sm"
+                            variant={voiceListening ? 'danger' : 'secondary'}
+                            className={voiceListening ? 'voice-btn-active' : undefined}
+                            disabled={matterBlockedByNoAllowedModel || (voiceStatus !== null && !voiceStatus.available)}
+                            title={
+                              voiceStatus && !voiceStatus.available
+                                ? voiceStatus.reason ?? 'On-device dictation unavailable'
+                                : '100% on-device macOS voice dictation (audio never leaves your Mac)'
+                            }
+                            onClick={() => void toggleVoiceDictation()}
+                          >
+                            <Mic size={13} />
+                            {voiceListening ? 'Listening (On-Device)…' : 'Dictate'}
+                          </Button>
                         )}
                         <span className="muted">
                           {surface === 'matter'

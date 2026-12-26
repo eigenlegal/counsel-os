@@ -5,10 +5,16 @@ export interface DesktopBridge {
   getConnection(): Promise<{ url: string; wsUrl: string; token: string; workspaceRoot: string }>;
   openFile(relPath: string): Promise<{ ok: boolean; error?: string }>;
   revealInFolder?: (relPath: string) => Promise<{ ok: boolean; error?: string }>;
+  copyRichText?: (payload: { text: string; html?: string }) => Promise<{ ok: boolean; error?: string }>;
   chooseWorkspace(): Promise<{ path: string | null }>;
   switchWorkspace(): Promise<{ ok: boolean; canceled?: boolean; workspaceRoot?: string; error?: string }>;
   consumePendingExternalFiles?: () => Promise<Array<{ name: string; base64: string }>>;
   onOpenExternalFile?: (cb: (payload: { name: string; base64: string }) => void) => () => void;
+  onFocusComposer?: (cb: () => void) => () => void;
+  voiceStatus?: () => Promise<{ available: boolean; onDevice: boolean; engine: string; reason?: string; locale?: string }>;
+  voiceStart?: () => Promise<{ ok: boolean; error?: string }>;
+  voiceStop?: () => Promise<{ ok: boolean }>;
+  onVoiceEvent?: (cb: (ev: { type: string; text?: string; message?: string }) => void) => () => void;
 }
 
 declare global {

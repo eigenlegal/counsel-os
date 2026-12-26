@@ -1544,3 +1544,55 @@ body,
 .studio-signal-card {
   padding: 11px 13px;
 }
+
+/* ── Outbound Kit, Pre-Call Brief, Execution Package & On-Device Voice (Milestone B) ── */
+
+.outbound-subject {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 10px;
+  margin-bottom: 8px;
+  background: var(--surface-subtle);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  font-size: 13px;
+}
+.outbound-body {
+  padding: 12px 14px;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  font-size: 13.5px;
+  line-height: 1.55;
+  white-space: pre-wrap;
+  color: var(--ink);
+  max-height: 280px;
+  overflow-y: auto;
+}
+.outbound-checklist,
+.outbound-attachments {
+  padding-top: 8px;
+  border-top: 1px solid var(--border);
+}
+.exec-file-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 9px 11px;
+  background: var(--surface-subtle);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+}
+.inline-point-num {
+  font-weight: 600;
+  color: var(--forest);
+  min-width: 16px;
+  flex-shrink: 0;
+}
+.voice-btn-active {
+  box-shadow: 0 0 0 2px var(--crimson-soft);
+}

@@ -469,6 +469,32 @@ describe('@counsel-os/daemon', () => {
         dismissOnly: true,
       });
       expect(dismissLearn.ok).toBe(true);
+
+      // Milestone B RPC: documents.executionPackage (succeeds on clean original, refuses pre-existing redline)
+      const originalSamplePath = `matters/${sampleRes.matter.id}/originals/Sample-Mutual-NDA.docx`;
+      const execPkgRes = await rpc('documents.executionPackage', {
+        original: originalSamplePath,
+        items: [
+          {
+            current: 'five (5) years following expiration or termination of this Agreement.',
+            proposed: 'three (3) years following expiration or termination of this Agreement.',
+            comment: 'Standard 3-year confidentiality survival.',
+          },
+        ],
+      });
+      expect(execPkgRes.ok).toBe(true);
+      const execPkg = execPkgRes.result as { redlinePath: string; cleanPath: string; applied: number; readyToSign: boolean };
+      expect(execPkg.applied).toBe(1);
+      expect(execPkg.redlinePath).toContain('Redline');
+      expect(execPkg.cleanPath).toContain('Clean Execution');
+      expect(execPkg.readyToSign).toBe(true);
+
+      // Refuses pre-existing third-party tracked revisions
+      const refuseDirtyExec = await rpc('documents.executionPackage', {
+        original: sampleRes.redlinePath!,
+        items: [{ current: 'State of New York', proposed: 'State of Delaware' }],
+      });
+      expect(refuseDirtyExec.ok).toBe(false);
     } finally {
       await d.stop();
       rmSync(homeDir, { recursive: true, force: true });

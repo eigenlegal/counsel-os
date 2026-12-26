@@ -316,4 +316,122 @@ describe('Milestone A: Bracket Scanner, Restraint Check, Round Intelligence & Cl
     const reLearn = analyzeSentDocDelta({ workspace, db, lawyerFinalPath: secretRedline });
     expect(reLearn.overrideCount).toBeGreaterThanOrEqual(1);
   });
+
+  test('Milestone B tools: prepare_outbound_kit, prepare_precall_brief, docx_create_execution_package & privacy enforcement', async () => {
+    const stdMatter = db.createMatter({ title: 'Acme Services MSA', locality: 'standard' });
+    const secretMatter = db.createMatter({ title: 'Secret M&A', locality: 'local_only' });
+    workspace.writeText(`matters/${secretMatter.id}/matter.md`, '---\nlocality: local_only\nstays_local: true\n---\n');
+    const secretDoc = `matters/${secretMatter.id}/originals/Secret.docx`;
+    workspace.writeBytesExclusive(secretDoc, buildDocx({ blocks: [{ runs: ['1. Secret. Strictly confidential.'] }] }));
+
+    const origPath = `matters/${stdMatter.id}/originals/Acme_MSA.docx`;
+    workspace.writeBytesExclusive(
+      origPath,
+      buildDocx({
+        blocks: [
+          { runs: ['1. Fees. Customer shall pay Fees within net 60 days.'] },
+          { runs: ['2. Cap. Liability is capped at $10,000.'] },
+        ],
+      }),
+    );
+
+    const cloudDriver: ProviderDriver = {
+      id: 'openai/gpt-5',
+      kind: 'direct',
+      vendor: 'openai',
+      capabilities: {
+        locality: 'cloud',
+        auth: 'apikey',
+        tools: true,
+        caching: false,
+        thinking: false,
+        vision: false,
+        webSearch: false,
+        contextTokens: 128_000,
+      },
+      async *runTurn() {
+        yield { type: 'done', output: {}, usage: { inputTokens: 1, outputTokens: 1 } };
+      },
+    };
+
+    const cards: Array<{ cardKind: string; title: string; data: Record<string, unknown> }> = [];
+    const artifacts: Array<{ path: string; kind: string }> = [];
+
+    const tools = buildEngineTools({
+      workspace,
+      db,
+      driver: cloudDriver,
+      policy: { locality: 'standard', interactionMode: 'working', source: 'matter', matterId: stdMatter.id },
+      activeMatterId: stdMatter.id,
+      threadId: 't-b',
+      runId: 'r-b',
+      onCard: c => cards.push({ cardKind: c.cardKind, title: c.title, data: c.data }),
+      onArtifactProduced: a => artifacts.push({ path: a.path, kind: a.kind }),
+    });
+    const sig = { signal: new AbortController().signal };
+
+    // 1. docx_create_execution_package creates paired redline + clean copy and emits 2 artifacts + 1 card
+    const execTool = tools.find(t => t.name === 'docx_create_execution_package')!;
+    const execRes = (await execTool.execute(
+      {
+        original: origPath,
+        items: [{ current: '$10,000', proposed: '12 months of Fees', comment: 'Standard market cap.' }],
+        author: 'Counsel OS',
+      },
+      sig,
+    )) as { redlinePath: string; cleanPath: string; readyToSign: boolean; openBrackets: number };
+    expect(execRes.readyToSign).toBe(true);
+    expect(execRes.openBrackets).toBe(0);
+    expect(workspace.exists(execRes.redlinePath)).toBe(true);
+    expect(workspace.exists(execRes.cleanPath)).toBe(true);
+    expect(artifacts.map(a => a.kind)).toEqual(['docx-redline', 'docx-clean']);
+    expect(cards.some(c => c.cardKind === 'execution_package')).toBe(true);
+
+    // Privacy: cloud driver CANNOT build an execution package from a local_only matter!
+    await expect(
+      execTool.execute(
+        { original: secretDoc, items: [{ current: 'Strictly', proposed: 'Very' }], author: 'Counsel OS' },
+        sig,
+      ),
+    ).rejects.toThrow(/local_only|not permitted|denied/i);
+
+    // 2. prepare_outbound_kit emits outbound_kit card and blocks local_only attachments
+    const outboundTool = tools.find(t => t.name === 'prepare_outbound_kit')!;
+    await expect(
+      outboundTool.execute(
+        { title: 'Leak attempt', slackClient: 'hi', attachments: [secretDoc] },
+        sig,
+      ),
+    ).rejects.toThrow(/local_only|not permitted|denied/i);
+
+    const kitRes = (await outboundTool.execute(
+      {
+        title: 'Acme MSA Round 1 Kit',
+        slackClient: 'Quick update: bumped liability cap to 12 months of fees. Ready to send.',
+        emailClient: { subject: 'Acme MSA — Ready for Review', body: 'Attached are redline and clean copies.' },
+        forwardCounterparty: { subject: 'Re: Acme MSA', body: 'Please see our targeted markup attached.' },
+        attachments: [execRes.redlinePath, execRes.cleanPath],
+        openQuestions: ['Confirm billing contact email'],
+      },
+      sig,
+    )) as { presented: boolean; channels: string[]; attachments: Array<{ path: string }> };
+    expect(kitRes.presented).toBe(true);
+    expect(kitRes.channels).toHaveLength(3);
+    expect(kitRes.attachments).toHaveLength(2);
+    expect(cards.some(c => c.cardKind === 'outbound_kit')).toBe(true);
+
+    // 3. prepare_precall_brief emits precall_brief card
+    const briefTool = tools.find(t => t.name === 'prepare_precall_brief')!;
+    await briefTool.execute(
+      {
+        title: 'Acme MSA — 60s Pre-Call Brief',
+        bottomLine: 'Only liability cap remains open; ready to close if they accept 12-month cap.',
+        whatChanged: ['Accepted mutual confidentiality'],
+        openDecisions: ['Whether to accept 2x super-cap for data breach'],
+        talkingPoints: ['Anchor on 12-month standard cap'],
+      },
+      sig,
+    );
+    expect(cards.some(c => c.cardKind === 'precall_brief')).toBe(true);
+  });
 });

@@ -49,6 +49,7 @@ export const RPC_METHODS = [
   'documents.check',
   'documents.brackets',
   'documents.restraint',
+  'documents.executionPackage',
   'docket.sweep',
 ] as const;
 

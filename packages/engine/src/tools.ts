@@ -30,6 +30,7 @@ import {
 import {
   analyzeRedlineRestraint,
   applyRedlines,
+  buildExecutionPackage,
   checkDocx,
   checkText,
   compareDocuments,
@@ -902,6 +903,244 @@ export function buildEngineTools(ctx: ToolAssemblyContext): ToolDef[] {
           locality: report.locality,
           canProposePracticeUpdate: report.canProposePracticeUpdate,
           ...(report.practiceBlockedReason ? { practiceBlockedReason: report.practiceBlockedReason } : {}),
+        };
+      },
+    },
+    {
+      name: 'prepare_outbound_kit',
+      locality: 'local',
+      mutating: false,
+      enterpriseApproved: true,
+      description:
+        'Present ready-to-send client and counterparty messages (Slack to client, Email to client, and optional Forwardable Note for opposing counsel) with attachments in a clean tabbed Outbound Kit card with 1-click Copy and Reveal in Finder.',
+      inputSchema: z.object({
+        title: z.string().default('Outbound Communication Kit'),
+        slackClient: z.string().min(1).optional(),
+        emailClient: z
+          .object({
+            subject: z.string().min(1),
+            body: z.string().min(1),
+          })
+          .optional(),
+        forwardCounterparty: z
+          .object({
+            subject: z.string().min(1),
+            body: z.string().min(1),
+          })
+          .optional(),
+        attachments: z.array(z.string()).max(10).optional(),
+        openQuestions: z.array(z.string()).max(10).optional(),
+      }),
+      execute: async (input: {
+        title: string;
+        slackClient?: string;
+        emailClient?: { subject: string; body: string };
+        forwardCounterparty?: { subject: string; body: string };
+        attachments?: string[];
+        openQuestions?: string[];
+      }) => {
+        if (!input.slackClient && !input.emailClient && !input.forwardCounterparty) {
+          throw new Error('Provide at least one message (slackClient, emailClient, or forwardCounterparty).');
+        }
+        const disallowed = freshDisallowed();
+        const verifiedAttachments: Array<{ path: string; name: string }> = [];
+        for (const rawPath of input.attachments ?? []) {
+          assertPathReadableByDriver(ctx.workspace, rawPath, disallowed);
+          const { normalized } = ctx.workspace.resolveSafe(rawPath);
+          if (ctx.workspace.exists(normalized)) {
+            verifiedAttachments.push({ path: normalized, name: normalized.split('/').pop() ?? normalized });
+          }
+        }
+        const channels: string[] = [];
+        if (input.slackClient) channels.push('Slack to Client');
+        if (input.emailClient) channels.push('Email to Client');
+        if (input.forwardCounterparty) channels.push('Forward to Counterparty');
+
+        ctx.onCard?.({
+          cardKind: 'outbound_kit',
+          title: input.title,
+          summary: `Ready to copy: ${channels.join(' · ')}${verifiedAttachments.length > 0 ? ` (${verifiedAttachments.length} attachment${verifiedAttachments.length === 1 ? '' : 's'})` : ''}.`,
+          data: {
+            slackClient: input.slackClient ?? null,
+            emailClient: input.emailClient ?? null,
+            forwardCounterparty: input.forwardCounterparty ?? null,
+            attachments: verifiedAttachments,
+            openQuestions: input.openQuestions ?? [],
+          },
+        });
+        return { presented: true, channels, attachments: verifiedAttachments };
+      },
+    },
+    {
+      name: 'prepare_precall_brief',
+      locality: 'local',
+      mutating: false,
+      enterpriseApproved: true,
+      description:
+        'Present a concise 60-second Pre-Call Brief card summarizing bottom line, what changed since the last round, open client decisions, and 3 concrete talking points.',
+      inputSchema: z.object({
+        title: z.string().default('60-Second Pre-Call Brief'),
+        bottomLine: z.string().min(1),
+        whatChanged: z.array(z.string()).max(10).default([]),
+        openDecisions: z.array(z.string()).max(10).default([]),
+        talkingPoints: z.array(z.string()).max(8).default([]),
+      }),
+      execute: async (input: {
+        title: string;
+        bottomLine: string;
+        whatChanged: string[];
+        openDecisions: string[];
+        talkingPoints: string[];
+      }) => {
+        ctx.onCard?.({
+          cardKind: 'precall_brief',
+          title: input.title,
+          summary: input.bottomLine,
+          data: {
+            bottomLine: input.bottomLine,
+            whatChanged: input.whatChanged,
+            openDecisions: input.openDecisions,
+            talkingPoints: input.talkingPoints,
+          },
+        });
+        return { presented: true, title: input.title };
+      },
+    },
+    {
+      name: 'docx_create_execution_package',
+      locality: 'local',
+      mutating: true,
+      enterpriseApproved: true,
+      description:
+        'Generate BOTH a native tracked-changes Redline .docx AND a verified Clean Execution .docx with clean external filenames, plus deterministic Pre-Send Gate checks (open brackets + definitions/cross-ref QA). Refuses to silently accept pre-existing third-party revisions.',
+      inputSchema: z.object({
+        original: z.string(),
+        items: z.array(
+          z.object({
+            current: z.string(),
+            proposed: z.string(),
+            comment: z.string().nullable().optional(),
+            author: z.string().optional(),
+            match: z.record(z.string(), z.unknown()).nullable().optional(),
+          }),
+        ),
+        externalBaseName: z.string().optional(),
+        author: z.string().default('Counsel OS'),
+      }),
+      execute: async ({
+        original,
+        items,
+        externalBaseName,
+        author,
+      }: {
+        original: string;
+        items: Array<{ current: string; proposed: string; comment?: string | null; author?: string; match?: Record<string, unknown> | null }>;
+        externalBaseName?: string;
+        author: string;
+      }) => {
+        const disallowed = freshDisallowed();
+        assertPathReadableByDriver(ctx.workspace, original, disallowed);
+        const normalizedOrig = ctx.workspace.resolveSafe(original).normalized;
+        const origInfo = ctx.workspace.classifyPath(normalizedOrig);
+        const matterId = ctx.activeMatterId ?? origInfo.matterId;
+        if (!matterId) {
+          throw new Error('docx_create_execution_package requires a document inside a matter.');
+        }
+
+        const roundsBefore = analyzeMatterRounds(ctx.workspace, matterId);
+        let baseWarning: string | undefined;
+        if (
+          roundsBefore.recommendedBasePath &&
+          roundsBefore.recommendedBasePath !== normalizedOrig &&
+          roundsBefore.docs.some(d => d.path === roundsBefore.recommendedBasePath && d.role === 'counterparty_return')
+        ) {
+          baseWarning = `Note: "${roundsBefore.recommendedBasePath}" is a newer counterparty return than "${normalizedOrig}".`;
+        }
+
+        const pkgResult = buildExecutionPackage(ctx.workspace.readBytes(normalizedOrig), items, {
+          originalPath: normalizedOrig,
+          author,
+          externalBaseName,
+        });
+
+        const matterDir = `matters/${matterId}`;
+        const redlineTarget = assertTargetMatterWritable(ctx, `${matterDir}/${pkgResult.redlineFileName}`, [normalizedOrig], disallowed).normalized;
+        const cleanTarget = assertTargetMatterWritable(ctx, `${matterDir}/${pkgResult.cleanFileName}`, [normalizedOrig], disallowed).normalized;
+
+        const finalRedlinePath = pickUniquePath(ctx.workspace, redlineTarget);
+        const finalCleanPath = pickUniquePath(ctx.workspace, cleanTarget);
+
+        ctx.workspace.writeBytesExclusive(finalRedlinePath, pkgResult.redlineBytes);
+        ctx.workspace.writeBytesExclusive(finalCleanPath, pkgResult.cleanBytes);
+
+        try {
+          recordGeneratedRedlineSnapshot(ctx.workspace, finalRedlinePath, pkgResult.redlineBytes, {
+            matterId,
+            basePath: normalizedOrig,
+          });
+        } catch {
+          /* non-fatal */
+        }
+
+        await ctx.db.indexFile(ctx.workspace, finalRedlinePath);
+        await ctx.db.indexFile(ctx.workspace, finalCleanPath);
+
+        const redlineSummary: ArtifactSummary = {
+          changes: pkgResult.redlineStats.regions,
+          comments: pkgResult.redlineStats.comments,
+          applied: pkgResult.applied,
+          skipped: pkgResult.skipped.length,
+          clauses: pkgResult.redlineStats.paragraphs,
+          bytes: pkgResult.redlineBytes.byteLength,
+        };
+        const cleanSummary: ArtifactSummary = {
+          changes: 0,
+          comments: pkgResult.redlineStats.comments,
+          applied: pkgResult.applied,
+          skipped: pkgResult.skipped.length,
+          clauses: pkgResult.redlineStats.paragraphs,
+          bytes: pkgResult.cleanBytes.byteLength,
+        };
+
+        ctx.onArtifactProduced?.({ id: randomUUID(), path: finalRedlinePath, kind: 'docx-redline', summary: redlineSummary });
+        ctx.onArtifactProduced?.({ id: randomUUID(), path: finalCleanPath, kind: 'docx-clean', summary: cleanSummary });
+
+        const qaErrors = pkgResult.qa.findings.filter(f => f.severity === 'error');
+        const qaWarnings = pkgResult.qa.findings.filter(f => f.severity === 'warning');
+
+        ctx.onCard?.({
+          cardKind: 'execution_package',
+          title: pkgResult.readyToSign ? 'Execution Package · Ready to Send' : 'Execution Package · Review Before Signing',
+          summary:
+            `Generated paired Redline + Clean Execution Word files (${pkgResult.applied} edit${pkgResult.applied === 1 ? '' : 's'} applied)` +
+            (pkgResult.brackets.count > 0 ? ` · ${pkgResult.brackets.count} open [bracket${pkgResult.brackets.count === 1 ? '' : 's'}]` : ' · 0 open brackets') +
+            (qaErrors.length > 0 ? ` · ${qaErrors.length} QA issue${qaErrors.length === 1 ? '' : 's'}` : ' · QA clean') +
+            '.',
+          data: {
+            redlinePath: finalRedlinePath,
+            cleanPath: finalCleanPath,
+            redlineName: finalRedlinePath.split('/').pop(),
+            cleanName: finalCleanPath.split('/').pop(),
+            applied: pkgResult.applied,
+            skippedCount: pkgResult.skipped.length,
+            readyToSign: pkgResult.readyToSign,
+            openBracketsCount: pkgResult.brackets.count,
+            openBrackets: pkgResult.brackets.items.slice(0, 8),
+            qaErrorsCount: qaErrors.length,
+            qaWarningsCount: qaWarnings.length,
+            ...(baseWarning ? { baseWarning } : {}),
+          },
+        });
+
+        return {
+          redlinePath: finalRedlinePath,
+          cleanPath: finalCleanPath,
+          applied: pkgResult.applied,
+          skipped: pkgResult.skipped,
+          readyToSign: pkgResult.readyToSign,
+          openBrackets: pkgResult.brackets.count,
+          qaErrors: qaErrors.length,
+          ...(baseWarning ? { baseWarning } : {}),
         };
       },
     },

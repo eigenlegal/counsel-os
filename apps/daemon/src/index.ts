@@ -31,6 +31,7 @@ import {
 import {
   analyzeRedlineRestraint,
   applyRedlines,
+  buildExecutionPackage,
   checkDocx,
   checkText,
   compareDocuments,
@@ -1374,6 +1375,64 @@ export async function dispatchRpc(
         const { path } = z.object({ path: z.string() }).parse(req.params);
         const { normalized } = engine.workspace.resolveSafe(path);
         return ok(analyzeRedlineRestraint(openDocx(engine.workspace.readBytes(normalized)), normalized));
+      }
+
+      case 'documents.executionPackage': {
+        const input = z
+          .object({
+            original: z.string().min(1),
+            items: z.array(
+              z.object({
+                current: z.string(),
+                proposed: z.string(),
+                comment: z.string().nullable().optional(),
+                author: z.string().optional(),
+              }),
+            ),
+            externalBaseName: z.string().optional(),
+            author: z.string().default('Counsel OS'),
+          })
+          .parse(req.params);
+        const normalizedOrig = engine.workspace.resolveSafe(input.original).normalized;
+        const info = engine.workspace.classifyPath(normalizedOrig);
+        if (info.kind !== 'matter' || !info.matterId || !normalizedOrig.toLowerCase().endsWith('.docx')) {
+          return fail('invalid_path', 'Execution package requires a .docx document inside matters/<id>/.');
+        }
+        const pkgRes = buildExecutionPackage(engine.workspace.readBytes(normalizedOrig), input.items, {
+          originalPath: normalizedOrig,
+          author: input.author,
+          externalBaseName: input.externalBaseName,
+        });
+        const allocate = (candidate: string): string => {
+          if (!engine.workspace.exists(candidate)) return candidate;
+          const dot = candidate.lastIndexOf('.');
+          const stem = dot > 0 ? candidate.slice(0, dot) : candidate;
+          const ext = dot > 0 ? candidate.slice(dot) : '';
+          return `${stem}-${randomUUID().slice(0, 6)}${ext}`;
+        };
+        const redlinePath = allocate(`matters/${info.matterId}/${pkgRes.redlineFileName}`);
+        const cleanPath = allocate(`matters/${info.matterId}/${pkgRes.cleanFileName}`);
+        engine.workspace.writeBytesExclusive(redlinePath, pkgRes.redlineBytes);
+        engine.workspace.writeBytesExclusive(cleanPath, pkgRes.cleanBytes);
+        try {
+          recordGeneratedRedlineSnapshot(engine.workspace, redlinePath, pkgRes.redlineBytes, {
+            matterId: info.matterId,
+            basePath: normalizedOrig,
+          });
+        } catch {
+          /* non-fatal */
+        }
+        await engine.db.indexFile(engine.workspace, redlinePath).catch(() => {});
+        await engine.db.indexFile(engine.workspace, cleanPath).catch(() => {});
+        return ok({
+          redlinePath,
+          cleanPath,
+          applied: pkgRes.applied,
+          skipped: pkgRes.skipped,
+          readyToSign: pkgRes.readyToSign,
+          brackets: pkgRes.brackets,
+          qa: pkgRes.qa,
+        });
       }
 
       case 'documents.redline': {

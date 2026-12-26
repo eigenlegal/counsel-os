@@ -60,6 +60,9 @@ export const InlineCardKind = z.enum([
   'brackets',
   'restraint_check',
   'learned_override',
+  'outbound_kit',
+  'precall_brief',
+  'execution_package',
 ]);
 export type InlineCardKind = z.infer<typeof InlineCardKind>;
 

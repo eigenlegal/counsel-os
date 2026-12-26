@@ -3,13 +3,29 @@ import { randomBytes } from 'node:crypto';
 import { existsSync, lstatSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, extname, join, resolve } from 'node:path';
-import { app, BrowserWindow, dialog, ipcMain, session, shell, type IpcMainInvokeEvent } from 'electron';
+import {
+  app,
+  BrowserWindow,
+  clipboard,
+  dialog,
+  globalShortcut,
+  ipcMain,
+  Menu,
+  nativeImage,
+  session,
+  shell,
+  Tray,
+  type IpcMainInvokeEvent,
+} from 'electron';
 import { counselHome, writeFileAtomic } from '@counsel-os/platform';
 import { isAllowedAppOrigin, isSafeExternalUrl, resolveSafeDesktopOpenPath } from './security';
 
 let mainWindow: BrowserWindow | null = null;
 let windowPageLoaded = false;
 let daemonProc: ChildProcess | null = null;
+let voiceProc: ChildProcess | null = null;
+let voiceGeneration = 0;
+let tray: Tray | null = null;
 let intentionallyStoppingDaemon = false;
 let isQuitting = false;
 const daemonLogs: string[] = [];
@@ -372,6 +388,7 @@ async function createMainWindow(conn: DaemonConnection): Promise<void> {
   });
   await mainWindow.loadURL(loadTarget);
   mainWindow.on('closed', () => {
+    stopVoiceHelper();
     windowPageLoaded = false;
     mainWindow = null;
   });
@@ -428,9 +445,223 @@ ipcMain.handle('counsel:revealInFolder', async (event, relPath: unknown) => {
   }
 });
 
+function resolveVoiceHelperBinary(): string | null {
+  if (process.platform !== 'darwin') return null;
+  const candidates = app.isPackaged
+    ? [join(process.resourcesPath, 'bin', 'counsel-voice')]
+    : [resolve(runtimeDir(), 'bin', 'counsel-voice')];
+  for (const c of candidates) {
+    if (existsSync(c)) return c;
+  }
+  return null;
+}
+
+function stopVoiceHelper(): void {
+  const proc = voiceProc;
+  voiceProc = null;
+  if (!proc) return;
+  try {
+    if (proc.stdin && !proc.stdin.destroyed) {
+      proc.stdin.write('stop\n');
+      proc.stdin.end();
+    }
+  } catch {
+    /* ignore */
+  }
+  setTimeout(() => {
+    if (proc.exitCode === null && !proc.killed) {
+      try {
+        proc.kill('SIGTERM');
+      } catch {
+        /* ignore */
+      }
+    }
+  }, 500);
+  setTimeout(() => {
+    if (proc.exitCode === null) {
+      try {
+        proc.kill('SIGKILL');
+      } catch {
+        /* ignore */
+      }
+    }
+  }, 2000);
+}
+
+function summonMainWindowAndFocusComposer(): void {
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    if (mainWindow.isMinimized()) mainWindow.restore();
+    mainWindow.show();
+    mainWindow.focus();
+    if (windowPageLoaded) {
+      mainWindow.webContents.send('counsel:focusComposer');
+    }
+  } else if (activeConn) {
+    void createMainWindow(activeConn).then(() => {
+      mainWindow?.webContents.send('counsel:focusComposer');
+    });
+  }
+}
+
+function setupTrayAndGlobalShortcut(): void {
+  if (process.env['COUNSEL_OS_SMOKE_QUIT_AFTER_LOAD'] === '1') return;
+  try {
+    globalShortcut.register('CommandOrControl+Shift+Space', () => {
+      summonMainWindowAndFocusComposer();
+    });
+  } catch {
+    /* shortcut already claimed by another app */
+  }
+  if (process.platform === 'darwin' && !tray) {
+    try {
+      // Minimal 16x16 template SVG icon for macOS menu bar
+      const svg =
+        '<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16">' +
+        '<path fill="black" d="M8 1.5a.75.75 0 0 1 .75.75V3h3.5a.75.75 0 0 1 0 1.5h-.6l1.7 3.85a.75.75 0 0 1-.15.83A2.75 2.75 0 0 1 11.25 10a2.75 2.75 0 0 1-1.95-.82.75.75 0 0 1-.15-.83L10.85 4.5H8.75v8h2.5a.75.75 0 0 1 0 1.5h-6.5a.75.75 0 0 1 0-1.5h2.5v-8H5.15l1.7 3.85a.75.75 0 0 1-.15.83A2.75 2.75 0 0 1 4.75 10a2.75 2.75 0 0 1-1.95-.82.75.75 0 0 1-.15-.83L4.35 4.5h-.6a.75.75 0 0 1 0-1.5h3.5v-.75A.75.75 0 0 1 8 1.5Z"/>' +
+        '</svg>';
+      const img = nativeImage.createFromDataURL(`data:image/svg+xml;base64,${Buffer.from(svg).toString('base64')}`);
+      img.setTemplateImage(true);
+      tray = new Tray(img);
+      tray.setToolTip('Counsel OS (⌘⇧Space)');
+      tray.setContextMenu(
+        Menu.buildFromTemplate([
+          { label: 'Open Counsel OS', accelerator: 'CommandOrControl+Shift+Space', click: summonMainWindowAndFocusComposer },
+          {
+            label: 'Open Workspace Folder',
+            click: () => {
+              if (activeConn?.workspaceRoot) void shell.openPath(activeConn.workspaceRoot);
+            },
+          },
+          { type: 'separator' },
+          { label: 'Quit Counsel OS', click: () => app.quit() },
+        ]),
+      );
+    } catch {
+      tray = null;
+    }
+  }
+}
+
 ipcMain.handle('counsel:consumePendingExternalFiles', event => {
   assertAuthorizedSender(event);
   return pendingExternalFiles.splice(0, pendingExternalFiles.length);
+});
+
+ipcMain.handle('counsel:copyRichText', (event, payload: unknown) => {
+  assertAuthorizedSender(event);
+  if (!payload || typeof payload !== 'object') return { ok: false, error: 'Invalid clipboard payload' };
+  const text = typeof (payload as { text?: unknown }).text === 'string' ? (payload as { text: string }).text : '';
+  const html = typeof (payload as { html?: unknown }).html === 'string' ? (payload as { html: string }).html : undefined;
+  if (text.length > 2_000_000 || (html && html.length > 2_000_000)) {
+    return { ok: false, error: 'Clipboard content too large' };
+  }
+  clipboard.write(html ? { text, html } : { text });
+  return { ok: true };
+});
+
+ipcMain.handle('counsel:voiceStatus', async event => {
+  assertAuthorizedSender(event);
+  const bin = resolveVoiceHelperBinary();
+  if (!bin) {
+    return {
+      available: false,
+      onDevice: false,
+      engine: 'none',
+      reason: 'On-device voice helper is currently available on macOS (audio never leaves your device).',
+    };
+  }
+  return new Promise(resolveStatus => {
+    let settled = false;
+    const finish = (val: { available: boolean; onDevice: boolean; engine: string; reason?: string; locale?: string }) => {
+      if (settled) return;
+      settled = true;
+      resolveStatus(val);
+    };
+    const proc = spawn(bin, ['--check'], { stdio: ['ignore', 'pipe', 'pipe'] });
+    let out = '';
+    const timer = setTimeout(() => {
+      try {
+        proc.kill('SIGTERM');
+      } catch {
+        /* ignore */
+      }
+      finish({ available: false, onDevice: false, engine: 'macos-speech', reason: 'Voice status check timed out.' });
+    }, 3000);
+    proc.stdout?.on('data', c => {
+      out += String(c);
+    });
+    proc.on('error', err => {
+      clearTimeout(timer);
+      finish({ available: false, onDevice: false, engine: 'macos-speech', reason: err.message });
+    });
+    proc.on('close', () => {
+      clearTimeout(timer);
+      try {
+        const line = out.trim().split('\n')[0] ?? '';
+        const parsed = JSON.parse(line) as { available?: boolean; onDevice?: boolean; message?: string; locale?: string };
+        finish({
+          available: Boolean(parsed.available && parsed.onDevice),
+          onDevice: Boolean(parsed.onDevice),
+          engine: 'macos-speech',
+          reason: parsed.message,
+          locale: parsed.locale,
+        });
+      } catch {
+        finish({ available: false, onDevice: false, engine: 'macos-speech', reason: 'Voice check unavailable.' });
+      }
+    });
+  });
+});
+
+ipcMain.handle('counsel:voiceStart', event => {
+  assertAuthorizedSender(event);
+  const bin = resolveVoiceHelperBinary();
+  if (!bin) {
+    return { ok: false, error: 'On-device voice dictation is not available on this platform.' };
+  }
+  const myGen = ++voiceGeneration;
+  stopVoiceHelper();
+  const proc = spawn(bin, [], { stdio: ['pipe', 'pipe', 'pipe'] });
+  voiceProc = proc;
+  let buf = '';
+  proc.stdout?.on('data', chunk => {
+    if (voiceGeneration !== myGen) return;
+    buf += String(chunk);
+    const lines = buf.split('\n');
+    buf = lines.pop() ?? '';
+    for (const line of lines) {
+      const trimmed = line.trim();
+      if (!trimmed) continue;
+      try {
+        const parsed = JSON.parse(trimmed) as { type?: string; text?: string; message?: string };
+        if (mainWindow && !mainWindow.isDestroyed()) {
+          mainWindow.webContents.send('counsel:voiceEvent', parsed);
+        }
+      } catch {
+        /* ignore malformed line */
+      }
+    }
+  });
+  proc.on('error', err => {
+    if (voiceProc === proc) voiceProc = null;
+    if (voiceGeneration === myGen && mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.send('counsel:voiceEvent', { type: 'error', message: err.message });
+      mainWindow.webContents.send('counsel:voiceEvent', { type: 'stopped' });
+    }
+  });
+  proc.on('close', () => {
+    if (voiceProc === proc) voiceProc = null;
+    if (voiceGeneration === myGen && mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.send('counsel:voiceEvent', { type: 'stopped' });
+    }
+  });
+  return { ok: true };
+});
+
+ipcMain.handle('counsel:voiceStop', event => {
+  assertAuthorizedSender(event);
+  stopVoiceHelper();
+  return { ok: true };
 });
 
 ipcMain.handle('counsel:chooseWorkspace', async event => {
@@ -495,6 +726,7 @@ if (!singleInstance) {
     try {
       activeConn = await startLocalDaemon(defaultWorkspace());
       await createMainWindow(activeConn);
+      setupTrayAndGlobalShortcut();
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       console.error('[counsel-desktop] startup failed:', msg);
@@ -526,6 +758,8 @@ if (!singleInstance) {
   });
 
   app.on('before-quit', event => {
+    stopVoiceHelper();
+    globalShortcut.unregisterAll();
     if (isQuitting) return;
     isQuitting = true;
     if (daemonProc) {

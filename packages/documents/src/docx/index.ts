@@ -10,6 +10,7 @@ export { commentsOf, modelOf, textOf, type DocxComment, type DocxModel, type Doc
 export { DocxPackage, NotADocxError, openDocx } from './package';
 export { MalformedXmlError, UnsafeXmlError } from './safety';
 export { applyRedlines, redlineExitCode, redlineOutputName, type ApplyOptions, type MatchSpec, type RedlineItem, type RedlineResult } from './redline';
+export { cleanProposal } from './clean-proposal';
 export { computeReplacementRegions, type Region } from './diff';
 export { compareDocuments, compareOutputName, type CompareOptions, type CompareResult } from './compare';
 export { diffRounds, norm, paragraphViews, roundsToMarkdown, type ParagraphView, type RoundFinding, type RoundsResult } from './rounds';

@@ -5,6 +5,7 @@ contextBridge.exposeInMainWorld('counselDesktop', {
   getConnection: () => ipcRenderer.invoke('counsel:getConnection'),
   openFile: (relPath: string) => ipcRenderer.invoke('counsel:openFile', relPath),
   revealInFolder: (relPath: string) => ipcRenderer.invoke('counsel:revealInFolder', relPath),
+  copyRichText: (payload: { text: string; html?: string }) => ipcRenderer.invoke('counsel:copyRichText', payload),
   chooseWorkspace: () => ipcRenderer.invoke('counsel:chooseWorkspace'),
   switchWorkspace: () => ipcRenderer.invoke('counsel:switchWorkspace'),
   consumePendingExternalFiles: () => ipcRenderer.invoke('counsel:consumePendingExternalFiles'),
@@ -13,6 +14,23 @@ contextBridge.exposeInMainWorld('counselDesktop', {
     ipcRenderer.on('counsel:externalFile', listener);
     return () => {
       ipcRenderer.removeListener('counsel:externalFile', listener);
+    };
+  },
+  onFocusComposer: (callback: () => void) => {
+    const listener = () => callback();
+    ipcRenderer.on('counsel:focusComposer', listener);
+    return () => {
+      ipcRenderer.removeListener('counsel:focusComposer', listener);
+    };
+  },
+  voiceStatus: () => ipcRenderer.invoke('counsel:voiceStatus'),
+  voiceStart: () => ipcRenderer.invoke('counsel:voiceStart'),
+  voiceStop: () => ipcRenderer.invoke('counsel:voiceStop'),
+  onVoiceEvent: (callback: (ev: { type: string; text?: string; message?: string }) => void) => {
+    const listener = (_event: unknown, ev: { type: string; text?: string; message?: string }) => callback(ev);
+    ipcRenderer.on('counsel:voiceEvent', listener);
+    return () => {
+      ipcRenderer.removeListener('counsel:voiceEvent', listener);
     };
   },
 });
