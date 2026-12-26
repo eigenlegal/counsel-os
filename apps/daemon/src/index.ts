@@ -10,7 +10,15 @@ import {
   TaskId,
   type RpcResponse,
 } from '@counsel-os/contracts';
-import { ConnectorRegistry } from '@counsel-os/connectors';
+import {
+  buildOAuthAuthorizeUrl,
+  ConnectorRegistry,
+  exchangeAuthorizationCode,
+  ExternalMcpManager,
+  googleDriveOAuthConfig,
+  microsoft365OAuthConfig,
+  OAuthStateStore,
+} from '@counsel-os/connectors';
 import {
   applyRedlines,
   checkDocx,
@@ -28,6 +36,7 @@ import {
 import { CounselEngine, resolveMatterPolicyLive } from '@counsel-os/engine';
 import {
   counselHome,
+  ExternalMcpServerEntry,
   keyIdFor,
   loadCounselConfig,
   openSecretStore,
@@ -63,6 +72,7 @@ export interface RunningDaemon {
   token: string;
   engine: CounselEngine;
   connectors: ConnectorRegistry;
+  mcpManager: ExternalMcpManager;
   stop(): Promise<void>;
 }
 
@@ -75,7 +85,12 @@ interface WsData {
 export function loadPersistedRuntimeConfig(
   secrets: SecretStore,
   env: NodeJS.ProcessEnv = process.env,
-): { drivers: ProviderDriver[]; defaultProviderId?: string; connectors: ConnectorRegistry } {
+): {
+  drivers: ProviderDriver[];
+  defaultProviderId?: string;
+  connectors: ConnectorRegistry;
+  mcpManager: ExternalMcpManager;
+} {
   const cfg = loadCounselConfig(env);
   const drivers: ProviderDriver[] = [];
   for (const entry of cfg.providers) {
@@ -104,18 +119,22 @@ export function loadPersistedRuntimeConfig(
     env,
     initialEnabled: cfg.connectors,
     courtListenerToken: secrets.get('courtlistener') ?? undefined,
+    googleDriveConnected: Boolean(secrets.get('oauth:google_drive')),
+    microsoft365Connected: Boolean(secrets.get('oauth:microsoft_365')),
     webSearch: {
       braveApiKey: secrets.get('brave') ?? undefined,
       tavilyApiKey: secrets.get('tavily') ?? undefined,
       exaApiKey: secrets.get('exa') ?? undefined,
     },
   });
+  const mcpManager = new ExternalMcpManager(cfg.mcpServers);
   return {
     drivers,
     ...(cfg.defaultProvider && drivers.some(d => d.id === cfg.defaultProvider)
       ? { defaultProviderId: cfg.defaultProvider }
       : {}),
     connectors,
+    mcpManager,
   };
 }
 
@@ -202,9 +221,17 @@ function daemonStatePath(workspaceRoot: string, env: NodeJS.ProcessEnv): string 
 
 export async function dispatchRpc(
   req: z.infer<typeof RpcRequest>,
-  ctx: { engine: CounselEngine; connectors: ConnectorRegistry; secrets: SecretStore; env: NodeJS.ProcessEnv },
+  ctx: {
+    engine: CounselEngine;
+    connectors: ConnectorRegistry;
+    mcpManager: ExternalMcpManager;
+    oauthStates: OAuthStateStore;
+    getBaseUrl: () => string;
+    secrets: SecretStore;
+    env: NodeJS.ProcessEnv;
+  },
 ): Promise<RpcResponse> {
-  const { engine, connectors, secrets, env } = ctx;
+  const { engine, connectors, mcpManager, oauthStates, getBaseUrl, secrets, env } = ctx;
   const ok = (result: unknown): RpcResponse => ({ id: req.id, ok: true, result });
   const fail = (code: string, message: string): RpcResponse => ({ id: req.id, ok: false, code, message });
 
@@ -357,6 +384,63 @@ export async function dispatchRpc(
         return ok({ cancelled: engine.cancelRun(runId) });
       }
 
+      case 'runs.batch': {
+        const input = z
+          .object({
+            parentThreadId: z.string(),
+            expectedMatterId: z.string().nullable().optional(),
+            items: z
+              .array(
+                z.object({
+                  label: z.string().trim().min(1).max(200),
+                  prompt: z.string().trim().min(1),
+                  task: TaskId.optional(),
+                }),
+              )
+              .min(1)
+              .max(50),
+            providerId: z.string().optional(),
+            concurrency: z.number().int().min(1).max(8).optional(),
+          })
+          .parse(req.params);
+        const thread = engine.db.getThread(input.parentThreadId);
+        if (!thread) return fail('not_found', `unknown thread: ${input.parentThreadId}`);
+        if (input.expectedMatterId !== undefined && thread.matterId !== input.expectedMatterId) {
+          return fail('matter_mismatch', 'Active matter changed before batch triage started.');
+        }
+        const results = await engine.runBatchSubtasks({
+          parentThreadId: input.parentThreadId,
+          items: input.items,
+          providerId: input.providerId,
+          concurrency: input.concurrency,
+        });
+        return ok({ results });
+      }
+
+      case 'evals.scoreboard': {
+        const { task } = z.object({ task: TaskId.optional() }).parse(req.params ?? {});
+        if (task) {
+          return ok({ task, rows: engine.db.scoresForTask(task) });
+        }
+        const allRows = TaskId.options.flatMap(t => engine.db.scoresForTask(t));
+        return ok({ task: null, rows: allRows });
+      }
+
+      case 'evals.record': {
+        const input = z
+          .object({
+            fixtureId: z.string().trim().min(1).max(200),
+            task: TaskId,
+            providerId: z.string().trim().min(1),
+            score: z.number().min(0).max(1),
+            costUsd: z.number().nonnegative().nullable().optional(),
+            durationMs: z.number().nonnegative().nullable().optional(),
+          })
+          .parse(req.params);
+        engine.db.recordEvalResult(input);
+        return ok({ recorded: true });
+      }
+
       case 'approvals.list': {
         const { status } = z
           .object({ status: z.enum(['pending', 'approved', 'rejected', 'conflict']).optional() })
@@ -459,6 +543,79 @@ export async function dispatchRpc(
           connectors.setWebSearchConfig({ exaApiKey: trimmed || undefined });
         }
         return ok(connectors.list());
+      }
+
+      case 'connectors.oauthStart': {
+        const input = z
+          .object({
+            id: z.enum(['google_drive', 'microsoft_365']),
+            clientId: z.string().trim().min(1).optional(),
+            tenant: z.string().trim().min(1).optional(),
+          })
+          .parse(req.params);
+        const envKey = input.id === 'google_drive' ? 'GOOGLE_OAUTH_CLIENT_ID' : 'MICROSOFT_OAUTH_CLIENT_ID';
+        const clientId = input.clientId ?? secrets.get(`oauth_client:${input.id}`) ?? env[envKey];
+        if (!clientId) {
+          return fail(
+            'missing_client_id',
+            `OAuth client ID required for ${input.id} (supply clientId or set ${envKey}).`,
+          );
+        }
+        if (input.clientId) secrets.set(`oauth_client:${input.id}`, input.clientId);
+        const redirectUri = `${getBaseUrl()}/oauth/callback`;
+        const { state, codeChallenge } = oauthStates.create(input.id, redirectUri);
+        const cfg =
+          input.id === 'google_drive'
+            ? googleDriveOAuthConfig(clientId)
+            : microsoft365OAuthConfig(clientId, input.tenant ?? 'common');
+        const authorizeUrl = buildOAuthAuthorizeUrl(cfg, { redirectUri, state, codeChallenge });
+        return ok({ authorizeUrl, redirectUri, state });
+      }
+
+      case 'connectors.disconnect': {
+        const { id } = z.object({ id: z.enum(['google_drive', 'microsoft_365']) }).parse(req.params);
+        secrets.delete(`oauth:${id}`);
+        connectors.setCloudConnected(id, false);
+        return ok(connectors.list());
+      }
+
+      case 'mcp.list':
+        return ok(mcpManager.listStatus());
+
+      case 'mcp.add': {
+        const parsed = ExternalMcpServerEntry.parse(req.params);
+        const connectNow = Boolean(
+          req.params && typeof req.params === 'object' && (req.params as { connectNow?: unknown }).connectNow === true,
+        );
+        const added = mcpManager.addOrUpdate(parsed);
+        const cfg = loadCounselConfig(env);
+        saveCounselConfig({ ...cfg, mcpServers: mcpManager.snapshot() }, env);
+        if (connectNow && parsed.enabled) {
+          const connected = await mcpManager.connect(parsed.id);
+          return ok(connected);
+        }
+        return ok(added);
+      }
+
+      case 'mcp.remove': {
+        const { id } = z.object({ id: z.string() }).parse(req.params);
+        const removed = await mcpManager.remove(id);
+        const cfg = loadCounselConfig(env);
+        saveCounselConfig({ ...cfg, mcpServers: mcpManager.snapshot() }, env);
+        return ok({ removed });
+      }
+
+      case 'mcp.toggle': {
+        const { id, enabled, connectNow } = z
+          .object({ id: z.string(), enabled: z.boolean(), connectNow: z.boolean().optional() })
+          .parse(req.params);
+        let status = await mcpManager.setEnabled(id, enabled);
+        const cfg = loadCounselConfig(env);
+        saveCounselConfig({ ...cfg, mcpServers: mcpManager.snapshot() }, env);
+        if (enabled && connectNow) {
+          status = await mcpManager.connect(id);
+        }
+        return ok(status);
       }
 
       case 'docket.sweep': {
@@ -565,6 +722,8 @@ export async function startDaemon(opts: DaemonOptions): Promise<RunningDaemon> {
   const secrets = opts.secrets ?? openSecretStore({ env });
   const persisted = loadPersistedRuntimeConfig(secrets, env);
   const connectors = opts.connectors ?? persisted.connectors;
+  const mcpManager = persisted.mcpManager;
+  const oauthStates = new OAuthStateStore();
   const allowNullOrigin = opts.allowNullOrigin === true;
 
   // Bind engine WITHOUT reconciling runs yet until the port bind succeeds (H6).
@@ -574,6 +733,7 @@ export async function startDaemon(opts: DaemonOptions): Promise<RunningDaemon> {
     defaultProviderId: opts.defaultProviderId ?? persisted.defaultProviderId,
     connectors,
     skipReconcileOnStart: true,
+    extraTools: () => mcpManager.getActiveTools(),
   });
 
   const sockets = new Set<ServerWebSocket<WsData>>();
@@ -626,6 +786,66 @@ export async function startDaemon(opts: DaemonOptions): Promise<RunningDaemon> {
           return Response.json({ ok: true, version: DAEMON_VERSION }, { headers: cors });
         }
 
+        if (url.pathname === '/oauth/callback' && req.method === 'GET') {
+          const stateParam = url.searchParams.get('state') ?? '';
+          const code = url.searchParams.get('code') ?? '';
+          const errorParam = url.searchParams.get('error');
+          const safeHeaders = {
+            'Content-Type': 'text/html; charset=utf-8',
+            'Content-Security-Policy': "default-src 'none'; style-src 'unsafe-inline'",
+            'X-Frame-Options': 'DENY',
+            'X-Content-Type-Options': 'nosniff',
+          };
+          const pending = stateParam ? oauthStates.consume(stateParam) : null;
+          if (!pending) {
+            return new Response(
+              '<!doctype html><html><body><h2>Invalid or expired sign-in session.</h2><p>Please restart sign-in from Counsel OS.</p></body></html>',
+              { status: 400, headers: safeHeaders },
+            );
+          }
+          if (errorParam || !code) {
+            return new Response(
+              '<!doctype html><html><body><h2>Sign-in was cancelled or denied.</h2><p>You may close this browser tab.</p></body></html>',
+              { status: 400, headers: safeHeaders },
+            );
+          }
+          const envKey =
+            pending.providerId === 'google_drive' ? 'GOOGLE_OAUTH_CLIENT_ID' : 'MICROSOFT_OAUTH_CLIENT_ID';
+          const clientId = secrets.get(`oauth_client:${pending.providerId}`) ?? env[envKey] ?? '';
+          const cfg =
+            pending.providerId === 'google_drive'
+              ? googleDriveOAuthConfig(clientId)
+              : microsoft365OAuthConfig(clientId);
+          try {
+            const tokens = await exchangeAuthorizationCode(cfg, {
+              code,
+              redirectUri: pending.redirectUri,
+              codeVerifier: pending.codeVerifier,
+            });
+            secrets.set(`oauth:${pending.providerId}`, JSON.stringify(tokens));
+            connectors.setCloudConnected(pending.providerId, true);
+            const frame = JSON.stringify({ event: 'connector.updated', payload: connectors.list() });
+            for (const ws of sockets) {
+              if (ws.data.authenticated) {
+                try {
+                  ws.send(frame);
+                } catch {
+                  /* ignore */
+                }
+              }
+            }
+            return new Response(
+              '<!doctype html><html><body style="font-family:sans-serif;padding:32px"><h2>Connected to Counsel OS</h2><p>Your account is linked securely in your OS Keychain. You may close this tab and return to Counsel OS.</p></body></html>',
+              { status: 200, headers: safeHeaders },
+            );
+          } catch {
+            return new Response(
+              '<!doctype html><html><body><h2>Could not complete token exchange.</h2><p>Please try again from Counsel OS.</p></body></html>',
+              { status: 502, headers: safeHeaders },
+            );
+          }
+        }
+
         if (url.pathname === '/ws') {
           if (sockets.size >= 64) {
             return new Response('Too many connections', { status: 429, headers: cors });
@@ -644,7 +864,15 @@ export async function startDaemon(opts: DaemonOptions): Promise<RunningDaemon> {
               { status: 400, headers: cors },
             );
           }
-          const resp = await dispatchRpc(body.data, { engine, connectors, secrets, env });
+          const resp = await dispatchRpc(body.data, {
+            engine,
+            connectors,
+            mcpManager,
+            oauthStates,
+            getBaseUrl: () => `http://127.0.0.1:${srv.port}`,
+            secrets,
+            env,
+          });
           return Response.json(resp, { headers: cors });
         }
 
@@ -840,7 +1068,15 @@ export async function startDaemon(opts: DaemonOptions): Promise<RunningDaemon> {
             ws.send(JSON.stringify({ id: reqId, ok: false, code: 'bad_request', message: req.error.message }));
             return;
           }
-          const resp = await dispatchRpc(req.data, { engine, connectors, secrets, env });
+          const resp = await dispatchRpc(req.data, {
+            engine,
+            connectors,
+            mcpManager,
+            oauthStates,
+            getBaseUrl: () => `http://127.0.0.1:${server.port}`,
+            secrets,
+            env,
+          });
           ws.send(JSON.stringify(resp));
         },
       },
@@ -875,8 +1111,10 @@ export async function startDaemon(opts: DaemonOptions): Promise<RunningDaemon> {
     token,
     engine,
     connectors,
+    mcpManager,
     async stop() {
       unsubscribe();
+      await mcpManager.closeAll();
       for (const ws of sockets) ws.close();
       sockets.clear();
       server.stop(true);

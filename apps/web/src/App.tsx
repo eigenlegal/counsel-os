@@ -51,6 +51,28 @@ interface ActiveStreamBuffer {
   items: ChatItem[];
 }
 
+interface ExternalMcpServerItem {
+  id: string;
+  name: string;
+  transport: 'stdio' | 'http';
+  command?: string;
+  url?: string;
+  enabled: boolean;
+  effectiveLocality: 'local' | 'cloud';
+  connected: boolean;
+  toolCount: number;
+  lastError?: string;
+}
+
+interface ScoreboardRow {
+  providerId: string;
+  task: string;
+  meanScore: number;
+  meanCostUsd: number | null;
+  medianMs: number | null;
+  samples: number;
+}
+
 type ActiveSurface = 'matter' | 'general' | 'practice' | 'docket' | 'approvals' | 'models' | 'connectors';
 
 const VENDOR_PRESETS: Array<{
@@ -150,6 +172,16 @@ export function App({ client }: { client: CounselClient }) {
   const [providers, setProviders] = useState<Array<{ id: string; vendor: string; locality: string }>>([]);
   const [selectedProvider, setSelectedProvider] = useState<string>('');
   const [probeReports, setProbeReports] = useState<ProviderCapabilityReport[]>([]);
+  const [scoreboard, setScoreboard] = useState<ScoreboardRow[]>([]);
+  const [mcpServers, setMcpServers] = useState<ExternalMcpServerItem[]>([]);
+  const [mcpId, setMcpId] = useState('');
+  const [mcpName, setMcpName] = useState('');
+  const [mcpTransport, setMcpTransport] = useState<'http' | 'stdio'>('http');
+  const [mcpTarget, setMcpTarget] = useState('');
+  const [mcpMsg, setMcpMsg] = useState('');
+  const [oauthClientIds, setOauthClientIds] = useState<Record<string, string>>({});
+  const [batchRunning, setBatchRunning] = useState(false);
+  const [batchSummary, setBatchSummary] = useState<string>('');
   const [docket, setDocket] = useState<DocketReport | null>(null);
 
   // Your Practice editor state with unsaved-draft preservation & conflict recovery (M4)
@@ -230,6 +262,7 @@ export function App({ client }: { client: CounselClient }) {
     setSelectedDocPath(null);
     setDocPreview('');
     setQaSummary('');
+    setBatchSummary('');
     setActionError(null);
     setPendingPolicyConfirm(null);
   }
@@ -465,6 +498,9 @@ export function App({ client }: { client: CounselClient }) {
       void client.call<DocketReport>('docket.sweep', { windowDays: 60 }).then(setDocket);
     } else if (surface === 'models') {
       void client.call<ProviderCapabilityReport[]>('providers.probe').then(setProbeReports);
+      void client.call<{ rows: ScoreboardRow[] }>('evals.scoreboard').then(r => setScoreboard(r.rows));
+    } else if (surface === 'connectors') {
+      void client.call<ExternalMcpServerItem[]>('mcp.list').then(setMcpServers);
     }
   }, [surface]);
 
@@ -710,6 +746,77 @@ export function App({ client }: { client: CounselClient }) {
       setConnectorMsg(`Saved credential for ${id}.`);
     } catch (err) {
       setConnectorMsg(err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  async function handleAddMcpServer(e: React.FormEvent) {
+    e.preventDefault();
+    setMcpMsg('');
+    try {
+      const payload =
+        mcpTransport === 'http'
+          ? { id: mcpId.trim(), name: mcpName.trim(), transport: 'http', url: mcpTarget.trim(), enabled: true }
+          : {
+              id: mcpId.trim(),
+              name: mcpName.trim(),
+              transport: 'stdio',
+              command: mcpTarget.trim().split(/\s+/)[0] ?? '',
+              args: mcpTarget.trim().split(/\s+/).slice(1),
+              enabled: true,
+            };
+      await client.call('mcp.add', payload);
+      setMcpId('');
+      setMcpName('');
+      setMcpTarget('');
+      setMcpServers(await client.call<ExternalMcpServerItem[]>('mcp.list'));
+      setMcpMsg('External MCP server saved.');
+    } catch (err) {
+      setMcpMsg(err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  async function handleBatchTriageMatterFiles() {
+    if (!activeMatterId || batchRunning) return;
+    const docs = matterFiles.filter(f => f.kind === 'file' && !f.path.endsWith('/matter.md'));
+    if (docs.length === 0) return;
+    setBatchRunning(true);
+    setBatchSummary('');
+    setActionError(null);
+    try {
+      let threadId = activeThreadIdRef.current;
+      if (!threadId) {
+        const created = await client.call<ThreadSummary>('threads.create', {
+          title: `Batch Triage (${docs.length} files)`,
+          matterId: activeMatterId,
+        });
+        threadId = created.id;
+        activeThreadIdRef.current = threadId;
+        setActiveThreadId(threadId);
+        setThreads(prev => [created, ...prev]);
+      }
+      const res = await client.call<{
+        results: Array<{ label: string; status: string; output?: string; error?: string }>;
+      }>('runs.batch', {
+        parentThreadId: threadId,
+        expectedMatterId: activeMatterId,
+        ...(selectedProvider ? { providerId: selectedProvider } : {}),
+        items: docs.slice(0, 20).map(f => ({
+          label: f.path.split('/').pop() ?? f.path,
+          prompt: `Triage "${f.path}" against Your Practice standards. Rate GREEN / YELLOW / RED and list top issues concisely.`,
+          task: 'review',
+        })),
+      });
+      if (activeMatterIdRef.current === activeMatterId) {
+        setBatchSummary(
+          res.results
+            .map(r => `• ${r.label} [${r.status}]: ${(r.output ?? r.error ?? '').slice(0, 220)}`)
+            .join('\n'),
+        );
+      }
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBatchRunning(false);
     }
   }
 
@@ -1384,8 +1491,126 @@ export function App({ client }: { client: CounselClient }) {
                       ))}
                     </div>
                   )}
+                  {(c.id === 'google_drive' || c.id === 'microsoft_365') && (
+                    <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+                      {c.connected ? (
+                        <button
+                          className="btn btn-sm"
+                          onClick={async () => {
+                            const next = await client.call<ConnectorStatus[]>('connectors.disconnect', { id: c.id });
+                            setConnectors(next);
+                            setConnectorMsg(`Disconnected ${c.name}.`);
+                          }}
+                        >
+                          Disconnect Account
+                        </button>
+                      ) : (
+                        <>
+                          <input
+                            className="input"
+                            style={{ flex: 1 }}
+                            placeholder="OAuth Client ID (or set env var)"
+                            value={oauthClientIds[c.id] ?? ''}
+                            onChange={e => setOauthClientIds(prev => ({ ...prev, [c.id]: e.target.value }))}
+                          />
+                          <button
+                            className="btn btn-primary btn-sm"
+                            onClick={async () => {
+                              setConnectorMsg('');
+                              try {
+                                const res = await client.call<{ authorizeUrl: string }>('connectors.oauthStart', {
+                                  id: c.id,
+                                  ...(oauthClientIds[c.id]?.trim() ? { clientId: oauthClientIds[c.id]!.trim() } : {}),
+                                });
+                                window.open(res.authorizeUrl, '_blank', 'noopener,noreferrer');
+                                setConnectorMsg(`Opened sign-in flow for ${c.name}.`);
+                              } catch (err) {
+                                setConnectorMsg(err instanceof Error ? err.message : String(err));
+                              }
+                            }}
+                          >
+                            Sign In…
+                          </button>
+                        </>
+                      )}
+                    </div>
+                  )}
                 </div>
               ))}
+
+              <div className="card" style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+                <strong>External MCP Servers</strong>
+                <div className="muted">
+                  Connect QMD, Slack, Gmail, NetDocuments, iManage, or any MCP server. Remote MCP tools automatically pause on Local Only matters.
+                </div>
+                <form style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }} onSubmit={handleAddMcpServer}>
+                  <input
+                    className="input"
+                    placeholder="ID (e.g. qmd)"
+                    value={mcpId}
+                    onChange={e => setMcpId(e.target.value)}
+                  />
+                  <input
+                    className="input"
+                    placeholder="Display Name"
+                    value={mcpName}
+                    onChange={e => setMcpName(e.target.value)}
+                  />
+                  <select
+                    className="select"
+                    value={mcpTransport}
+                    onChange={e => setMcpTransport(e.target.value as 'http' | 'stdio')}
+                  >
+                    <option value="http">HTTP / Streamable</option>
+                    <option value="stdio">Local Command (stdio)</option>
+                  </select>
+                  <input
+                    className="input"
+                    style={{ flex: '1 1 220px' }}
+                    placeholder={mcpTransport === 'http' ? 'https://mcp.example.com/mcp' : 'npx -y @example/mcp-server'}
+                    value={mcpTarget}
+                    onChange={e => setMcpTarget(e.target.value)}
+                  />
+                  <button className="btn btn-primary btn-sm" type="submit" disabled={!mcpId.trim() || !mcpName.trim() || !mcpTarget.trim()}>
+                    Add MCP Server
+                  </button>
+                </form>
+                {mcpMsg && <div className="muted">{mcpMsg}</div>}
+                {mcpServers.length === 0 ? (
+                  <div className="muted">No external MCP servers configured yet.</div>
+                ) : (
+                  mcpServers.map(s => (
+                    <div key={s.id} style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', borderTop: '1px solid var(--border)', paddingTop: 8 }}>
+                      <div>
+                        <strong>{s.name}</strong>{' '}
+                        <span className={`pill ${s.effectiveLocality === 'local' ? 'pill-local' : 'pill-warn'}`}>
+                          {s.effectiveLocality}
+                        </span>{' '}
+                        <span className="muted">{s.transport === 'http' ? s.url : s.command}</span>
+                      </div>
+                      <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+                        <input
+                          type="checkbox"
+                          checked={s.enabled}
+                          onChange={async e => {
+                            await client.call('mcp.toggle', { id: s.id, enabled: e.target.checked });
+                            setMcpServers(await client.call<ExternalMcpServerItem[]>('mcp.list'));
+                          }}
+                        />
+                        <button
+                          className="btn btn-sm"
+                          onClick={async () => {
+                            await client.call('mcp.remove', { id: s.id });
+                            setMcpServers(await client.call<ExternalMcpServerItem[]>('mcp.list'));
+                          }}
+                        >
+                          Remove
+                        </button>
+                      </div>
+                    </div>
+                  ))
+                )}
+              </div>
             </div>
           )}
 
@@ -1553,6 +1778,27 @@ export function App({ client }: { client: CounselClient }) {
                   </div>
                 ))}
               </div>
+
+              <div className="card" style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                <strong>Legal Eval Scoreboard</strong>
+                {scoreboard.length === 0 ? (
+                  <div className="muted">No eval benchmark scores recorded yet. Run legal evals to enable score-backed routing.</div>
+                ) : (
+                  scoreboard.map((row, idx) => (
+                    <div key={`${row.providerId}-${row.task}-${idx}`} style={{ display: 'flex', justifyContent: 'space-between', fontSize: 13, padding: '4px 0', borderBottom: '1px solid var(--border)' }}>
+                      <span>
+                        <strong>{row.providerId}</strong> · <span className="muted">{row.task}</span>
+                      </span>
+                      <span>
+                        Score {(row.meanScore * 100).toFixed(0)}%
+                        {row.medianMs !== null ? ` · ${Math.round(row.medianMs)}ms` : ''}
+                        {row.meanCostUsd !== null ? ` · $${row.meanCostUsd.toFixed(4)}` : ''}
+                        {' '}({row.samples})
+                      </span>
+                    </div>
+                  ))
+                )}
+              </div>
             </div>
           )}
         </main>
@@ -1575,7 +1821,23 @@ export function App({ client }: { client: CounselClient }) {
             <div>
               <div className="rail-section-title" style={{ padding: 0 }}>
                 <span>Matter Documents</span>
+                {activeMatterId && matterFiles.filter(f => f.kind === 'file' && !f.path.endsWith('/matter.md')).length >= 2 && (
+                  <button
+                    className="btn btn-sm"
+                    disabled={batchRunning}
+                    onClick={() => void handleBatchTriageMatterFiles()}
+                  >
+                    {batchRunning ? 'Triaging…' : 'Batch Triage'}
+                  </button>
+                )}
               </div>
+              {batchSummary && (
+                <div className="card" style={{ fontSize: 12.5, whiteSpace: 'pre-wrap', marginBottom: 8 }}>
+                  <strong>Parallel Batch Triage</strong>
+                  {'\n'}
+                  {batchSummary}
+                </div>
+              )}
               {matterFiles.length === 0 ? (
                 <div className="muted">Upload a .docx or .pdf to inspect and redline it here.</div>
               ) : (

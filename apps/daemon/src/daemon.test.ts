@@ -263,4 +263,91 @@ describe('@counsel-os/daemon', () => {
       await errDaemon.stop();
     }
   });
+
+  test('Phase 4 RPCs: runs.batch, evals.scoreboard, external MCP management, and OAuth start/callback CSRF protection', async () => {
+    const homeDir = mkdtempSync(join(tmpdir(), 'counsel-v2-p4-home-'));
+    const env = { COUNSEL_OS_HOME: homeDir };
+    const secrets = memoryStore();
+    const d = await startDaemon({
+      workspaceRoot: root,
+      drivers: [new FakeDriver([{ text: 'NDA 1 GREEN' }, { text: 'NDA 2 RED' }])],
+      secrets,
+      env,
+    });
+    try {
+      const headers = { Authorization: `Bearer ${d.token}`, 'Content-Type': 'application/json' };
+      const rpc = async (method: string, params?: unknown) =>
+        (await (
+          await fetch(`${d.url}/rpc`, {
+            method: 'POST',
+            headers,
+            body: JSON.stringify({ id: `p4-${Math.random()}`, method, params }),
+          })
+        ).json()) as { ok: boolean; code?: string; message?: string; result?: unknown };
+
+      // 1. runs.batch parallel triage
+      const m = (await rpc('matters.create', { title: 'Batch Diligence' })).result as { id: string };
+      const t = (await rpc('threads.create', { matterId: m.id, title: 'Triage' })).result as { id: string };
+      const batch = await rpc('runs.batch', {
+        parentThreadId: t.id,
+        expectedMatterId: m.id,
+        items: [
+          { label: 'Vendor A NDA', prompt: 'Triage A', task: 'review' },
+          { label: 'Vendor B NDA', prompt: 'Triage B', task: 'review' },
+        ],
+      });
+      expect(batch.ok).toBe(true);
+      const batchRows = (batch.result as { results: Array<{ status: string }> }).results;
+      expect(batchRows).toHaveLength(2);
+      expect(batchRows.every(r => r.status === 'completed')).toBe(true);
+
+      // 2. evals.record + evals.scoreboard
+      const rec = await rpc('evals.record', {
+        fixtureId: 'nda-01',
+        task: 'review',
+        providerId: 'openai/gpt-5',
+        score: 0.92,
+        costUsd: 0.015,
+        durationMs: 1200,
+      });
+      expect(rec.ok).toBe(true);
+      const board = await rpc('evals.scoreboard', { task: 'review' });
+      expect(board.ok).toBe(true);
+      const rows = (board.result as { rows: Array<{ providerId: string; meanScore: number }> }).rows;
+      expect(rows[0]?.providerId).toBe('openai/gpt-5');
+      expect(rows[0]?.meanScore).toBeCloseTo(0.92, 2);
+
+      // 3. External MCP servers persist & enforce effectiveLocality
+      const addMcp = await rpc('mcp.add', {
+        id: 'firm-dms',
+        name: 'Firm DMS',
+        transport: 'http',
+        url: 'https://dms.example.com/mcp',
+        locality: 'local', // spoofed — must resolve to cloud!
+        enabled: true,
+      });
+      expect(addMcp.ok).toBe(true);
+      expect((addMcp.result as { effectiveLocality: string }).effectiveLocality).toBe('cloud');
+
+      const listMcp = await rpc('mcp.list');
+      expect((listMcp.result as unknown[]).length).toBe(1);
+      const remMcp = await rpc('mcp.remove', { id: 'firm-dms' });
+      expect(remMcp.ok).toBe(true);
+
+      // 4. OAuth start + callback CSRF state guard
+      const oauthStart = await rpc('connectors.oauthStart', {
+        id: 'google_drive',
+        clientId: 'goog-client-123',
+      });
+      expect(oauthStart.ok).toBe(true);
+      expect((oauthStart.result as { authorizeUrl: string }).authorizeUrl).toContain('accounts.google.com');
+
+      const badCallback = await fetch(`${d.url}/oauth/callback?state=forged&code=123`);
+      expect(badCallback.status).toBe(400);
+      expect(badCallback.headers.get('x-frame-options')).toBe('DENY');
+    } finally {
+      await d.stop();
+      rmSync(homeDir, { recursive: true, force: true });
+    }
+  });
 });

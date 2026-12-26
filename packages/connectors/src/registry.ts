@@ -6,6 +6,8 @@ export interface ConnectorRegistryOptions {
   initialEnabled?: Record<string, boolean>;
   env?: NodeJS.ProcessEnv;
   courtListenerToken?: string;
+  googleDriveConnected?: boolean;
+  microsoft365Connected?: boolean;
 }
 
 /**
@@ -46,6 +48,11 @@ export class ConnectorRegistry {
 
   getWebSearchConfig(): WebSearchConfig {
     return this.opts.webSearch ?? {};
+  }
+
+  setCloudConnected(id: 'google_drive' | 'microsoft_365', connected: boolean): void {
+    if (id === 'google_drive') this.opts.googleDriveConnected = connected;
+    else this.opts.microsoft365Connected = connected;
   }
 
   snapshot(): Record<string, boolean> {
@@ -139,18 +146,22 @@ export class ConnectorRegistry {
         kind: 'google_drive',
         name: 'Google Drive',
         locality: 'cloud',
-        connected: false,
+        connected: Boolean(this.opts.googleDriveConnected),
         requiresAuth: true,
-        description: 'Import and export Word/PDF drafts directly from Google Drive.',
+        description: this.opts.googleDriveConnected
+          ? 'Connected to Google Drive (import/export Word & Google Docs).'
+          : 'Import and export Word/PDF drafts directly from Google Drive.',
       },
       {
         id: 'microsoft_365',
         kind: 'microsoft_365',
         name: 'Microsoft 365 / OneDrive',
         locality: 'cloud',
-        connected: false,
+        connected: Boolean(this.opts.microsoft365Connected),
         requiresAuth: true,
-        description: 'Connect OneDrive and SharePoint document libraries.',
+        description: this.opts.microsoft365Connected
+          ? 'Connected to Microsoft 365 / OneDrive.'
+          : 'Connect OneDrive and SharePoint document libraries.',
       },
     ];
     return rows.map(r => ({ ...r, enabled: this.isEnabled(r.id) }));

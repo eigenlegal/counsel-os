@@ -77,6 +77,8 @@
       "dependencies": {
         "@counsel-os/contracts": "workspace:*",
         "@counsel-os/documents": "workspace:*",
+        "@counsel-os/platform": "workspace:*",
+        "@modelcontextprotocol/sdk": "^1.30.0",
         "@xmldom/xmldom": "0.9.12",
         "parse5": "8.0.1",
         "playwright": "^1.50.0",
