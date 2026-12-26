@@ -502,6 +502,7 @@ export function App({ client }: { client: CounselClient }) {
   // Refs for Practice dirty/loaded state so WS reconnect never overwrites an unsaved draft (H1)!
   const practiceLoadedRef = useRef(false);
   const practiceDirtyRef = useRef(false);
+  const touchIdPreviouslySupportedRef = useRef(false);
 
   const practiceDirty = practiceLoaded && practiceText !== savedPracticeText;
   practiceLoadedRef.current = practiceLoaded;
@@ -1456,18 +1457,27 @@ export function App({ client }: { client: CounselClient }) {
   async function applyMatterLocality(matterId: string, locality: MatterLocality) {
     setActionError(null);
     setPendingPolicyConfirm(null);
-    const current = matters.find(m => m.id === matterId);
-    // Milestone D: When relaxing a `local_only` matter to cloud/enterprise on macOS, require Touch ID if enrolled!
-    if (current?.locality === 'local_only' && locality !== 'local_only' && window.counselDesktop?.confirmTouchId) {
-      const touch = await window.counselDesktop.confirmTouchId({
-        reason: `relax Local Only privacy on "${current.title}" to allow ${locality === 'enterprise_only' ? 'Enterprise Cloud' : 'Cloud'} AI`,
-      });
-      if (touch.supported && !touch.verified) {
-        setActionError(touch.error ?? 'Touch ID confirmation cancelled — matter remains Local Only.');
-        return;
-      }
-    }
     try {
+      const current = matters.find(m => m.id === matterId);
+      // Milestone D (M6, L1, L2): Require Touch ID when relaxing `local_only` -> cloud/enterprise; put destination FIRST so long titles never truncate it!
+      if ((current?.locality === 'local_only' || !current) && locality !== 'local_only' && window.counselDesktop?.confirmTouchId) {
+        const destLabel = locality === 'enterprise_only' ? 'Enterprise Cloud AI' : 'Cloud AI';
+        const titleSnippet = current?.title ? ` on "${current.title.slice(0, 70)}"` : '';
+        const touch = await window.counselDesktop.confirmTouchId({
+          reason: `allow ${destLabel} (relax Local Only${titleSnippet})`,
+        });
+        if (touch.supported) {
+          touchIdPreviouslySupportedRef.current = true;
+          if (!touch.verified) {
+            setActionError(touch.error ?? 'Touch ID confirmation cancelled — matter remains Local Only.');
+            return;
+          }
+        } else if (touchIdPreviouslySupportedRef.current) {
+          // M6: Touch ID was previously available on this Mac and is now locked out / unavailable — fail closed!
+          setActionError('Touch ID is temporarily unavailable or locked out. Unlock Touch ID in macOS before relaxing Local Only privacy.');
+          return;
+        }
+      }
       const updated = await client.call<MatterSummary>('matters.updatePolicy', {
         id: matterId,
         locality,

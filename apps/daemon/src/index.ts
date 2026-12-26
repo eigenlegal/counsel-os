@@ -1464,6 +1464,7 @@ export async function dispatchRpc(
         } catch {
           /* non-fatal */
         }
+        let provenanceWarning: string | undefined;
         try {
           const m = engine.db.getMatter(info.matterId);
           const qaErrs = pkgRes.qa.findings.filter(f => f.severity === 'error').length;
@@ -1502,8 +1503,8 @@ export async function dispatchRpc(
               readyToSign: pkgRes.readyToSign,
             },
           });
-        } catch {
-          /* non-fatal */
+        } catch (err) {
+          provenanceWarning = `Audit receipt not saved: ${err instanceof Error ? err.message : String(err)}`;
         }
         await engine.db.indexFile(engine.workspace, redlinePath).catch(() => {});
         await engine.db.indexFile(engine.workspace, cleanPath).catch(() => {});
@@ -1517,6 +1518,7 @@ export async function dispatchRpc(
           readyToSign: pkgRes.readyToSign,
           brackets: pkgRes.brackets,
           qa: pkgRes.qa,
+          ...(provenanceWarning ? { provenanceWarning } : {}),
         });
       }
 
@@ -1553,6 +1555,7 @@ export async function dispatchRpc(
           return fail('conflict', 'Could not allocate unique PDF filename.');
         }
         engine.workspace.writeBytesExclusive(targetPath, pdfBytes);
+        let provenanceWarning: string | undefined;
         try {
           recordProvenanceReceipt(engine.workspace, {
             matterId: matter.id,
@@ -1562,14 +1565,15 @@ export async function dispatchRpc(
             tool: 'documents.exportBrief',
             matterLocality: matter.locality,
           });
-        } catch {
-          /* non-fatal */
+        } catch (err) {
+          provenanceWarning = `Audit receipt not saved: ${err instanceof Error ? err.message : String(err)}`;
         }
         await engine.db.indexFile(engine.workspace, targetPath).catch(() => {});
         return ok({
           path: targetPath,
           fileName: targetPath.split('/').pop() ?? baseName,
           bytes: pdfBytes.byteLength,
+          ...(provenanceWarning ? { provenanceWarning } : {}),
         });
       }
 
@@ -1741,7 +1745,9 @@ export async function dispatchRpc(
             author: z.string().default('Counsel OS'),
           })
           .parse(req.params);
-        const pkg = openDocx(engine.workspace.readBytes(input.original));
+        const origBytes = engine.workspace.readBytes(input.original);
+        const normalizedOrig = engine.workspace.resolveSafe(input.original).normalized;
+        const pkg = openDocx(origBytes);
         const res = applyRedlines(pkg, input.items, { track: input.track, defaultAuthor: input.author });
         if (res.applied.length === 0) return fail('no_edits', `No edits applied (${res.skipped.length} skipped).`);
         const baseOut = redlineOutputName(input.original, new Date());
@@ -1751,33 +1757,84 @@ export async function dispatchRpc(
         }
         const outBytes = pkg.save();
         engine.workspace.writeBytesExclusive(finalPath, outBytes);
-        if (input.track) {
-          const info = engine.workspace.classifyPath(finalPath);
-          if (info.matterId) {
-            recordGeneratedRedlineSnapshot(engine.workspace, finalPath, outBytes, {
+        const info = engine.workspace.classifyPath(finalPath);
+        if (input.track && info.matterId) {
+          recordGeneratedRedlineSnapshot(engine.workspace, finalPath, outBytes, {
+            matterId: info.matterId,
+            basePath: normalizedOrig,
+          });
+        }
+        let provenanceWarning: string | undefined;
+        if (info.matterId) {
+          try {
+            const m = engine.db.getMatter(info.matterId);
+            recordProvenanceReceipt(engine.workspace, {
               matterId: info.matterId,
-              basePath: engine.workspace.resolveSafe(input.original).normalized,
+              artifactPath: finalPath,
+              artifactKind: input.track ? 'docx-redline' : 'docx-clean',
+              artifactBytes: outBytes,
+              sourceInputs: [{ path: normalizedOrig, bytes: origBytes }],
+              tool: 'documents.redline',
+              author: input.author,
+              matterLocality: m?.locality,
+              gates: { appliedEdits: res.applied.length, skippedEdits: res.skipped.length },
             });
+          } catch (err) {
+            provenanceWarning = `Audit receipt not saved: ${err instanceof Error ? err.message : String(err)}`;
           }
         }
         await engine.db.indexFile(engine.workspace, finalPath);
-        return ok({ output: finalPath, applied: res.applied.length, skipped: res.skipped.length });
+        return ok({
+          output: finalPath,
+          applied: res.applied.length,
+          skipped: res.skipped.length,
+          ...(provenanceWarning ? { provenanceWarning } : {}),
+        });
       }
 
       case 'documents.compare': {
         const input = z
           .object({ original: z.string(), revised: z.string(), author: z.string().default('Counsel OS') })
           .parse(req.params);
-        const pkg = openDocx(engine.workspace.readBytes(input.original));
-        const res = compareDocuments(pkg, openDocx(engine.workspace.readBytes(input.revised)), { author: input.author });
+        const origBytes = engine.workspace.readBytes(input.original);
+        const revBytes = engine.workspace.readBytes(input.revised);
+        const pkg = openDocx(origBytes);
+        const res = compareDocuments(pkg, openDocx(revBytes), { author: input.author });
         const baseOut = compareOutputName(input.original, new Date());
         let finalPath = baseOut;
         if (engine.workspace.exists(finalPath)) {
           finalPath = `${dirname(finalPath)}/${randomUUID().slice(0, 6)}-${finalPath.split('/').pop()}`;
         }
-        engine.workspace.writeBytesExclusive(finalPath, pkg.save());
+        const outBytes = pkg.save();
+        engine.workspace.writeBytesExclusive(finalPath, outBytes);
+        let provenanceWarning: string | undefined;
+        const info = engine.workspace.classifyPath(finalPath);
+        if (info.matterId) {
+          try {
+            const m = engine.db.getMatter(info.matterId);
+            recordProvenanceReceipt(engine.workspace, {
+              matterId: info.matterId,
+              artifactPath: finalPath,
+              artifactKind: 'docx-compare',
+              artifactBytes: outBytes,
+              sourceInputs: [
+                { path: engine.workspace.resolveSafe(input.original).normalized, bytes: origBytes },
+                { path: engine.workspace.resolveSafe(input.revised).normalized, bytes: revBytes },
+              ],
+              tool: 'documents.compare',
+              author: input.author,
+              matterLocality: m?.locality,
+            });
+          } catch (err) {
+            provenanceWarning = `Audit receipt not saved: ${err instanceof Error ? err.message : String(err)}`;
+          }
+        }
         await engine.db.indexFile(engine.workspace, finalPath);
-        return ok({ output: finalPath, paragraphs: res.paragraphs });
+        return ok({
+          output: finalPath,
+          paragraphs: res.paragraphs,
+          ...(provenanceWarning ? { provenanceWarning } : {}),
+        });
       }
 
       case 'documents.diffRounds': {

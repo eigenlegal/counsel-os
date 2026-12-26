@@ -671,6 +671,7 @@ export function buildEngineTools(ctx: ToolAssemblyContext): ToolDef[] {
             /* redline file is already saved; never report failure due to snapshot write */
           }
         }
+        let provenanceWarning: string | undefined;
         const kind: ArtifactKind = track ? 'docx-redline' : 'docx-clean';
         try {
           recordProvenanceReceipt(ctx.workspace, {
@@ -689,8 +690,8 @@ export function buildEngineTools(ctx: ToolAssemblyContext): ToolDef[] {
               skippedEdits: result.skipped.length,
             },
           });
-        } catch {
-          /* non-fatal */
+        } catch (err) {
+          provenanceWarning = `Audit receipt not saved: ${err instanceof Error ? err.message : String(err)}`;
         }
         await ctx.db.indexFile(ctx.workspace, finalPath);
         const summary: ArtifactSummary = {
@@ -711,6 +712,7 @@ export function buildEngineTools(ctx: ToolAssemblyContext): ToolDef[] {
           skipped: result.skipped,
           skippedCount: result.skipped.length,
           ...(baseWarning ? { baseWarning } : {}),
+          ...(provenanceWarning ? { provenanceWarning } : {}),
         };
       },
     },
@@ -1187,6 +1189,7 @@ export function buildEngineTools(ctx: ToolAssemblyContext): ToolDef[] {
         } catch {
           /* non-fatal */
         }
+        let provenanceWarning: string | undefined;
         try {
           const qaErrCount = pkgResult.qa.findings.filter(f => f.severity === 'error').length;
           recordProvenanceReceipt(ctx.workspace, {
@@ -1228,8 +1231,8 @@ export function buildEngineTools(ctx: ToolAssemblyContext): ToolDef[] {
               readyToSign: pkgResult.readyToSign,
             },
           });
-        } catch {
-          /* non-fatal */
+        } catch (err) {
+          provenanceWarning = `Audit receipt not saved: ${err instanceof Error ? err.message : String(err)}`;
         }
 
         await ctx.db.indexFile(ctx.workspace, finalRedlinePath);
@@ -1284,6 +1287,7 @@ export function buildEngineTools(ctx: ToolAssemblyContext): ToolDef[] {
             qaErrorsCount: qaErrors.length,
             qaWarningsCount: qaWarnings.length,
             ...(baseWarning ? { baseWarning } : {}),
+            ...(provenanceWarning ? { provenanceWarning } : {}),
           },
         });
 
@@ -1298,6 +1302,7 @@ export function buildEngineTools(ctx: ToolAssemblyContext): ToolDef[] {
           openBrackets: pkgResult.brackets.count,
           qaErrors: qaErrors.length,
           ...(baseWarning ? { baseWarning } : {}),
+          ...(provenanceWarning ? { provenanceWarning } : {}),
         };
       },
     },
@@ -1629,7 +1634,7 @@ export function buildEngineTools(ctx: ToolAssemblyContext): ToolDef[] {
       mutating: false,
       enterpriseApproved: true,
       description:
-        'Inspect and live-verify cryptographic SHA-256 Provenance Receipts for work-product artifacts generated in the active matter (proving source contract hash, privacy posture, Pre-Send Gate status, and whether the file is intact or edited since generation).',
+        'Inspect and verify SHA-256 Integrity Audit Receipts for work-product artifacts generated in the active matter (showing source contract hash, privacy posture, Pre-Send Gate results, and whether the file has been edited since generation).',
       inputSchema: z.object({
         artifactPath: z.string().optional(),
       }),
@@ -1654,24 +1659,30 @@ export function buildEngineTools(ctx: ToolAssemblyContext): ToolDef[] {
         const result = verifyMatterProvenance(ctx.workspace, ctx.activeMatterId, artifactPath);
         const verifiedCount = result.receipts.filter(r => r.artifactIntegrity === 'verified' && !r.receiptTampered).length;
         const modifiedCount = result.receipts.filter(r => r.artifactIntegrity === 'modified_after_generation').length;
+        const tamperedCount = result.receipts.filter(r => r.receiptTampered).length;
+
+        const cardTitle = result.parseError
+          ? 'Provenance Log Unreadable'
+          : result.receipts.length === 0
+            ? 'Provenance Audit Trail · No Receipts Yet'
+            : `Provenance Receipts · ${verifiedCount}/${result.receipts.length} Verified Intact`;
 
         ctx.onCard?.({
           cardKind: 'provenance_receipt',
-          title:
-            result.receipts.length === 0
-              ? 'Provenance Audit Trail · No Receipts Yet'
-              : `Provenance Receipts · ${verifiedCount}/${result.receipts.length} Verified Intact`,
+          title: cardTitle,
           summary:
             result.parseError ??
             (result.receipts.length === 0
               ? 'No generated work-product receipts recorded in this matter yet.'
               : `${verifiedCount} artifact${verifiedCount === 1 ? '' : 's'} verified intact via SHA-256` +
                 (modifiedCount > 0 ? ` · ${modifiedCount} edited since generation` : '') +
+                (tamperedCount > 0 ? ` · ${tamperedCount} tampered receipt${tamperedCount === 1 ? '' : 's'}` : '') +
                 '.'),
           data: {
             matterId: ctx.activeMatterId,
             receipts: result.receipts.slice(0, 12),
             totalReceipts: result.receipts.length,
+            tamperedCount,
             ...(result.parseError ? { parseError: result.parseError } : {}),
           },
         });

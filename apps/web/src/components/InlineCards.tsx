@@ -350,8 +350,10 @@ export function InlineLegalCard({
     const docs = (Array.isArray(data['docs']) ? data['docs'] : []) as Array<{
       path: string;
       name: string;
+      displayName?: string;
       roleGuess: string;
       openBracketsCount: number;
+      extractionStatus?: 'ready' | 'partial' | 'unavailable';
     }>;
     const findings = (Array.isArray(data['findings']) ? data['findings'] : []) as Array<{
       id: string;
@@ -360,9 +362,20 @@ export function InlineLegalCard({
       detail: string;
       docs: Array<{ name: string; value: string }>;
     }>;
-    const statusTone = status === 'conflicts_found' ? 'danger' : status === 'needs_review' ? 'warning' : 'local';
+    const statusTone =
+      status === 'conflicts_found'
+        ? 'danger'
+        : status === 'needs_review' || status === 'incomplete'
+          ? 'warning'
+          : 'local';
     const statusLabel =
-      status === 'conflicts_found' ? 'Conflicts Found' : status === 'needs_review' ? 'Needs Review' : 'Aligned';
+      status === 'conflicts_found'
+        ? 'Conflicts Found'
+        : status === 'incomplete'
+          ? 'Incomplete'
+          : status === 'needs_review'
+            ? 'Needs Review'
+            : 'Aligned';
 
     return (
       <div className="action-card">
@@ -392,7 +405,10 @@ export function InlineLegalCard({
                   variant="ghost"
                   onClick={() => onPreviewPath?.(d.path)}
                 >
-                  {d.name} <Badge tone="neutral">{d.roleGuess}</Badge>
+                  {d.displayName ?? d.name}{' '}
+                  <Badge tone={d.extractionStatus && d.extractionStatus !== 'ready' ? 'warning' : 'neutral'}>
+                    {d.extractionStatus && d.extractionStatus !== 'ready' ? d.extractionStatus : d.roleGuess}
+                  </Badge>
                 </Button>
               ))}
             </div>
@@ -443,13 +459,17 @@ export function InlineLegalCard({
           appliedEdits?: number;
           skippedEdits?: number;
           openBrackets?: number;
+          qaErrors?: number;
           cleanCommentsStripped?: boolean;
           readyToSign?: boolean;
         };
       };
       artifactIntegrity: 'verified' | 'modified_after_generation' | 'missing';
       receiptTampered: boolean;
+      tamperReason?: string;
     }>;
+    const totalReceipts = asNumber(data['totalReceipts'], receipts.length);
+    const parseError = asString(data['parseError']);
 
     return (
       <div className="action-card">
@@ -458,10 +478,12 @@ export function InlineLegalCard({
             <ShieldCheck size={15} />
             {title}
           </span>
-          <Badge tone="neutral">{receipts.length} {receipts.length === 1 ? 'receipt' : 'receipts'}</Badge>
+          <Badge tone={parseError ? 'danger' : 'neutral'}>
+            {parseError ? 'Corrupt Log' : `${totalReceipts} ${totalReceipts === 1 ? 'receipt' : 'receipts'}`}
+          </Badge>
         </div>
         <div className="action-card-body">
-          <div style={{ fontSize: 13.5, lineHeight: 1.5 }}>{summary}</div>
+          <div style={{ fontSize: 13.5, lineHeight: 1.5, color: parseError ? 'var(--danger)' : undefined }}>{summary}</div>
 
           {receipts.length > 0 && (
             <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
@@ -481,6 +503,9 @@ export function InlineLegalCard({
                       <strong style={{ fontSize: 13 }}>{r.artifactPath.split('/').pop()}</strong>
                       <Badge tone={intact ? 'local' : item.receiptTampered ? 'danger' : 'warning'}>{badgeLabel}</Badge>
                     </div>
+                    {item.tamperReason && (
+                      <div style={{ fontSize: 12, color: 'var(--danger)' }}>{item.tamperReason}</div>
+                    )}
                     <div className="muted" style={{ fontSize: 12, fontFamily: 'var(--font-mono)' }}>
                       SHA-256: {r.artifactSha256.slice(0, 16)}… · {r.tool}
                       {r.matterLocality ? ` · ${r.matterLocality}` : ''}
@@ -490,9 +515,17 @@ export function InlineLegalCard({
                         Base: {r.sourceInputs.map(s => `${s.path.split('/').pop()} (${s.sha256.slice(0, 8)}…)`).join(', ')}
                       </div>
                     )}
+                    {/* M5: Only show positive gate badges when intact; always surface failures (skipped/QA/not-ready)! */}
                     <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginTop: 2 }}>
-                      {r.gates?.cleanCommentsStripped && <Badge tone="local">0 Clean Comments</Badge>}
-                      {r.gates?.openBrackets === 0 && <Badge tone="local">0 Brackets</Badge>}
+                      {intact && r.gates?.cleanCommentsStripped && <Badge tone="local">0 Clean Comments</Badge>}
+                      {intact && r.gates?.openBrackets === 0 && <Badge tone="local">0 Brackets</Badge>}
+                      {r.gates?.readyToSign === false && <Badge tone="warning">Not Ready to Send</Badge>}
+                      {(r.gates?.skippedEdits ?? 0) > 0 && (
+                        <Badge tone="danger">{r.gates!.skippedEdits} Skipped Edits</Badge>
+                      )}
+                      {(r.gates?.qaErrors ?? 0) > 0 && (
+                        <Badge tone="danger">{r.gates!.qaErrors} QA Errors</Badge>
+                      )}
                       {onOpenFile && item.artifactIntegrity !== 'missing' && (
                         <Button size="sm" variant="ghost" onClick={() => onOpenFile(r.artifactPath)}>
                           Open
@@ -507,6 +540,11 @@ export function InlineLegalCard({
                   </div>
                 );
               })}
+              {totalReceipts > receipts.length && (
+                <div className="muted" style={{ fontSize: 12 }}>
+                  Showing latest {receipts.length} of {totalReceipts} receipts.
+                </div>
+              )}
             </div>
           )}
         </div>
@@ -519,19 +557,27 @@ export function InlineLegalCard({
     const disposition = asString(data['disposition'], 'Counsel Review Recommended');
     const checksEvaluated = asNumber(data['checksEvaluated']);
     const stakeholderHandoff = asString(data['stakeholderHandoff']);
+    const limitations = asStringArray(data['assessmentLimitations']);
     const redTriggers = (Array.isArray(data['redTriggers']) ? data['redTriggers'] : []) as Array<{
       id: string;
       rule: string;
       plainEnglishExplanation: string;
       recommendedAction: string;
+      evidence?: string;
     }>;
     const yellowTriggers = (Array.isArray(data['yellowTriggers']) ? data['yellowTriggers'] : []) as Array<{
       id: string;
       rule: string;
       plainEnglishExplanation: string;
       recommendedAction: string;
+      evidence?: string;
     }>;
-    const tone = verdict === 'GREEN' ? 'local' : verdict === 'RED' ? 'danger' : 'warning';
+    const tone =
+      verdict === 'GREEN'
+        ? 'local'
+        : verdict === 'RED'
+          ? 'danger'
+          : 'warning';
 
     return (
       <div className="action-card">
@@ -540,10 +586,22 @@ export function InlineLegalCard({
             <ClipboardCheck size={15} />
             {title}
           </span>
-          <Badge tone={tone}>{verdict} · {disposition}</Badge>
+          <Badge tone={tone}>
+            {verdict === 'UNABLE_TO_ASSESS' ? 'Unable to Assess' : `${verdict} · ${disposition}`}
+          </Badge>
         </div>
         <div className="action-card-body">
           <div style={{ fontSize: 13.5, lineHeight: 1.5 }}>{summary}</div>
+          {limitations.length > 0 && (
+            <ul className="inline-detail-list">
+              {limitations.map((lim, idx) => (
+                <li key={idx}>
+                  <AlertCircle size={13} style={{ color: 'var(--brass)', flexShrink: 0, marginTop: 2 }} />
+                  <span>{lim}</span>
+                </li>
+              ))}
+            </ul>
+          )}
           <div className="inline-stat-row">
             <span className="inline-stat"><strong>{checksEvaluated}</strong> guardrails checked</span>
             <span className="inline-stat"><strong>{redTriggers.length}</strong> mandatory escalations</span>
@@ -559,6 +617,11 @@ export function InlineLegalCard({
                 <div key={r.id} className="brief-decision-item">
                   <strong style={{ fontSize: 13 }}>{r.rule}</strong>
                   <div className="muted" style={{ fontSize: 12.5 }}>{r.plainEnglishExplanation}</div>
+                  {r.evidence && (
+                    <div className="muted" style={{ fontSize: 12, fontStyle: 'italic' }}>
+                      “{r.evidence}”
+                    </div>
+                  )}
                   <div style={{ fontSize: 12.5 }}><strong>Action:</strong> {r.recommendedAction}</div>
                 </div>
               ))}
@@ -574,6 +637,11 @@ export function InlineLegalCard({
                 <div key={y.id} className="brief-decision-item">
                   <strong style={{ fontSize: 13 }}>{y.rule}</strong>
                   <div className="muted" style={{ fontSize: 12.5 }}>{y.plainEnglishExplanation}</div>
+                  {y.evidence && (
+                    <div className="muted" style={{ fontSize: 12, fontStyle: 'italic' }}>
+                      “{y.evidence}”
+                    </div>
+                  )}
                   <div style={{ fontSize: 12.5 }}><strong>Action:</strong> {y.recommendedAction}</div>
                 </div>
               ))}

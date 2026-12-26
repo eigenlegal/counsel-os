@@ -50,34 +50,29 @@ function scanParagraph(
   isMarkdown: boolean,
   out: BracketItem[],
 ): void {
-  let i = 0;
-  while (i < text.length) {
-    if (text[i] !== '[') {
-      i += 1;
-      continue;
-    }
-    let depth = 1;
-    let j = i + 1;
-    while (j < text.length && depth > 0) {
-      if (text[j] === '[') depth += 1;
-      else if (text[j] === ']') depth -= 1;
-      j += 1;
-    }
-    if (depth !== 0) {
-      // Unclosed bracket — stop scanning this bracket start
-      i += 1;
-      continue;
-    }
+  // L6: Single-pass O(n) stack scan so 60,000+ unclosed `[` chars run in <1ms (zero quadratic blowup).
+  const openStack: number[] = [];
+  const spans: Array<{ start: number; end: number }> = [];
 
-    const full = text.slice(i, j);
-    const rawInner = text.slice(i + 1, j - 1);
+  for (let idx = 0; idx < text.length; idx++) {
+    const ch = text[idx];
+    if (ch === '[') {
+      openStack.push(idx);
+    } else if (ch === ']' && openStack.length > 0) {
+      const start = openStack.pop()!;
+      const end = idx + 1;
+      while (spans.length > 0 && spans[spans.length - 1]!.start > start) {
+        spans.pop();
+      }
+      spans.push({ start, end });
+    }
+  }
+
+  for (const { start: startIdx, end: endIdx } of spans) {
+    const full = text.slice(startIdx, endIdx);
+    const rawInner = text.slice(startIdx + 1, endIdx - 1);
     const inner = rawInner.trim();
-    const after = text.slice(j);
-
-    // Move cursor past this balanced bracket span
-    const startIdx = i;
-    const endIdx = j;
-    i = j;
+    const after = text.slice(endIdx);
 
     // Empty `[]` with zero chars inside is not a drafting blank; `[   ]` WITH spaces IS a blank!
     if (rawInner.length === 0) continue;

@@ -585,11 +585,24 @@ describe('@counsel-os/daemon', () => {
       expect(extractedBrief.ok).toBe(true);
       expect((extractedBrief.result as { body: string }).body).toContain('SIGN WITH MINOR EDITS');
 
-      // Milestone D RPCs: documents.provenance (verifies receipts from executionPackage + exportBrief) & documents.dealsetCheck
+      // Milestone D RPCs: documents.redline & documents.compare record receipts (M3), documents.provenance verifies all, documents.dealsetCheck
+      const redRpc = await rpc('documents.redline', {
+        original: originalSamplePath,
+        items: [{ current: 'State of New York', proposed: 'State of Delaware' }],
+      });
+      expect(redRpc.ok).toBe(true);
+      const cmpRpc = await rpc('documents.compare', {
+        original: originalSamplePath,
+        revised: execPkg.cleanPath,
+      });
+      expect(cmpRpc.ok).toBe(true);
+
       const provList = await rpc('documents.provenance', { matterId: sampleRes.matter.id });
       expect(provList.ok).toBe(true);
-      const provReceipts = (provList.result as { receipts: Array<{ artifactIntegrity: string; receiptTampered: boolean }> }).receipts;
-      expect(provReceipts.length).toBeGreaterThanOrEqual(3); // redline + clean + brief PDF
+      const provReceipts = (provList.result as { receipts: Array<{ artifactIntegrity: string; receiptTampered: boolean; receipt: { tool: string } }> }).receipts;
+      expect(provReceipts.length).toBeGreaterThanOrEqual(5); // executionPackage (2) + exportBrief (1) + redline (1) + compare (1)
+      expect(provReceipts.some(r => r.receipt.tool === 'documents.redline')).toBe(true);
+      expect(provReceipts.some(r => r.receipt.tool === 'documents.compare')).toBe(true);
       expect(provReceipts.every(r => r.artifactIntegrity === 'verified' && !r.receiptTampered)).toBe(true);
 
       const dealsetRes = await rpc('documents.dealsetCheck', {
