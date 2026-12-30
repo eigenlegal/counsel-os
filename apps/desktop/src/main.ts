@@ -18,7 +18,25 @@ import {
   Tray,
   type IpcMainInvokeEvent,
 } from 'electron';
-import { counselHome, writeFileAtomic } from '@counsel-os/platform';
+import {
+  AutonomyCeiling,
+  CredentialScope,
+  MatterLocality,
+  VaultKind,
+} from '@counsel-os/contracts';
+import {
+  counselHome,
+  createVault,
+  ensureUniqueVaultManifest,
+  loadVaultManifest,
+  loadVaultRegistry,
+  registerVault,
+  resolveVaultRef,
+  sanitizeVaultManifest,
+  stripIsolatedVaultEnv,
+  VaultAlreadyExistsError,
+  writeFileAtomic,
+} from '@counsel-os/platform';
 import { ALLOWED_EXTERNAL_OPEN_EXTS, extractExternalFileArgs } from './external-open';
 import { buildApplicationMenuTemplate } from './menu';
 import { isAllowedAppOrigin, isSafeExternalUrl, resolveSafeDesktopOpenPath } from './security';
@@ -86,7 +104,13 @@ function saveWorkspace(workspaceRoot: string): void {
 }
 
 function defaultWorkspace(): string {
-  return process.env['COUNSEL_OS_WORKSPACE'] ?? loadSavedWorkspace() ?? join(homedir(), 'Documents', 'Counsel OS');
+  if (process.env['COUNSEL_OS_WORKSPACE']) return process.env['COUNSEL_OS_WORKSPACE'];
+  const reg = loadVaultRegistry();
+  if (reg.activeVaultId) {
+    const active = reg.vaults.find(v => v.id === reg.activeVaultId);
+    if (active && existsSync(active.path)) return active.path;
+  }
+  return loadSavedWorkspace() ?? join(homedir(), 'Documents', 'Counsel OS');
 }
 
 function activeDevOrigin(): string | undefined {
@@ -199,10 +223,14 @@ async function spawnAndVerifyDaemon(workspaceRoot: string): Promise<{ proc: Chil
   ];
 
   // Pass token exclusively over stdin (never argv or env) and keep stdin open so OS EOF kills daemon on crash (H4, L6).
+  // Strip shared shell credential env vars before spawning the daemon when the target vault is isolated.
+  const loadedVault = loadVaultManifest(workspaceRoot);
+  const childBaseEnv =
+    loadedVault.manifest.credentialScope === 'isolated' ? stripIsolatedVaultEnv(process.env) : { ...process.env };
   const proc = spawn(cmd, args, {
     stdio: ['pipe', 'pipe', 'pipe'],
     env: {
-      ...process.env,
+      ...childBaseEnv,
       COUNSEL_OS_WEB_DIST: webDistDir,
       ...(pdfResourcesDir ? { COUNSEL_OS_PDF_RESOURCES_DIR: pdfResourcesDir } : {}),
     },
@@ -770,14 +798,10 @@ ipcMain.handle('counsel:chooseWorkspace', async event => {
   return { path: picked.canceled ? null : picked.filePaths[0] ?? null };
 });
 
-async function promptAndSwitchWorkspace(): Promise<{ ok: boolean; workspaceRoot?: string; canceled?: boolean; error?: string }> {
+async function switchToWorkspacePath(
+  nextPath: string,
+): Promise<{ ok: boolean; workspaceRoot?: string; error?: string }> {
   if (!mainWindow) return { ok: false, error: 'No window' };
-  const picked = await dialog.showOpenDialog(mainWindow, {
-    title: 'Switch Counsel OS Workspace Folder',
-    properties: ['openDirectory', 'createDirectory'],
-  });
-  const nextPath = picked.canceled ? null : picked.filePaths[0] ?? null;
-  if (!nextPath) return { ok: false, canceled: true };
   // Start and verify the NEW daemon BEFORE stopping the old one so a failed switch never leaves the app without an engine (M12).
   const previousProc = daemonProc;
   try {
@@ -785,8 +809,17 @@ async function promptAndSwitchWorkspace(): Promise<{ ok: boolean; workspaceRoot?
     daemonProc = nextProc;
     activeConn = nextConn;
     saveWorkspace(nextPath);
+    try {
+      const { manifest } = ensureUniqueVaultManifest(nextPath, loadVaultManifest(nextPath));
+      registerVault(nextPath, manifest, { setActive: true });
+    } catch {
+      /* non-fatal registry sync */
+    }
     stopVoiceHelper(true);
-    const loadTarget = !app.isPackaged && process.env['COUNSEL_DESKTOP_DEV_URL'] ? process.env['COUNSEL_DESKTOP_DEV_URL'] : nextConn.url;
+    const loadTarget =
+      !app.isPackaged && process.env['COUNSEL_DESKTOP_DEV_URL']
+        ? process.env['COUNSEL_DESKTOP_DEV_URL']
+        : nextConn.url;
     await mainWindow.loadURL(loadTarget);
     if (previousProc && previousProc !== nextProc) {
       await terminateDaemonProc(previousProc);
@@ -794,10 +827,189 @@ async function promptAndSwitchWorkspace(): Promise<{ ok: boolean; workspaceRoot?
     return { ok: true, workspaceRoot: nextPath };
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
-    dialog.showErrorBox('Failed to Switch Workspace', msg);
+    dialog.showErrorBox('Failed to Switch Vault', msg);
     return { ok: false, error: msg };
   }
 }
+
+async function promptAndSwitchWorkspace(): Promise<{
+  ok: boolean;
+  workspaceRoot?: string;
+  canceled?: boolean;
+  error?: string;
+}> {
+  if (!mainWindow) return { ok: false, error: 'No window' };
+  const picked = await dialog.showOpenDialog(mainWindow, {
+    title: 'Switch Counsel OS Workspace Folder',
+    properties: ['openDirectory', 'createDirectory'],
+  });
+  const nextPath = picked.canceled ? null : picked.filePaths[0] ?? null;
+  if (!nextPath) return { ok: false, canceled: true };
+  return switchToWorkspacePath(nextPath);
+}
+
+ipcMain.handle('counsel:switchWorkspace', async event => {
+  assertAuthorizedSender(event);
+  return promptAndSwitchWorkspace();
+});
+
+ipcMain.handle('counsel:listVaults', event => {
+  assertAuthorizedSender(event);
+  return loadVaultRegistry();
+});
+
+ipcMain.handle('counsel:switchVault', async (event, vaultId: unknown) => {
+  assertAuthorizedSender(event);
+  if (typeof vaultId !== 'string' || !vaultId.trim()) {
+    return { ok: false, error: 'Invalid vault identifier.' };
+  }
+  const entry = resolveVaultRef(vaultId.trim());
+  if (!entry) {
+    return { ok: false, error: `Vault "${vaultId}" was not found in the vault registry.` };
+  }
+  if (!existsSync(entry.path)) {
+    return { ok: false, error: `Vault folder no longer exists on disk: ${entry.path}` };
+  }
+  return switchToWorkspacePath(entry.path);
+});
+
+ipcMain.handle('counsel:createVault', async (event, rawInput: unknown) => {
+  assertAuthorizedSender(event);
+  if (!mainWindow) return { ok: false, error: 'No window' };
+  if (!rawInput || typeof rawInput !== 'object') {
+    return { ok: false, error: 'Invalid vault creation payload.' };
+  }
+  const obj = rawInput as Record<string, unknown>;
+  const name = typeof obj['name'] === 'string' ? obj['name'].trim() : '';
+  if (!name) return { ok: false, error: 'Vault name is required.' };
+
+  let targetPath = typeof obj['path'] === 'string' && obj['path'].trim() ? obj['path'].trim() : '';
+  if (!targetPath) {
+    const picked = await dialog.showOpenDialog(mainWindow, {
+      title: `Choose Folder for "${name}" Vault`,
+      properties: ['openDirectory', 'createDirectory'],
+    });
+    if (picked.canceled || !picked.filePaths[0]) {
+      return { ok: false, canceled: true };
+    }
+    targetPath = picked.filePaths[0];
+  }
+
+  try {
+    const kind = VaultKind.parse(obj['kind'] ?? 'personal');
+    const defaultLocality = MatterLocality.parse(obj['defaultLocality'] ?? 'standard');
+    const autonomyCeiling = AutonomyCeiling.parse(obj['autonomyCeiling'] ?? 'L2');
+    const credentialScope = CredentialScope.parse(obj['credentialScope'] ?? 'isolated');
+    const principal = typeof obj['principal'] === 'string' && obj['principal'].trim() ? obj['principal'].trim() : undefined;
+    const switchNow = obj['switchNow'] !== false;
+
+    const created = createVault({
+      path: targetPath,
+      name,
+      kind,
+      ...(principal ? { principal } : {}),
+      defaultLocality,
+      autonomyCeiling,
+      credentialScope,
+      setActive: switchNow,
+    });
+
+    if (switchNow) {
+      const switched = await switchToWorkspacePath(created.path);
+      if (!switched.ok) return switched;
+    }
+    return {
+      ok: true,
+      manifest: sanitizeVaultManifest(created.manifest),
+      workspaceRoot: created.path,
+      registry: created.registry,
+    };
+  } catch (err) {
+    if (err instanceof VaultAlreadyExistsError) {
+      const existingManifest = sanitizeVaultManifest(err.existing.manifest);
+      const choice = await dialog.showMessageBox(mainWindow, {
+        type: 'question',
+        buttons: ['Open Existing Vault', 'Cancel'],
+        defaultId: 0,
+        cancelId: 1,
+        title: 'Vault Already Exists',
+        message: 'This folder already contains a Counsel OS vault.',
+        detail: `"${existingManifest.name}" (${existingManifest.kind.toUpperCase()}, ${existingManifest.defaultLocality}) already exists at ${err.path}.\n\nOpening it preserves its privacy floor, providers, and credentials.`,
+      });
+      if (choice.response === 0) {
+        const switched = await switchToWorkspacePath(err.path);
+        if (!switched.ok) return switched;
+        return {
+          ok: true,
+          openedExisting: true,
+          manifest: existingManifest,
+          workspaceRoot: err.path,
+          registry: loadVaultRegistry(),
+        };
+      }
+      return {
+        ok: false,
+        canceled: true,
+        alreadyExists: true,
+        existingPath: err.path,
+        manifest: existingManifest,
+        error: err.message,
+      };
+    }
+    return { ok: false, error: err instanceof Error ? err.message : String(err) };
+  }
+});
+
+ipcMain.handle('counsel:exportVault', async event => {
+  assertAuthorizedSender(event);
+  if (!mainWindow || !activeConn) return { ok: false, error: 'Daemon not initialized' };
+  const { manifest } = loadVaultManifest(activeConn.workspaceRoot);
+  const date = new Date().toISOString().slice(0, 10);
+  const defaultName = `${manifest.id}-export-${date}.zip`;
+  const picked = await dialog.showSaveDialog(mainWindow, {
+    title: 'Export Sanitized Vault Archive',
+    defaultPath: join(homedir(), 'Desktop', defaultName),
+    filters: [{ name: 'ZIP Archive', extensions: ['zip'] }],
+  });
+  if (picked.canceled || !picked.filePath) {
+    return { ok: false, canceled: true };
+  }
+  try {
+    const res = await fetch(`${activeConn.url}/rpc`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${activeConn.token}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        id: 'desktop-vault-export',
+        method: 'vault.export',
+        params: { outputPath: picked.filePath, overwrite: true },
+      }),
+      signal: AbortSignal.timeout(60_000),
+    });
+    const body = (await res.json()) as {
+      ok: boolean;
+      result?: { outputPath?: string; fileName?: string; bytes?: number; manifest?: { fileCount?: number } };
+      message?: string;
+    };
+    if (!body.ok) {
+      return { ok: false, error: body.message ?? 'Vault export failed.' };
+    }
+    if (body.result?.outputPath) {
+      shell.showItemInFolder(body.result.outputPath);
+    }
+    return {
+      ok: true,
+      outputPath: body.result?.outputPath,
+      fileName: body.result?.fileName,
+      bytes: body.result?.bytes,
+      fileCount: body.result?.manifest?.fileCount,
+    };
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : String(err) };
+  }
+});
 
 function handleExternalOpenFile(filePath: string): void {
   const payload = readExternalDropFile(filePath);
@@ -813,11 +1025,6 @@ function handleExternalOpenFile(filePath: string): void {
     }
   }
 }
-
-ipcMain.handle('counsel:switchWorkspace', async event => {
-  assertAuthorizedSender(event);
-  return promptAndSwitchWorkspace();
-});
 
 const singleInstance =
   process.env['COUNSEL_OS_ALLOW_MULTI_INSTANCE'] === '1' ? true : app.requestSingleInstanceLock();

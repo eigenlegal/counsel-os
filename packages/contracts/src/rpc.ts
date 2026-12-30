@@ -2,6 +2,11 @@ import { z } from 'zod';
 
 export const RPC_METHODS = [
   'workspace.info',
+  'vault.info',
+  'vault.list',
+  'vault.create',
+  'vault.update',
+  'vault.export',
   'matters.list',
   'matters.get',
   'matters.create',

@@ -32,6 +32,46 @@ export interface MakeModelOptions {
   baseURL?: string;
   extra?: Record<string, string>;
   secrets?: Record<string, string>;
+  env?: NodeJS.ProcessEnv;
+  isolated?: boolean;
+}
+
+/**
+ * Parses and validates vault-scoped Google Cloud service account / authorized-user
+ * credentials JSON for Google Vertex AI so isolated vaults never fall back to
+ * `GOOGLE_APPLICATION_CREDENTIALS` or `~/.config/gcloud/application_default_credentials.json`.
+ */
+export function parseVertexCredentialsJson(raw: string): Record<string, unknown> {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    throw new Error('Google Vertex AI credentialsJson must be valid JSON.');
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new Error('Google Vertex AI credentialsJson must be a JSON object.');
+  }
+  const obj = parsed as Record<string, unknown>;
+  const hasServiceAccount =
+    typeof obj['client_email'] === 'string' &&
+    obj['client_email'].trim().length > 0 &&
+    typeof obj['private_key'] === 'string' &&
+    obj['private_key'].trim().length > 0;
+  const hasAuthorizedUser =
+    obj['type'] === 'authorized_user' &&
+    typeof obj['client_id'] === 'string' &&
+    obj['client_id'].trim().length > 0 &&
+    typeof obj['client_secret'] === 'string' &&
+    obj['client_secret'].trim().length > 0 &&
+    typeof obj['refresh_token'] === 'string' &&
+    obj['refresh_token'].trim().length > 0;
+  const hasExternalAccount = obj['type'] === 'external_account';
+  if (!hasServiceAccount && !hasAuthorizedUser && !hasExternalAccount) {
+    throw new Error(
+      'Google Vertex AI credentialsJson must be a service account JSON (client_email + private_key) or authorized_user / external_account credentials.',
+    );
+  }
+  return obj;
 }
 
 export interface VendorDefinition {
@@ -157,7 +197,11 @@ export const VENDOR_CATALOG: readonly VendorDefinition[] = [
       { id: 'o3', label: 'o3', contextTokens: 200_000 },
     ],
     capabilities: { ...CLOUD_CAPS, webSearch: true, contextTokens: 400_000 },
-    make: ({ model, apiKey, baseURL }) => createOpenAI({ apiKey, baseURL })(model),
+    make: ({ model, apiKey, baseURL, env, isolated }) =>
+      createOpenAI({
+        apiKey,
+        baseURL: baseURL ?? (isolated ? 'https://api.openai.com/v1' : env?.['OPENAI_BASE_URL']?.trim() || undefined),
+      })(model),
   },
   {
     prefix: 'anthropic',
@@ -173,7 +217,12 @@ export const VENDOR_CATALOG: readonly VendorDefinition[] = [
       { id: 'claude-haiku-4-5', label: 'Claude Haiku 4.5', contextTokens: 200_000 },
     ],
     capabilities: { ...CLOUD_CAPS, webSearch: true },
-    make: ({ model, apiKey, baseURL }) => createAnthropic({ apiKey, baseURL })(model),
+    make: ({ model, apiKey, baseURL, env, isolated }) =>
+      createAnthropic({
+        apiKey,
+        baseURL:
+          baseURL ?? (isolated ? 'https://api.anthropic.com/v1' : env?.['ANTHROPIC_BASE_URL']?.trim() || undefined),
+      })(model),
   },
   {
     prefix: 'google',
@@ -351,13 +400,55 @@ export const VENDOR_CATALOG: readonly VendorDefinition[] = [
       { id: 'us.amazon.nova-pro-v1:0', label: 'Amazon Nova Pro' },
     ],
     capabilities: CLOUD_CAPS,
-    make: ({ model, extra, secrets }) =>
-      createAmazonBedrock({
-        region: extra?.['region'],
-        accessKeyId: secrets?.['accessKeyId'],
-        secretAccessKey: secrets?.['secretAccessKey'],
-        sessionToken: secrets?.['sessionToken'],
-      })(model),
+    make: ({ model, apiKey, extra, secrets, env, isolated }) => {
+      const e = env ?? process.env;
+      const region =
+        extra?.['region']?.trim() ||
+        (!isolated ? e['AWS_REGION']?.trim() || e['AWS_DEFAULT_REGION']?.trim() : undefined);
+      const vaultAccessKeyId = secrets?.['accessKeyId']?.trim() || undefined;
+      const vaultSecretAccessKey = secrets?.['secretAccessKey']?.trim() || undefined;
+      const vaultSessionToken = secrets?.['sessionToken']?.trim() || undefined;
+      const hasVaultSigV4 = Boolean(vaultAccessKeyId && vaultSecretAccessKey);
+      const vaultBearer = secrets?.['apiKey']?.trim() || apiKey?.trim() || undefined;
+
+      // Always pass an explicit string for `apiKey` (`''` disables the SDK's raw
+      // `process.env.AWS_BEARER_TOKEN_BEDROCK` fallback so SigV4 uses vault keys).
+      if (hasVaultSigV4) {
+        return createAmazonBedrock({
+          region,
+          apiKey: '',
+          accessKeyId: vaultAccessKeyId,
+          secretAccessKey: vaultSecretAccessKey,
+          ...(vaultSessionToken ? { sessionToken: vaultSessionToken } : {}),
+        })(model);
+      }
+      if (vaultBearer) {
+        return createAmazonBedrock({
+          region,
+          apiKey: vaultBearer,
+        })(model);
+      }
+      if (isolated) {
+        throw new Error(
+          'Amazon Bedrock in an isolated vault requires vault-scoped AWS credentials (accessKeyId + secretAccessKey or Bedrock API key).',
+        );
+      }
+      const envBearer = e['AWS_BEARER_TOKEN_BEDROCK']?.trim() || '';
+      const envAccessKeyId = e['AWS_ACCESS_KEY_ID']?.trim() || undefined;
+      const envSecretAccessKey = e['AWS_SECRET_ACCESS_KEY']?.trim() || undefined;
+      const envSessionToken = e['AWS_SESSION_TOKEN']?.trim() || undefined;
+      return createAmazonBedrock({
+        region,
+        apiKey: envBearer,
+        ...(envAccessKeyId && envSecretAccessKey
+          ? {
+              accessKeyId: envAccessKeyId,
+              secretAccessKey: envSecretAccessKey,
+              ...(envSessionToken ? { sessionToken: envSessionToken } : {}),
+            }
+          : {}),
+      })(model);
+    },
   },
   {
     prefix: 'vertex',
@@ -371,8 +462,80 @@ export const VENDOR_CATALOG: readonly VendorDefinition[] = [
       { id: 'gemini-2.5-flash', label: 'Gemini 2.5 Flash (Vertex)', contextTokens: 1_000_000 },
     ],
     capabilities: { ...CLOUD_CAPS, contextTokens: 1_000_000 },
-    make: ({ model, extra }) =>
-      createVertex({ project: extra?.['project'], location: extra?.['location'] ?? 'us-central1' })(model),
+    make: ({ model, apiKey, baseURL, extra, secrets, env, isolated }) => {
+      const e = env ?? process.env;
+      const rawCredsJson = secrets?.['credentialsJson']?.trim() || secrets?.['credentials']?.trim() || undefined;
+      const vaultCredentials = rawCredsJson ? parseVertexCredentialsJson(rawCredsJson) : undefined;
+      const vaultApiKey = secrets?.['apiKey']?.trim() || apiKey?.trim() || undefined;
+      const credsProject =
+        typeof vaultCredentials?.['project_id'] === 'string' && vaultCredentials['project_id'].trim()
+          ? vaultCredentials['project_id'].trim()
+          : undefined;
+      const project =
+        extra?.['project']?.trim() ||
+        credsProject ||
+        (!isolated
+          ? e['GOOGLE_VERTEX_PROJECT']?.trim() ||
+            e['GOOGLE_CLOUD_PROJECT']?.trim() ||
+            e['GCLOUD_PROJECT']?.trim() ||
+            e['CLOUDSDK_CORE_PROJECT']?.trim()
+          : undefined);
+      const location =
+        extra?.['location']?.trim() || (!isolated ? e['GOOGLE_VERTEX_LOCATION']?.trim() : undefined) || 'us-central1';
+
+      // Delegate google-auth-library HTTP token exchange through globalThis.fetch so
+      // runtime proxies and test fetch stubs consistently intercept auth requests too.
+      const gaxiosFetch: typeof fetch = ((input: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) =>
+        globalThis.fetch(input, init)) as typeof fetch;
+
+      if (vaultCredentials) {
+        return createVertex({
+          apiKey: '',
+          project,
+          location,
+          ...(baseURL ? { baseURL } : {}),
+          googleAuthOptions: {
+            ...(project ? { projectId: project } : {}),
+            credentials: vaultCredentials,
+            clientOptions: {
+              transporterOptions: {
+                fetchImplementation: gaxiosFetch,
+              },
+            },
+          },
+        })(model);
+      }
+      if (vaultApiKey) {
+        return createVertex({
+          apiKey: vaultApiKey,
+          ...(project ? { project } : {}),
+          location,
+          ...(baseURL ? { baseURL } : {}),
+        })(model);
+      }
+      if (isolated) {
+        throw new Error(
+          'Google Vertex AI in an isolated vault requires vault-scoped credentials (secrets.credentialsJson service account JSON or a vault-scoped Vertex API key). Ambient GOOGLE_VERTEX_API_KEY, GOOGLE_APPLICATION_CREDENTIALS, and gcloud ADC are disabled.',
+        );
+      }
+      const envApiKey = e['GOOGLE_VERTEX_API_KEY']?.trim() || '';
+      const envKeyFilename = e['GOOGLE_APPLICATION_CREDENTIALS']?.trim() || undefined;
+      return createVertex({
+        apiKey: envApiKey,
+        project,
+        location,
+        ...(baseURL ? { baseURL } : {}),
+        googleAuthOptions: {
+          ...(project ? { projectId: project } : {}),
+          ...(envKeyFilename ? { keyFilename: envKeyFilename } : {}),
+          clientOptions: {
+            transporterOptions: {
+              fetchImplementation: gaxiosFetch,
+            },
+          },
+        },
+      })(model);
+    },
   },
 ];
 

@@ -606,6 +606,227 @@ body,
   gap: 8px;
 }
 
+/* ── Header Sovereign Vault Switcher Pill ────────────────────────────────── */
+
+.vault-switcher {
+  position: relative;
+  -webkit-app-region: no-drag;
+}
+
+.vault-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 4px 9px 4px 5px;
+  border-radius: 999px;
+  border: 1px solid var(--border-strong);
+  background: var(--surface-subtle);
+  color: var(--ink);
+  font-family: inherit;
+  font-size: 12.5px;
+  font-weight: 500;
+  cursor: pointer;
+  max-width: 340px;
+  transition: background-color 120ms ease, border-color 120ms ease, box-shadow 120ms ease;
+}
+.vault-pill:hover {
+  background: var(--surface);
+  border-color: var(--ink-secondary);
+  box-shadow: var(--shadow-xs);
+}
+.vault-pill:focus-visible {
+  outline: 2px solid var(--forest);
+  outline-offset: 2px;
+}
+.vault-pill-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 155px;
+  font-weight: 600;
+}
+.vault-pill-chevron {
+  color: var(--muted);
+  flex-shrink: 0;
+}
+
+.vault-kind-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 7px;
+  border-radius: 999px;
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.055em;
+  line-height: 1.3;
+  flex-shrink: 0;
+  color: #ffffff;
+}
+.vault-kind-company {
+  background: #16324f;
+}
+.vault-kind-client {
+  background: #7c2d12;
+}
+.vault-kind-personal {
+  background: #1b4332;
+}
+
+.vault-locality-lock {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 2px 6px;
+  border-radius: 999px;
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  flex-shrink: 0;
+}
+.vault-locality-local {
+  background: var(--forest-soft);
+  color: var(--forest);
+  border: 1px solid var(--forest-border);
+}
+.vault-locality-enterprise {
+  background: var(--slate-soft);
+  color: var(--slate);
+  border: 1px solid var(--slate-border);
+}
+
+.vault-popover {
+  position: absolute;
+  top: calc(100% + 8px);
+  left: 0;
+  width: 332px;
+  background: var(--surface);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-md);
+  box-shadow: var(--shadow-md);
+  padding: 13px 14px;
+  z-index: 60;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.vault-popover-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.vault-popover-title {
+  font-size: 13.5px;
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.vault-meta-grid {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 6px;
+  padding: 8px 9px;
+  border-radius: var(--radius-sm);
+  background: var(--surface-subtle);
+  border: 1px solid var(--border);
+}
+.vault-meta-label {
+  display: block;
+  font-size: 10.5px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--muted);
+}
+.vault-meta-val {
+  display: block;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--ink);
+  margin-top: 2px;
+}
+.vault-list-label {
+  font-size: 11px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--muted);
+}
+.vault-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-height: 200px;
+  overflow-y: auto;
+}
+.vault-list-item {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  width: 100%;
+  padding: 7px 8px;
+  border-radius: var(--radius-sm);
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--ink);
+  font-family: inherit;
+  font-size: 12.5px;
+  cursor: pointer;
+  text-align: left;
+}
+.vault-list-item:hover:not(:disabled) {
+  background: var(--surface-subtle);
+  border-color: var(--border);
+}
+.vault-list-item.active {
+  background: var(--forest-soft);
+  border-color: var(--forest-border);
+}
+.vault-list-item:disabled {
+  opacity: 0.65;
+  cursor: default;
+}
+.vault-list-item-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 500;
+}
+.vault-list-lock {
+  color: var(--forest);
+  flex-shrink: 0;
+}
+.vault-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.vault-form {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+}
+.vault-alert {
+  font-size: 12px;
+  line-height: 1.4;
+  padding: 7px 9px;
+  border-radius: var(--radius-sm);
+}
+.vault-alert-error {
+  background: var(--danger-soft);
+  color: var(--danger);
+  border: 1px solid var(--danger-border);
+}
+.vault-alert-ok {
+  background: var(--forest-soft);
+  color: var(--forest);
+  border: 1px solid var(--forest-border);
+}
+
 /* ── 3-Pane Workbench (2-Pane when outside Matter view) ──────────────────── */
 
 .workbench {

@@ -51,6 +51,16 @@ export class ProviderRouter {
     if (this.defaultId === null) this.defaultId = driver.id;
   }
 
+  /** Atomically replaces all registered drivers (e.g. when a vault tightens `credentialScope`). */
+  replaceAll(drivers: ProviderDriver[], defaultId?: string | null): void {
+    this.drivers.clear();
+    this.defaultId = null;
+    for (const d of drivers) this.register(d);
+    if (defaultId && this.drivers.has(defaultId)) {
+      this.defaultId = defaultId;
+    }
+  }
+
   list(): ProviderDriver[] {
     return [...this.drivers.values()];
   }
