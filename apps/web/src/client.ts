@@ -276,6 +276,30 @@ export class CounselClient {
     return (await res.json()) as { version: string };
   }
 
+  async uploadPlaybookDocx(
+    sessionId: string,
+    file: File,
+  ): Promise<{ session: import('@counsel-os/contracts').PlaybookImportSessionView; duplicate: boolean; addedFileId: string }> {
+    const res = await fetch(
+      `${this.conn.url}/playbook-import/upload?sessionId=${encodeURIComponent(sessionId)}&name=${encodeURIComponent(file.name)}`,
+      {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${this.conn.token}` },
+        body: await file.arrayBuffer(),
+        signal: AbortSignal.timeout(60_000),
+      },
+    );
+    if (!res.ok) {
+      const err = (await res.json().catch(() => ({}))) as { error?: string };
+      throw new Error(err.error ?? `Upload failed (${res.status})`);
+    }
+    return (await res.json()) as {
+      session: import('@counsel-os/contracts').PlaybookImportSessionView;
+      duplicate: boolean;
+      addedFileId: string;
+    };
+  }
+
   async uploadFile(matterId: string, file: File): Promise<{ path: string; bytes: number }> {
     const res = await fetch(
       `${this.conn.url}/files/upload?matterId=${encodeURIComponent(matterId)}&name=${encodeURIComponent(file.name)}`,

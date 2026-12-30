@@ -10,10 +10,12 @@ import {
   Laptop,
   Lock,
   ShieldCheck,
+  Sparkles,
   Upload,
 } from 'lucide-react';
 import type { MatterLocality, ProviderCapabilityReport } from '@counsel-os/contracts';
 import type { CounselClient } from '../client';
+import { PlaybookImportFlow, type PlaybookProviderOption } from './PlaybookImportFlow';
 import {
   Badge,
   Button,
@@ -30,6 +32,8 @@ import { buildPracticeMarkdown, PRACTICE_TEMPLATES, SIDE_CHOICES } from './pract
 interface OnboardingWizardProps {
   client: CounselClient;
   probeReports: ProviderCapabilityReport[];
+  providers?: PlaybookProviderOption[];
+  defaultProviderId?: string | null;
   secretStorage: 'keychain' | 'libsecret' | 'file';
   hasLocalModel: boolean;
   existingPracticeText: string;
@@ -93,6 +97,8 @@ const ALLOWED_DROP_EXTS = new Set(['.docx', '.pdf', '.md', '.txt']);
 export function OnboardingWizard({
   client,
   probeReports,
+  providers = [],
+  defaultProviderId = null,
   secretStorage,
   hasLocalModel,
   existingPracticeText,
@@ -139,6 +145,7 @@ export function OnboardingWizard({
   const [entProject, setEntProject] = useState('');
 
   // Step 2: Practice profile
+  const [step2Mode, setStep2Mode] = useState<'templates' | 'redlines'>('templates');
   const [selectedTemplateId, setSelectedTemplateId] = useState<string>('in-house-commercial');
   const [roleText, setRoleText] = useState('');
   const [sideChoice, setSideChoice] = useState<string>('Customer / Buyer');
@@ -732,104 +739,151 @@ export function OnboardingWizard({
 
             <p className="onboard-lead">
               {practiceAlreadyCustomized
-                ? 'You already have a customized Your Practice document. You can keep it as-is, or choose a starter template below to replace it.'
-                : 'Choose a starting profile so Counsel OS reviews contracts using your risk posture and voice. You can edit this plain-language document anytime.'}
+                ? 'You already have a customized Your Practice document. You can keep it as-is, import standards from past Word redlines, or choose a starter template below.'
+                : 'Choose a starting profile — or drop 5–10 past redlined Word agreements to auto-extract your Green / Yellow / Red standards.'}
             </p>
 
-            <RadioCardGroup
-              value={selectedTemplateId}
-              onValueChange={v => {
-                setSelectedTemplateId(v);
-                const tpl = PRACTICE_TEMPLATES.find(t => t.id === v);
-                if (tpl) setSideChoice(tpl.defaultSide);
-              }}
-              aria-label="Choose a practice profile"
-              className="onboard-grid-2"
-            >
-              {PRACTICE_TEMPLATES.map(tpl => (
-                <RadioCard key={tpl.id} value={tpl.id} className="onboard-template-card">
-                  <strong>{tpl.title}</strong>
-                  <div className="muted" style={{ marginTop: 4 }}>{tpl.subtitle}</div>
-                </RadioCard>
-              ))}
-            </RadioCardGroup>
-
-            <Card tone="subtle" style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
-              <div style={{ fontSize: 13.5, fontWeight: 600 }}>Optional quick customization</div>
-              <div className="ui-field">
-                <label htmlFor="onboard-role" className="ui-label">
-                  Your role &amp; organization
-                </label>
-                <input
-                  id="onboard-role"
-                  className="ui-input"
-                  placeholder={activeTemplate.defaultRole}
-                  value={roleText}
-                  onChange={e => setRoleText(e.target.value)}
+            {step2Mode === 'redlines' ? (
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+                <div>
+                  <Button variant="ghost" size="sm" onClick={() => setStep2Mode('templates')}>
+                    <ArrowLeft size={14} /> Back to Starter Templates
+                  </Button>
+                </div>
+                <PlaybookImportFlow
+                  client={client}
+                  providers={providers}
+                  defaultProviderId={defaultProviderId}
+                  compact
+                  onClose={() => setStep2Mode('templates')}
+                  onApproved={async () => {
+                    const latest = await client.getPractice();
+                    onPracticeSaved(latest.content, latest.version ?? '');
+                    setStep(3);
+                  }}
                 />
               </div>
-              <div className="ui-field">
-                <label className="ui-label">Which side do you usually represent?</label>
-                <SelectField
-                  aria-label="Which side do you usually represent"
-                  value={sideChoice}
-                  onValueChange={setSideChoice}
-                  options={SIDE_CHOICES.map(s => ({ value: s, label: s }))}
-                />
-              </div>
-              <div className="ui-field">
-                <label htmlFor="onboard-tone" className="ui-label">
-                  Drafting tone
-                </label>
-                <input
-                  id="onboard-tone"
-                  className="ui-input"
-                  placeholder="e.g. concise, commercial, formal, executive-ready"
-                  value={toneText}
-                  onChange={e => setToneText(e.target.value)}
-                />
-              </div>
-            </Card>
+            ) : (
+              <>
+                <Card
+                  tone="forest"
+                  style={{
+                    display: 'flex',
+                    justifyContent: 'space-between',
+                    alignItems: 'center',
+                    gap: 12,
+                    flexWrap: 'wrap',
+                  }}
+                >
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: 3 }}>
+                    <div style={{ fontWeight: 600, fontSize: 13.5, display: 'flex', alignItems: 'center', gap: 6 }}>
+                      <Sparkles size={14} /> Build from 5–10 past Word redlines (.docx)
+                    </div>
+                    <div className="muted" style={{ fontSize: 12.5 }}>
+                      Drop past negotiated contracts to extract your real Green / Yellow / Red fallback positions into a Review Slip.
+                    </div>
+                  </div>
+                  <Button variant="primary" size="sm" onClick={() => setStep2Mode('redlines')}>
+                    Import Past Redlines <ArrowRight size={14} />
+                  </Button>
+                </Card>
 
-            {step2Error && (
-              <div className="onboard-error" role="alert">
-                {step2Error}
-              </div>
-            )}
+                <RadioCardGroup
+                  value={selectedTemplateId}
+                  onValueChange={v => {
+                    setSelectedTemplateId(v);
+                    const tpl = PRACTICE_TEMPLATES.find(t => t.id === v);
+                    if (tpl) setSideChoice(tpl.defaultSide);
+                  }}
+                  aria-label="Choose a practice profile"
+                  className="onboard-grid-2"
+                >
+                  {PRACTICE_TEMPLATES.map(tpl => (
+                    <RadioCard key={tpl.id} value={tpl.id} className="onboard-template-card">
+                      <strong>{tpl.title}</strong>
+                      <div className="muted" style={{ marginTop: 4 }}>{tpl.subtitle}</div>
+                    </RadioCard>
+                  ))}
+                </RadioCardGroup>
 
-            <div className="onboard-footer">
-              <Button variant="ghost" onClick={() => setStep(1)}>
-                <ArrowLeft size={14} /> Back
-              </Button>
-              <div style={{ display: 'flex', gap: 10 }}>
-                {practiceAlreadyCustomized ? (
-                  <>
-                    <Button variant="secondary" disabled={savingPractice} onClick={() => setConfirmOverwritePractice(true)}>
-                      Replace with Template…
-                    </Button>
-                    <Button variant="primary" size="lg" onClick={() => setStep(3)}>
-                      Keep Existing Your Practice
-                      <ArrowRight size={15} />
-                    </Button>
-                  </>
-                ) : (
-                  <>
-                    <Button variant="ghost" onClick={() => setStep(3)}>
-                      Skip for now
-                    </Button>
-                    <Button
-                      variant="primary"
-                      size="lg"
-                      disabled={savingPractice}
-                      onClick={() => void savePracticeTemplateNow()}
-                    >
-                      {savingPractice ? 'Saving…' : 'Save Practice & Continue'}
-                      <ArrowRight size={15} />
-                    </Button>
-                  </>
+                <Card tone="subtle" style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+                  <div style={{ fontSize: 13.5, fontWeight: 600 }}>Optional quick customization</div>
+                  <div className="ui-field">
+                    <label htmlFor="onboard-role" className="ui-label">
+                      Your role &amp; organization
+                    </label>
+                    <input
+                      id="onboard-role"
+                      className="ui-input"
+                      placeholder={activeTemplate.defaultRole}
+                      value={roleText}
+                      onChange={e => setRoleText(e.target.value)}
+                    />
+                  </div>
+                  <div className="ui-field">
+                    <label className="ui-label">Which side do you usually represent?</label>
+                    <SelectField
+                      aria-label="Which side do you usually represent"
+                      value={sideChoice}
+                      onValueChange={setSideChoice}
+                      options={SIDE_CHOICES.map(s => ({ value: s, label: s }))}
+                    />
+                  </div>
+                  <div className="ui-field">
+                    <label htmlFor="onboard-tone" className="ui-label">
+                      Drafting tone
+                    </label>
+                    <input
+                      id="onboard-tone"
+                      className="ui-input"
+                      placeholder="e.g. concise, commercial, formal, executive-ready"
+                      value={toneText}
+                      onChange={e => setToneText(e.target.value)}
+                    />
+                  </div>
+                </Card>
+
+                {step2Error && (
+                  <div className="onboard-error" role="alert">
+                    {step2Error}
+                  </div>
                 )}
-              </div>
-            </div>
+
+                <div className="onboard-footer">
+                  <Button variant="ghost" onClick={() => setStep(1)}>
+                    <ArrowLeft size={14} /> Back
+                  </Button>
+                  <div style={{ display: 'flex', gap: 10 }}>
+                    {practiceAlreadyCustomized ? (
+                      <>
+                        <Button variant="secondary" disabled={savingPractice} onClick={() => setConfirmOverwritePractice(true)}>
+                          Replace with Template…
+                        </Button>
+                        <Button variant="primary" size="lg" onClick={() => setStep(3)}>
+                          Keep Existing Your Practice
+                          <ArrowRight size={15} />
+                        </Button>
+                      </>
+                    ) : (
+                      <>
+                        <Button variant="ghost" onClick={() => setStep(3)}>
+                          Skip for now
+                        </Button>
+                        <Button
+                          variant="primary"
+                          size="lg"
+                          disabled={savingPractice}
+                          onClick={() => void savePracticeTemplateNow()}
+                        >
+                          {savingPractice ? 'Saving…' : 'Save Practice & Continue'}
+                          <ArrowRight size={15} />
+                        </Button>
+                      </>
+                    )}
+                  </div>
+                </div>
+              </>
+            )}
 
             <ConfirmDialog
               open={confirmOverwritePractice}

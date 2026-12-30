@@ -59,6 +59,15 @@ export const RPC_METHODS = [
   'ledger.updateContractStatus',
   'ledger.query',
   'docket.sweep',
+  'playbook.importCreate',
+  'playbook.importGet',
+  'playbook.importAddWorkspaceFile',
+  'playbook.importLoadSample',
+  'playbook.importRemoveFile',
+  'playbook.importStart',
+  'playbook.importCancel',
+  'playbook.importCreateSlip',
+  'playbook.importDiscard',
 ] as const;
 
 export const RpcMethod = z.enum(RPC_METHODS);

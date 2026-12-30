@@ -19,6 +19,7 @@ import {
   Scale,
   Send,
   Settings2,
+  Sparkles,
   Square,
   Upload,
 } from 'lucide-react';
@@ -49,6 +50,8 @@ import { MarkdownContent, RedlinePreview } from './components/RichText';
 import { InlineLegalCard } from './components/InlineCards';
 import { ModelBenchmarks } from './components/ModelBenchmarks';
 import { OnboardingWizard } from './components/OnboardingWizard';
+import { LineDiffPreview } from './components/DiffPreview';
+import { PlaybookImportFlow, type PlaybookProviderOption } from './components/PlaybookImportFlow';
 import { buildPracticeMarkdown, PRACTICE_TEMPLATES, type PracticeTemplate } from './components/practiceTemplates';
 import {
   adjustVoiceSessionForManualEdit,
@@ -459,6 +462,7 @@ export function App({ client }: { client: CounselClient }) {
   const [practiceConflict, setPracticeConflict] = useState(false);
   const [practiceStatus, setPracticeStatus] = useState('');
   const [practiceTab, setPracticeTab] = useState<'view' | 'edit'>('view');
+  const [practiceImportOpen, setPracticeImportOpen] = useState(false);
   const [pendingTemplateReplace, setPendingTemplateReplace] = useState<PracticeTemplate | null>(null);
 
   // Quick new matter form
@@ -1508,6 +1512,17 @@ export function App({ client }: { client: CounselClient }) {
           ...prev,
           [approval.id]: decision === 'approve' ? 'Approved and applied.' : 'Rejected.',
         }));
+        if (decision === 'approve' && approval.kind === 'practice_update' && approval.targetPath === 'practice/practice.md') {
+          try {
+            const latest = await client.getPractice();
+            setPracticeText(latest.content);
+            setSavedPracticeText(latest.content);
+            setPracticeVersion(latest.version);
+            setPracticeLoaded(true);
+          } catch {
+            /* non-fatal refresh */
+          }
+        }
         if (autoContinue && decision === 'approve' && approval.kind === 'tool_call') {
           const tDetail = await client.call<{ thread: ThreadSummary }>('threads.get', { id: approval.threadId });
           await sendPromptToThread(
@@ -1841,6 +1856,15 @@ export function App({ client }: { client: CounselClient }) {
         <OnboardingWizard
           client={client}
           probeReports={probeReports}
+          providers={providers.map(
+            (p): PlaybookProviderOption => ({
+              id: p.id,
+              vendor: p.vendor,
+              locality: p.locality === 'local' ? 'local' : 'cloud',
+              auth: p.capabilities?.auth,
+            }),
+          )}
+          defaultProviderId={defaultProviderId}
           secretStorage={secretStorage}
           hasLocalModel={hasLocalModel}
           existingPracticeText={practiceText}
@@ -2523,16 +2547,22 @@ export function App({ client }: { client: CounselClient }) {
             )}
 
             {surface === 'practice' && (
-              <div style={{ padding: '24px 28px', display: 'flex', flexDirection: 'column', gap: 16, height: '100%', maxWidth: 860, width: '100%', margin: '0 auto' }}>
-                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: 12 }}>
+              <div style={{ padding: '24px 28px', display: 'flex', flexDirection: 'column', gap: 16, height: '100%', maxWidth: 860, width: '100%', margin: '0 auto', overflowY: 'auto' }}>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: 12, flexWrap: 'wrap' }}>
                   <div>
                     <h2 className="page-title">Your Practice</h2>
                     <div className="muted" style={{ marginTop: 4 }}>
                       One plain-language document capturing your role, fallback positions, drafting voice, and escalation thresholds.
                     </div>
                   </div>
-                  <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
-                    {practiceDirty && (
+                  <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
+                    <Button
+                      variant={practiceImportOpen ? 'primary' : 'secondary'}
+                      onClick={() => setPracticeImportOpen(v => !v)}
+                    >
+                      <Sparkles size={14} /> {practiceImportOpen ? 'Back to Practice Document' : 'Build from Past Redlines'}
+                    </Button>
+                    {!practiceImportOpen && practiceDirty && (
                       <Button
                         size="sm"
                         onClick={() => {
@@ -2544,31 +2574,68 @@ export function App({ client }: { client: CounselClient }) {
                         Revert
                       </Button>
                     )}
-                    <Button
-                      variant="primary"
-                      onClick={async () => {
-                        setPracticeStatus('');
-                        setPracticeConflict(false);
-                        try {
-                          const saved = await client.savePractice(practiceText, practiceVersion);
-                          setPracticeVersion(saved.version);
-                          setSavedPracticeText(practiceText);
-                          setPracticeStatus('Saved.');
-                        } catch (err) {
-                          if ((err as Error & { status?: number }).status === 409) {
-                            setPracticeConflict(true);
-                            setPracticeStatus('Conflict: Your Practice changed on disk while you were editing.');
-                          } else {
-                            setPracticeStatus(err instanceof Error ? err.message : 'Save failed');
+                    {!practiceImportOpen && (
+                      <Button
+                        variant="primary"
+                        onClick={async () => {
+                          setPracticeStatus('');
+                          setPracticeConflict(false);
+                          try {
+                            const saved = await client.savePractice(practiceText, practiceVersion);
+                            setPracticeVersion(saved.version);
+                            setSavedPracticeText(practiceText);
+                            setPracticeStatus('Saved.');
+                          } catch (err) {
+                            if ((err as Error & { status?: number }).status === 409) {
+                              setPracticeConflict(true);
+                              setPracticeStatus('Conflict: Your Practice changed on disk while you were editing.');
+                            } else {
+                              setPracticeStatus(err instanceof Error ? err.message : 'Save failed');
+                            }
                           }
-                        }
-                      }}
-                    >
-                      Save Practice
-                    </Button>
+                        }}
+                      >
+                        Save Practice
+                      </Button>
+                    )}
                   </div>
                 </div>
 
+                {practiceImportOpen ? (
+                  <PlaybookImportFlow
+                    client={client}
+                    providers={providers.map(
+                      (p): PlaybookProviderOption => ({
+                        id: p.id,
+                        vendor: p.vendor,
+                        locality: p.locality === 'local' ? 'local' : 'cloud',
+                        auth: p.capabilities?.auth,
+                      }),
+                    )}
+                    defaultProviderId={defaultProviderId}
+                    workspaceDocxChoices={matterFiles
+                      .filter(f => f.kind === 'file' && f.path.toLowerCase().endsWith('.docx'))
+                      .map(f => ({
+                        path: f.path,
+                        matterTitle: activeMatter?.title ?? 'Active Matter',
+                        locality: activeMatter?.locality ?? 'standard',
+                      }))}
+                    onClose={() => setPracticeImportOpen(false)}
+                    onApproved={async () => {
+                      const [latest, nextApprovals] = await Promise.all([
+                        client.getPractice(),
+                        client.call<ApprovalRequest[]>('approvals.list'),
+                      ]);
+                      setPracticeText(latest.content);
+                      setSavedPracticeText(latest.content);
+                      setPracticeVersion(latest.version);
+                      setPracticeLoaded(true);
+                      setApprovals(nextApprovals);
+                      setPracticeStatus('Imported positions approved and saved to Your Practice.');
+                    }}
+                  />
+                ) : (
+                  <>
                 <Tabs
                   value={practiceTab}
                   onValueChange={v => setPracticeTab(v as 'view' | 'edit')}
@@ -2666,6 +2733,8 @@ export function App({ client }: { client: CounselClient }) {
                     ))}
                   </div>
                 </Disclosure>
+                  </>
+                )}
               </div>
             )}
 
@@ -2956,7 +3025,11 @@ export function App({ client }: { client: CounselClient }) {
                       </div>
                       <div className="action-card-body">
                         <div style={{ fontSize: 13.5 }}>{a.rationale}</div>
-                        {preview && <pre className="slip-preview">{preview}</pre>}
+                        {a.kind === 'practice_update' && a.targetPath === 'practice/practice.md' && a.proposedContent ? (
+                          <LineDiffPreview beforeText={practiceText} afterText={a.proposedContent} />
+                        ) : (
+                          preview && <pre className="slip-preview">{preview}</pre>
+                        )}
                         {fb && <div className="muted">{fb}</div>}
                         {a.status === 'pending' && (
                           <div className="slip-actions">

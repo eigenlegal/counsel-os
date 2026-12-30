@@ -1639,3 +1639,191 @@ body,
   letter-spacing: 0.03em;
   background: var(--surface-subtle);
 }
+
+/* ── Playbook Import from Past Redlines & Review Slip Line Diff ───────────── */
+
+.playbook-import-flow {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+.playbook-import-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+.playbook-stepper {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.playbook-step-pill {
+  font-size: 12px;
+  font-weight: 500;
+  padding: 4px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--surface-subtle);
+  color: var(--muted);
+}
+.playbook-step-pill.active {
+  background: var(--forest);
+  border-color: var(--forest);
+  color: #ffffff;
+}
+.playbook-step-pill.done {
+  background: var(--forest-soft);
+  border-color: var(--forest-border);
+  color: var(--forest);
+}
+.playbook-dropzone {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+  gap: 8px;
+  padding: 26px 20px;
+  border: 1.5px dashed var(--border-strong);
+  border-radius: var(--radius-md);
+  background: var(--surface-subtle);
+  transition: border-color 120ms ease, background-color 120ms ease;
+}
+.playbook-dropzone.drag-over {
+  border-color: var(--forest);
+  background: var(--forest-soft);
+}
+.playbook-file-list {
+  display: flex;
+  flex-direction: column;
+}
+.playbook-file-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 11px 14px;
+  border-bottom: 1px solid var(--border);
+}
+.playbook-file-row:last-child {
+  border-bottom: none;
+}
+.playbook-author-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 6px 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+  font-size: 12.5px;
+  cursor: pointer;
+}
+.playbook-author-chip.selected {
+  border-color: var(--forest-border);
+  background: var(--forest-soft);
+}
+.playbook-progress-track {
+  width: 100%;
+  height: 8px;
+  border-radius: 999px;
+  background: var(--border);
+  overflow: hidden;
+}
+.playbook-progress-fill {
+  height: 100%;
+  background: var(--forest);
+  transition: width 240ms ease;
+}
+.playbook-gyr-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: 10px;
+}
+.playbook-radio-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.playbook-evidence-item {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface-subtle);
+  font-size: 12.5px;
+}
+.playbook-ev-del {
+  color: var(--danger);
+  background: var(--danger-soft);
+  padding: 3px 6px;
+  border-radius: 4px;
+}
+.playbook-ev-ins {
+  color: var(--forest);
+  background: var(--forest-soft);
+  padding: 3px 6px;
+  border-radius: 4px;
+}
+.diff-preview {
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  overflow: hidden;
+  background: var(--surface);
+  font-family: var(--font-mono);
+  font-size: 12px;
+}
+.diff-preview-bar {
+  display: flex;
+  gap: 12px;
+  padding: 6px 10px;
+  background: var(--surface-subtle);
+  border-bottom: 1px solid var(--border);
+  font-family: var(--font-sans);
+  font-size: 12px;
+  font-weight: 500;
+}
+.diff-stat-add {
+  color: var(--forest);
+}
+.diff-stat-del {
+  color: var(--danger);
+}
+.diff-preview-body {
+  max-height: 300px;
+  overflow: auto;
+}
+.diff-line {
+  display: flex;
+  gap: 8px;
+  padding: 1px 10px;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+.diff-line-add {
+  background: var(--forest-soft);
+  color: var(--forest);
+}
+.diff-line-del {
+  background: var(--danger-soft);
+  color: var(--danger);
+}
+.diff-line-ctx {
+  color: var(--ink-secondary);
+}
+.diff-line-gap {
+  color: var(--muted);
+  background: var(--surface-subtle);
+}
+.diff-gutter {
+  width: 12px;
+  flex-shrink: 0;
+  user-select: none;
+  font-weight: 600;
+}
+.diff-text {
+  flex: 1;
+}
