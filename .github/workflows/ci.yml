@@ -28,6 +28,9 @@ jobs:
       - name: Install dependencies
         run: bun install --frozen-lockfile
 
+      - name: Check version sync across workspace packages
+        run: bun run version:check
+
       - name: Typecheck all workspace packages
         run: bun run typecheck
 
@@ -38,7 +41,7 @@ jobs:
         run: bun run --cwd apps/desktop build && bun run --cwd apps/desktop build:daemon
 
       - name: Run full test suite
-        run: bun test packages/*/src apps/*/src
+        run: bun test packages/*/src apps/*/src scripts
 
   electron-smoke-macos:
     name: Electron Smoke Test (macOS)
@@ -62,3 +65,12 @@ jobs:
 
       - name: Run real Electron launch/connect/quit smoke test
         run: bun test apps/desktop/src/electron.smoke.test.ts
+
+      - name: Package macOS .app (unsigned) and run packaged smoke test
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: "false"
+        run: |
+          bun run --cwd apps/desktop build:voice:mac
+          bun run --cwd apps/desktop build:daemon:mac
+          bun run --cwd apps/desktop electron-builder --mac --arm64 --dir
+          bun apps/desktop/scripts/smoke-packaged-app.ts "apps/desktop/release/mac-arm64/Counsel OS.app"

@@ -44,11 +44,9 @@
     "apps/desktop": {
       "name": "@counsel-os/desktop",
       "version": "2.0.0-alpha.0",
-      "dependencies": {
+      "devDependencies": {
         "@counsel-os/contracts": "workspace:*",
         "@counsel-os/platform": "workspace:*",
-      },
-      "devDependencies": {
         "electron": "^35.2.0",
         "electron-builder": "^26.0.12",
       },

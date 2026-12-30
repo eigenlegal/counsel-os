@@ -1,0 +1,214 @@
+================================================================================
+COUNSEL OS — THIRD-PARTY NOTICES & REDISTRIBUTION DISCLOSURES
+================================================================================
+
+Counsel OS Desktop Application
+Copyright (c) 2026 Eigen Software LLC
+Licensed under the MIT License (see accompanying LICENSE file).
+Source repository: https://github.com/eigenlegal/counsel-os
+
+--------------------------------------------------------------------------------
+1. ELECTRON & CHROMIUM
+--------------------------------------------------------------------------------
+
+The Counsel OS desktop shell is built on Electron (MIT License) and Chromium.
+Full third-party notices for Chromium and Electron are included alongside the
+application binary in `LICENSES.chromium.html` and `LICENSE` inside the
+application bundle.
+
+Electron: https://github.com/electron/electron (MIT License)
+
+--------------------------------------------------------------------------------
+2. BUN RUNTIME (v1.3.14) & STATICALLY LINKED LIBRARIES
+--------------------------------------------------------------------------------
+
+The bundled `counsel-os` standalone engine executable is compiled with Bun 1.3.14
+(https://github.com/oven-sh/bun, tag `bun-v1.3.14`), which is MIT-licensed.
+
+2A. LGPL-2.0 / LGPL-2.1 Relinking & Corresponding Source Notice
+----------------------------------------------------------------
+Bun statically links JavaScriptCore and WebCore files from WebKit
+(LGPL-2.0, https://github.com/oven-sh/webkit) and may include tinycc
+(LGPL-2.1, https://github.com/tinycc/tinycc).
+
+Under LGPL-2.0 / LGPL-2.1, you have the right to modify these LGPL libraries
+and relink the `counsel-os` engine executable against your modified version:
+  1. Full MIT-licensed Counsel OS source code is published at:
+     https://github.com/eigenlegal/counsel-os
+  2. Bun 1.3.14 source and patched WebKit submodule are published at:
+     https://github.com/oven-sh/bun (tag `bun-v1.3.14`)
+     https://github.com/oven-sh/webkit
+  3. To rebuild Bun with a modified JavaScriptCore/WebKit and relink Counsel OS:
+     - In `oven-sh/bun`: `git submodule update --init --recursive && make jsc && zig build`
+     - In `eigenlegal/counsel-os`: run `bun run --cwd apps/desktop build:daemon`
+       (or `build:daemon:mac` / `build:daemon:win`) using your rebuilt `bun` binary.
+
+Full license texts for LGPL-2.0 and LGPL-2.1 are available at:
+  - https://www.gnu.org/licenses/old-licenses/lgpl-2.0.txt
+  - https://www.gnu.org/licenses/old-licenses/lgpl-2.1.txt
+
+2B. Dual-Licensed Native Libraries — Explicit Permissive License Elections
+--------------------------------------------------------------------------
+Where a library linked by Bun offers a choice of licenses, Counsel OS elects the
+permissive license below:
+  - `zstd` (https://github.com/facebook/zstd): BSD-3-Clause elected (over GPLv2)
+  - `picohttp` (https://github.com/h2o/picohttpparser): MIT License elected (over Perl)
+
+2C. Bun 1.3.14 Statically Linked Native Libraries
+-------------------------------------------------
+  - boringssl (https://boringssl.googlesource.com/boringssl/) — OpenSSL / ISC / BSD
+  - brotli (https://github.com/google/brotli) — MIT
+  - c-ares (https://github.com/c-ares/c-ares) — MIT
+  - highway (https://github.com/google/highway) — Apache-2.0
+  - libarchive (https://github.com/libarchive/libarchive) — BSD-2-Clause / BSD-3-Clause / Public Domain
+  - libbase64 (https://github.com/aklomp/base64) — BSD-2-Clause
+  - libdeflate (https://github.com/ebiggers/libdeflate) — MIT
+  - libicu 72 (https://github.com/unicode-org/icu) — Unicode / ICU License
+  - libjpeg-turbo (https://github.com/libjpeg-turbo/libjpeg-turbo) — BSD-3-Clause / IJG / zlib
+  - libspng (https://github.com/randy408/libspng) — BSD-2-Clause
+  - libuv (Windows only, https://github.com/libuv/libuv) — MIT
+  - libwebp (https://github.com/webmproject/libwebp) — BSD-3-Clause
+  - LLVM libc++abi (`__cxa_thread_atexit` fallback) — Apache-2.0 WITH LLVM-exception
+  - lol-html (https://github.com/cloudflare/lol-html) — BSD-3-Clause
+  - ls-hpack (https://github.com/litespeedtech/ls-hpack) — MIT
+  - ls-qpack (https://github.com/litespeedtech/ls-qpack) — MIT
+  - lsquic (https://github.com/litespeedtech/lsquic) — MIT (Chromium proto-quic portions BSD-3-Clause)
+  - mimalloc (https://github.com/microsoft/mimalloc) — MIT
+  - picohttp (https://github.com/h2o/picohttpparser) — MIT (elected)
+  - simdutf (https://github.com/simdutf/simdutf) — Apache-2.0
+  - Tigerbeetle IO portions — Apache-2.0
+  - tinycc (https://github.com/tinycc/tinycc) — LGPL-2.1
+  - uSockets (https://github.com/uNetworking/uSockets) — Apache-2.0
+  - uucode (https://github.com/jacobsandlund/uucode) — MIT
+  - uWebSockets fork — Apache-2.0
+  - WebKit / JavaScriptCore / WebCore (https://github.com/oven-sh/webkit) — LGPL-2.0
+  - zlib-ng (https://github.com/zlib-ng/zlib-ng) — zlib
+  - zstd (https://github.com/facebook/zstd) — BSD-3-Clause (elected)
+
+2D. Bun Embedded Node.js Compatibility Polyfills (all MIT)
+----------------------------------------------------------
+  assert, browserify-zlib, buffer, constants-browserify, crypto-browserify,
+  domain-browser, events, https-browserify, os-browserify, path-browserify,
+  process, punycode, querystring-es3, stream-browserify, stream-http,
+  string_decoder, timers-browserify, tty-browserify, url, util, vm-browserify.
+
+--------------------------------------------------------------------------------
+3. BUNDLED JAVASCRIPT / TYPESCRIPT DEPENDENCIES
+--------------------------------------------------------------------------------
+
+The following direct open-source packages are bundled into the Counsel OS
+desktop workbench and/or standalone daemon (`playwright` is NOT bundled):
+
+Apache-2.0:
+  - ai (Vercel AI SDK)
+  - @ai-sdk/amazon-bedrock, @ai-sdk/anthropic, @ai-sdk/azure, @ai-sdk/deepseek,
+    @ai-sdk/google, @ai-sdk/google-vertex, @ai-sdk/groq, @ai-sdk/mistral,
+    @ai-sdk/openai, @ai-sdk/openai-compatible, @ai-sdk/xai
+  - @openrouter/ai-sdk-provider
+  - pdfjs-dist (Mozilla PDF.js; bundled standard font & CMap license notices
+    are preserved in `pdfjs-resources/cmaps/LICENSE`,
+    `pdfjs-resources/standard_fonts/LICENSE_FOXIT`, and
+    `pdfjs-resources/standard_fonts/LICENSE_LIBERATION`)
+
+MIT:
+  - @modelcontextprotocol/sdk
+  - @radix-ui/react-collapsible, @radix-ui/react-dialog,
+    @radix-ui/react-radio-group, @radix-ui/react-select,
+    @radix-ui/react-separator, @radix-ui/react-switch, @radix-ui/react-tabs
+  - @xmldom/xmldom
+  - ai-sdk-ollama
+  - fflate
+  - parse5
+  - react, react-dom
+  - react-markdown, remark-gfm
+  - zod
+
+ISC:
+  - lucide-react
+
+--------------------------------------------------------------------------------
+4. STANDARD PERMISSIVE LICENSE TEXTS
+--------------------------------------------------------------------------------
+
+--- MIT License ---
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+--- ISC License ---
+Permission to use, copy, modify, and/or distribute this software for any
+purpose with or without fee is hereby granted, provided that the above
+copyright notice and this permission notice appear in all copies.
+
+THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES
+WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF
+MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR
+ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES
+WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN
+ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF OR
+IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+--- BSD 3-Clause License ---
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are met:
+1. Redistributions of source code must retain the above copyright notice,
+   this list of conditions and the following disclaimer.
+2. Redistributions in binary form must reproduce the above copyright notice,
+   this list of conditions and the following disclaimer in the documentation
+   and/or other materials provided with the distribution.
+3. Neither the name of the copyright holder nor the names of its contributors
+   may be used to endorse or promote products derived from this software
+   without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
+ARE DISCLAIMED.
+
+--- BSD 2-Clause License ---
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are met:
+1. Redistributions of source code must retain the above copyright notice,
+   this list of conditions and the following disclaimer.
+2. Redistributions in binary form must reproduce the above copyright notice,
+   this list of conditions and the following disclaimer in the documentation
+   and/or other materials provided with the distribution.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
+ARE DISCLAIMED.
+
+--- Apache License, Version 2.0 ---
+Licensed under the Apache License, Version 2.0 (the "License"); you may not
+use these components except in compliance with the License. You may obtain a
+copy of the License at: http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS, WITHOUT
+WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+
+--- zlib License ---
+This software is provided 'as-is', without any express or implied warranty.
+In no event will the authors be held liable for any damages arising from the
+use of this software. Permission is granted to anyone to use this software
+for any purpose, including commercial applications, and to alter it and
+redistribute it freely, subject to the following restrictions:
+1. The origin of this software must not be misrepresented.
+2. Altered source versions must be plainly marked as such.
+3. This notice may not be removed or altered from any source distribution.

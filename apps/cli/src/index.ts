@@ -6,6 +6,7 @@ import { parseArgs } from 'node:util';
 import { DAEMON_VERSION, loadPersistedRuntimeConfig, startDaemon } from '@counsel-os/daemon';
 import {
   applyRedlines,
+  autoRegisterPdfResources,
   checkDocx,
   checkText,
   compareDocuments,
@@ -114,6 +115,7 @@ function sameResolvedPath(a: string, b: string): boolean {
 }
 
 export async function runCli(argv: string[]): Promise<number> {
+  autoRegisterPdfResources();
   let parsed;
   try {
     parsed = parseArgs({

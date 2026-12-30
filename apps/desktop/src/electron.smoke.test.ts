@@ -21,7 +21,16 @@ describe('@counsel-os/desktop lifecycle & packaged smoke tests', () => {
     if (!existsSync(compiledBin)) {
       // Build on demand if not already built
       const buildRes = Bun.spawnSync(
-        ['bun', 'build', resolve(import.meta.dirname, '../../cli/src/index.ts'), '--compile', '--outfile', compiledBin],
+        [
+          'bun',
+          'build',
+          resolve(import.meta.dirname, '../../cli/src/index.ts'),
+          '--compile',
+          '--external',
+          'playwright',
+          '--outfile',
+          compiledBin,
+        ],
         { stdout: 'pipe', stderr: 'pipe' },
       );
       expect(buildRes.exitCode).toBe(0);
@@ -107,15 +116,26 @@ describe('@counsel-os/desktop lifecycle & packaged smoke tests', () => {
     expect(exitCode).toBe(0);
   }, 20_000);
 
-  test('C1: preload bundle is valid CJS with no ESM import statements', () => {
+  test('C1: main and preload bundles are valid CJS with zero external npm runtime requires', async () => {
     const preloadPath = resolve(import.meta.dirname, '../dist/preload.cjs');
+    const mainPath = resolve(import.meta.dirname, '../dist/main.cjs');
     expect(existsSync(preloadPath)).toBe(true);
-    const source = Bun.file(preloadPath).text();
-    return source.then(text => {
-      expect(text).not.toMatch(/^\s*import\s+/m);
-      expect(text).toContain('contextBridge');
-      expect(text).toContain('counselDesktop');
-    });
+    expect(existsSync(mainPath)).toBe(true);
+
+    const preloadText = await Bun.file(preloadPath).text();
+    expect(preloadText).not.toMatch(/^\s*import\s+/m);
+    expect(preloadText).toContain('contextBridge');
+    expect(preloadText).toContain('counselDesktop');
+
+    // Every runtime require() in dist/main.cjs and dist/preload.cjs must be node:* or electron
+    // so electron-builder never needs workspace:* packages in runtime dependencies (npmRebuild: false).
+    const allowedRequire = /^(?:node:|electron$)/;
+    for (const bundleText of [preloadText, await Bun.file(mainPath).text()]) {
+      for (const match of bundleText.matchAll(/\brequire\(["']([^"']+)["']\)/g)) {
+        const spec = match[1]!;
+        expect(allowedRequire.test(spec)).toBe(true);
+      }
+    }
   });
 
   test('C1 / H4: real Electron app launches, loads preload.cjs, connects to daemon, and quits with zero orphan daemon', async () => {

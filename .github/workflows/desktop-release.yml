@@ -1,0 +1,359 @@
+name: Desktop Release (Signed & Notarized)
+
+on:
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Build, sign, notarize, and upload artifacts only (do not stage a GitHub Release)"
+        type: boolean
+        default: true
+      tag:
+        description: "Release tag when dry_run is false (e.g. v2.0.0)"
+        type: string
+        default: ""
+      build_windows:
+        description: "Also build and Authenticode-sign the Windows x64 NSIS installer"
+        type: boolean
+        default: false
+  push:
+    tags:
+      - "v2.*"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: desktop-release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-macos:
+    name: Build, Sign & Notarize macOS (arm64 + x64)
+    runs-on: macos-14
+    environment: desktop-release
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Bun
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version: 1.3.14
+
+      - name: Verify signing & notarization credentials (fail-closed)
+        shell: bash
+        env:
+          CSC_LINK: ${{ secrets.CSC_LINK }}
+          CSC_KEY_PASSWORD: ${{ secrets.CSC_KEY_PASSWORD }}
+          APPLE_API_KEY_P8_BASE64: ${{ secrets.APPLE_API_KEY_P8_BASE64 }}
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          set -euo pipefail
+          if [ -z "${CSC_LINK:-}" ] || [ -z "${CSC_KEY_PASSWORD:-}" ]; then
+            echo "::error::Missing CSC_LINK or CSC_KEY_PASSWORD in desktop-release environment."
+            exit 1
+          fi
+
+          if [ -n "${APPLE_API_KEY_P8_BASE64:-}" ]; then
+            if [ -z "${APPLE_API_KEY_ID:-}" ] || [ -z "${APPLE_API_ISSUER:-}" ]; then
+              echo "::error::APPLE_API_KEY_P8_BASE64 is set but APPLE_API_KEY_ID or APPLE_API_ISSUER is missing."
+              exit 1
+            fi
+            KEY_PATH="${RUNNER_TEMP}/AuthKey_${APPLE_API_KEY_ID}.p8"
+            printf '%s' "${APPLE_API_KEY_P8_BASE64}" | base64 --decode > "${KEY_PATH}"
+            chmod 600 "${KEY_PATH}"
+            echo "APPLE_API_KEY=${KEY_PATH}" >> "${GITHUB_ENV}"
+            echo "NOTARY_MODE=api-key" >> "${GITHUB_ENV}"
+          elif [ -n "${APPLE_ID:-}" ] && [ -n "${APPLE_APP_SPECIFIC_PASSWORD:-}" ] && [ -n "${APPLE_TEAM_ID:-}" ]; then
+            echo "NOTARY_MODE=apple-id" >> "${GITHUB_ENV}"
+          else
+            echo "::error::Configure either App Store Connect API Key secrets (APPLE_API_KEY_P8_BASE64, APPLE_API_KEY_ID, APPLE_API_ISSUER) or Apple ID fallback (APPLE_ID, APPLE_APP_SPECIFIC_PASSWORD, APPLE_TEAM_ID)."
+            exit 1
+          fi
+
+      - name: Install dependencies
+        run: bun install --frozen-lockfile
+
+      - name: Check version sync, typecheck & test suite
+        run: |
+          bun run version:check
+          bun run typecheck
+          bun run --cwd apps/web build
+          bun run --cwd apps/desktop build
+          bun run --cwd apps/desktop build:daemon
+          bun test packages/*/src apps/*/src scripts
+
+      - name: Build & sign macOS universal release artifacts (arm64 + x64)
+        shell: bash
+        env:
+          CSC_LINK: ${{ secrets.CSC_LINK }}
+          CSC_KEY_PASSWORD: ${{ secrets.CSC_KEY_PASSWORD }}
+          CSC_NAME: ${{ vars.CSC_NAME }}
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          set -euo pipefail
+          bun run --cwd apps/web build
+          bun run --cwd apps/desktop build:app
+          bun run --cwd apps/desktop build:voice:mac
+          bun run --cwd apps/desktop build:daemon:mac
+          bun run --cwd apps/desktop electron-builder --mac -c.forceCodeSigning=true
+
+      - name: Verify codesign, Gatekeeper, and notarize/staple outer DMGs
+        shell: bash
+        env:
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          set -euo pipefail
+          for app in "apps/desktop/release/mac-arm64/Counsel OS.app" "apps/desktop/release/mac/Counsel OS.app"; do
+            if [ ! -d "$app" ]; then
+              echo "::error::Expected packaged app bundle missing: $app"
+              exit 1
+            fi
+            echo "Verifying $app ..."
+            codesign --verify --deep --strict --verbose=2 "$app"
+            codesign --verify --strict --verbose=2 "$app/Contents/Resources/bin/counsel-os"
+            codesign --verify --strict --verbose=2 "$app/Contents/Resources/bin/counsel-voice"
+            spctl --assess --type exec -vv "$app"
+          done
+
+          shopt -s nullglob
+          dmgs=(apps/desktop/release/Counsel-OS-*-mac-*.dmg)
+          if [ "${#dmgs[@]}" -lt 2 ]; then
+            echo "::error::Expected arm64 and x64 DMG artifacts, found ${#dmgs[@]}"
+            exit 1
+          fi
+
+          for dmg in "${dmgs[@]}"; do
+            echo "Notarizing and stapling $dmg ..."
+            if [ "${NOTARY_MODE}" = "api-key" ]; then
+              xcrun notarytool submit "$dmg" \
+                --key "${APPLE_API_KEY}" \
+                --key-id "${APPLE_API_KEY_ID}" \
+                --issuer "${APPLE_API_ISSUER}" \
+                --wait
+            else
+              xcrun notarytool submit "$dmg" \
+                --apple-id "${APPLE_ID}" \
+                --password "${APPLE_APP_SPECIFIC_PASSWORD}" \
+                --team-id "${APPLE_TEAM_ID}" \
+                --wait
+            fi
+            xcrun stapler staple "$dmg"
+            xcrun stapler validate "$dmg"
+            spctl --assess --type open --context context:primary-signature -vv "$dmg"
+          done
+
+      - name: Run packaged .app smoke test (arm64)
+        run: bun apps/desktop/scripts/smoke-packaged-app.ts "apps/desktop/release/mac-arm64/Counsel OS.app"
+
+      - name: Generate macOS SHA-256 checksums
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd apps/desktop/release
+          shopt -s nullglob
+          files=(Counsel-OS-*-mac-*.dmg Counsel-OS-*-mac-*.zip)
+          if [ "${#files[@]}" -eq 0 ]; then
+            echo "::error::No macOS release artifacts found."
+            exit 1
+          fi
+          shasum -a 256 "${files[@]}" > SHA256SUMS-macos.txt
+          cat SHA256SUMS-macos.txt
+
+      - name: Upload macOS release artifacts
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: desktop-macos
+          path: |
+            apps/desktop/release/Counsel-OS-*-mac-*.dmg
+            apps/desktop/release/Counsel-OS-*-mac-*.zip
+            apps/desktop/release/SHA256SUMS-macos.txt
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Clean up temporary notarization key
+        if: always()
+        shell: bash
+        run: rm -f "${RUNNER_TEMP}"/AuthKey_*.p8
+
+  build-windows:
+    name: Build & Sign Windows (x64 NSIS)
+    runs-on: windows-latest
+    environment: desktop-release
+    if: >-
+      (github.event_name == 'push' && vars.WIN_SIGNING_ENABLED == 'true') ||
+      (github.event_name == 'workflow_dispatch' && inputs.build_windows)
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Bun
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version: 1.3.14
+
+      - name: Install dependencies
+        run: bun install --frozen-lockfile
+
+      - name: Build & Authenticode-sign Windows NSIS installer
+        shell: pwsh
+        env:
+          WIN_CSC_LINK: ${{ secrets.WIN_CSC_LINK }}
+          WIN_CSC_KEY_PASSWORD: ${{ secrets.WIN_CSC_KEY_PASSWORD }}
+          AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+          AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+          AZURE_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
+          AZURE_SIGN_ENDPOINT: ${{ vars.AZURE_SIGN_ENDPOINT }}
+          AZURE_SIGN_ACCOUNT: ${{ vars.AZURE_SIGN_ACCOUNT }}
+          AZURE_SIGN_PROFILE: ${{ vars.AZURE_SIGN_PROFILE }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          bun run version:check
+          bun run --cwd apps/web build
+          bun run --cwd apps/desktop build:app
+          bun run --cwd apps/desktop build:daemon:win
+
+          $hasAzure = $env:AZURE_TENANT_ID -and $env:AZURE_CLIENT_ID -and $env:AZURE_CLIENT_SECRET -and $env:AZURE_SIGN_ENDPOINT -and $env:AZURE_SIGN_ACCOUNT -and $env:AZURE_SIGN_PROFILE
+          $hasPfx = $env:WIN_CSC_LINK -and $env:WIN_CSC_KEY_PASSWORD
+
+          if ($hasAzure) {
+            bun run --cwd apps/desktop electron-builder --win `
+              -c.forceCodeSigning=true `
+              "-c.win.azureSignOptions.publisherName=Eigen Software LLC" `
+              "-c.win.azureSignOptions.endpoint=$env:AZURE_SIGN_ENDPOINT" `
+              "-c.win.azureSignOptions.codeSigningAccountName=$env:AZURE_SIGN_ACCOUNT" `
+              "-c.win.azureSignOptions.certificateProfileName=$env:AZURE_SIGN_PROFILE"
+          } elseif ($hasPfx) {
+            bun run --cwd apps/desktop electron-builder --win -c.forceCodeSigning=true
+          } else {
+            Write-Error "Missing Windows signing configuration: set either Azure Trusted Signing secrets/vars or WIN_CSC_LINK + WIN_CSC_KEY_PASSWORD."
+            exit 1
+          }
+
+          $exe = Get-ChildItem -Path "apps/desktop/release" -Filter "Counsel-OS-*-win-x64.exe" | Select-Object -First 1
+          if (-not $exe) { throw "Expected Windows NSIS installer not found." }
+          $sig = Get-AuthenticodeSignature -FilePath $exe.FullName
+          if ($sig.Status -ne "Valid") {
+            throw "Windows Authenticode verification failed: $($sig.Status) ($($sig.StatusMessage))"
+          }
+          $hash = (Get-FileHash -Path $exe.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  $($exe.Name)" | Out-File -FilePath "apps/desktop/release/SHA256SUMS-win.txt" -Encoding ascii -NoNewline
+          "`n" | Out-File -FilePath "apps/desktop/release/SHA256SUMS-win.txt" -Encoding ascii -Append
+
+      - name: Upload Windows release artifacts
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: desktop-windows
+          path: |
+            apps/desktop/release/Counsel-OS-*-win-x64.exe
+            apps/desktop/release/SHA256SUMS-win.txt
+          if-no-files-found: error
+          retention-days: 14
+
+  stage-release:
+    name: Stage Draft GitHub Release
+    runs-on: ubuntu-latest
+    environment: desktop-release
+    permissions:
+      contents: write
+    needs:
+      - build-macos
+      - build-windows
+    if: >-
+      always() &&
+      needs.build-macos.result == 'success' &&
+      (needs.build-windows.result == 'success' || needs.build-windows.result == 'skipped') &&
+      (github.event_name == 'push' || inputs.dry_run == false)
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Download signed release artifacts
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          path: release-artifacts
+
+      - name: Merge checksums & stage Draft GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+          COMMIT_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          if [ "${EVENT_NAME}" = "push" ]; then
+            RELEASE_TAG="${REF_NAME}"
+          else
+            RELEASE_TAG="${INPUT_TAG}"
+          fi
+          if [ -z "${RELEASE_TAG}" ]; then
+            echo "::error::Release tag is required when staging a GitHub Release."
+            exit 1
+          fi
+          if [[ ! "${RELEASE_TAG}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.]+)?$ ]]; then
+            echo "::error::Invalid release tag format: ${RELEASE_TAG}"
+            exit 1
+          fi
+
+          mkdir -p staged
+          find release-artifacts -type f \( -name 'Counsel-OS-*.dmg' -o -name 'Counsel-OS-*.zip' -o -name 'Counsel-OS-*.exe' \) -exec cp {} staged/ \;
+          cat release-artifacts/*/SHA256SUMS-*.txt | sort -k2 > staged/SHA256SUMS.txt
+
+          cat > release-notes.md <<EOF
+          # Counsel OS ${RELEASE_TAG}
+
+          Provider-agnostic local-first legal workbench (Electron + React + Bun) with pure-TS OOXML Word tracked-changes redlining, hard per-matter privacy (\`Keep on My Computer (Local Only)\`), macOS Touch ID confirmation, native on-device macOS voice dictation, live primary-law connectors (eCFR, U.S. Code, CourtListener, SEC EDGAR), and open MCP server (\`counsel-os mcp\`).
+
+          ## Downloads & Verification
+
+          Verify your download against \`SHA256SUMS.txt\` before opening:
+
+          \`\`\`bash
+          shasum -a 256 -c SHA256SUMS.txt --ignore-missing
+          \`\`\`
+
+          - **macOS (Apple Silicon):** \`Counsel-OS-*-mac-arm64.dmg\` (Developer ID signed & Apple notarized)
+          - **macOS (Intel):** \`Counsel-OS-*-mac-x64.dmg\` (Developer ID signed & Apple notarized)
+          - **Updates:** Automatic in-app updates are not enabled in this release; download newer versions directly from GitHub Releases.
+
+          ## Legacy v1 Claude Code Plugin Retirement & Migration Notice
+
+          Counsel OS v2 replaces the legacy v1 Claude Code plugin. The v1 plugin is frozen on branch \`v1\` and tag \`v1-final\`.
+          - Existing v1 Claude Code users can either migrate to the **Counsel OS v2 Desktop App** or register the open v2 MCP server (\`counsel-os mcp\`), or temporarily pin their legacy install to \`v1-final\`.
+          - See [\`docs/migration/v1-to-v2-cutover.md\`](https://github.com/eigenlegal/counsel-os/blob/main/docs/migration/v1-to-v2-cutover.md) for step-by-step migration instructions.
+
+          ---
+
+          **Disclaimer:** Counsel OS is open-source software for legal drafting and review workflows — it is **not** legal advice and does not create an attorney-client relationship. Copyright © 2026 Eigen Software LLC (MIT License). Source commit: \`${COMMIT_SHA}\`.
+          EOF
+
+          if gh release view "${RELEASE_TAG}" >/dev/null 2>&1; then
+            echo "::error::Release ${RELEASE_TAG} already exists; refusing to overwrite."
+            exit 1
+          fi
+
+          gh release create "${RELEASE_TAG}" staged/* \
+            --draft \
+            --title "Counsel OS ${RELEASE_TAG}" \
+            --notes-file release-notes.md \
+            --target "${COMMIT_SHA}"

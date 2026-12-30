@@ -32,6 +32,7 @@ import {
   analyzeDealSet,
   analyzeRedlineRestraint,
   applyRedlines,
+  autoRegisterPdfResources,
   briefFileName,
   buildExecutionPackage,
   checkDocx,
@@ -1859,6 +1860,7 @@ export async function dispatchRpc(
 
 export async function startDaemon(opts: DaemonOptions): Promise<RunningDaemon> {
   const env = opts.env ?? process.env;
+  autoRegisterPdfResources({ env });
   const token = opts.token ?? randomBytes(32).toString('hex');
   const secrets = opts.secrets ?? openSecretStore({ env });
   const persisted = loadPersistedRuntimeConfig(secrets, env);
