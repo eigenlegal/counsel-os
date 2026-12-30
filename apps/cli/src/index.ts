@@ -518,12 +518,15 @@ export async function runCli(argv: string[]): Promise<number> {
         ...(days !== undefined ? { days } : {}),
         limit: 10,
       });
+      const malformedFiles = kernel.getMalformedFiles();
       if (values.json) {
-        console.log(JSON.stringify({ summary, recent }, null, 2));
+        console.log(JSON.stringify({ summary, recent, malformedFiles }, null, 2));
       } else {
         const windowLabel =
           summary.window.days !== null ? `last ${summary.window.days} day(s)` : 'all time';
         const scopeLabel = values.matter ? ` · matter: ${values.matter}` : '';
+        const verifierRateLabel =
+          summary.verifierPassRate === null ? 'n/a' : `${(summary.verifierPassRate * 100).toFixed(1)}%`;
         console.log(
           `Disengagement Summary (taskClass: ${summary.taskClass} · window: ${windowLabel}${scopeLabel})`,
         );
@@ -531,7 +534,7 @@ export async function runCli(argv: string[]): Promise<number> {
           `  Total judgments: ${summary.totalJudgments} · Accepted as-is: ${summary.acceptedAsIs} · Edited: ${summary.edited} · Rejected: ${summary.rejected}`,
         );
         console.log(
-          `  Disengagements: ${summary.disengagements} (${(summary.disengagementRate * 100).toFixed(1)}% · ${summary.per100Runs}/100 runs) · Verifier pass rate: ${(summary.verifierPassRate * 100).toFixed(1)}%`,
+          `  Disengagements: ${summary.disengagements} (${(summary.disengagementRate * 100).toFixed(1)}% · ${summary.per100Runs}/100 runs) · Verifier pass rate: ${verifierRateLabel}`,
         );
         console.log(
           `  Autonomy levels: L2=${summary.byAutonomyLevel.L2} · L3=${summary.byAutonomyLevel.L3}`,
@@ -560,6 +563,13 @@ export async function runCli(argv: string[]): Promise<number> {
             );
           }
         }
+      }
+      if (malformedFiles.length > 0) {
+        console.error(`Warning: ${malformedFiles.length} malformed kernel file(s) could not be read:`);
+        for (const mf of malformedFiles) {
+          console.error(`  - ${mf.path}: ${mf.error}`);
+        }
+        return 1;
       }
       return 0;
     } finally {

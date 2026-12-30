@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { KernelStore } from '@counsel-os/kernel';
@@ -117,5 +117,34 @@ describe('CLI counsel-os disengagements', () => {
     expect(res.stdout).toContain('Total judgments: 3');
     expect(res.stdout).toContain('over_redlining: 1');
     expect(res.stdout).toContain('redline:');
+  });
+
+  test('warns on stderr, exits non-zero, surfaces malformedFiles, and prints n/a for zero verifier checks on corrupt ledger', async () => {
+    const corruptRoot = mkdtempSync(join(tmpdir(), 'counsel-v2-cli-corrupt-'));
+    try {
+      mkdirSync(join(corruptRoot, 'kernel'), { recursive: true });
+      writeFileSync(join(corruptRoot, 'kernel/judgments.json'), '{ bad json');
+
+      const textRes = await captureCli(['disengagements', '--workspace', corruptRoot]);
+      expect(textRes.code).toBe(1);
+      expect(textRes.stderr).toContain('malformed kernel file');
+      expect(textRes.stderr).toContain('kernel/judgments.json');
+      expect(textRes.stdout).toContain('Verifier pass rate: n/a');
+      expect(textRes.stdout).not.toContain('Verifier pass rate: 100.0%');
+
+      const jsonRes = await captureCli(['disengagements', '--workspace', corruptRoot, '--json']);
+      expect(jsonRes.code).toBe(1);
+      expect(jsonRes.stderr).toContain('kernel/judgments.json');
+      const parsed = JSON.parse(jsonRes.stdout) as {
+        summary: { totalJudgments: number; verifierPassRate: number | null };
+        malformedFiles: Array<{ path: string; error: string }>;
+      };
+      expect(parsed.summary.totalJudgments).toBe(0);
+      expect(parsed.summary.verifierPassRate).toBeNull();
+      expect(parsed.malformedFiles).toHaveLength(1);
+      expect(parsed.malformedFiles[0]!.path).toBe('kernel/judgments.json');
+    } finally {
+      rmSync(corruptRoot, { recursive: true, force: true });
+    }
   });
 });

@@ -14,7 +14,15 @@ import {
   type TaskId,
 } from '@counsel-os/contracts';
 import { extractDocument } from '@counsel-os/documents';
-import { foldSegment, isEvalPath, parseFrontmatter, sha256Bytes, WorkspaceConflictError, WorkspaceStore } from './workspace';
+import {
+  foldSegment,
+  isEvalPath,
+  isKernelPath,
+  parseFrontmatter,
+  sha256Bytes,
+  WorkspaceConflictError,
+  WorkspaceStore,
+} from './workspace';
 
 export interface MatterRecord {
   id: string;
@@ -877,6 +885,19 @@ export class StateDb {
     opts?: { editedContent?: string },
   ): { approval: ApprovalRequest; version?: string; conflict?: { expected: string | null; actual: string | null } } {
     const now = nowIso();
+    if (opts?.editedContent !== undefined) {
+      const cur = this.getApproval(id);
+      if (!cur) throw new Error(`unknown approval: ${id}`);
+      if (cur.status !== 'pending') {
+        throw new Error(`approval ${id} is already ${cur.status}`);
+      }
+      if (decision !== 'approve' || !cur.targetPath) {
+        throw new Error(
+          `editedContent is only supported when approving file-write proposals with a targetPath (approval "${id}" is kind "${cur.kind}").`,
+        );
+      }
+    }
+
     if (decision === 'reject') {
       const claimed = this.db
         .query(`UPDATE approvals SET status = 'rejected', decided_at = ? WHERE id = ? AND status = 'pending'`)
@@ -910,7 +931,9 @@ export class StateDb {
         const version = workspace.writeText(existing.targetPath, finalContent, {
           expectedVersion: existing.expectedVersion ?? null,
         });
-        this.db.query(`UPDATE approvals SET status = 'approved', decided_at = ? WHERE id = ?`).run(now, id);
+        this.db
+          .query(`UPDATE approvals SET status = 'approved', proposed_content = ?, decided_at = ? WHERE id = ?`)
+          .run(finalContent, now, id);
         return { approval: this.getApproval(id)!, version };
       } catch (err) {
         if (err instanceof WorkspaceConflictError) {
@@ -1048,7 +1071,7 @@ export class StateDb {
   /** Fast single-file index update called after writes/uploads/redlines (H10). */
   async indexFile(workspace: WorkspaceStore, relPath: string): Promise<boolean> {
     const { normalized } = workspace.resolveSafe(relPath);
-    if (isEvalPath(normalized)) return false;
+    if (isEvalPath(normalized) || isKernelPath(normalized)) return false;
     if (!workspace.exists(normalized)) return false;
     const ext = extname(normalized).toLowerCase();
     const isText = WorkspaceStore.isTextFile(normalized);
@@ -1102,7 +1125,7 @@ export class StateDb {
     let failed = 0;
 
     for (const file of files) {
-      if (isEvalPath(file.path)) continue;
+      if (isEvalPath(file.path) || isKernelPath(file.path)) continue;
       seen.add(file.path);
       const ext = extname(file.path).toLowerCase();
       const isText = WorkspaceStore.isTextFile(file.path);

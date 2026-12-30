@@ -639,7 +639,6 @@ export async function dispatchRpc(
         vaultState.existsOnDisk = true;
         vaultState.corrupt = false;
         engine.setWorkspaceLocality(saved.defaultLocality);
-        kernel.ensureVaultActor(saved);
 
         // Abort in-flight playbook imports whenever vault defaultLocality tightens
         // (playbook extraction invokes drivers directly outside engine.activeRuns).
@@ -694,9 +693,24 @@ export async function dispatchRpc(
         if (registerInRegistry || env['COUNSEL_OS_HOME']) {
           registerVault(engine.workspace.root, saved, { env });
         }
+
+        // Sync vault actor metadata into kernel AFTER all privacy/credential aborts and rebuilds,
+        // and never let a corrupt kernel/actors.json block or fail vault.update.
+        let kernelWarning: string | undefined;
+        try {
+          kernel.ensureVaultActor(saved);
+        } catch (err) {
+          kernelWarning = err instanceof Error ? err.message : String(err);
+          console.warn('[daemon] vault.update kernel actor sync warning:', kernelWarning);
+        }
+
         const sanitized = sanitizeVaultManifest(saved);
         broadcast({ event: 'vault.updated', payload: { manifest: sanitized, effectiveLocality: engine.getWorkspaceLocality() } });
-        return ok({ manifest: sanitized, effectiveLocality: engine.getWorkspaceLocality() });
+        return ok({
+          manifest: sanitized,
+          effectiveLocality: engine.getWorkspaceLocality(),
+          ...(kernelWarning ? { kernelWarning } : {}),
+        });
       }
 
       case 'vault.export': {
@@ -952,49 +966,80 @@ export async function dispatchRpc(
           dismissWordEditBanner(engine.workspace, input.lawyerFinalPath);
         }
 
-        const defaultActor = kernel.ensureVaultActor(vaultState.manifest);
-        const revertedOrDeleted = report.overrides.filter(
-          o => o.classification === 'REVERTED' || o.classification === 'DELETED',
-        ).length;
-        const addedNew = report.overrides.filter(o => o.classification === 'NEW').length;
-        const inferredCategory: z.infer<typeof DisengagementCategory> | undefined =
-          report.overrideCount === 0
-            ? undefined
-            : revertedOrDeleted >= Math.ceil(report.overrideCount / 2)
-              ? 'over_redlining'
-              : addedNew >= Math.ceil(report.overrideCount / 2)
-                ? 'missing_context'
-                : 'commercial_posture';
-        const sections = [...new Set(report.overrides.map(o => o.section).filter(Boolean))].slice(0, 6);
-        const judgment = kernel.recordJudgment({
-          proposalId: `redline:${report.lawyerFinalPath}`,
-          ...(report.matterId ? { matterId: report.matterId } : {}),
-          taskClass: 'redline',
-          verifierResults: [
-            {
-              verifier: 'restraint_check',
-              passed: report.restraint.posture !== 'heavy',
-              severity: report.restraint.posture === 'heavy' ? 'warning' : 'info',
-              message: report.restraint.summary,
-            },
-          ],
-          decidedByActorId: defaultActor.id,
-          autonomyLevel: vaultAutonomyLevel(),
-          outcome: report.overrideCount > 0 ? 'edited' : 'accepted_as_is',
-          ...(inferredCategory ? { disengagementCategory: inferredCategory } : {}),
-          diffSummary:
-            report.overrideCount > 0
-              ? `${report.overrideCount} manual Word edit(s) across ${sections.join(', ') || 'document'}.`
-              : 'AI redline accepted with zero manual Word overrides.',
-          artifactPath: report.lawyerFinalPath,
-        });
-        broadcast({ event: 'kernel.judgment.recorded', payload: judgment });
+        // Best-effort judgment recording after commit: never fail the RPC after approval/benchmarks committed.
+        let judgment = null;
+        let judgmentError: string | undefined;
+        try {
+          let actorId = vaultActorRef().id;
+          try {
+            actorId = kernel.ensureVaultActor(vaultState.manifest).id;
+          } catch (actorErr) {
+            console.warn(
+              '[daemon] kernel actor sync skipped during learnFromEdit:',
+              actorErr instanceof Error ? actorErr.message : String(actorErr),
+            );
+          }
+          let contentSha: string;
+          try {
+            contentSha = createHash('sha256')
+              .update(engine.workspace.readBytes(report.lawyerFinalPath))
+              .digest('hex')
+              .slice(0, 16);
+          } catch {
+            contentSha = createHash('sha256').update(report.lawyerFinalPath, 'utf8').digest('hex').slice(0, 16);
+          }
+          const pathHash = createHash('sha256')
+            .update(`${report.matterId ?? ''}|${report.lawyerFinalPath}`, 'utf8')
+            .digest('hex')
+            .slice(0, 12);
+          const revertedOrDeleted = report.overrides.filter(
+            o => o.classification === 'REVERTED' || o.classification === 'DELETED',
+          ).length;
+          const addedNew = report.overrides.filter(o => o.classification === 'NEW').length;
+          const inferredCategory: z.infer<typeof DisengagementCategory> | undefined =
+            report.overrideCount === 0
+              ? undefined
+              : revertedOrDeleted >= Math.ceil(report.overrideCount / 2)
+                ? 'over_redlining'
+                : addedNew >= Math.ceil(report.overrideCount / 2)
+                  ? 'missing_context'
+                  : 'commercial_posture';
+          const sections = [...new Set(report.overrides.map(o => o.section).filter(Boolean))].slice(0, 6);
+          judgment = kernel.recordJudgment({
+            id: `jdg:redline:${pathHash}:${contentSha}`,
+            proposalId: `redline:${pathHash}:${contentSha}`,
+            ...(report.matterId ? { matterId: report.matterId } : {}),
+            taskClass: 'redline',
+            verifierResults: [
+              {
+                verifier: 'restraint_check',
+                passed: report.restraint.posture !== 'heavy',
+                severity: report.restraint.posture === 'heavy' ? 'warning' : 'info',
+                message: report.restraint.summary,
+              },
+            ],
+            decidedByActorId: actorId,
+            autonomyLevel: vaultAutonomyLevel(),
+            outcome: report.overrideCount > 0 ? 'edited' : 'accepted_as_is',
+            ...(inferredCategory ? { disengagementCategory: inferredCategory } : {}),
+            diffSummary:
+              report.overrideCount > 0
+                ? `${report.overrideCount} manual Word edit(s) across ${sections.join(', ') || 'document'}.`
+                : 'AI redline accepted with zero manual Word overrides.',
+            artifactPath: report.lawyerFinalPath.slice(0, 2048),
+          });
+          broadcast({ event: 'kernel.judgment.recorded', payload: judgment });
+        } catch (err) {
+          judgmentError = err instanceof Error ? err.message : String(err);
+          console.warn('[daemon] matters.learnFromEdit judgment recording warning:', judgmentError);
+        }
 
         return ok({
           report,
           approval,
           benchmarkSaved,
-          judgment,
+          ...(judgment ? { judgment } : {}),
+          ...(judgmentError ? { judgmentError } : {}),
         });
       }
 
@@ -1428,48 +1473,64 @@ export async function dispatchRpc(
         }
 
         let judgment = null;
+        let judgmentError: string | undefined;
         if (res.approval.status === 'approved' || res.approval.status === 'rejected') {
-          const defaultActor = kernel.ensureVaultActor(vaultState.manifest);
-          const inferred = inferApprovalOutcome({
-            decision: input.decision,
-            proposedContent: beforeApproval?.proposedContent,
-            editedContent: input.editedContent,
-          });
-          const pathInfo = res.approval.targetPath
-            ? engine.workspace.classifyPath(res.approval.targetPath)
-            : null;
-          const threadMatterId = engine.db.getThread(res.approval.threadId)?.matterId ?? undefined;
-          const matterId =
-            pathInfo?.kind === 'matter' && pathInfo.matterId ? pathInfo.matterId : threadMatterId;
-          const disengagementCategory =
-            inferred.outcome === 'accepted_as_is'
-              ? undefined
-              : input.disengagementCategory ?? inferred.defaultCategory;
-          judgment = kernel.recordJudgment({
-            proposalId: res.approval.id,
-            ...(matterId ? { matterId } : {}),
-            taskClass: classifyApprovalTaskClass(res.approval),
-            verifierResults: [
-              {
-                verifier: 'approval_gate',
-                passed: true,
-                severity: 'info',
-                message: `Approval (${res.approval.kind}) decided: ${res.approval.status}`,
-              },
-            ],
-            decidedByActorId: input.actorId ?? defaultActor.id,
-            autonomyLevel: input.autonomyLevel ?? vaultAutonomyLevel(),
-            outcome: inferred.outcome,
-            ...(disengagementCategory ? { disengagementCategory } : {}),
-            ...(input.diffSummary || inferred.defaultDiffSummary
-              ? { diffSummary: input.diffSummary ?? inferred.defaultDiffSummary }
-              : {}),
-            ...(res.approval.targetPath ? { artifactPath: res.approval.targetPath } : {}),
-          });
-          broadcast({ event: 'kernel.judgment.recorded', payload: judgment });
+          try {
+            let fallbackActorId = vaultActorRef().id;
+            try {
+              fallbackActorId = kernel.ensureVaultActor(vaultState.manifest).id;
+            } catch (actorErr) {
+              console.warn(
+                '[daemon] kernel actor sync skipped during approvals.decide:',
+                actorErr instanceof Error ? actorErr.message : String(actorErr),
+              );
+            }
+            const inferred = inferApprovalOutcome({
+              decision: input.decision,
+              proposedContent: beforeApproval?.proposedContent,
+              editedContent: input.editedContent,
+            });
+            const pathInfo = res.approval.targetPath
+              ? engine.workspace.classifyPath(res.approval.targetPath)
+              : null;
+            const threadMatterId = engine.db.getThread(res.approval.threadId)?.matterId ?? undefined;
+            const matterId =
+              pathInfo?.kind === 'matter' && pathInfo.matterId ? pathInfo.matterId : threadMatterId;
+            const disengagementCategory =
+              inferred.outcome === 'accepted_as_is'
+                ? undefined
+                : input.disengagementCategory ?? inferred.defaultCategory;
+            const approvalJudgmentId =
+              res.approval.id.length <= 140
+                ? `jdg:approval:${res.approval.id}`
+                : `jdg:approval:${createHash('sha256').update(res.approval.id, 'utf8').digest('hex').slice(0, 16)}`;
+            judgment = kernel.recordJudgment({
+              id: approvalJudgmentId,
+              proposalId: res.approval.id.slice(0, 160),
+              ...(matterId ? { matterId } : {}),
+              taskClass: classifyApprovalTaskClass(res.approval),
+              verifierResults: [],
+              decidedByActorId: input.actorId ?? fallbackActorId,
+              autonomyLevel: input.autonomyLevel ?? vaultAutonomyLevel(),
+              outcome: inferred.outcome,
+              ...(disengagementCategory ? { disengagementCategory } : {}),
+              ...(input.diffSummary || inferred.defaultDiffSummary
+                ? { diffSummary: input.diffSummary ?? inferred.defaultDiffSummary }
+                : {}),
+              ...(res.approval.targetPath ? { artifactPath: res.approval.targetPath.slice(0, 2048) } : {}),
+            });
+            broadcast({ event: 'kernel.judgment.recorded', payload: judgment });
+          } catch (err) {
+            judgmentError = err instanceof Error ? err.message : String(err);
+            console.warn('[daemon] approvals.decide judgment recording warning:', judgmentError);
+          }
         }
 
-        return ok({ ...res, ...(judgment ? { judgment } : {}) });
+        return ok({
+          ...res,
+          ...(judgment ? { judgment } : {}),
+          ...(judgmentError ? { judgmentError } : {}),
+        });
       }
 
       case 'providers.test': {
@@ -2670,10 +2731,18 @@ export async function dispatchRpc(
           })
           .parse(req.params ?? {});
         if (input.sync) kernel.syncFromWorkspace();
-        const defaultActor = kernel.ensureVaultActor(vaultState.manifest);
+        let defaultActor = kernel.getActor(vaultActorRef().id);
+        let warning: string | undefined;
+        try {
+          defaultActor = kernel.ensureVaultActor(vaultState.manifest);
+        } catch (err) {
+          warning = err instanceof Error ? err.message : String(err);
+        }
         return ok({
           defaultActor,
           actors: kernel.listActors({ kind: input.kind, jurisdiction: input.jurisdiction }),
+          malformedFiles: kernel.getMalformedFiles(),
+          ...(warning ? { warning } : {}),
         });
       }
 
@@ -2697,6 +2766,7 @@ export async function dispatchRpc(
             legalHold: input.legalHold,
             limit: input.limit,
           }),
+          malformedFiles: kernel.getMalformedFiles(),
         });
       }
 
@@ -2720,6 +2790,7 @@ export async function dispatchRpc(
             verificationStatus: input.verificationStatus,
             limit: input.limit,
           }),
+          malformedFiles: kernel.getMalformedFiles(),
         });
       }
 
@@ -2745,28 +2816,48 @@ export async function dispatchRpc(
           severity: input.severity,
         });
         const merged = new Map(stored.map(p => [p.id, p]));
+        const malformedFiles = [...kernel.getMalformedFiles()];
         if (input.includeLedgerAdapters) {
           const actor = vaultActorRef();
-          const adapted = input.matterId
-            ? adaptMatterLedgerToPrimitives(engine.workspace, input.matterId, {
-                principalActorId: actor.id,
-                principalName: actor.name,
-              })
-            : adaptPortfolioLedgerToPrimitives(engine.workspace, {
-                principalActorId: actor.id,
-                principalName: actor.name,
+          if (input.matterId) {
+            const adapted = adaptMatterLedgerToPrimitives(engine.workspace, input.matterId, {
+              principalActorId: actor.id,
+              principalName: actor.name,
+            });
+            if (adapted.parseError) {
+              malformedFiles.push({
+                path: ledgerPathForMatter(input.matterId),
+                error: adapted.parseError,
               });
-          for (const p of adapted.positions) {
-            if (input.relation && p.relation !== input.relation) continue;
-            if (input.subjectActorId && p.subjectActorId !== input.subjectActorId) continue;
-            if (input.status && p.status !== input.status) continue;
-            if (input.severity && p.severity !== input.severity) continue;
-            if (!merged.has(p.id)) merged.set(p.id, p);
+            }
+            for (const p of adapted.positions) {
+              if (input.relation && p.relation !== input.relation) continue;
+              if (input.subjectActorId && p.subjectActorId !== input.subjectActorId) continue;
+              if (input.status && p.status !== input.status) continue;
+              if (input.severity && p.severity !== input.severity) continue;
+              if (!merged.has(p.id)) merged.set(p.id, p);
+            }
+          } else {
+            const adapted = adaptPortfolioLedgerToPrimitives(engine.workspace, {
+              principalActorId: actor.id,
+              principalName: actor.name,
+            });
+            for (const ml of adapted.malformedLedgers) {
+              malformedFiles.push({ path: ml.path, error: ml.error });
+            }
+            for (const p of adapted.positions) {
+              if (input.relation && p.relation !== input.relation) continue;
+              if (input.subjectActorId && p.subjectActorId !== input.subjectActorId) continue;
+              if (input.status && p.status !== input.status) continue;
+              if (input.severity && p.severity !== input.severity) continue;
+              if (!merged.has(p.id)) merged.set(p.id, p);
+            }
           }
         }
         const positions = [...merged.values()];
         return ok({
           positions: input.limit ? positions.slice(0, input.limit) : positions,
+          malformedFiles,
         });
       }
 
@@ -2806,6 +2897,7 @@ export async function dispatchRpc(
         return ok({
           clocks: input.limit ? clocks.slice(0, input.limit) : clocks,
           malformedCount,
+          malformedFiles: kernel.getMalformedFiles(),
         });
       }
 
@@ -2829,6 +2921,7 @@ export async function dispatchRpc(
           executedByActorId: input.executedByActorId,
         });
         const merged = new Map(stored.map(a => [a.id, a]));
+        const malformedFiles = [...kernel.getMalformedFiles()];
         if (input.includeProvenanceAdapters) {
           const matterIds = input.matterId
             ? [input.matterId]
@@ -2837,6 +2930,9 @@ export async function dispatchRpc(
                 .map(p => p.matterId);
           for (const mid of matterIds) {
             const adapted = adaptMatterProvenanceToActs(engine.workspace, mid);
+            if (adapted.parseError) {
+              malformedFiles.push({ path: adapted.provenancePath, error: adapted.parseError });
+            }
             for (const a of adapted.acts) {
               if (input.kind && a.kind !== input.kind) continue;
               if (input.status && a.status !== input.status) continue;
@@ -2848,6 +2944,7 @@ export async function dispatchRpc(
         const acts = [...merged.values()].sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
         return ok({
           acts: input.limit ? acts.slice(0, input.limit) : acts,
+          malformedFiles,
         });
       }
 
@@ -2905,6 +3002,7 @@ export async function dispatchRpc(
             asOf: input.asOf,
             limit: input.limit,
           }),
+          malformedFiles: kernel.getMalformedFiles(),
         });
       }
 
@@ -2921,15 +3019,16 @@ export async function dispatchRpc(
           })
           .parse(req.params ?? {});
         if (input.sync) kernel.syncFromWorkspace();
-        return ok(
-          kernel.disengagementRate(input.taskClass, {
+        return ok({
+          ...kernel.disengagementRate(input.taskClass, {
             matterId: input.matterId,
             days: input.days,
             from: input.from,
             to: input.to,
             asOf: input.asOf,
           }),
-        );
+          malformedFiles: kernel.getMalformedFiles(),
+        });
       }
 
       default:
@@ -2979,12 +3078,41 @@ export async function startDaemon(opts: DaemonOptions): Promise<RunningDaemon> {
     skipReconcileOnStart: true,
     extraTools: () => mcpManager.getActiveTools(),
   });
-  const kernel = new KernelStore(engine.workspace);
-  kernel.syncFromWorkspace();
-  kernel.ensureVaultActor(vaultState.manifest);
+  let kernel: KernelStore;
+  try {
+    kernel = new KernelStore(engine.workspace);
+  } catch (err) {
+    engine.close();
+    throw err;
+  }
+
+  try {
+    const syncReport = kernel.syncFromWorkspace();
+    if (syncReport.malformedFiles.length > 0) {
+      console.warn(
+        `[daemon] kernel sync found ${syncReport.malformedFiles.length} malformed file(s): ${syncReport.malformedFiles.map(f => f.path).join(', ')}`,
+      );
+    }
+  } catch (err) {
+    console.warn('[daemon] kernel sync warning:', err instanceof Error ? err.message : String(err));
+  }
+  try {
+    kernel.ensureVaultActor(vaultState.manifest);
+  } catch (err) {
+    console.warn(
+      '[daemon] kernel actor init skipped (corrupted file preserved):',
+      err instanceof Error ? err.message : String(err),
+    );
+  }
 
   if (opts.writeStateFile || opts.registerInRegistry) {
-    registerVault(engine.workspace.root, vaultState.manifest, { setActive: true, env });
+    try {
+      registerVault(engine.workspace.root, vaultState.manifest, { setActive: true, env });
+    } catch (err) {
+      kernel.close();
+      engine.close();
+      throw err;
+    }
   }
 
   const sockets = new Set<ServerWebSocket<WsData>>();

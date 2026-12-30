@@ -25,19 +25,19 @@ function parseBooleanFlag(val: unknown): boolean {
   return false;
 }
 
-function findMatterMarkdownPath(workspace: WorkspaceStore, matterId: string): string | null {
+function findMatterMarkdownPaths(workspace: WorkspaceStore, matterId: string): string[] {
   const folded = foldSegment(matterId);
+  const paths: string[] = [];
   for (const entry of workspace.list('matters')) {
     const entryId = foldSegment(entry.path.slice('matters/'.length).replace(/\.md$/i, ''));
     if (entryId !== folded) continue;
     if (entry.kind === 'dir' && workspace.exists(`${entry.path}/matter.md`)) {
-      return `${entry.path}/matter.md`;
-    }
-    if (entry.kind === 'file' && entry.path.toLowerCase().endsWith('.md')) {
-      return entry.path;
+      paths.push(`${entry.path}/matter.md`);
+    } else if (entry.kind === 'file' && entry.path.toLowerCase().endsWith('.md')) {
+      paths.push(entry.path);
     }
   }
-  return null;
+  return paths;
 }
 
 function deriveTitle(mdPath: string, body: string, fallback: string): string {
@@ -50,10 +50,11 @@ function deriveTitle(mdPath: string, body: string, fallback: string): string {
 /**
  * Primitive 7 — Matter Policy Bridge.
  *
- * Reads live `matters/<id>/matter.md` (or single-file `matters/<id>.md`) frontmatter
- * and optionally reconciles against `StateDb` + workspace locality floor.
- * Stricter locality and interactionMode ALWAYS win; unknown matters fail closed
- * unless `allowMissing` is explicitly enabled.
+ * Reads ALL matching live policy files (`matters/<id>/matter.md` AND single-file
+ * `matters/<id>.md`) and optionally reconciles against `StateDb` + workspace locality floor.
+ * Stricter locality and interactionMode ALWAYS win across all sources; unreadable files
+ * fail closed to `local_only`/`advisory`; unknown matters fail closed unless `allowMissing`
+ * is explicitly enabled.
  */
 export function readMatterPolicyBridge(opts: {
   workspace: WorkspaceStore;
@@ -65,9 +66,9 @@ export function readMatterPolicyBridge(opts: {
   const matterId = KernelMatterId.parse(opts.matterId);
   const floor = opts.workspaceLocality ?? 'standard';
   const dbRecord = opts.db?.getMatter(matterId) ?? null;
-  const mdPath = findMatterMarkdownPath(opts.workspace, matterId);
+  const mdPaths = findMatterMarkdownPaths(opts.workspace, matterId);
 
-  if (!mdPath && !dbRecord) {
+  if (mdPaths.length === 0 && !dbRecord) {
     if (!opts.allowMissing) {
       throw new Error(`Unknown matter "${matterId}": no matter.md or database record found.`);
     }
@@ -89,9 +90,10 @@ export function readMatterPolicyBridge(opts: {
   let interactionMode: InteractionMode = 'working';
   let stage: 'intake' | 'working' | 'closed' = 'working';
   let title = matterId;
+  let hasExplicitTitle = false;
   let counterparty: string | null = null;
-  let privilegeTags: string[] = [];
-  let conflictWalls: string[] = [];
+  const privilegeTagSet = new Set<string>();
+  const conflictWallSet = new Set<string>();
   let legalHold = false;
 
   if (dbRecord) {
@@ -102,8 +104,18 @@ export function readMatterPolicyBridge(opts: {
     counterparty = dbRecord.counterparty;
   }
 
-  if (mdPath) {
-    const { frontmatter, body } = parseFrontmatter(opts.workspace.readText(mdPath));
+  for (const mdPath of mdPaths) {
+    let text: string;
+    try {
+      text = opts.workspace.readText(mdPath);
+    } catch {
+      // Unreadable policy file fails closed to strictest locality and advisory mode.
+      locality = 'local_only';
+      interactionMode = 'advisory';
+      continue;
+    }
+
+    const { frontmatter, body } = parseFrontmatter(text);
     const parsedLoc = MatterLocality.safeParse(frontmatter['locality']);
     const staysLocal = parseBooleanFlag(frontmatter['stays_local'] ?? frontmatter['staysLocal']);
     if (staysLocal) {
@@ -123,26 +135,36 @@ export function readMatterPolicyBridge(opts: {
     }
 
     if (typeof frontmatter['title'] === 'string' && frontmatter['title'].trim()) {
-      title = frontmatter['title'].trim();
-    } else if (!dbRecord) {
+      if (!hasExplicitTitle) {
+        title = frontmatter['title'].trim();
+        hasExplicitTitle = true;
+      }
+    } else if (!dbRecord && !hasExplicitTitle) {
       title = deriveTitle(mdPath, body, matterId);
     }
 
-    if (typeof frontmatter['counterparty'] === 'string' && frontmatter['counterparty'].trim()) {
+    if (typeof frontmatter['counterparty'] === 'string' && frontmatter['counterparty'].trim() && !counterparty) {
       counterparty = frontmatter['counterparty'].trim();
     }
 
-    privilegeTags = parseStringList(
+    for (const tag of parseStringList(
       frontmatter['privilege_tags'] ?? frontmatter['privilegeTags'] ?? frontmatter['privilege'],
-    );
-    conflictWalls = parseStringList(
+    )) {
+      privilegeTagSet.add(tag);
+    }
+    for (const wall of parseStringList(
       frontmatter['conflict_walls'] ?? frontmatter['conflictWalls'] ?? frontmatter['ethical_walls'],
-    );
-    legalHold = parseBooleanFlag(frontmatter['legal_hold'] ?? frontmatter['legalHold']);
+    )) {
+      conflictWallSet.add(wall);
+    }
+    if (parseBooleanFlag(frontmatter['legal_hold'] ?? frontmatter['legalHold'])) {
+      legalHold = true;
+    }
   }
 
+  const primaryMdPath = mdPaths[0];
   const source: MatterKernelPolicy['source'] =
-    mdPath && dbRecord ? 'merged' : mdPath ? 'matter_md' : 'db';
+    mdPaths.length > 0 && dbRecord ? 'merged' : mdPaths.length > 0 ? 'matter_md' : 'db';
 
   return MatterKernelPolicy.parse({
     matterId: dbRecord?.id ?? matterId,
@@ -151,11 +173,11 @@ export function readMatterPolicyBridge(opts: {
     locality,
     interactionMode,
     counterparty,
-    privilegeTags,
-    conflictWalls,
+    privilegeTags: [...privilegeTagSet],
+    conflictWalls: [...conflictWallSet],
     legalHold,
     source,
-    ...(mdPath ? { matterPath: mdPath } : {}),
+    ...(primaryMdPath ? { matterPath: primaryMdPath } : {}),
   });
 }
 

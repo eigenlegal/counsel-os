@@ -319,7 +319,7 @@ export const JudgmentRecord = z.object({
   outcome: JudgmentOutcome,
   disengagementCategory: DisengagementCategory.optional(),
   diffSummary: z.string().max(4000).optional(),
-  artifactPath: z.string().trim().max(400).optional(),
+  artifactPath: z.string().trim().max(2048).optional(),
   receiptHash: z.string().regex(SHA256_RE).optional(),
   createdAt: z.string().min(1),
 });
@@ -357,7 +357,7 @@ export interface DisengagementRateSummary {
   disengagements: number;
   disengagementRate: number;
   per100Runs: number;
-  verifierPassRate: number;
+  verifierPassRate: number | null;
   byCategory: Record<string, number>;
   byAutonomyLevel: { L2: number; L3: number };
   byTaskClass: TaskClassDisengagementBreakdown[];
@@ -490,7 +490,7 @@ export function disengagementRate(
   const rate = totalJudgments === 0 ? 0 : roundMetric(disengagements / totalJudgments, 6);
   const per100Runs = totalJudgments === 0 ? 0 : roundMetric((disengagements / totalJudgments) * 100, 2);
   const verifierPassRate =
-    totalVerifierChecks === 0 ? 1 : roundMetric(passedVerifierChecks / totalVerifierChecks, 6);
+    totalVerifierChecks === 0 ? null : roundMetric(passedVerifierChecks / totalVerifierChecks, 6);
 
   const byCategory: Record<string, number> = {};
   for (const key of [...rawCategories.keys()].sort((a, b) => a.localeCompare(b))) {

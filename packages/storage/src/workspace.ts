@@ -90,6 +90,14 @@ export function isEvalPath(path: string): boolean {
   return normalized === 'evals' || normalized.startsWith('evals/');
 }
 
+/** True when `path` is inside an internal kernel ledger directory (`kernel/...` or `matters/<id>/kernel/...`). */
+export function isKernelPath(path: string): boolean {
+  const normalized = normalizeWorkspacePath(path).normalize('NFKC').toLowerCase();
+  if (normalized === 'kernel' || normalized.startsWith('kernel/')) return true;
+  const parts = normalized.split('/');
+  return parts[0] === 'matters' && parts.length >= 3 && parts[2] === 'kernel';
+}
+
 /** True for filenames skipped during workspace walks and listings. */
 export function isSkippedName(name: string): boolean {
   const folded = foldSegment(name);

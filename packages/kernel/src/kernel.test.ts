@@ -495,4 +495,86 @@ describe('@counsel-os/kernel — 8 Universal Primitives, Disengagement Ledger & 
     expect(exported.manifest.files.some(f => f.path.includes('kernel.db'))).toBe(false);
     expect(exported.manifest.excluded).toContain('.counsel/kernel.db*');
   });
+
+  test('returns verifierPassRate=null when zero verifier checks exist and renders n/a in markdown', () => {
+    const empty = disengagementRate([], 'all', { asOf: '2026-06-15T00:00:00.000Z' });
+    expect(empty.verifierPassRate).toBeNull();
+
+    kernel.recordJudgment({
+      id: 'jdg:no-verifiers',
+      proposalId: 'prop-no-verifiers',
+      taskClass: 'review_slip',
+      verifierResults: [],
+      decidedByActorId: 'actor:gc',
+      autonomyLevel: 'L2',
+      outcome: 'rejected',
+      disengagementCategory: 'commercial_posture',
+      createdAt: '2026-06-15T00:00:00.000Z',
+    });
+    const rate = kernel.disengagementRate('review_slip', { asOf: '2026-06-16T00:00:00.000Z' });
+    expect(rate.verifierPassRate).toBeNull();
+    expect(workspace.readText('kernel/disengagements.md')).toContain('Verifier pass rate: **n/a**');
+  });
+
+  test('ensureVaultActor omits email, scrubs legacy email metadata, and avoids no-op rewrites', async () => {
+    const manifest = {
+      id: 'synth-co',
+      name: 'Synthetic Co',
+      kind: 'company' as const,
+      principal: 'Synthetic Co Inc.',
+      defaultActor: {
+        name: 'Jordan Lee',
+        role: 'General Counsel',
+        email: 'jordan@example.com',
+        jurisdiction: 'US-DE',
+      },
+    };
+    const first = kernel.ensureVaultActor(manifest);
+    expect(workspace.readText('kernel/actors.json')).not.toContain('jordan@example.com');
+    expect(first.metadata).toBeUndefined();
+
+    // Repeated call with unchanged manifest must not rewrite or bump updatedAt
+    await Bun.sleep(10);
+    const second = kernel.ensureVaultActor(manifest);
+    expect(second.updatedAt).toBe(first.updatedAt);
+
+    // Scrub legacy email if previously written to actors.json
+    kernel.upsertActor({
+      id: first.id,
+      name: first.name,
+      kind: first.kind,
+      capacity: first.capacity,
+      jurisdiction: first.jurisdiction,
+      delegatedAuthority: first.delegatedAuthority,
+      metadata: { email: 'legacy@example.com', team: 'corporate' },
+    });
+    expect(workspace.readText('kernel/actors.json')).toContain('legacy@example.com');
+    const scrubbed = kernel.ensureVaultActor(manifest);
+    expect(workspace.readText('kernel/actors.json')).not.toContain('legacy@example.com');
+    expect(scrubbed.metadata).toEqual({ team: 'corporate' });
+  });
+
+  test('matterPolicy bridge without StateDb reconciles both folder matter.md and single-file <id>.md (stricter wins)', () => {
+    workspace.writeText('matters/acme/matter.md', '---\nlocality: standard\ninteraction_mode: working\n---\n# Acme Dir\n');
+    workspace.writeText('matters/acme.md', '---\nlocality: local_only\ninteraction_mode: advisory\nlegal_hold: true\n---\n# Acme File\n');
+
+    const policy = kernel.matterPolicy('acme');
+    expect(policy.locality).toBe('local_only');
+    expect(policy.interactionMode).toBe('advisory');
+    expect(policy.legalHold).toBe(true);
+  });
+
+  test('tracks malformedFiles during syncFromWorkspace and clears them once repaired', () => {
+    workspace.writeText('kernel/judgments.json', '{ bad json');
+    const report = kernel.syncFromWorkspace();
+    expect(report.malformedFiles).toHaveLength(1);
+    expect(report.malformedFiles[0]!.path).toBe('kernel/judgments.json');
+    expect(kernel.getMalformedFiles()).toHaveLength(1);
+
+    // Repair file -> sync clears malformedFiles
+    workspace.writeText('kernel/judgments.json', '{"version":1,"items":[]}\n');
+    const clean = kernel.syncFromWorkspace();
+    expect(clean.malformedFiles).toHaveLength(0);
+    expect(kernel.getMalformedFiles()).toHaveLength(0);
+  });
 });

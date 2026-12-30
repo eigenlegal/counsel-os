@@ -240,7 +240,7 @@ export function renderDisengagementsMarkdown(
     `- Total judgments: **${summary.totalJudgments}**`,
     `- Accepted as-is: **${summary.acceptedAsIs}**`,
     `- Disengagements (edited + rejected): **${summary.disengagements}** (${summary.per100Runs}/100 runs)`,
-    `- Verifier pass rate: **${Math.round(summary.verifierPassRate * 100)}%**`,
+    `- Verifier pass rate: **${summary.verifierPassRate === null ? 'n/a' : `${Math.round(summary.verifierPassRate * 100)}%`}**`,
     '',
     '| Created At | Task Class | Proposal ID | Outcome | Autonomy | Category | Actor | Summary |',
     '|---|---|---|---|---|---|---|---|',
@@ -374,6 +374,7 @@ export class KernelStore {
   readonly workspace: WorkspaceStore;
   readonly db: Database;
   readonly dbPath: string;
+  private malformedFilesByPath = new Map<string, string>();
 
   constructor(workspace: WorkspaceStore, dbPath?: string) {
     this.workspace = workspace;
@@ -412,6 +413,13 @@ export class KernelStore {
     this.db.close();
   }
 
+  /** Returns all malformed kernel collection files observed during sync or collection reads. */
+  getMalformedFiles(): Array<{ path: string; error: string }> {
+    return [...this.malformedFilesByPath.entries()]
+      .sort(([a], [b]) => a.localeCompare(b))
+      .map(([path, error]) => ({ path, error }));
+  }
+
   // ── Internal Collection File Helpers ─────────────────────────────────────
 
   private readCollection<T>(
@@ -419,18 +427,22 @@ export class KernelStore {
     schema: z.ZodType<{ version: 1; items: T[] }>,
   ): { items: T[]; version: string | null; parseError?: string } {
     if (!this.workspace.exists(relPath)) {
+      this.malformedFilesByPath.delete(relPath);
       return { items: [], version: null };
     }
     try {
       const version = this.workspace.version(relPath);
       const raw = JSON.parse(this.workspace.readText(relPath)) as unknown;
       const parsed = schema.parse(raw);
+      this.malformedFilesByPath.delete(relPath);
       return { items: parsed.items, version };
     } catch (err) {
+      const parseError = `Malformed kernel collection (${relPath}): ${err instanceof Error ? err.message : String(err)}`;
+      this.malformedFilesByPath.set(relPath, parseError);
       return {
         items: [],
         version: null,
-        parseError: `Malformed kernel collection (${relPath}): ${err instanceof Error ? err.message : String(err)}`,
+        parseError,
       };
     }
   }
@@ -486,6 +498,7 @@ export class KernelStore {
   // ── Full Index Rebuild from Vault Files ──────────────────────────────────
 
   syncFromWorkspace(): SyncReport {
+    this.malformedFilesByPath.clear();
     const malformedFiles: Array<{ path: string; error: string }> = [];
     const actors: Array<{ item: Actor; sourcePath: string }> = [];
     const facts: Array<{ item: Fact; sourcePath: string }> = [];
@@ -769,19 +782,18 @@ export class KernelStore {
     const id = input.id?.trim() || `actor-${randomUUID().slice(0, 10)}`;
     const existing = this.getActor(id);
     const now = nowIso();
+    const capacity = 'capacity' in input ? input.capacity : existing?.capacity;
+    const jurisdiction = 'jurisdiction' in input ? input.jurisdiction : existing?.jurisdiction;
+    const metadata = 'metadata' in input ? input.metadata : existing?.metadata;
     const record = Actor.parse({
       id,
       name: input.name,
       kind: input.kind,
-      ...(input.capacity !== undefined ? { capacity: input.capacity } : existing?.capacity ? { capacity: existing.capacity } : {}),
+      ...(capacity !== undefined ? { capacity } : {}),
       delegatedAuthority: input.delegatedAuthority ?? existing?.delegatedAuthority ?? [],
-      ...(input.jurisdiction !== undefined
-        ? { jurisdiction: input.jurisdiction }
-        : existing?.jurisdiction
-          ? { jurisdiction: existing.jurisdiction }
-          : {}),
+      ...(jurisdiction !== undefined ? { jurisdiction } : {}),
       conflictWalls: input.conflictWalls ?? existing?.conflictWalls ?? [],
-      ...(input.metadata !== undefined ? { metadata: input.metadata } : existing?.metadata ? { metadata: existing.metadata } : {}),
+      ...(metadata !== undefined ? { metadata } : {}),
       createdAt: existing?.createdAt ?? now,
       updatedAt: now,
     });
@@ -818,18 +830,56 @@ export class KernelStore {
       });
   }
 
-  /** Ensures the vault's default Actor (from `.counsel/vault.json`) is indexed in `KernelStore`. */
+  /**
+   * Ensures the vault's default Actor (from `.counsel/vault.json`) is indexed in `KernelStore`.
+   * Never copies personal email into `kernel/actors.json`, scrubs legacy email metadata if present,
+   * and avoids rewriting `actors.json`/`actors.md` when nothing has changed.
+   */
   ensureVaultActor(manifest: Pick<VaultManifest, 'id' | 'name' | 'kind' | 'principal' | 'defaultActor'>): Actor {
     const actorIdentity: VaultActorIdentity | undefined = manifest.defaultActor;
     const id = `actor:vault:${manifest.id}`;
+    const name = actorIdentity?.name || manifest.principal || manifest.name;
+    const kind: ActorKind = actorIdentity ? 'counsel' : manifest.kind === 'personal' ? 'person' : 'organization';
+    const capacity =
+      actorIdentity?.capacity ??
+      actorIdentity?.role ??
+      (manifest.kind === 'company' ? 'In-House Counsel' : manifest.kind === 'client' ? 'Outside Counsel' : 'Principal');
+    const jurisdiction = actorIdentity?.jurisdiction;
+    const delegatedAuthority = ['vault_operator', 'approval_gate'];
+
+    const existing = this.getActor(id);
+    const hasLegacyEmail = Boolean(existing?.metadata && 'email' in existing.metadata);
+    const actorsPath = kernelCollectionPath('actors');
+    if (
+      existing &&
+      !hasLegacyEmail &&
+      existing.name === name &&
+      existing.kind === kind &&
+      existing.capacity === capacity &&
+      existing.jurisdiction === jurisdiction &&
+      existing.delegatedAuthority.length === delegatedAuthority.length &&
+      existing.delegatedAuthority.every((v, idx) => v === delegatedAuthority[idx]) &&
+      this.workspace.exists(actorsPath) &&
+      !this.malformedFilesByPath.has(actorsPath)
+    ) {
+      return existing;
+    }
+
+    let nextMetadata: Record<string, unknown> | undefined = existing?.metadata;
+    if (hasLegacyEmail && existing?.metadata) {
+      const rest = { ...existing.metadata };
+      delete rest['email'];
+      nextMetadata = Object.keys(rest).length > 0 ? rest : undefined;
+    }
+
     return this.upsertActor({
       id,
-      name: actorIdentity?.name || manifest.principal || manifest.name,
-      kind: actorIdentity ? 'counsel' : manifest.kind === 'personal' ? 'person' : 'organization',
-      capacity: actorIdentity?.capacity ?? actorIdentity?.role ?? (manifest.kind === 'company' ? 'In-House Counsel' : manifest.kind === 'client' ? 'Outside Counsel' : 'Principal'),
-      jurisdiction: actorIdentity?.jurisdiction,
-      delegatedAuthority: ['vault_operator', 'approval_gate'],
-      ...(actorIdentity?.email ? { metadata: { email: actorIdentity.email } } : {}),
+      name,
+      kind,
+      capacity,
+      jurisdiction,
+      delegatedAuthority,
+      ...(hasLegacyEmail ? { metadata: nextMetadata } : {}),
     });
   }
 
