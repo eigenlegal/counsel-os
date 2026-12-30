@@ -332,6 +332,16 @@ export class CounselEngine {
     return true;
   }
 
+  /** Aborts every currently running turn (e.g. when vault credential scope changes). */
+  abortAllRuns(reason: string): number {
+    let count = 0;
+    for (const entry of this.activeRuns.values()) {
+      entry.ac.abort(new Error(reason));
+      count += 1;
+    }
+    return count;
+  }
+
   // ── Turn Execution ───────────────────────────────────────────────────────
 
   async *runTurn(input: RunTurnInput): AsyncIterable<RunEvent & { runId: string }> {

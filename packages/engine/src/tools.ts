@@ -1810,6 +1810,7 @@ export function buildEngineTools(ctx: ToolAssemblyContext): ToolDef[] {
       execute: async (input: z.infer<typeof CourtListenerQuery>, execCtx) => {
         const res = await searchCourtListener(input, execCtx.signal, {
           apiToken: ctx.connectors?.getCourtListenerToken(),
+          env: ctx.connectors?.getEnv(),
         });
         for (const hit of res.hits.slice(0, 3)) {
           ctx.onCitation?.({ sourceId: `courtlistener:${hit.url}`, title: hit.caseName, url: hit.url, sourceKind: 'courtlistener' });
@@ -1869,7 +1870,7 @@ export function buildEngineTools(ctx: ToolAssemblyContext): ToolDef[] {
       description: 'Search the public web for current regulatory guidance or legal developments.',
       inputSchema: WebSearchQuery,
       execute: async (input: z.infer<typeof WebSearchQuery>, execCtx) =>
-        runWebSearch(input, execCtx.signal, ctx.connectors?.getWebSearchConfig()),
+        runWebSearch(input, execCtx.signal, ctx.connectors?.getWebSearchConfig(), ctx.connectors?.getEnv()),
     },
     ...(ctx.extraTools ?? []),
   ];

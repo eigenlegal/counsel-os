@@ -201,6 +201,9 @@ export function VaultSwitcher({
           switchNow: true,
         });
         if (res.canceled) {
+          if (res.alreadyExists && res.error) {
+            setError(res.error);
+          }
           setBusy(false);
           return;
         }

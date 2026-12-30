@@ -61,8 +61,39 @@ describe('sanitized vault export (.zip)', () => {
     writeFileSync(outsideSecret, 'DO-NOT-EXPORT-SYMLINK');
     symlinkSync(outsideSecret, join(ws.root, 'matters', 'msa-2026', 'linked-secret.txt'));
 
-    const res = exportVaultZip(ws, manifest);
-    expect(res.fileName).toMatch(/^acme-corporate-vault-export-\d{4}-\d{2}-\d{2}\.zip$/);
+    const res = exportVaultZip(ws, {
+      ...manifest,
+      providers: [
+        {
+          id: 'openai-compatible/custom',
+          baseURL: 'https://u:pw@proxy.example.com/v1?api_key=EXPORT_PROV_SECRET#h',
+        },
+      ],
+      mcpServers: [
+        {
+          id: 'stdio-mcp',
+          name: 'Stdio MCP',
+          transport: 'stdio',
+          command: 'npx',
+          args: ['--api-key', 'EXPORT_MCP_ARG_SECRET'],
+          enabled: true,
+          locality: 'local',
+          enterpriseApproved: false,
+          mutating: true,
+        },
+        {
+          id: 'http-mcp',
+          name: 'HTTP MCP',
+          transport: 'http',
+          url: 'https://user:pass@dms.example.com/mcp?token=EXPORT_MCP_URL_SECRET#frag',
+          enabled: true,
+          locality: 'cloud',
+          enterpriseApproved: false,
+          mutating: true,
+        },
+      ],
+    });
+    expect(res.fileName).toMatch(/^acme-corporate-vault-[0-9a-f]{8}-export-\d{4}-\d{2}-\d{2}\.zip$/);
 
     const unzipped = readZipArchive(res.zipBytes);
     const paths = Object.keys(unzipped).sort();
@@ -85,18 +116,22 @@ describe('sanitized vault export (.zip)', () => {
     expect(paths.some(p => p.endsWith('.sqlite'))).toBe(false);
     expect(paths.some(p => p.includes('linked-secret.txt'))).toBe(false);
 
-    // Verify zero secret strings anywhere in the archive payload
+    // Verify zero secret strings anywhere in the archive payload (including MCP args & URLs, B3)
     const decoder = new TextDecoder();
     for (const bytes of Object.values(unzipped)) {
       const text = decoder.decode(bytes);
       expect(text).not.toContain('SUPER-SECRET-TOKEN');
       expect(text).not.toContain('sk-secret');
       expect(text).not.toContain('DO-NOT-EXPORT-SYMLINK');
+      expect(text).not.toContain('EXPORT_PROV_SECRET');
+      expect(text).not.toContain('EXPORT_MCP_ARG_SECRET');
+      expect(text).not.toContain('EXPORT_MCP_URL_SECRET');
+      expect(text).not.toContain('user:pass');
     }
 
     // Verify EXPORT_MANIFEST.json schema and exact SHA-256 inventory for every exported file
     const parsedManifest = VaultExportManifest.parse(JSON.parse(decoder.decode(unzipped['EXPORT_MANIFEST.json']!)));
-    expect(parsedManifest.vaultId).toBe('acme-corporate-vault');
+    expect(parsedManifest.vaultId).toBe(manifest.id);
     expect(parsedManifest.kind).toBe('company');
     expect(parsedManifest.principal).toBe('Acme Industries LLC');
     expect(parsedManifest.defaultLocality).toBe('local_only');

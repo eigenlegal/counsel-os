@@ -27,11 +27,13 @@ import {
 import {
   counselHome,
   createVault,
+  ensureUniqueVaultManifest,
   loadVaultManifest,
   loadVaultRegistry,
   registerVault,
   resolveVaultRef,
   sanitizeVaultManifest,
+  VaultAlreadyExistsError,
   writeFileAtomic,
 } from '@counsel-os/platform';
 import { isAllowedAppOrigin, isSafeExternalUrl, resolveSafeDesktopOpenPath } from './security';
@@ -772,7 +774,7 @@ async function switchToWorkspacePath(
     activeConn = nextConn;
     saveWorkspace(nextPath);
     try {
-      const { manifest } = loadVaultManifest(nextPath);
+      const { manifest } = ensureUniqueVaultManifest(nextPath, loadVaultManifest(nextPath));
       registerVault(nextPath, manifest, { setActive: true });
     } catch {
       /* non-fatal registry sync */
@@ -878,6 +880,37 @@ ipcMain.handle('counsel:createVault', async (event, rawInput: unknown) => {
       registry: created.registry,
     };
   } catch (err) {
+    if (err instanceof VaultAlreadyExistsError) {
+      const existingManifest = sanitizeVaultManifest(err.existing.manifest);
+      const choice = await dialog.showMessageBox(mainWindow, {
+        type: 'question',
+        buttons: ['Open Existing Vault', 'Cancel'],
+        defaultId: 0,
+        cancelId: 1,
+        title: 'Vault Already Exists',
+        message: 'This folder already contains a Counsel OS vault.',
+        detail: `"${existingManifest.name}" (${existingManifest.kind.toUpperCase()}, ${existingManifest.defaultLocality}) already exists at ${err.path}.\n\nOpening it preserves its privacy floor, providers, and credentials.`,
+      });
+      if (choice.response === 0) {
+        const switched = await switchToWorkspacePath(err.path);
+        if (!switched.ok) return switched;
+        return {
+          ok: true,
+          openedExisting: true,
+          manifest: existingManifest,
+          workspaceRoot: err.path,
+          registry: loadVaultRegistry(),
+        };
+      }
+      return {
+        ok: false,
+        canceled: true,
+        alreadyExists: true,
+        existingPath: err.path,
+        manifest: existingManifest,
+        error: err.message,
+      };
+    }
     return { ok: false, error: err instanceof Error ? err.message : String(err) };
   }
 });

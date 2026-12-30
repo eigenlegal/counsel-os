@@ -31,10 +31,10 @@ import {
   createVault,
   loadVaultManifest,
   loadVaultRegistry,
-  openSecretStore,
   readKey,
   resolveVaultRef,
   sanitizeVaultManifest,
+  VaultAlreadyExistsError,
 } from '@counsel-os/platform';
 import { createDirectDriver, FakeDriver, probeProviders } from '@counsel-os/providers';
 
@@ -260,28 +260,36 @@ export async function runCli(argv: string[]): Promise<number> {
           }
         : undefined;
 
-      const created = createVault({
-        path: targetPath,
-        name,
-        kind,
-        ...(id ? { id } : {}),
-        ...(values.principal ? { principal: values.principal } : {}),
-        defaultLocality,
-        autonomyCeiling,
-        credentialScope,
-        ...(defaultActor ? { defaultActor } : {}),
-      });
-      if (values.json) {
-        console.log(JSON.stringify({ manifest: sanitizeVaultManifest(created.manifest), path: created.path }, null, 2));
-      } else {
-        console.log(
-          `Created ${created.manifest.kind.toUpperCase()} vault "${created.manifest.name}" (${created.manifest.id}) at ${created.path}`,
-        );
-        console.log(
-          `  Locality floor: ${created.manifest.defaultLocality} · Autonomy: ${created.manifest.autonomyCeiling} · Credentials: ${created.manifest.credentialScope}`,
-        );
+      try {
+        const created = createVault({
+          path: targetPath,
+          name,
+          kind,
+          ...(id ? { id } : {}),
+          ...(values.principal ? { principal: values.principal } : {}),
+          defaultLocality,
+          autonomyCeiling,
+          credentialScope,
+          ...(defaultActor ? { defaultActor } : {}),
+        });
+        if (values.json) {
+          console.log(JSON.stringify({ manifest: sanitizeVaultManifest(created.manifest), path: created.path }, null, 2));
+        } else {
+          console.log(
+            `Created ${created.manifest.kind.toUpperCase()} vault "${created.manifest.name}" (${created.manifest.id}) at ${created.path}`,
+          );
+          console.log(
+            `  Locality floor: ${created.manifest.defaultLocality} · Autonomy: ${created.manifest.autonomyCeiling} · Credentials: ${created.manifest.credentialScope}`,
+          );
+        }
+        return 0;
+      } catch (err) {
+        if (err instanceof VaultAlreadyExistsError) {
+          console.error(err.message);
+          return 1;
+        }
+        throw err;
       }
-      return 0;
     }
 
     if (sub === 'export') {
@@ -326,13 +334,10 @@ export async function runCli(argv: string[]): Promise<number> {
   const workspaceRoot = selected.root;
 
   if (cmd === 'providers') {
-    const runtime =
-      values.vault || values.workspace
-        ? loadWorkspaceRuntime(workspaceRoot)
-        : null;
+    const runtime = loadWorkspaceRuntime(workspaceRoot);
     const reports = await probeProviders({
-      secrets: runtime ? runtime.vaultSecrets : openSecretStore(),
-      ...(runtime ? { env: runtime.effectiveEnv } : {}),
+      secrets: runtime.vaultSecrets,
+      env: runtime.effectiveEnv,
     });
     if (values.json) {
       console.log(JSON.stringify(reports, null, 2));

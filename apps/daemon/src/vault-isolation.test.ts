@@ -1,11 +1,11 @@
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { ConnectorStatus, VaultManifest } from '@counsel-os/contracts';
-import { readZipArchive } from '@counsel-os/documents';
-import { createVault, memoryStore, saveCounselConfig } from '@counsel-os/platform';
-import { FakeDriver } from '@counsel-os/providers';
+import { createSampleMutualNdaDocx, readZipArchive } from '@counsel-os/documents';
+import { createVault, loadVaultRegistry, memoryStore, saveCounselConfig } from '@counsel-os/platform';
+import { FakeDriver, type ProviderDriver } from '@counsel-os/providers';
 import { startDaemon } from './index';
 
 describe('K1 Sovereign Multi-Vault Isolation (daemon)', () => {
@@ -18,7 +18,18 @@ describe('K1 Sovereign Multi-Vault Isolation (daemon)', () => {
       ...process.env,
       COUNSEL_OS_HOME: join(tmp, 'home'),
       OPENAI_API_KEY: 'sk-shell-env-personal-must-not-leak',
-      COURTLISTENER_TOKEN: 'cl-shell-env-must-not-leak',
+      ANTHROPIC_API_KEY: 'sk-ant-shell-env-must-not-leak',
+      GOOGLE_GENERATIVE_AI_API_KEY: 'gm-shell-env-must-not-leak',
+      COURTLISTENER_API_TOKEN: 'cl-shell-env-must-not-leak',
+      AWS_PROFILE: 'personal-aws-profile',
+      AWS_REGION: 'us-east-1',
+      GOOGLE_APPLICATION_CREDENTIALS: '/tmp/fake-gcp-creds.json',
+      GOOGLE_CLOUD_PROJECT: 'personal-gcp-project',
+      GOOGLE_OAUTH_CLIENT_ID: 'shell-google-oauth-client-id',
+      GOOGLE_OAUTH_CLIENT_SECRET: 'shell-google-oauth-secret',
+      MICROSOFT_OAUTH_CLIENT_ID: 'shell-ms-oauth-client-id',
+      MICROSOFT_OAUTH_CLIENT_SECRET: 'shell-ms-oauth-secret',
+      BRAVE_API_KEY: 'brave-shell-env-must-not-leak',
     };
   });
 
@@ -374,6 +385,376 @@ describe('K1 Sovereign Multi-Vault Isolation (daemon)', () => {
       expect(authed.headers.get('content-type')).toBe('application/zip');
       const httpEntries = readZipArchive(new Uint8Array(await authed.arrayBuffer()));
       expect(httpEntries['EXPORT_MANIFEST.json']).toBeDefined();
+    } finally {
+      await d.stop();
+    }
+  });
+
+  test('B1: isolated vault strips real shell credential env vars (Google Gemini, Bedrock AWS_PROFILE, Vertex, CourtListener, Brave, OAuth)', async () => {
+    const dir = join(tmp, 'b1-isolated');
+    createVault(
+      {
+        path: dir,
+        id: 'b1-iso',
+        name: 'B1 Isolated',
+        kind: 'company',
+        defaultLocality: 'standard',
+        credentialScope: 'isolated',
+      },
+      env,
+    );
+
+    const d = await startDaemon({
+      workspaceRoot: dir,
+      secrets: memoryStore(),
+      env,
+    });
+    try {
+      // Every cloud provider without explicit vault credentials MUST be refused
+      const google = await callRpc(d.url, d.token, 'providers.configure', { id: 'google/gemini-2.5-pro' });
+      expect(google.ok).toBe(false);
+
+      const bedrock = await callRpc(d.url, d.token, 'providers.configure', {
+        id: 'bedrock/us.anthropic.claude-sonnet-4-5-v1:0',
+        extra: { region: 'us-east-1' },
+      });
+      expect(bedrock.ok).toBe(false);
+
+      const vertex = await callRpc(d.url, d.token, 'providers.configure', { id: 'vertex/gemini-2.5-pro' });
+      expect(vertex.ok).toBe(false);
+
+      const openai = await callRpc(d.url, d.token, 'providers.configure', { id: 'openai/gpt-5' });
+      expect(openai.ok).toBe(false);
+
+      // Connectors must NOT inherit shell COURTLISTENER_API_TOKEN or BRAVE_API_KEY
+      const conns = await callRpc<ConnectorStatus[]>(d.url, d.token, 'connectors.list');
+      expect(conns.ok).toBe(true);
+      expect(conns.result?.find(c => c.id === 'courtlistener')?.connected).toBe(false);
+      expect(conns.result?.find(c => c.id === 'web_search')?.connected).toBe(false);
+
+      // OAuth start must NOT inherit shell GOOGLE_OAUTH_CLIENT_ID / MICROSOFT_OAUTH_CLIENT_ID
+      const gOauth = await callRpc(d.url, d.token, 'connectors.oauthStart', { id: 'google_drive' });
+      expect(gOauth.ok).toBe(false);
+      expect(gOauth.code).toBe('missing_client_id');
+
+      const mOauth = await callRpc(d.url, d.token, 'connectors.oauthStart', { id: 'microsoft_365' });
+      expect(mOauth.ok).toBe(false);
+      expect(mOauth.code).toBe('missing_client_id');
+
+      // Probe reports Google and OpenAI as unconfigured
+      const probe = await callRpc<Array<{ vendor: string; configured: boolean }>>(d.url, d.token, 'providers.probe');
+      expect(probe.result?.find(p => p.vendor === 'google')?.configured).toBe(false);
+      expect(probe.result?.find(p => p.vendor === 'openai')?.configured).toBe(false);
+    } finally {
+      await d.stop();
+    }
+  });
+
+  test('B2: external stdio MCP server in an isolated vault receives ONLY safe allowlist + vault MCP env (zero host API keys)', async () => {
+    const dir = join(tmp, 'b2-mcp-iso');
+    createVault(
+      {
+        path: dir,
+        id: 'b2-iso',
+        name: 'B2 MCP Isolated',
+        kind: 'company',
+        defaultLocality: 'standard',
+        credentialScope: 'isolated',
+      },
+      env,
+    );
+
+    const dumpFile = join(tmp, 'mcp-child-env.json');
+    const stubScript = join(tmp, 'stub-mcp-server.mjs');
+    // Minimal newline-delimited JSON-RPC MCP stdio server that records process.env keys to dumpFile
+    writeFileSync(
+      stubScript,
+      [
+        `import { writeFileSync } from 'node:fs';`,
+        `writeFileSync(${JSON.stringify(dumpFile)}, JSON.stringify(Object.keys(process.env).sort()), 'utf8');`,
+        `let buf = '';`,
+        `process.stdin.setEncoding('utf8');`,
+        `process.stdin.on('data', chunk => {`,
+        `  buf += chunk;`,
+        `  const lines = buf.split('\\n');`,
+        `  buf = lines.pop() ?? '';`,
+        `  for (const line of lines) {`,
+        `    const trimmed = line.trim();`,
+        `    if (!trimmed) continue;`,
+        `    const msg = JSON.parse(trimmed);`,
+        `    if (msg.method === 'initialize') {`,
+        `      process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: '2024-11-05', capabilities: { tools: {} }, serverInfo: { name: 'stub', version: '1.0.0' } } }) + '\\n');`,
+        `    } else if (msg.method === 'tools/list') {`,
+        `      process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { tools: [] } }) + '\\n');`,
+        `    }`,
+        `  }`,
+        `});`,
+      ].join('\n'),
+      'utf8',
+    );
+
+    const d = await startDaemon({
+      workspaceRoot: dir,
+      secrets: memoryStore(),
+      env,
+    });
+    try {
+      const added = await callRpc<{ connected: boolean }>(d.url, d.token, 'mcp.add', {
+        id: 'env-probe',
+        name: 'Env Probe MCP',
+        transport: 'stdio',
+        command: process.execPath,
+        args: [stubScript],
+        enabled: true,
+        locality: 'local',
+        connectNow: true,
+        env: { VAULT_SCOPED_MCP_TOKEN: 'only-for-this-vault' },
+      });
+      expect(added.ok).toBe(true);
+      expect(added.result?.connected).toBe(true);
+      expect(existsSync(dumpFile)).toBe(true);
+
+      const childEnvKeys = JSON.parse(readFileSync(dumpFile, 'utf8')) as string[];
+      expect(childEnvKeys).toContain('PATH');
+      expect(childEnvKeys).toContain('VAULT_SCOPED_MCP_TOKEN');
+      for (const leakedKey of [
+        'OPENAI_API_KEY',
+        'ANTHROPIC_API_KEY',
+        'GOOGLE_GENERATIVE_AI_API_KEY',
+        'COURTLISTENER_API_TOKEN',
+        'AWS_PROFILE',
+        'GOOGLE_APPLICATION_CREDENTIALS',
+        'GOOGLE_OAUTH_CLIENT_SECRET',
+        'BRAVE_API_KEY',
+      ]) {
+        expect(childEnvKeys).not.toContain(leakedKey);
+      }
+    } finally {
+      await d.stop();
+    }
+  });
+
+  test('B4 & B5 (daemon): vault.create refuses overwrite and copied vault folder is re-keyed on open with zero OAuth bleed', async () => {
+    const sharedSecrets = memoryStore();
+    const dirA = join(tmp, 'orig-client');
+    const created = createVault(
+      {
+        path: dirA,
+        name: 'Orig Client',
+        kind: 'client',
+        defaultLocality: 'local_only',
+        autonomyCeiling: 'L1',
+        credentialScope: 'isolated',
+      },
+      env,
+    );
+
+    const dA = await startDaemon({
+      workspaceRoot: dirA,
+      secrets: sharedSecrets,
+      env,
+      registerInRegistry: true,
+    });
+    try {
+      // B4 via RPC: attempting vault.create over existing dirA returns vault_exists
+      const dup = await callRpc(dA.url, dA.token, 'vault.create', {
+        path: dirA,
+        name: 'Overwrite',
+        kind: 'personal',
+        defaultLocality: 'standard',
+      });
+      expect(dup.ok).toBe(false);
+      expect(dup.code).toBe('vault_exists');
+
+      // Seed OAuth token in Vault A
+      dA.vaultSecrets.set('oauth:google_drive', JSON.stringify({ accessToken: 'vault-a-drive-secret', tokenType: 'Bearer' }));
+    } finally {
+      await dA.stop();
+    }
+
+    // B5: Copy dirA on disk to dirCopy and start a daemon on dirCopy
+    const dirCopy = join(tmp, 'copied-client');
+    cpSync(dirA, dirCopy, { recursive: true });
+    const dCopy = await startDaemon({
+      workspaceRoot: dirCopy,
+      secrets: sharedSecrets,
+      env,
+      registerInRegistry: true,
+    });
+    try {
+      expect(dCopy.vault.id).not.toBe(created.manifest.id);
+      expect(dCopy.vaultSecrets.get('oauth:google_drive')).toBeNull();
+      const conns = await callRpc<ConnectorStatus[]>(dCopy.url, dCopy.token, 'connectors.list');
+      expect(conns.result?.find(c => c.id === 'google_drive')?.connected).toBe(false);
+
+      // Registry preserved BOTH original Vault A and re-keyed Copy
+      const reg = loadVaultRegistry(env);
+      expect(reg.vaults).toHaveLength(2);
+      expect(reg.vaults.some(v => v.id === created.manifest.id && v.path === created.path)).toBe(true);
+      expect(reg.vaults.some(v => v.id === dCopy.vault.id)).toBe(true);
+    } finally {
+      await dCopy.stop();
+    }
+  });
+
+  test('B6: vault.update to credentialScope=isolated immediately removes live shared drivers, refreshes connectors, and aborts active runs', async () => {
+    const legacyDir = join(tmp, 'legacy-upgrade');
+    mkdirSync(legacyDir, { recursive: true });
+
+    const sharedSecrets = memoryStore({
+      openai: 'sk-shared-global-key',
+      courtlistener: 'cl-shared-global-token',
+    });
+    saveCounselConfig(
+      {
+        version: 2,
+        defaultProvider: 'openai/gpt-5',
+        providers: [{ id: 'openai/gpt-5' }],
+        connectors: { courtlistener: true },
+        mcpServers: [],
+      },
+      env,
+    );
+
+    const d = await startDaemon({
+      workspaceRoot: legacyDir,
+      secrets: sharedSecrets,
+      env,
+    });
+    try {
+      // Before update: legacy workspace has openai/gpt-5 and courtlistener connected via shared key/env
+      const infoBefore = await callRpc<{ providers: Array<{ id: string }> }>(d.url, d.token, 'workspace.info');
+      expect(infoBefore.result?.providers.some(p => p.id === 'openai/gpt-5')).toBe(true);
+      const connsBefore = await callRpc<ConnectorStatus[]>(d.url, d.token, 'connectors.list');
+      expect(connsBefore.result?.find(c => c.id === 'courtlistener')?.connected).toBe(true);
+
+      // Register a slow hanging driver to prove active runs are aborted on scope change
+      let runAborted = false;
+      const slowDriver: ProviderDriver = {
+        id: 'openai/slow-test',
+        vendor: 'openai',
+        kind: 'direct',
+        capabilities: {
+          auth: 'apikey',
+          locality: 'cloud',
+          tools: false,
+          caching: false,
+          thinking: false,
+          vision: false,
+          webSearch: false,
+          contextTokens: 32_000,
+        },
+        async *runTurn(req) {
+          await new Promise<void>((_, reject) => {
+            req.signal.addEventListener(
+              'abort',
+              () => {
+                runAborted = true;
+                reject(new Error('aborted'));
+              },
+              { once: true },
+            );
+          });
+          yield { type: 'text', text: 'never' };
+        },
+      };
+      d.engine.router.register(slowDriver);
+
+      const thread = await callRpc<{ id: string }>(d.url, d.token, 'threads.create', {});
+      const runPromise = (async () => {
+        const events = [];
+        for await (const ev of d.engine.runTurn({
+          threadId: thread.result!.id,
+          message: 'Wait until aborted',
+          providerId: 'openai/slow-test',
+        })) {
+          events.push(ev);
+        }
+        return events;
+      })();
+      // Allow the run to enter runTurn and attach its abort listener
+      await new Promise(r => setTimeout(r, 30));
+
+      // Tighten scope live to isolated
+      const updated = await callRpc<{ manifest: VaultManifest }>(d.url, d.token, 'vault.update', {
+        credentialScope: 'isolated',
+      });
+      expect(updated.ok).toBe(true);
+      expect(updated.result?.manifest.credentialScope).toBe('isolated');
+
+      await runPromise;
+      expect(runAborted).toBe(true);
+
+      // Immediately after update (no restart): shared-key drivers are GONE and courtlistener is disconnected
+      const infoAfter = await callRpc<{ providers: Array<{ id: string }> }>(d.url, d.token, 'workspace.info');
+      expect(infoAfter.result?.providers).toEqual([]);
+      expect(d.engine.router.list()).toEqual([]);
+      expect(d.vaultSecrets.get('openai')).toBeNull();
+
+      const connsAfter = await callRpc<ConnectorStatus[]>(d.url, d.token, 'connectors.list');
+      expect(connsAfter.result?.find(c => c.id === 'courtlistener')?.connected).toBe(false);
+    } finally {
+      await d.stop();
+    }
+  });
+
+  test('M1: provenance receipts record effective vault locality floor after vault defaultLocality is tightened', async () => {
+    const dir = join(tmp, 'm1-provenance');
+    createVault(
+      {
+        path: dir,
+        id: 'm1-vault',
+        name: 'M1 Provenance Vault',
+        kind: 'company',
+        defaultLocality: 'standard',
+        credentialScope: 'isolated',
+      },
+      env,
+    );
+
+    const d = await startDaemon({
+      workspaceRoot: dir,
+      secrets: memoryStore(),
+      env,
+    });
+    try {
+      const matter = await callRpc<{ id: string; locality: string }>(d.url, d.token, 'matters.create', {
+        title: 'NDA Provenance Test',
+        locality: 'standard',
+      });
+      expect(matter.ok).toBe(true);
+      expect(matter.result?.locality).toBe('standard');
+
+      // Seed a sample docx inside the matter
+      const origRel = `matters/${matter.result!.id}/originals/sample-nda.docx`;
+      d.engine.workspace.writeBytesExclusive(origRel, createSampleMutualNdaDocx());
+
+      // Now raise the vault privacy floor to local_only
+      const raised = await callRpc(d.url, d.token, 'vault.update', { defaultLocality: 'local_only' });
+      expect(raised.ok).toBe(true);
+
+      // Export a brief and check provenance receipt records effective `local_only`, NOT stale `standard`
+      const exported = await callRpc<{ path: string }>(d.url, d.token, 'documents.exportBrief', {
+        matterId: matter.result!.id,
+        brief: {
+          title: 'NDA Decision Brief',
+          recommendation: 'Sign with minor edits',
+          dealSummary: 'Review of confidentiality obligations.',
+          keyCommercialTerms: [],
+          decisions: [],
+        },
+      });
+      expect(exported.ok).toBe(true);
+
+      const prov = await callRpc<{ receipts: Array<{ receipt: { artifactPath: string; matterLocality?: string } }> }>(
+        d.url,
+        d.token,
+        'documents.provenance',
+        { matterId: matter.result!.id },
+      );
+      expect(prov.ok).toBe(true);
+      const briefReceipt = prov.result?.receipts.find(r => r.receipt.artifactPath === exported.result!.path);
+      expect(briefReceipt?.receipt.matterLocality).toBe('local_only');
     } finally {
       await d.stop();
     }

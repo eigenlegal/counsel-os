@@ -29,7 +29,16 @@ export interface DesktopBridge {
     credentialScope?: CredentialScope;
     path?: string;
     switchNow?: boolean;
-  }) => Promise<{ ok: boolean; canceled?: boolean; manifest?: VaultManifest; workspaceRoot?: string; error?: string }>;
+  }) => Promise<{
+    ok: boolean;
+    canceled?: boolean;
+    alreadyExists?: boolean;
+    openedExisting?: boolean;
+    existingPath?: string;
+    manifest?: VaultManifest;
+    workspaceRoot?: string;
+    error?: string;
+  }>;
   exportVault?: () => Promise<{
     ok: boolean;
     canceled?: boolean;

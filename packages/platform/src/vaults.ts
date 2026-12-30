@@ -1,4 +1,4 @@
-import { createHash } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { copyFileSync, existsSync, mkdirSync, readFileSync, realpathSync } from 'node:fs';
 import { basename, join, resolve } from 'node:path';
 import {
@@ -17,6 +17,38 @@ import { counselHome } from './home';
 
 const SECRET_FIELD_RE = /(key|secret|token|pass|auth|cred|bearer|cookie|session)/i;
 const VAULT_FILE_MODE = { mode: 0o600, dirMode: 0o700 } as const;
+
+export class VaultAlreadyExistsError extends Error {
+  readonly code = 'VAULT_ALREADY_EXISTS' as const;
+  readonly path: string;
+  readonly existing: LoadedVaultManifest;
+
+  constructor(path: string, existing: LoadedVaultManifest) {
+    super(
+      `A vault already exists at "${path}" (${existing.manifest.name}, ${existing.manifest.kind}, ${existing.manifest.defaultLocality}). Open the existing vault instead of overwriting it.`,
+    );
+    this.name = 'VaultAlreadyExistsError';
+    this.path = path;
+    this.existing = existing;
+  }
+}
+
+export class VaultIdCollisionError extends Error {
+  readonly code = 'VAULT_ID_COLLISION' as const;
+  readonly vaultId: string;
+  readonly existingPath: string;
+  readonly attemptedPath: string;
+
+  constructor(vaultId: string, existingPath: string, attemptedPath: string) {
+    super(
+      `Vault ID "${vaultId}" is already in use by a live vault at "${existingPath}". Refusing to share its Keychain namespace with "${attemptedPath}".`,
+    );
+    this.name = 'VaultIdCollisionError';
+    this.vaultId = vaultId;
+    this.existingPath = existingPath;
+    this.attemptedPath = attemptedPath;
+  }
+}
 
 export function vaultsRegistryPath(env: NodeJS.ProcessEnv = process.env): string {
   return join(counselHome(env), 'vaults.json');
@@ -48,6 +80,67 @@ export function slugifyVaultId(raw: string, fallback = 'vault'): string {
     .slice(0, 48);
   const candidate = cleaned && /^[a-z0-9]/.test(cleaned) ? cleaned : fallback;
   return VaultId.parse(candidate);
+}
+
+/**
+ * Generates a unique `VaultId` by appending an 8-hex-char cryptographic random
+ * suffix to the name slug so deleted/recreated vaults with the same name never
+ * reuse an earlier Keychain namespace or inherit stale OAuth tokens.
+ */
+export function generateUniqueVaultId(
+  name: string,
+  existingIds: ReadonlySet<string> = new Set(),
+): string {
+  const slug = slugifyVaultId(name, 'vault').slice(0, 48);
+  for (let attempt = 0; attempt < 32; attempt++) {
+    const suffix = randomBytes(4).toString('hex');
+    const candidate = VaultId.parse(`${slug}-${suffix}`);
+    if (!existingIds.has(candidate.toLowerCase())) return candidate;
+  }
+  return VaultId.parse(`${slug.slice(0, 32)}-${randomBytes(8).toString('hex')}`);
+}
+
+/**
+ * Strips URL userinfo (`user:pass@`), query string (`?token=...`), and fragment
+ * (`#...`) so exported/API manifests never leak inline credentials.
+ */
+export function sanitizeUrlForExport(raw: string): string {
+  try {
+    const u = new URL(raw);
+    u.username = '';
+    u.password = '';
+    u.search = '';
+    u.hash = '';
+    return u.toString();
+  } catch {
+    return raw.replace(/[?#].*$/, '');
+  }
+}
+
+/**
+ * Returns `true` when `dirPath` still exists on disk as a live vault owning `vaultId`.
+ * Used to distinguish a copied vault folder (two live paths sharing one ID) from a
+ * legitimately moved folder (old path no longer exists).
+ */
+function isLiveVaultAtPath(dirPath: string, vaultId: string): boolean {
+  const abs = resolve(dirPath);
+  if (!existsSync(abs)) return false;
+  const canonical = canonicalDirPath(abs);
+  const file = vaultManifestPath(canonical);
+  if (!existsSync(file)) {
+    // Legacy folder without .counsel/vault.json: live if it resolves to the same legacy ID
+    return deriveLegacyVaultId(canonical).toLowerCase() === vaultId.toLowerCase();
+  }
+  try {
+    const raw = JSON.parse(readFileSync(file, 'utf8')) as Record<string, unknown>;
+    if (typeof raw?.['id'] === 'string') {
+      return raw['id'].trim().toLowerCase() === vaultId.toLowerCase();
+    }
+    // Corrupt manifest on disk — fail closed and treat as live collision
+    return true;
+  } catch {
+    return true;
+  }
 }
 
 /**
@@ -191,7 +284,7 @@ export function saveVaultManifest(workspaceRoot: string, manifest: VaultManifest
 
 /**
  * Returns an export-safe copy of `VaultManifest` guaranteed free of any secret-like
- * fields, OAuth tokens, or MCP credentials.
+ * fields, OAuth tokens, MCP CLI args, URL credentials/queries/fragments, or MCP credentials.
  */
 export function sanitizeVaultManifest(manifest: VaultManifest): VaultManifest {
   const parsed = VaultManifest.parse(manifest);
@@ -199,13 +292,23 @@ export function sanitizeVaultManifest(manifest: VaultManifest): VaultManifest {
     const cleanExtra: Record<string, string> = {};
     if (p.extra) {
       for (const [k, v] of Object.entries(p.extra)) {
-        if (!SECRET_FIELD_RE.test(k)) cleanExtra[k] = v;
+        if (!SECRET_FIELD_RE.test(k)) {
+          cleanExtra[k] = /^https?:\/\//i.test(v) ? sanitizeUrlForExport(v) : v;
+        }
       }
     }
     return {
       id: p.id,
-      ...(p.baseURL ? { baseURL: p.baseURL } : {}),
+      ...(p.baseURL ? { baseURL: sanitizeUrlForExport(p.baseURL) } : {}),
       ...(Object.keys(cleanExtra).length > 0 ? { extra: cleanExtra } : {}),
+    };
+  });
+
+  const cleanMcpServers = parsed.mcpServers.map(s => {
+    const { args: _droppedArgs, url, ...rest } = s;
+    return {
+      ...rest,
+      ...(url ? { url: sanitizeUrlForExport(url) } : {}),
     };
   });
 
@@ -222,7 +325,7 @@ export function sanitizeVaultManifest(manifest: VaultManifest): VaultManifest {
     ...(parsed.defaultProvider ? { defaultProvider: parsed.defaultProvider } : {}),
     ...(cleanProviders !== undefined ? { providers: cleanProviders } : {}),
     connectors: { ...parsed.connectors },
-    mcpServers: parsed.mcpServers.map(s => ({ ...s })),
+    mcpServers: cleanMcpServers,
     ...(parsed.createdAt ? { createdAt: parsed.createdAt } : {}),
     ...(parsed.updatedAt ? { updatedAt: parsed.updatedAt } : {}),
   });
@@ -272,7 +375,60 @@ export function saveVaultRegistry(registry: VaultRegistry, env: NodeJS.ProcessEn
   writeFileAtomic(vaultsRegistryPath(env), `${JSON.stringify(parsed, null, 2)}\n`, VAULT_FILE_MODE);
 }
 
-/** Upserts a vault entry into `<counselHome>/vaults.json` (0600). */
+/**
+ * Detects a live Vault ID collision (e.g. a user copied a vault folder on disk so
+ * two live directories share `.counsel/vault.json` with the same `id`).
+ *
+ * When detected, re-keys the newly opened copy to a fresh unique ID (preserving the
+ * original vault's registry row and Keychain credentials untouched). If `.counsel/vault.json`
+ * cannot be persisted, fails closed with `VaultIdCollisionError`.
+ */
+export function ensureUniqueVaultManifest(
+  workspaceRoot: string,
+  loaded: LoadedVaultManifest,
+  env: NodeJS.ProcessEnv = process.env,
+): LoadedVaultManifest {
+  const canonical = canonicalDirPath(workspaceRoot);
+  const reg = loadVaultRegistry(env);
+  const idLower = loaded.manifest.id.toLowerCase();
+  const colliding = reg.vaults.find(
+    v => v.id.toLowerCase() === idLower && canonicalDirPath(v.path) !== canonical && isLiveVaultAtPath(v.path, v.id),
+  );
+  if (!colliding) return loaded;
+
+  const existingIds = new Set(reg.vaults.map(v => v.id.toLowerCase()));
+  existingIds.add(idLower);
+
+  if (loaded.corrupt) {
+    // Do not overwrite a corrupt manifest on disk; isolate its in-memory ID by path hash so it can never read the other vault's Keychain namespace.
+    const fallbackId = deriveLegacyVaultId(canonical);
+    return {
+      ...loaded,
+      manifest: VaultManifest.parse({ ...loaded.manifest, id: fallbackId }),
+    };
+  }
+
+  const freshId = generateUniqueVaultId(loaded.manifest.name, existingIds);
+  if (loaded.existsOnDisk) {
+    try {
+      const saved = saveVaultManifest(canonical, { ...loaded.manifest, id: freshId });
+      return { manifest: saved, existsOnDisk: true };
+    } catch {
+      throw new VaultIdCollisionError(loaded.manifest.id, colliding.path, canonical);
+    }
+  }
+  return {
+    ...loaded,
+    manifest: VaultManifest.parse({ ...loaded.manifest, id: freshId }),
+  };
+}
+
+/**
+ * Upserts a vault entry into `<counselHome>/vaults.json` (0600).
+ * Refuses with `VaultIdCollisionError` if `manifest.id` is already registered to a
+ * different live vault folder on disk (preventing copied folders from clobbering
+ * the original vault's registry row or sharing its Keychain namespace).
+ */
 export function registerVault(
   workspaceRoot: string,
   manifest: VaultManifest,
@@ -281,8 +437,16 @@ export function registerVault(
   const env = opts.env ?? process.env;
   const canonical = canonicalDirPath(workspaceRoot);
   const reg = loadVaultRegistry(env);
+  const idLower = manifest.id.toLowerCase();
+  const liveCollision = reg.vaults.find(
+    v => v.id.toLowerCase() === idLower && canonicalDirPath(v.path) !== canonical && isLiveVaultAtPath(v.path, v.id),
+  );
+  if (liveCollision) {
+    throw new VaultIdCollisionError(manifest.id, liveCollision.path, canonical);
+  }
+
   const now = new Date().toISOString();
-  const existing = reg.vaults.find(v => v.id === manifest.id || canonicalDirPath(v.path) === canonical);
+  const existing = reg.vaults.find(v => v.id.toLowerCase() === idLower || canonicalDirPath(v.path) === canonical);
 
   const entry: VaultRegistryEntry = VaultRegistryEntry.parse({
     id: manifest.id,
@@ -297,7 +461,9 @@ export function registerVault(
     lastOpenedAt: opts.setActive ? now : existing?.lastOpenedAt ?? now,
   });
 
-  const nextVaults = reg.vaults.filter(v => v.id !== entry.id && canonicalDirPath(v.path) !== canonical);
+  const nextVaults = reg.vaults.filter(
+    v => v.id.toLowerCase() !== entry.id.toLowerCase() && canonicalDirPath(v.path) !== canonical,
+  );
   nextVaults.push(entry);
   nextVaults.sort((a, b) => a.name.localeCompare(b.name));
 
@@ -331,29 +497,49 @@ export interface CreateVaultInput {
 /**
  * Creates a sovereign vault folder, writes `.counsel/vault.json` (0600), ensures
  * standard subfolders exist, and registers the vault in `<counselHome>/vaults.json`.
+ *
+ * Refuses with `VaultAlreadyExistsError` if `.counsel/vault.json` already exists at
+ * the target path so creating a vault can never silently overwrite an existing
+ * vault's privacy floor, providers, or manifest.
  */
 export function createVault(
   input: CreateVaultInput,
   env: NodeJS.ProcessEnv = process.env,
 ): { manifest: VaultManifest; path: string; registry: VaultRegistry } {
   const absPath = resolve(input.path);
+  const preCanonical = existsSync(absPath) ? realpathSync(absPath) : absPath;
+  if (existsSync(vaultManifestPath(preCanonical))) {
+    const existing = loadVaultManifest(preCanonical);
+    throw new VaultAlreadyExistsError(preCanonical, existing);
+  }
+
   mkdirSync(absPath, { recursive: true, mode: 0o700 });
   const canonical = realpathSync(absPath);
-
-  for (const sub of ['practice/library', 'practice/authorities', 'counterparties', 'matters', '.counsel/backups']) {
-    mkdirSync(join(canonical, sub), { recursive: true, mode: 0o700 });
+  if (existsSync(vaultManifestPath(canonical))) {
+    const existing = loadVaultManifest(canonical);
+    throw new VaultAlreadyExistsError(canonical, existing);
   }
 
   const reg = loadVaultRegistry(env);
-  let id = input.id ? VaultId.parse(input.id) : slugifyVaultId(input.name, 'vault');
-  if (!input.id) {
-    let suffix = 2;
-    while (reg.vaults.some(v => v.id.toLowerCase() === id.toLowerCase() && canonicalDirPath(v.path) !== canonical)) {
-      id = VaultId.parse(`${slugifyVaultId(input.name, 'vault').slice(0, 48)}-${suffix}`);
-      suffix += 1;
+  const existingIds = new Set(reg.vaults.map(v => v.id.toLowerCase()));
+  let id: string;
+  if (input.id) {
+    id = VaultId.parse(input.id);
+    const colliding = reg.vaults.find(
+      v => v.id.toLowerCase() === id.toLowerCase() && canonicalDirPath(v.path) !== canonical && isLiveVaultAtPath(v.path, v.id),
+    );
+    if (colliding) {
+      throw new VaultIdCollisionError(id, colliding.path, canonical);
     }
-  } else if (reg.vaults.some(v => v.id.toLowerCase() === id.toLowerCase() && canonicalDirPath(v.path) !== canonical)) {
-    throw new Error(`Vault ID "${id}" is already registered at another path.`);
+    if (reg.vaults.some(v => v.id.toLowerCase() === id.toLowerCase() && canonicalDirPath(v.path) !== canonical)) {
+      throw new Error(`Vault ID "${id}" is already registered at another path.`);
+    }
+  } else {
+    id = generateUniqueVaultId(input.name, existingIds);
+  }
+
+  for (const sub of ['practice/library', 'practice/authorities', 'counterparties', 'matters', '.counsel/backups']) {
+    mkdirSync(join(canonical, sub), { recursive: true, mode: 0o700 });
   }
 
   const kind = input.kind ?? 'personal';

@@ -33,6 +33,25 @@ export class ConnectorRegistry {
     }
   }
 
+  /** Effective environment scoped to the active vault (never raw process.env if overridden). */
+  getEnv(): NodeJS.ProcessEnv {
+    return this.opts.env ?? process.env;
+  }
+
+  /** Rebuilds connector env, credentials, and toggles in place (e.g. on live vault scope change). */
+  reconfigure(next: ConnectorRegistryOptions): void {
+    this.opts.env = next.env;
+    this.opts.courtListenerToken = next.courtListenerToken?.trim() || undefined;
+    this.opts.googleDriveConnected = next.googleDriveConnected;
+    this.opts.microsoft365Connected = next.microsoft365Connected;
+    this.opts.webSearch = next.webSearch ? { ...next.webSearch } : {};
+    if (next.initialEnabled) {
+      for (const [k, v] of Object.entries(next.initialEnabled)) {
+        if (this.enabled.has(k)) this.enabled.set(k, v);
+      }
+    }
+  }
+
   setCourtListenerToken(token: string | undefined): void {
     this.opts.courtListenerToken = token?.trim() || undefined;
   }

@@ -75,6 +75,7 @@ import {
   counselHome,
   createVault,
   createVaultSecretStore,
+  ensureUniqueVaultManifest,
   ExternalMcpServerEntry,
   keyIdFor,
   loadCounselConfig,
@@ -86,6 +87,7 @@ import {
   sanitizeVaultManifest,
   saveCounselConfig,
   saveVaultManifest,
+  VaultAlreadyExistsError,
   writeFileAtomic,
   type LoadedVaultManifest,
   type SecretStore,
@@ -96,6 +98,7 @@ import {
   normalizeOllamaBaseURL,
   parseProviderId,
   probeProviders,
+  VENDOR_CATALOG,
   type ProviderDriver,
 } from '@counsel-os/providers';
 import {
@@ -154,24 +157,42 @@ interface WsData {
   authTimer?: ReturnType<typeof setTimeout>;
 }
 
-const ISOLATED_ENV_CREDENTIAL_KEYS = new Set([
-  'OPENAI_API_KEY',
-  'ANTHROPIC_API_KEY',
+const ISOLATED_ENV_CREDENTIAL_KEYS: ReadonlySet<string> = new Set([
+  // Derive every hosted/enterprise provider key directly from VENDOR_CATALOG so names can never drift.
+  ...VENDOR_CATALOG.map(v => v.keyEnv).filter((k): k is string => Boolean(k)),
+  // Common provider/SDK aliases
   'GEMINI_API_KEY',
   'GOOGLE_API_KEY',
-  'OPENROUTER_API_KEY',
-  'MISTRAL_API_KEY',
-  'GROQ_API_KEY',
-  'XAI_API_KEY',
-  'DEEPSEEK_API_KEY',
-  'AZURE_OPENAI_API_KEY',
+  'AZURE_API_KEY',
+  // AWS Bedrock / SigV4 credentials and profile/region selectors
   'AWS_ACCESS_KEY_ID',
   'AWS_SECRET_ACCESS_KEY',
   'AWS_SESSION_TOKEN',
+  'AWS_PROFILE',
+  'AWS_DEFAULT_PROFILE',
+  'AWS_SHARED_CREDENTIALS_FILE',
+  'AWS_CONFIG_FILE',
+  'AWS_WEB_IDENTITY_TOKEN_FILE',
+  'AWS_BEARER_TOKEN_BEDROCK',
+  'AWS_REGION',
+  'AWS_DEFAULT_REGION',
+  // Google Cloud / Vertex AI credentials and project selectors
+  'GOOGLE_APPLICATION_CREDENTIALS',
+  'GOOGLE_CLOUD_PROJECT',
+  'GCLOUD_PROJECT',
+  'CLOUDSDK_CORE_PROJECT',
+  'GOOGLE_VERTEX_API_KEY',
+  // Primary-law & web-search connector credentials
+  'COURTLISTENER_API_TOKEN',
   'COURTLISTENER_TOKEN',
   'BRAVE_API_KEY',
   'TAVILY_API_KEY',
   'EXA_API_KEY',
+  // Cloud OAuth client credentials (isolated vaults must configure their own vault-scoped OAuth apps)
+  'GOOGLE_OAUTH_CLIENT_ID',
+  'GOOGLE_OAUTH_CLIENT_SECRET',
+  'MICROSOFT_OAUTH_CLIENT_ID',
+  'MICROSOFT_OAUTH_CLIENT_SECRET',
 ]);
 
 /**
@@ -265,7 +286,10 @@ export function loadPersistedRuntimeConfig(
       exaApiKey: secrets.get('exa') ?? undefined,
     },
   });
-  const mcpManager = new ExternalMcpManager(mcpServers, secrets);
+  const mcpManager = new ExternalMcpManager(mcpServers, secrets, {
+    baseEnv: effectiveEnv,
+    isolated: vault?.manifest.credentialScope === 'isolated',
+  });
   return {
     drivers,
     ...(defaultProviderCandidate && drivers.some(d => d.id === defaultProviderCandidate)
@@ -277,7 +301,8 @@ export function loadPersistedRuntimeConfig(
 }
 
 /**
- * Loads `.counsel/vault.json`, wraps the Keychain store in a vault-scoped store,
+ * Loads `.counsel/vault.json`, detects & re-keys any live Vault ID collision
+ * (e.g. a copied vault folder), wraps the Keychain store in a vault-scoped store,
  * and resolves persisted providers/connectors/MCP servers for CLI or daemon use.
  */
 export function loadWorkspaceRuntime(
@@ -290,7 +315,7 @@ export function loadWorkspaceRuntime(
   effectiveEnv: NodeJS.ProcessEnv;
   persisted: ReturnType<typeof loadPersistedRuntimeConfig>;
 } {
-  const vaultState = loadVaultManifest(workspaceRoot);
+  const vaultState = ensureUniqueVaultManifest(workspaceRoot, loadVaultManifest(workspaceRoot), env);
   const rawSecrets = baseSecrets ?? openSecretStore({ env });
   const vaultSecrets = createVaultSecretStore(rawSecrets, {
     vaultId: vaultState.manifest.id,
@@ -523,12 +548,19 @@ export async function dispatchRpc(
             defaultProvider: z.string().trim().min(1).optional(),
           })
           .parse(req.params);
-        const created = createVault(input, env);
-        return ok({
-          manifest: sanitizeVaultManifest(created.manifest),
-          path: created.path,
-          registry: created.registry,
-        });
+        try {
+          const created = createVault(input, env);
+          return ok({
+            manifest: sanitizeVaultManifest(created.manifest),
+            path: created.path,
+            registry: created.registry,
+          });
+        } catch (err) {
+          if (err instanceof VaultAlreadyExistsError) {
+            return fail('vault_exists', err.message);
+          }
+          throw err;
+        }
       }
 
       case 'vault.update': {
@@ -546,6 +578,11 @@ export async function dispatchRpc(
           .parse(req.params);
 
         const prev = vaultState.manifest;
+        const wasOnDisk = vaultState.existsOnDisk;
+        const prevScope = prev.credentialScope;
+        const nextScope = patch.credentialScope ?? prevScope;
+        const isolatingLegacy = !wasOnDisk && nextScope === 'isolated';
+
         const nextCandidate: VaultManifest = {
           ...prev,
           ...(patch.name !== undefined ? { name: patch.name } : {}),
@@ -562,15 +599,17 @@ export async function dispatchRpc(
             : patch.defaultActor !== undefined
               ? { defaultActor: patch.defaultActor }
               : {}),
-          ...(patch.credentialScope !== undefined ? { credentialScope: patch.credentialScope } : {}),
+          credentialScope: nextScope,
           ...(patch.defaultProvider === null
             ? { defaultProvider: undefined }
             : patch.defaultProvider !== undefined
               ? { defaultProvider: patch.defaultProvider }
               : {}),
-          // Snapshot active connectors/MCP servers when upgrading a legacy folder to .counsel/vault.json
-          connectors: vaultState.existsOnDisk ? prev.connectors : connectors.snapshot(),
-          mcpServers: vaultState.existsOnDisk ? prev.mcpServers : mcpManager.snapshot(),
+          // When upgrading a legacy workspace directly to `isolated`, never copy global
+          // providers or global MCP servers into the newly isolated vault manifest.
+          ...(isolatingLegacy ? { providers: [], defaultProvider: undefined } : {}),
+          connectors: wasOnDisk ? prev.connectors : connectors.snapshot(),
+          mcpServers: wasOnDisk ? prev.mcpServers : isolatingLegacy ? [] : mcpManager.snapshot(),
         };
 
         const saved = saveVaultManifest(engine.workspace.root, nextCandidate);
@@ -578,6 +617,44 @@ export async function dispatchRpc(
         vaultState.existsOnDisk = true;
         vaultState.corrupt = false;
         engine.setWorkspaceLocality(saved.defaultLocality);
+
+        // On any credentialScope transition (e.g. shared_local_only -> isolated),
+        // immediately abort in-flight runs/batches/evals and rebuild live drivers,
+        // connectors, and external MCP connections under the new scope so shared
+        // credentials cannot survive in memory until restart (B6).
+        if (prevScope !== saved.credentialScope || isolatingLegacy) {
+          engine.abortAllRuns(`vault credential scope changed to ${saved.credentialScope}`);
+          for (const ac of activeBatches.values()) {
+            ac.abort(new Error(`vault credential scope changed to ${saved.credentialScope}`));
+          }
+          activeBatches.clear();
+          for (const ac of activeEvalRuns.values()) {
+            ac.abort(new Error(`vault credential scope changed to ${saved.credentialScope}`));
+          }
+          activeEvalRuns.clear();
+
+          const nextEffectiveEnv = envForVault(env, vaultState);
+          const rebuilt = loadPersistedRuntimeConfig(secrets, env, vaultState);
+          engine.router.replaceAll(rebuilt.drivers, rebuilt.defaultProviderId ?? null);
+          connectors.reconfigure({
+            env: nextEffectiveEnv,
+            initialEnabled: saved.connectors,
+            courtListenerToken: secrets.get('courtlistener') ?? undefined,
+            googleDriveConnected: Boolean(secrets.get('oauth:google_drive')),
+            microsoft365Connected: Boolean(secrets.get('oauth:microsoft_365')),
+            webSearch: {
+              braveApiKey: secrets.get('brave') ?? undefined,
+              tavilyApiKey: secrets.get('tavily') ?? undefined,
+              exaApiKey: secrets.get('exa') ?? undefined,
+            },
+          });
+          await mcpManager.reload(saved.mcpServers, {
+            baseEnv: nextEffectiveEnv,
+            isolated: saved.credentialScope === 'isolated',
+          });
+          broadcast({ event: 'connector.updated', payload: connectors.list() });
+        }
+
         if (registerInRegistry || env['COUNSEL_OS_HOME']) {
           registerVault(engine.workspace.root, saved, { env });
         }
@@ -1456,7 +1533,7 @@ export async function dispatchRpc(
         const envKey = input.id === 'google_drive' ? 'GOOGLE_OAUTH_CLIENT_ID' : 'MICROSOFT_OAUTH_CLIENT_ID';
         const secretEnvKey =
           input.id === 'google_drive' ? 'GOOGLE_OAUTH_CLIENT_SECRET' : 'MICROSOFT_OAUTH_CLIENT_SECRET';
-        const clientId = input.clientId ?? secrets.get(`oauth_client:${input.id}`) ?? env[envKey];
+        const clientId = input.clientId ?? secrets.get(`oauth_client:${input.id}`) ?? effectiveEnv[envKey];
         if (!clientId) {
           return fail(
             'missing_client_id',
@@ -1464,7 +1541,8 @@ export async function dispatchRpc(
           );
         }
         if (input.clientId) secrets.set(`oauth_client:${input.id}`, input.clientId);
-        const clientSecret = input.clientSecret ?? secrets.get(`oauth_secret:${input.id}`) ?? env[secretEnvKey];
+        const clientSecret =
+          input.clientSecret ?? secrets.get(`oauth_secret:${input.id}`) ?? effectiveEnv[secretEnvKey];
         if (input.clientSecret) secrets.set(`oauth_secret:${input.id}`, input.clientSecret);
         const tenant = input.tenant ?? 'common';
         const redirectUri = `${getBaseUrl()}/oauth/callback`;
@@ -1501,7 +1579,7 @@ export async function dispatchRpc(
         if (!connectors.isEnabled(input.id)) {
           return fail('connector_disabled', `Connector "${input.id}" is disabled.`);
         }
-        const token = await getValidCloudAccessToken(input.id, secrets, connectors, env);
+        const token = await getValidCloudAccessToken(input.id, secrets, connectors, effectiveEnv);
         const files =
           input.id === 'google_drive'
             ? await listDriveFiles(token, { query: input.query, limit: input.limit })
@@ -1534,7 +1612,7 @@ export async function dispatchRpc(
         if (policy.locality === 'local_only') {
           return fail('privacy_violation', 'Cloud connectors are paused for Local Only matters.');
         }
-        const token = await getValidCloudAccessToken(input.id, secrets, connectors, env);
+        const token = await getValidCloudAccessToken(input.id, secrets, connectors, effectiveEnv);
         let bytes: Uint8Array;
         let finalName = input.name;
         if (input.id === 'google_drive') {
@@ -1768,7 +1846,12 @@ export async function dispatchRpc(
         }
         let provenanceWarning: string | undefined;
         try {
-          const m = engine.db.getMatter(info.matterId);
+          const effectiveLocality = resolveMatterPolicyLive(
+            engine.db,
+            engine.workspace,
+            info.matterId,
+            engine.getWorkspaceLocality(),
+          ).locality;
           const qaErrs = pkgRes.qa.findings.filter(f => f.severity === 'error').length;
           recordProvenanceReceipt(engine.workspace, {
             matterId: info.matterId,
@@ -1778,7 +1861,7 @@ export async function dispatchRpc(
             sourceInputs: [{ path: normalizedOrig, bytes: origBytes }],
             tool: 'documents.executionPackage',
             author: input.author,
-            matterLocality: m?.locality,
+            matterLocality: effectiveLocality,
             gates: {
               appliedEdits: pkgRes.applied,
               skippedEdits: pkgRes.skipped.length,
@@ -1795,7 +1878,7 @@ export async function dispatchRpc(
             sourceInputs: [{ path: normalizedOrig, bytes: origBytes }],
             tool: 'documents.executionPackage',
             author: input.author,
-            matterLocality: m?.locality,
+            matterLocality: effectiveLocality,
             gates: {
               appliedEdits: pkgRes.applied,
               skippedEdits: pkgRes.skipped.length,
@@ -1859,13 +1942,19 @@ export async function dispatchRpc(
         engine.workspace.writeBytesExclusive(targetPath, pdfBytes);
         let provenanceWarning: string | undefined;
         try {
+          const effectiveLocality = resolveMatterPolicyLive(
+            engine.db,
+            engine.workspace,
+            matter.id,
+            engine.getWorkspaceLocality(),
+          ).locality;
           recordProvenanceReceipt(engine.workspace, {
             matterId: matter.id,
             artifactPath: targetPath,
             artifactKind: 'brief',
             artifactBytes: pdfBytes,
             tool: 'documents.exportBrief',
-            matterLocality: matter.locality,
+            matterLocality: effectiveLocality,
           });
         } catch (err) {
           provenanceWarning = `Audit receipt not saved: ${err instanceof Error ? err.message : String(err)}`;
@@ -2069,7 +2158,12 @@ export async function dispatchRpc(
         let provenanceWarning: string | undefined;
         if (info.matterId) {
           try {
-            const m = engine.db.getMatter(info.matterId);
+            const effectiveLocality = resolveMatterPolicyLive(
+              engine.db,
+              engine.workspace,
+              info.matterId,
+              engine.getWorkspaceLocality(),
+            ).locality;
             recordProvenanceReceipt(engine.workspace, {
               matterId: info.matterId,
               artifactPath: finalPath,
@@ -2078,7 +2172,7 @@ export async function dispatchRpc(
               sourceInputs: [{ path: normalizedOrig, bytes: origBytes }],
               tool: 'documents.redline',
               author: input.author,
-              matterLocality: m?.locality,
+              matterLocality: effectiveLocality,
               gates: { appliedEdits: res.applied.length, skippedEdits: res.skipped.length },
             });
           } catch (err) {
@@ -2113,7 +2207,12 @@ export async function dispatchRpc(
         const info = engine.workspace.classifyPath(finalPath);
         if (info.matterId) {
           try {
-            const m = engine.db.getMatter(info.matterId);
+            const effectiveLocality = resolveMatterPolicyLive(
+              engine.db,
+              engine.workspace,
+              info.matterId,
+              engine.getWorkspaceLocality(),
+            ).locality;
             recordProvenanceReceipt(engine.workspace, {
               matterId: info.matterId,
               artifactPath: finalPath,
@@ -2125,7 +2224,7 @@ export async function dispatchRpc(
               ],
               tool: 'documents.compare',
               author: input.author,
-              matterLocality: m?.locality,
+              matterLocality: effectiveLocality,
             });
           } catch (err) {
             provenanceWarning = `Audit receipt not saved: ${err instanceof Error ? err.message : String(err)}`;

@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
-import { existsSync, mkdirSync, mkdtempSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, mkdtempSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { CredentialScope } from '@counsel-os/contracts';
@@ -7,13 +7,19 @@ import {
   createVault,
   createVaultSecretStore,
   deriveLegacyVaultId,
+  ensureUniqueVaultManifest,
   isStrictlyVaultScopedKey,
   loadVaultManifest,
   loadVaultRegistry,
   memoryStore,
+  registerVault,
   removeVaultFromRegistry,
   resolveVaultRef,
+  sanitizeUrlForExport,
   sanitizeVaultManifest,
+  saveVaultManifest,
+  VaultAlreadyExistsError,
+  VaultIdCollisionError,
   vaultManifestPath,
   vaultSecretKey,
   vaultsRegistryPath,
@@ -142,18 +148,110 @@ describe('vault registry and manifest persistence', () => {
       env,
     );
 
-    expect(created.manifest.id).toBe('northstar-holdings');
+    expect(created.manifest.id).toMatch(/^northstar-holdings-[0-9a-f]{8}$/);
     expect(created.manifest.kind).toBe('company');
     expect(created.manifest.defaultLocality).toBe('local_only');
     expect(statSync(vaultManifestPath(companyDir)).mode & 0o777).toBe(0o600);
     expect(statSync(vaultsRegistryPath(env)).mode & 0o777).toBe(0o600);
 
-    expect(resolveVaultRef('northstar-holdings', env)?.path).toBe(created.path);
-    expect(resolveVaultRef('Northstar Holdings', env)?.id).toBe('northstar-holdings');
+    expect(resolveVaultRef(created.manifest.id, env)?.path).toBe(created.path);
+    expect(resolveVaultRef('Northstar Holdings', env)?.id).toBe(created.manifest.id);
     expect(loadVaultRegistry(env).vaults).toHaveLength(1);
 
-    expect(removeVaultFromRegistry('northstar-holdings', env)).toBe(true);
+    expect(removeVaultFromRegistry(created.manifest.id, env)).toBe(true);
     expect(loadVaultRegistry(env).vaults).toHaveLength(0);
+  });
+
+  test('B4: createVault refuses to overwrite an existing .counsel/vault.json and preserves its privacy floor', () => {
+    const dir = join(tmp, 'existing-client-vault');
+    const original = createVault(
+      {
+        path: dir,
+        name: 'Strict Client Vault',
+        kind: 'client',
+        defaultLocality: 'local_only',
+        autonomyCeiling: 'L1',
+        credentialScope: 'isolated',
+      },
+      env,
+    );
+    saveVaultManifest(dir, {
+      ...original.manifest,
+      providers: [{ id: 'ollama/qwen3:14b' }],
+    });
+
+    expect(() =>
+      createVault(
+        {
+          path: dir,
+          name: 'Accidental Overwrite',
+          kind: 'personal',
+          defaultLocality: 'standard',
+          autonomyCeiling: 'L2',
+        },
+        env,
+      ),
+    ).toThrow(VaultAlreadyExistsError);
+
+    const after = loadVaultManifest(dir);
+    expect(after.manifest.id).toBe(original.manifest.id);
+    expect(after.manifest.kind).toBe('client');
+    expect(after.manifest.defaultLocality).toBe('local_only');
+    expect(after.manifest.autonomyCeiling).toBe('L1');
+    expect(after.manifest.providers).toEqual([{ id: 'ollama/qwen3:14b' }]);
+  });
+
+  test('B5: generated vault IDs include a random suffix so recreated vaults never inherit old OAuth tokens', () => {
+    const base = memoryStore();
+    const dirA = join(tmp, 'acme-first');
+    const dirB = join(tmp, 'acme-second');
+
+    const first = createVault({ path: dirA, name: 'Acme Legal', kind: 'company' }, env);
+    const storeA = createVaultSecretStore(base, { vaultId: first.manifest.id, credentialScope: 'isolated' });
+    storeA.set('oauth:google_drive', '{"accessToken":"first-vault-drive-token"}');
+
+    // Simulate lost/removed registry row
+    removeVaultFromRegistry(first.manifest.id, env);
+
+    const second = createVault({ path: dirB, name: 'Acme Legal', kind: 'company' }, env);
+    expect(second.manifest.id).not.toBe(first.manifest.id);
+    expect(second.manifest.id).toMatch(/^acme-legal-[0-9a-f]{8}$/);
+
+    const storeB = createVaultSecretStore(base, { vaultId: second.manifest.id, credentialScope: 'isolated' });
+    expect(storeB.get('oauth:google_drive')).toBeNull();
+  });
+
+  test('B5: copied vault folder triggers live ID collision; registerVault refuses and ensureUniqueVaultManifest re-keys the copy', () => {
+    const dirA = join(tmp, 'orig-vault');
+    const dirCopy = join(tmp, 'copied-vault');
+
+    const original = createVault({ path: dirA, name: 'Original Co', kind: 'company' }, env);
+    cpSync(dirA, dirCopy, { recursive: true });
+
+    // Direct registration of the copy with the colliding ID MUST fail and preserve the original row
+    expect(() => registerVault(dirCopy, original.manifest, { env })).toThrow(VaultIdCollisionError);
+    const regBefore = loadVaultRegistry(env);
+    expect(regBefore.vaults).toHaveLength(1);
+    expect(regBefore.vaults[0]?.path).toBe(original.path);
+
+    // Opening the copy via ensureUniqueVaultManifest re-keys the copy without touching the original
+    const resolvedCopy = ensureUniqueVaultManifest(dirCopy, loadVaultManifest(dirCopy), env);
+    expect(resolvedCopy.manifest.id).not.toBe(original.manifest.id);
+    expect(loadVaultManifest(dirCopy).manifest.id).toBe(resolvedCopy.manifest.id);
+    expect(loadVaultManifest(dirA).manifest.id).toBe(original.manifest.id);
+
+    // Registering the re-keyed copy keeps BOTH vaults distinct in vaults.json
+    const regAfter = registerVault(dirCopy, resolvedCopy.manifest, { env });
+    expect(regAfter.vaults).toHaveLength(2);
+    expect(regAfter.vaults.some(v => v.id === original.manifest.id && v.path === original.path)).toBe(true);
+    expect(regAfter.vaults.some(v => v.id === resolvedCopy.manifest.id)).toBe(true);
+
+    // Moving a vault (old path deleted) is NOT treated as a live collision
+    const dirMoved = join(tmp, 'moved-vault');
+    cpSync(dirA, dirMoved, { recursive: true });
+    rmSync(dirA, { recursive: true, force: true });
+    const regMoved = registerVault(dirMoved, original.manifest, { env });
+    expect(regMoved.vaults.find(v => v.id === original.manifest.id)?.path).toContain('moved-vault');
   });
 
   test('corrupt .counsel/vault.json fails closed to local_only + isolated + L1 and creates .bak', () => {
@@ -181,7 +279,7 @@ describe('vault registry and manifest persistence', () => {
     expect(la.manifest.credentialScope).toBe('shared_local_only');
   });
 
-  test('sanitizeVaultManifest strips secret-like keys from provider extra config', () => {
+  test('B3: sanitizeVaultManifest strips secret-like keys, MCP args, and URL userinfo/query/fragment', () => {
     const dir = join(tmp, 'san-vault');
     const { manifest } = createVault({ path: dir, name: 'Clean Vault', kind: 'client' }, env);
     const dirty = {
@@ -189,16 +287,63 @@ describe('vault registry and manifest persistence', () => {
       providers: [
         {
           id: 'azure/gpt-5',
-          baseURL: 'https://example.openai.azure.com',
+          baseURL: 'https://user:secretpass@example.openai.azure.com/v1?api_key=PROV_SECRET#frag1',
           extra: {
             deployment: 'gpt5-prod',
+            endpoint: 'https://u:p@custom.example.com/api?token=EXTRA_URL_SECRET#f',
             apiKey: 'should-be-stripped',
             accessToken: 'should-be-stripped',
           },
         },
       ],
+      mcpServers: [
+        {
+          id: 'stdio-tool',
+          name: 'Local Stdio Tool',
+          transport: 'stdio' as const,
+          command: 'npx',
+          args: ['-y', '@example/mcp', '--api-key', 'STDIO_SECRET_X', '--token=STDIO_INLINE_Y'],
+          enabled: true,
+          locality: 'local' as const,
+          enterpriseApproved: false,
+          mutating: true,
+        },
+        {
+          id: 'http-tool',
+          name: 'Remote HTTP Tool',
+          transport: 'http' as const,
+          url: 'https://mcpuser:mcppass@mcp.example.com/v1/sse?token=HTTP_SECRET_Z#secretfrag',
+          enabled: true,
+          locality: 'cloud' as const,
+          enterpriseApproved: false,
+          mutating: true,
+        },
+      ],
     };
     const clean = sanitizeVaultManifest(dirty);
-    expect(clean.providers?.[0]?.extra).toEqual({ deployment: 'gpt5-prod' });
+    expect(clean.providers?.[0]?.baseURL).toBe('https://example.openai.azure.com/v1');
+    expect(clean.providers?.[0]?.extra).toEqual({
+      deployment: 'gpt5-prod',
+      endpoint: 'https://custom.example.com/api',
+    });
+    expect(clean.mcpServers[0]?.args).toBeUndefined();
+    expect(clean.mcpServers[1]?.url).toBe('https://mcp.example.com/v1/sse');
+
+    const serialized = JSON.stringify(clean);
+    for (const secret of [
+      'secretpass',
+      'PROV_SECRET',
+      'frag1',
+      'EXTRA_URL_SECRET',
+      'should-be-stripped',
+      'STDIO_SECRET_X',
+      'STDIO_INLINE_Y',
+      'mcppass',
+      'HTTP_SECRET_Z',
+      'secretfrag',
+    ]) {
+      expect(serialized).not.toContain(secret);
+    }
+    expect(sanitizeUrlForExport('https://a:b@host.example.com/path?k=v#h')).toBe('https://host.example.com/path');
   });
 });
