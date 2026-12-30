@@ -1041,7 +1041,13 @@ export class StateDb {
 
   search(
     query: string,
-    opts: { kind?: string; matterId?: string; excludeMatterIds?: ReadonlySet<string>; limit?: number } = {},
+    opts: {
+      kind?: string;
+      matterId?: string;
+      excludeMatterIds?: ReadonlySet<string>;
+      excludePaths?: ReadonlySet<string>;
+      limit?: number;
+    } = {},
   ): SearchHit[] {
     const fts = toFtsQuery(query);
     if (!fts) return [];
@@ -1062,6 +1068,16 @@ export class StateDb {
       clauses.push(`(d.matter_id IS NULL OR lower(d.matter_id) NOT IN (${placeholders}))`);
       params.push(...excluded);
     }
+    const excludedPathSet =
+      opts.excludePaths && opts.excludePaths.size > 0
+        ? new Set([...opts.excludePaths].map(p => p.normalize('NFKC').toLowerCase()))
+        : null;
+    if (excludedPathSet && excludedPathSet.size > 0) {
+      const excluded = [...excludedPathSet];
+      const placeholders = excluded.map(() => '?').join(', ');
+      clauses.push(`lower(d.path) NOT IN (${placeholders})`);
+      params.push(...excluded);
+    }
     params.push(limit);
 
     const sql = `
@@ -1075,14 +1091,16 @@ export class StateDb {
       LIMIT ?
     `;
     const rows = this.db.query(sql).all(...params) as Array<Record<string, unknown>>;
-    return rows.map(r => ({
-      path: String(r.path),
-      kind: String(r.kind),
-      matterId: (r.matter_id as string | null) ?? null,
-      title: String(r.title),
-      snippet: String(r.snippet ?? ''),
-      rank: Number(r.rank),
-    }));
+    return rows
+      .filter(r => !excludedPathSet || !excludedPathSet.has(String(r.path).normalize('NFKC').toLowerCase()))
+      .map(r => ({
+        path: String(r.path),
+        kind: String(r.kind),
+        matterId: (r.matter_id as string | null) ?? null,
+        title: String(r.title),
+        snippet: String(r.snippet ?? ''),
+        rank: Number(r.rank),
+      }));
   }
 
   /** Helper for persisting a RunEvent cleanly onto a thread. */

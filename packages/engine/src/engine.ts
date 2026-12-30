@@ -10,6 +10,7 @@ import { ConnectorRegistry } from '@counsel-os/connectors';
 import { assembleSystemPrompt } from '@counsel-os/methodology';
 import {
   ProviderRouter,
+  isProviderAllowedByLocality,
   type ImageAttachment,
   type ProviderDriver,
   type TurnMessage,
@@ -18,6 +19,7 @@ import {
   StateDb,
   WorkspaceStore,
   parseFrontmatter,
+  stricterLocality,
   sweepDocket,
   type DocketReport,
   type MatterRecord,
@@ -25,7 +27,12 @@ import {
   type ThreadRecord,
 } from '@counsel-os/storage';
 import { classifyTaskByRules } from './classify';
-import { buildEngineTools, resolveMatterPolicyLive, type PolicyScopedTool } from './tools';
+import {
+  buildEngineTools,
+  resolveMatterPolicyLive,
+  resolvePracticePathLocality,
+  type PolicyScopedTool,
+} from './tools';
 
 export interface EngineNotification {
   event: string;
@@ -392,9 +399,42 @@ export class CounselEngine {
 
       const history = this.buildTurnMessages(thread.id, input.images);
 
-      const practiceText = this.workspace.exists('practice/practice.md')
-        ? this.workspace.readText('practice/practice.md')
-        : null;
+      // Enforce practice/practice.md frontmatter locality before loading into the system prompt (F1).
+      const practiceLoc = resolvePracticePathLocality(
+        this.workspace,
+        'practice/practice.md',
+        this.workspaceLocality,
+      );
+      const practiceAllowedForDriver = isProviderAllowedByLocality(routed.driver, practiceLoc);
+      let practiceText: string | null = null;
+      const extraSections: Array<{ heading: string; body: string }> = [];
+      let effectivePolicy = policy;
+
+      if (practiceAllowedForDriver) {
+        if (this.workspace.exists('practice/practice.md')) {
+          practiceText = this.workspace.readText('practice/practice.md');
+        }
+        // If Practice is stricter than the thread policy (e.g. local model on a general chat with
+        // local_only Practice), tighten the turn's tool policy so cloud tools cannot exfiltrate it.
+        const tightenedLoc = stricterLocality(policy.locality, practiceLoc);
+        if (tightenedLoc !== policy.locality) {
+          effectivePolicy = { ...policy, locality: tightenedLoc };
+        }
+      } else if (this.workspace.exists('practice/practice.md')) {
+        const locLabel = practiceLoc === 'local_only' ? 'Local Only' : 'Enterprise Cloud Only';
+        const warningEv: RunEvent = {
+          type: 'warning',
+          message: `Your Practice (practice/practice.md) is marked ${locLabel} and was omitted from this ${routed.driver.capabilities.locality} turn. Switch to a ${practiceLoc === 'local_only' ? 'local' : 'local or enterprise'} model to apply your Practice standards.`,
+        };
+        this.db.appendRunEvent(thread.id, runId, warningEv);
+        this.emit('run.event', { threadId: thread.id, runId, event: warningEv });
+        yield { ...warningEv, runId };
+        extraSections.push({
+          heading: 'Your Practice (Withheld for Privacy)',
+          body: `\`practice/practice.md\` is marked \`${practiceLoc}\` and was intentionally omitted from this ${routed.driver.capabilities.locality} model turn. Do not claim to have read Your Practice; tell the lawyer they can switch to a ${practiceLoc === 'local_only' ? 'local' : 'local or enterprise'} model to apply their Practice standards.`,
+        });
+      }
+
       let matterText: string | null = null;
       let counterpartyText: string | null = null;
       if (thread.matterId) {
@@ -412,7 +452,7 @@ export class CounselEngine {
         workspace: this.workspace,
         db: this.db,
         driver: routed.driver,
-        policy,
+        policy: effectivePolicy,
         workspaceLocality: this.workspaceLocality,
         connectors: this.connectors,
         activeMatterId: thread.matterId,
@@ -442,15 +482,16 @@ export class CounselEngine {
         practiceText,
         matterText,
         counterpartyText,
-        policy,
+        policy: effectivePolicy,
         availableTools: tools.map(t => t.name),
+        ...(extraSections.length > 0 ? { extraSections } : {}),
       });
 
       const stream = routed.driver.runTurn({
         system,
         messages: history,
         tools,
-        enableWebSearch: policy.locality === 'standard',
+        enableWebSearch: effectivePolicy.locality === 'standard',
         signal: ac.signal,
       });
       iterator = stream[Symbol.asyncIterator]();

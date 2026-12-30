@@ -810,4 +810,124 @@ describe('@counsel-os/daemon', () => {
       rmSync(wsRoot, { recursive: true, force: true });
     }
   });
+
+  test('playbook import QA regressions: discard mid-run, voice-note leak gate, counterparty-only drop, and post-approval local_only Practice isolation', async () => {
+    const wsRoot = mkdtempSync(join(tmpdir(), 'counsel-v2-daemon-playbook-qa-'));
+    const cloudReqs: Array<{ system: string }> = [];
+    const cloudToolOut: string[] = [];
+
+    const cloudDriver = {
+      id: 'openai/gpt-4o',
+      vendor: 'openai',
+      kind: 'direct' as const,
+      capabilities: {
+        tools: true, caching: false, thinking: false, vision: false, webSearch: true,
+        contextTokens: 128_000, auth: 'apikey' as const, locality: 'cloud' as const,
+      },
+      async *runTurn(req: { system: string; tools: Array<{ name: string; execute: Function }>; signal: AbortSignal }) {
+        cloudReqs.push({ system: req.system });
+        const readTool = req.tools.find(t => t.name === 'workspace_read')!;
+        for (const p of ['practice/practice.md', 'practice/library/qa.md']) {
+          try {
+            cloudToolOut.push(JSON.stringify(await readTool.execute({ path: p }, { signal: req.signal })));
+          } catch (err) {
+            cloudToolOut.push(`DENIED:${p}:${(err as Error).message}`);
+          }
+        }
+        yield { type: 'text' as const, text: 'ok' };
+        yield { type: 'done' as const, output: 'ok', usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } };
+      },
+    };
+
+    const slowLocalDriver = {
+      id: 'ollama/qa-local',
+      vendor: 'ollama',
+      kind: 'direct' as const,
+      capabilities: {
+        tools: true, caching: false, thinking: false, vision: false, webSearch: false,
+        contextTokens: 32_000, auth: 'local' as const, locality: 'local' as const,
+      },
+      async *runTurn(req: { messages: Array<{ content: string }> }) {
+        await new Promise(r => setTimeout(r, 150));
+        const p = JSON.parse(req.messages[0]!.content) as {
+          snippets?: Array<{ refId: string; authorRole: string }>;
+          observations?: Array<{ refIds: string[] }>;
+        };
+        const out = p.snippets
+          ? JSON.stringify({
+              observations: [{ topic: 't', clauseTitle: 'c', ourPosture: 'p', tierSignal: 'green', refIds: [p.snippets[0]!.refId] }],
+            })
+          : JSON.stringify({
+              candidates: [{ topic: 't', title: 'Pos', action: 'add', green: 'g', yellow: 'y', red: 'r', evidenceRefIds: p.observations!.flatMap(o => o.refIds) }],
+              draftingVoiceNote: 'Write as we did for Meridian AI Ltd.',
+            });
+        yield { type: 'text' as const, text: out };
+        yield { type: 'done' as const, output: out, usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } };
+      },
+    };
+
+    const d = await startDaemon({
+      workspaceRoot: wsRoot,
+      drivers: [cloudDriver, slowLocalDriver],
+      defaultProviderId: 'ollama/qa-local',
+      secrets: memoryStore(),
+    });
+    const rpc = async (method: string, params?: unknown) =>
+      (await (await fetch(`${d.url}/rpc`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${d.token}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ id: crypto.randomUUID(), method, params }),
+      })).json()) as { ok: boolean; code?: string; result?: Record<string, unknown> };
+
+    try {
+      // 1. P2 / F3: Discard during a running extraction leaves no staged directory or session.json
+      const sDisc = ((await rpc('playbook.importCreate', { defaultKeepLocalOnly: true })).result as { sessionId: string }).sessionId;
+      await rpc('playbook.importLoadSample', { sessionId: sDisc });
+      await rpc('playbook.importStart', {
+        sessionId: sDisc,
+        config: { ourAuthors: ['Jordan Vance'], keepLocalOnly: true, providerId: 'ollama/qa-local' },
+      });
+      await new Promise(r => setTimeout(r, 50));
+      const disc = await rpc('playbook.importDiscard', { sessionId: sDisc });
+      expect(disc.ok).toBe(true);
+      await new Promise(r => setTimeout(r, 300));
+      expect(existsSync(join(wsRoot, '.counsel', 'playbook-imports', sDisc, 'session.json'))).toBe(false);
+
+      // 2. P7 / F1 (library + practice): After approving a Local Only slip, cloud chat turns never receive the canary
+      const sLib = ((await rpc('playbook.importCreate', { defaultKeepLocalOnly: true })).result as { sessionId: string }).sessionId;
+      await rpc('playbook.importLoadSample', { sessionId: sLib });
+      const libSlip = await rpc('playbook.importCreateSlip', {
+        sessionId: sLib,
+        candidates: [{ id: '1', topic: 't', title: 'Local Lib Rule', action: 'add', green: 'CANARY_LIB_ONLY', yellow: 'y', red: 'r' }],
+        localityResolution: 'upgrade_practice_local_only',
+        targetMode: 'library',
+        librarySlug: 'qa',
+      });
+      expect(libSlip.ok).toBe(true);
+      await rpc('approvals.decide', { id: (libSlip.result!.approval as { id: string }).id, decision: 'approve' });
+
+      const sPrac = ((await rpc('playbook.importCreate', { defaultKeepLocalOnly: true })).result as { sessionId: string }).sessionId;
+      await rpc('playbook.importLoadSample', { sessionId: sPrac });
+      const pracSlip = await rpc('playbook.importCreateSlip', {
+        sessionId: sPrac,
+        candidates: [{ id: '2', topic: 't', title: 'Local Practice Rule', action: 'add', green: 'CANARY_PRAC_ONLY', yellow: 'y', red: 'r' }],
+        localityResolution: 'upgrade_practice_local_only',
+        targetMode: 'practice',
+      });
+      expect(pracSlip.ok).toBe(true);
+      await rpc('approvals.decide', { id: (pracSlip.result!.approval as { id: string }).id, decision: 'approve' });
+
+      const th = d.engine.createThread({ title: 'General' });
+      const evs = [];
+      for await (const ev of d.engine.runTurn({ threadId: th.id, message: 'What are our standards?', providerId: 'openai/gpt-4o' })) {
+        evs.push(ev);
+      }
+      expect(cloudReqs.some(r => r.system.includes('CANARY_PRAC_ONLY') || r.system.includes('CANARY_LIB_ONLY'))).toBe(false);
+      expect(cloudToolOut.some(t => t.includes('CANARY_PRAC_ONLY') || t.includes('CANARY_LIB_ONLY'))).toBe(false);
+      expect(evs.some(e => e.type === 'warning' && /Local Only/i.test(e.message))).toBe(true);
+    } finally {
+      await d.stop();
+      rmSync(wsRoot, { recursive: true, force: true });
+    }
+  });
 });

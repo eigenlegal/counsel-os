@@ -597,5 +597,198 @@ describe('playbook import from past .docx redlines', () => {
     expect(merged).toContain('12-month fee cap.');
     expect(merged).not.toContain('Old 6-month cap.');
     expect(merged).toContain('## Drafting Voice');
+
+    // Bullet heading with colon inside bold (`- **Governing Law:** ...`) is replaced cleanly without blank gaps
+    const bulletMerged = mergePositionsIntoPracticeMarkdown({
+      existingMarkdown: '# Your Practice\n\n## Standard Positions & Deal-Breakers\n\n- **Governing Law:** New York only.\n',
+      candidates: [
+        {
+          id: '2',
+          topic: 'governing_law',
+          title: 'Governing Law',
+          action: 'update_existing',
+          existingHeading: 'Governing Law',
+          green: 'Delaware.',
+          yellow: 'New York.',
+          red: 'Vendor home state.',
+        },
+      ],
+    });
+    expect(bulletMerged).not.toContain('New York only.');
+    expect(bulletMerged).toContain('## Standard Positions & Deal-Breakers\n\n### Governing Law');
+  });
+
+  test('F2, F3, F4, F5 regressions: voice-note leak gate, safe discard mid-run, author attribution enforcement, and library merge', async () => {
+    // ── F4: Counterparty-only refs are dropped; mixed refs count only "ours" docs ──
+    const onlyOtherDriver = {
+      id: 'ollama/other-only',
+      vendor: 'ollama',
+      kind: 'direct' as const,
+      capabilities: {
+        tools: true, caching: false, thinking: false, vision: false, webSearch: false,
+        contextTokens: 32_000, auth: 'local' as const, locality: 'local' as const,
+      },
+      async *runTurn(req: { messages: Array<{ content: string }> }) {
+        const p = JSON.parse(req.messages[0]!.content) as { snippets?: Array<{ refId: string; authorRole: string }> };
+        const other = p.snippets?.find(x => x.authorRole === 'other');
+        const out = JSON.stringify({
+          observations: other
+            ? [{ topic: 't', clauseTitle: 'Counterparty Ask', ourPosture: 'p', tierSignal: 'green', refIds: [other.refId] }]
+            : [],
+        });
+        yield { type: 'text' as const, text: out };
+        yield { type: 'done' as const, output: out, usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } };
+      },
+    };
+    const sF4 = createPlaybookImportSession({ workspace: engine.workspace, db: engine.db, defaultKeepLocalOnly: true });
+    loadSampleRedlinesIntoSession({ workspace: engine.workspace, db: engine.db, sessionId: sF4.sessionId });
+    await expect(
+      runPlaybookExtraction({
+        workspace: engine.workspace,
+        db: engine.db,
+        router: new ProviderRouter([onlyOtherDriver]),
+        sessionId: sF4.sessionId,
+        config: { ourAuthors: ['Jordan Vance'], keepLocalOnly: true },
+      }),
+    ).rejects.toThrow(/No verifiable team positions/i);
+
+    // Mixed refs in Phase B: 1 "ours" doc + multiple "other" refs -> docCount must be 1 (low, unselected)
+    let seenDocs = 0;
+    const mixedDriver = {
+      id: 'ollama/mixed',
+      vendor: 'ollama',
+      kind: 'direct' as const,
+      capabilities: {
+        tools: true, caching: false, thinking: false, vision: false, webSearch: false,
+        contextTokens: 32_000, auth: 'local' as const, locality: 'local' as const,
+      },
+      async *runTurn(req: { messages: Array<{ content: string }> }) {
+        const p = JSON.parse(req.messages[0]!.content) as {
+          snippets?: Array<{ refId: string; authorRole: string }>;
+          observations?: Array<{ refIds: string[] }>;
+        };
+        let out: string;
+        if (p.snippets) {
+          seenDocs += 1;
+          const ours = p.snippets.find(x => x.authorRole === 'ours');
+          const other = p.snippets.find(x => x.authorRole === 'other');
+          // Only doc 1 returns an observation with [ours, other]; docs 2..5 return only [other] (dropped in Phase A)
+          const refIds = seenDocs === 1 && ours ? [ours.refId, ...(other ? [other.refId] : [])] : other ? [other.refId] : [];
+          out = JSON.stringify({
+            observations: refIds.length ? [{ topic: 'cap', clauseTitle: 'Cap', ourPosture: '12m', tierSignal: 'green', refIds }] : [],
+          });
+        } else {
+          out = JSON.stringify({
+            candidates: [
+              {
+                topic: 'cap',
+                title: 'Liability Cap',
+                action: 'add',
+                green: '12 months',
+                yellow: '18 months',
+                red: 'Uncapped',
+                evidenceRefIds: p.observations!.flatMap(o => o.refIds),
+              },
+            ],
+            draftingVoiceNote: 'Write like we did for Meridian AI Ltd. on the Frankfurt pilot.',
+          });
+        }
+        yield { type: 'text' as const, text: out };
+        yield { type: 'done' as const, output: out, usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } };
+      },
+    };
+    const sF2 = createPlaybookImportSession({ workspace: engine.workspace, db: engine.db, defaultKeepLocalOnly: true });
+    loadSampleRedlinesIntoSession({ workspace: engine.workspace, db: engine.db, sessionId: sF2.sessionId });
+    const extracted = await runPlaybookExtraction({
+      workspace: engine.workspace,
+      db: engine.db,
+      router: new ProviderRouter([mixedDriver]),
+      sessionId: sF2.sessionId,
+      config: { ourAuthors: ['Jordan Vance'], keepLocalOnly: true },
+    });
+    expect(extracted.candidates).toHaveLength(1);
+    expect(extracted.candidates[0]!.docCount).toBe(1);
+    expect(extracted.candidates[0]!.confidence).toBe('low');
+    expect(extracted.candidates[0]!.selected).toBe(false);
+
+    // ── F2: draftingVoiceNote scanned during extraction & blocks confirm_anonymized slip ──
+    expect(extracted.draftingVoiceLeakWarnings.length).toBeGreaterThan(0);
+    await expect(
+      createPlaybookImportSlip({
+        workspace: engine.workspace,
+        db: engine.db,
+        sessionId: sF2.sessionId,
+        candidates: extracted.candidates,
+        localityResolution: 'confirm_anonymized',
+        includeDraftingVoiceNote: true,
+      }),
+    ).rejects.toThrow(PrivacyViolationError);
+
+    // Sanitizing draftingVoiceNote passes the leak gate cleanly
+    const cleanSlip = await createPlaybookImportSlip({
+      workspace: engine.workspace,
+      db: engine.db,
+      sessionId: sF2.sessionId,
+      candidates: extracted.candidates,
+      localityResolution: 'confirm_anonymized',
+      includeDraftingVoiceNote: true,
+      draftingVoiceNote: 'Direct, commercial tone.',
+    });
+    expect(cleanSlip.approval.proposedContent).not.toContain('Meridian');
+
+    // ── F3: Discard during an in-flight run never recreates session folder or session.json ──
+    const slowDriver = {
+      id: 'ollama/slow',
+      vendor: 'ollama',
+      kind: 'direct' as const,
+      capabilities: {
+        tools: true, caching: false, thinking: false, vision: false, webSearch: false,
+        contextTokens: 32_000, auth: 'local' as const, locality: 'local' as const,
+      },
+      async *runTurn() {
+        await new Promise(r => setTimeout(r, 200));
+        yield { type: 'text' as const, text: '{"observations":[]}' };
+        yield { type: 'done' as const, output: '{"observations":[]}', usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } };
+      },
+    };
+    const sF3 = createPlaybookImportSession({ workspace: engine.workspace, db: engine.db, defaultKeepLocalOnly: true });
+    loadSampleRedlinesIntoSession({ workspace: engine.workspace, db: engine.db, sessionId: sF3.sessionId });
+    const ac = new AbortController();
+    const runPromise = runPlaybookExtraction({
+      workspace: engine.workspace,
+      db: engine.db,
+      router: new ProviderRouter([slowDriver]),
+      sessionId: sF3.sessionId,
+      config: { ourAuthors: ['Jordan Vance'], keepLocalOnly: true },
+      signal: ac.signal,
+    }).catch(() => null);
+    await new Promise(r => setTimeout(r, 50));
+    expect(discardPlaybookImportSession(engine.workspace, sF3.sessionId)).toBe(true);
+    ac.abort(new Error('discarded'));
+    await runPromise;
+    expect(existsSync(join(root, '.counsel', 'playbook-imports', sF3.sessionId))).toBe(false);
+
+    // ── F5: Library mode merges existing file, keeps stays_local, and cites library path in rationale ──
+    engine.workspace.writeText(
+      'practice/library/nda.md',
+      '---\nstays_local: true\nlocality: local_only\n---\n\n# NDA\n\n### Existing Rule\nKeep me.\n',
+    );
+    const sF5 = createPlaybookImportSession({ workspace: engine.workspace, db: engine.db, defaultKeepLocalOnly: false });
+    loadSampleRedlinesIntoSession({ workspace: engine.workspace, db: engine.db, sessionId: sF5.sessionId });
+    const libSlip = await createPlaybookImportSlip({
+      workspace: engine.workspace,
+      db: engine.db,
+      sessionId: sF5.sessionId,
+      candidates: [{ id: '1', topic: 't', title: 'New Rule', action: 'add', green: 'g', yellow: 'y', red: 'r' }],
+      localityResolution: 'standard',
+      targetMode: 'library',
+      librarySlug: 'nda',
+    });
+    expect(libSlip.approval.targetPath).toBe('practice/library/nda.md');
+    expect(libSlip.approval.proposedContent).toContain('Keep me.');
+    expect(libSlip.approval.proposedContent).toContain('### New Rule');
+    expect(libSlip.approval.proposedContent).toContain('stays_local: true');
+    expect(libSlip.approval.rationale).toContain('practice/library/nda.md');
+    expect(libSlip.approval.rationale).not.toContain('practice/practice.md');
   });
 });

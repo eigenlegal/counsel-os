@@ -1792,6 +1792,35 @@ body,
 .diff-stat-del {
   color: var(--danger);
 }
+.diff-stat-trunc {
+  margin-left: auto;
+  color: var(--brass);
+}
+.diff-preview-footer {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 10px;
+  padding: 6px 10px;
+  background: var(--surface-subtle);
+  border-top: 1px solid var(--border);
+  font-family: var(--font-sans);
+  font-size: 12px;
+  color: var(--ink-secondary);
+}
+.diff-expand-btn {
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--ink);
+  border-radius: var(--radius-xs, 4px);
+  padding: 3px 8px;
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+}
+.diff-expand-btn:hover {
+  background: var(--surface-hover, var(--surface-subtle));
+}
 .diff-preview-body {
   max-height: 300px;
   overflow: auto;

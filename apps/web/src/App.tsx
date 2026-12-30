@@ -85,7 +85,7 @@ interface WorkspaceFile {
 
 interface ChatItem {
   id: string;
-  role: 'user' | 'assistant' | 'error' | 'artifact' | 'citation' | 'tool' | 'card';
+  role: 'user' | 'assistant' | 'error' | 'warning' | 'artifact' | 'citation' | 'tool' | 'card';
   text: string;
   meta?: Record<string, unknown>;
 }
@@ -342,6 +342,8 @@ function eventsToChatItems(
       items.push({ id: `a-${ev.seq}`, role: 'assistant', text: String(ev.payload['content'] ?? '') });
     } else if (ev.type === 'error') {
       items.push({ id: `e-${ev.seq}`, role: 'error', text: String(ev.payload['message'] ?? 'Error') });
+    } else if (ev.type === 'warning') {
+      items.push({ id: `w-${ev.seq}`, role: 'warning', text: String(ev.payload['message'] ?? '') });
     } else if (ev.type === 'artifact') {
       items.push({
         id: `art-${ev.seq}`,
@@ -833,6 +835,8 @@ export function App({ client }: { client: CounselClient }) {
           });
         } else if (ev.type === 'error') {
           buf.items.push({ id: `err-${p.runId}-${buf.items.length}`, role: 'error', text: ev.message ?? 'Run failed' });
+        } else if (ev.type === 'warning' && ev.message) {
+          buf.items.push({ id: `warn-${p.runId}-${buf.items.length}`, role: 'warning', text: ev.message });
         } else if (ev.type === 'artifact') {
           buf.items.push({
             id: `art-${p.runId}-${buf.items.length}`,
@@ -866,6 +870,7 @@ export function App({ client }: { client: CounselClient }) {
                 !item.id.startsWith(`tool-${p.runId}-`) &&
                 !item.id.startsWith(`toolr-${p.runId}-`) &&
                 !item.id.startsWith(`err-${p.runId}-`) &&
+                !item.id.startsWith(`warn-${p.runId}-`) &&
                 !item.id.startsWith(`art-${p.runId}-`) &&
                 !item.id.startsWith(`cit-${p.runId}-`) &&
                 !item.id.startsWith(`card-${p.runId}-`),
@@ -2367,6 +2372,13 @@ export function App({ client }: { client: CounselClient }) {
                         <div key={item.id} className="msg-tool">
                           {item.text}
                         </div>
+                      );
+                    }
+                    if (item.role === 'warning') {
+                      return (
+                        <Card key={item.id} tone="warm" style={{ padding: '8px 12px', fontSize: 12.5 }}>
+                          {item.text}
+                        </Card>
                       );
                     }
                     if (item.role === 'assistant') {

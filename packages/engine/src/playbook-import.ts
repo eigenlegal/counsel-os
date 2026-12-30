@@ -48,7 +48,7 @@ import {
 } from '@counsel-os/storage';
 import { resolvePracticeLocality } from './evals';
 import { addCustomEvalCase, assertCanonicalMatterId } from './rounds';
-import { resolveMatterPolicyLive } from './tools';
+import { parseDocLocalityFromFrontmatter, resolveMatterPolicyLive } from './tools';
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const MAX_CHANGES_PER_DOC = 60;
@@ -88,6 +88,7 @@ interface StoredPlaybookSession {
   providerUsed?: string;
   candidates: PlaybookCandidatePosition[];
   draftingVoiceNote?: string;
+  draftingVoiceLeakWarnings?: string[];
   fileIssues: Array<{ fileId: string; fileName: string; issue: string }>;
   approvalId?: string;
   error?: string;
@@ -159,19 +160,49 @@ function sanitizeDisplayFilename(raw: string): string {
   return (base || 'document.docx').slice(0, 140);
 }
 
-function saveSession(workspace: WorkspaceStore, session: StoredPlaybookSession): void {
+const discardedSessionIds = new Set<string>();
+
+function isSessionDiscardedOrMissing(workspace: WorkspaceStore, sessionId: string): boolean {
+  return discardedSessionIds.has(sessionId) || !existsSync(sessionDir(workspace, sessionId));
+}
+
+function saveSession(
+  workspace: WorkspaceStore,
+  session: StoredPlaybookSession,
+  opts: { create?: boolean } = {},
+): boolean {
   const dir = sessionDir(workspace, session.sessionId);
-  mkdirSync(dir, { recursive: true, mode: 0o700 });
-  try {
-    chmodSync(dir, 0o700);
-  } catch {
-    /* ignore on non-POSIX */
+  if (opts.create) {
+    discardedSessionIds.delete(session.sessionId);
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+    try {
+      chmodSync(dir, 0o700);
+    } catch {
+      /* ignore on non-POSIX */
+    }
+  } else if (isSessionDiscardedOrMissing(workspace, session.sessionId)) {
+    // F3: Never recreate a missing or discarded session directory after discard.
+    return false;
   }
+
   session.updatedAt = new Date().toISOString();
   const target = sessionJsonPath(workspace, session.sessionId);
   const tmp = `${target}.${randomUUID().slice(0, 8)}.tmp`;
-  writeFileSync(tmp, JSON.stringify(session, null, 2), { mode: 0o600 });
-  renameSync(tmp, target);
+  try {
+    writeFileSync(tmp, JSON.stringify(session, null, 2), { mode: 0o600 });
+    if (!opts.create && isSessionDiscardedOrMissing(workspace, session.sessionId)) {
+      rmSync(tmp, { force: true });
+      return false;
+    }
+    renameSync(tmp, target);
+    return true;
+  } catch (err) {
+    rmSync(tmp, { force: true });
+    if (!opts.create && isSessionDiscardedOrMissing(workspace, session.sessionId)) {
+      return false;
+    }
+    throw err;
+  }
 }
 
 function loadSession(workspace: WorkspaceStore, sessionId: string): StoredPlaybookSession {
@@ -526,6 +557,7 @@ function toSessionView(
     ...(session.providerUsed ? { providerUsed: session.providerUsed } : {}),
     candidates: session.candidates,
     ...(session.draftingVoiceNote ? { draftingVoiceNote: session.draftingVoiceNote } : {}),
+    draftingVoiceLeakWarnings: session.draftingVoiceLeakWarnings ?? [],
     fileIssues: session.fileIssues,
     ...(session.approvalId ? { approvalId: session.approvalId } : {}),
     ...(session.error ? { error: session.error } : {}),
@@ -564,7 +596,7 @@ export function createPlaybookImportSession(opts: {
     candidates: [],
     fileIssues: [],
   };
-  saveSession(opts.workspace, session);
+  saveSession(opts.workspace, session, { create: true });
   return toSessionView(opts.workspace, opts.db, session, wsLocality);
 }
 
@@ -625,7 +657,9 @@ function addBytesToSession(opts: {
   let stagedFile: string | undefined;
   if (opts.sourceKind !== 'workspace') {
     const dir = sessionDir(opts.workspace, session.sessionId);
-    mkdirSync(dir, { recursive: true, mode: 0o700 });
+    if (isSessionDiscardedOrMissing(opts.workspace, session.sessionId)) {
+      throw new Error(`Playbook import session not found: ${session.sessionId}`);
+    }
     stagedFile = `${fileId}.docx`;
     writeFileSync(join(dir, stagedFile), bytes, { mode: 0o600 });
   }
@@ -767,7 +801,9 @@ export function removeFileFromPlaybookSession(opts: {
 }
 
 export function discardPlaybookImportSession(workspace: WorkspaceStore, sessionId: string): boolean {
-  const dir = sessionDir(workspace, sessionId);
+  const validId = assertValidSessionId(sessionId);
+  discardedSessionIds.add(validId);
+  const dir = sessionDir(workspace, validId);
   if (!existsSync(dir)) return false;
   rmSync(dir, { recursive: true, force: true });
   return true;
@@ -1053,12 +1089,17 @@ export async function runPlaybookExtraction(opts: {
   session.status = 'running';
   session.providerUsed = driver.id;
   session.candidates = [];
+  session.draftingVoiceNote = undefined;
+  session.draftingVoiceLeakWarnings = [];
   session.fileIssues = [];
   session.error = undefined;
-  saveSession(opts.workspace, session);
+  if (!saveSession(opts.workspace, session)) {
+    throw new Error('Playbook import session was discarded.');
+  }
 
   const ourAuthorsLower = new Set(mergedConfig.ourAuthors.map(a => a.trim().toLowerCase()));
   const snippetByRefId = new Map<string, PlaybookRedlineSnippet>();
+  const snippetRoleByRefId = new Map<string, 'ours' | 'other' | 'all'>();
   const allObservations: PhaseAObservation[] = [];
 
   try {
@@ -1096,6 +1137,7 @@ export async function runPlaybookExtraction(opts: {
       const validFileRefIds = new Set<string>();
       for (const s of selected) {
         validFileRefIds.add(s.refId);
+        snippetRoleByRefId.set(s.refId, s.authorRole);
         snippetByRefId.set(s.refId, {
           refId: s.refId,
           fileId: s.fileId,
@@ -1107,6 +1149,7 @@ export async function runPlaybookExtraction(opts: {
           original: s.original,
           revised: s.revised,
           authors: s.authors,
+          authorRole: s.authorRole,
           ...(s.commentText ? { commentText: s.commentText } : {}),
         });
       }
@@ -1154,6 +1197,12 @@ export async function runPlaybookExtraction(opts: {
           // Deterministic refId validation: only allow refs belonging to THIS document
           const verifiedRefs = [...new Set(obs.refIds.filter(id => validFileRefIds.has(id)))];
           if (verifiedRefs.length === 0) continue;
+          // F4: When includeAllAuthors is false, require at least one "ours" ref per observation
+          // so counterparty-only edits can never become our standard.
+          if (!mergedConfig.includeAllAuthors) {
+            const hasOurs = verifiedRefs.some(id => snippetRoleByRefId.get(id) === 'ours');
+            if (!hasOurs) continue;
+          }
           allObservations.push({
             ...obs,
             refIds: verifiedRefs,
@@ -1255,10 +1304,22 @@ export async function runPlaybookExtraction(opts: {
       const verifiedRefIds = [...new Set(raw.evidenceRefIds.filter(id => snippetByRefId.has(id)))];
       if (verifiedRefIds.length === 0) continue;
 
-      const evidence = verifiedRefIds
-        .map(id => snippetByRefId.get(id)!)
-        .slice(0, 12);
-      const distinctDocs = new Set(evidence.map(e => e.fileId));
+      // F4: Enforce author attribution deterministically in Phase B too.
+      // When includeAllAuthors is false, drop counterparty-only candidates and compute docCount
+      // strictly from "ours" evidence so opposing edits never inflate confidence or selection.
+      const oursRefIds = mergedConfig.includeAllAuthors
+        ? verifiedRefIds
+        : verifiedRefIds.filter(id => snippetRoleByRefId.get(id) === 'ours');
+      if (oursRefIds.length === 0) continue;
+
+      const sortedRefIds = mergedConfig.includeAllAuthors
+        ? verifiedRefIds
+        : [
+            ...oursRefIds,
+            ...verifiedRefIds.filter(id => snippetRoleByRefId.get(id) !== 'ours'),
+          ];
+      const evidence = sortedRefIds.map(id => snippetByRefId.get(id)!).slice(0, 12);
+      const distinctDocs = new Set(oursRefIds.map(id => snippetByRefId.get(id)!.fileId));
       const docCount = distinctDocs.size;
       const confidence = computeConfidence(docCount, raw.conflictNote);
       const singleDealWarning = docCount === 1;
@@ -1288,24 +1349,31 @@ export async function runPlaybookExtraction(opts: {
         docCount,
         singleDealWarning,
         selected: !singleDealWarning,
-        evidenceRefIds: verifiedRefIds,
+        evidenceRefIds: sortedRefIds,
         evidence,
         leakWarnings,
       });
     }
 
     if (verifiedCandidates.length === 0) {
-      throw new Error('Model did not return any candidates backed by verifiable redline references.');
+      throw new Error('Model did not return any candidates backed by verifiable team redline references.');
     }
 
     // Sort: high -> moderate -> low, then docCount descending
     const confRank: Record<PlaybookConfidence, number> = { high: 3, moderate: 2, low: 1 };
     verifiedCandidates.sort((a, b) => confRank[b.confidence] - confRank[a.confidence] || b.docCount - a.docCount);
 
+    const trimmedVoiceNote = synth.draftingVoiceNote?.trim() || undefined;
     session.candidates = verifiedCandidates;
-    session.draftingVoiceNote = synth.draftingVoiceNote?.trim() || undefined;
+    session.draftingVoiceNote = trimmedVoiceNote;
+    // F2: Scan draftingVoiceNote for source identifiers just like candidates.
+    session.draftingVoiceLeakWarnings = trimmedVoiceNote
+      ? scanTextForLeaks(trimmedVoiceNote, sensitiveTerms)
+      : [];
     session.status = 'ready';
-    saveSession(opts.workspace, session);
+    if (!saveSession(opts.workspace, session)) {
+      throw new Error('Playbook import session was discarded.');
+    }
 
     opts.onProgress?.({
       sessionId: session.sessionId,
@@ -1317,10 +1385,13 @@ export async function runPlaybookExtraction(opts: {
 
     return toSessionView(opts.workspace, opts.db, session, wsLocality);
   } catch (err) {
-    const aborted = Boolean(opts.signal?.aborted);
-    session.status = aborted ? 'cancelled' : 'failed';
-    session.error = err instanceof Error ? err.message : String(err);
-    saveSession(opts.workspace, session);
+    // F3: Never recreate or write session.json back to disk if the session was discarded mid-run.
+    if (!isSessionDiscardedOrMissing(opts.workspace, session.sessionId)) {
+      const aborted = Boolean(opts.signal?.aborted);
+      session.status = aborted ? 'cancelled' : 'failed';
+      session.error = err instanceof Error ? err.message : String(err);
+      saveSession(opts.workspace, session);
+    }
     throw err;
   }
 }
@@ -1347,7 +1418,7 @@ function serializeWithFrontmatter(frontmatter: Record<string, unknown>, body: st
   const keys = Object.keys(frontmatter);
   const cleanBody = body.replace(/^\n+/, '');
   if (keys.length === 0) return `${cleanBody.trimEnd()}\n`;
-  const yaml = Bun.YAML.stringify(frontmatter).trimEnd();
+  const yaml = Bun.YAML.stringify(frontmatter, null, 2).trimEnd();
   return `---\n${yaml}\n---\n\n${cleanBody.trimEnd()}\n`;
 }
 
@@ -1421,10 +1492,10 @@ export function mergePositionsIntoPracticeMarkdown(opts: {
         updatedSection = updatedSection.replace(subRe, (_m, lead: string) => `${lead}${block}`);
         replaced = true;
       } else {
-        // 2. Try matching a single-line bullet `- **<Heading>:** ...` or `- <Heading>: ...`
-        const bulletRe = new RegExp(`(^|\\n)-\\s+(?:\\*\\*)?${escaped}(?:\\*\\*)?:[^\\n]*`, 'i');
+        // 2. Try matching a single-line bullet `- **<Heading>:** ...`, `- **<Heading>**: ...`, or `- <Heading>: ...`
+        const bulletRe = new RegExp(`(^|\\n)-\\s+(?:\\*\\*)?${escaped}(?::\\*\\*|\\*\\*:|:)[^\\n]*`, 'i');
         if (bulletRe.test(updatedSection)) {
-          updatedSection = updatedSection.replace(bulletRe, (_m, lead: string) => `${lead}\n${block}`);
+          updatedSection = updatedSection.replace(bulletRe, (_m, lead: string) => `${lead}${block}`);
           replaced = true;
         }
       }
@@ -1448,18 +1519,73 @@ export function mergePositionsIntoPracticeMarkdown(opts: {
   return serializeWithFrontmatter(nextFm, finalBody);
 }
 
-/** Builds a standalone `practice/library/<slug>.md` playbook document when library mode is selected. */
+/**
+ * Builds or merges into a standalone `practice/library/<slug>.md` playbook document (F5).
+ * Preserves existing frontmatter, keeps the strictest locality (`stays_local: true` / `locality`),
+ * preserves existing sections, and updates matching headings or appends new blocks cleanly.
+ */
 export function buildPlaybookLibraryMarkdown(opts: {
   title: string;
   candidates: PlaybookEditableCandidate[];
   staysLocal: boolean;
+  existingMarkdown?: string;
+  minLocality?: MatterLocality;
 }): string {
-  const fm: Record<string, unknown> = opts.staysLocal
-    ? { locality: 'local_only', stays_local: true }
-    : {};
-  const blocks = opts.candidates.map(formatCandidateMarkdownBlock).join('\n\n');
-  const body = `# ${opts.title.trim()}\n\n${blocks}\n`;
-  return serializeWithFrontmatter(fm, body);
+  const hasExisting = Boolean(opts.existingMarkdown?.trim());
+  const { frontmatter, body } = hasExisting
+    ? parseFrontmatter(opts.existingMarkdown!)
+    : { frontmatter: {} as Record<string, unknown>, body: '' };
+
+  const existingLoc = hasExisting
+    ? (parseDocLocalityFromFrontmatter(opts.existingMarkdown!) ?? 'standard')
+    : 'standard';
+  const requestedLoc: MatterLocality = opts.staysLocal
+    ? 'local_only'
+    : (opts.minLocality ?? 'standard');
+  const finalLoc = stricterLocality(existingLoc, requestedLoc);
+
+  const nextFm: Record<string, unknown> = { ...frontmatter };
+  if (finalLoc === 'local_only') {
+    nextFm['locality'] = 'local_only';
+    nextFm['stays_local'] = true;
+  } else if (finalLoc === 'enterprise_only') {
+    nextFm['locality'] = 'enterprise_only';
+  }
+
+  if (!hasExisting) {
+    const blocks = opts.candidates.map(formatCandidateMarkdownBlock).join('\n\n');
+    const newBody = `# ${opts.title.trim()}\n\n${blocks}\n`;
+    return serializeWithFrontmatter(nextFm, newBody);
+  }
+
+  let updatedBody = body.replace(/\r\n/g, '\n').trim();
+  const blocksToAppend: string[] = [];
+
+  for (const cand of opts.candidates) {
+    const block = formatCandidateMarkdownBlock(cand);
+    let replaced = false;
+    if (cand.action === 'update_existing') {
+      const targetHeading = (cand.existingHeading || cand.title).trim();
+      const escaped = escapeRegExp(targetHeading);
+      const subRe = new RegExp(`(^|\\n)###\\s+${escaped}\\s*\\n[\\s\\S]*?(?=\\n###\\s+|\\n##\\s+|$)`, 'i');
+      if (subRe.test(updatedBody)) {
+        updatedBody = updatedBody.replace(subRe, (_m, lead: string) => `${lead}${block}`);
+        replaced = true;
+      } else {
+        const bulletRe = new RegExp(`(^|\\n)-\\s+(?:\\*\\*)?${escaped}(?::\\*\\*|\\*\\*:|:)[^\\n]*`, 'i');
+        if (bulletRe.test(updatedBody)) {
+          updatedBody = updatedBody.replace(bulletRe, (_m, lead: string) => `${lead}${block}`);
+          replaced = true;
+        }
+      }
+    }
+    if (!replaced) {
+      blocksToAppend.push(block);
+    }
+  }
+
+  const parts = [updatedBody, ...blocksToAppend].filter(p => p.trim().length > 0);
+  return serializeWithFrontmatter(nextFm, `${parts.join('\n\n')}\n`);
 }
 
 // ── Golden Benchmark Synthesis ──────────────────────────────────────────────
@@ -1526,6 +1652,7 @@ export async function createPlaybookImportSlip(opts: {
   librarySlug?: string;
   saveToBenchmarks?: boolean;
   includeDraftingVoiceNote?: boolean;
+  draftingVoiceNote?: string;
   workspaceLocality?: MatterLocality;
 }): Promise<{
   approval: ApprovalRequest;
@@ -1542,6 +1669,10 @@ export async function createPlaybookImportSlip(opts: {
 
   const loc = computeEffectiveSessionLocality(opts.workspace, opts.db, session, wsLocality);
 
+  const effectiveVoiceNote = opts.includeDraftingVoiceNote
+    ? (opts.draftingVoiceNote ?? session.draftingVoiceNote)?.trim() || undefined
+    : undefined;
+
   // C2 Privacy Downgrade Gate
   if (loc.requiresLocalityDecision) {
     if (
@@ -1549,12 +1680,12 @@ export async function createPlaybookImportSlip(opts: {
       opts.localityResolution !== 'confirm_anonymized'
     ) {
       throw new PrivacyViolationError(
-        `Past redlines are "${loc.effectiveLocality}" while Your Practice is "${loc.practiceLocality}". Choose either to mark practice.md as Local Only (stays_local: true) or explicitly confirm the generalized positions are anonymized.`,
+        `Past redlines are "${loc.effectiveLocality}" while Your Practice is "${loc.practiceLocality}". Choose either to mark the target Practice file as Local Only (stays_local: true) or explicitly confirm the generalized positions are anonymized.`,
       );
     }
   }
 
-  // Deterministic leak check on submitted edited candidates when keeping standard Practice
+  // Deterministic leak check on submitted edited candidates AND draftingVoiceNote (F2) when keeping standard Practice
   if (loc.requiresLocalityDecision && opts.localityResolution === 'confirm_anonymized' && !opts.acknowledgeLeakWarnings) {
     const sensitive = collectSensitiveTerms(session);
     const leaks = opts.candidates.flatMap(c =>
@@ -1563,6 +1694,11 @@ export async function createPlaybookImportSlip(opts: {
         sensitive,
       ).map(w => `${c.title}: ${w}`),
     );
+    if (effectiveVoiceNote) {
+      for (const w of scanTextForLeaks(effectiveVoiceNote, sensitive)) {
+        leaks.push(`Drafting Voice Note: ${w}`);
+      }
+    }
     if (leaks.length > 0) {
       throw new PrivacyViolationError(
         `Potential source identifiers detected in generalized rules (${leaks[0]}). Edit them out or explicitly acknowledge before creating a standard Review Slip.`,
@@ -1570,13 +1706,14 @@ export async function createPlaybookImportSlip(opts: {
     }
   }
 
-  const upgradePractice =
+  const upgradeTargetToLocalOnly =
     loc.requiresLocalityDecision && opts.localityResolution === 'upgrade_practice_local_only';
 
   let targetPath = 'practice/practice.md';
   let currentContent = '';
   let proposedContent = '';
   let expectedVersion: string | null = null;
+  let markedLocalOnly = false;
 
   if (opts.targetMode === 'library') {
     const rawSlug = (opts.librarySlug || session.config.agreementFocus || 'imported-playbook')
@@ -1587,21 +1724,32 @@ export async function createPlaybookImportSlip(opts: {
     targetPath = `practice/library/${rawSlug}.md`;
     currentContent = opts.workspace.exists(targetPath) ? opts.workspace.readText(targetPath) : '';
     expectedVersion = opts.workspace.version(targetPath);
+    const markLibraryLocal =
+      upgradeTargetToLocalOnly ||
+      (loc.effectiveLocality === 'local_only' && opts.localityResolution !== 'confirm_anonymized');
+    const existingLibraryLoc = currentContent
+      ? (parseDocLocalityFromFrontmatter(currentContent) ?? 'standard')
+      : 'standard';
+    markedLocalOnly = markLibraryLocal || existingLibraryLoc === 'local_only';
     proposedContent = buildPlaybookLibraryMarkdown({
       title: `Playbook — ${session.config.agreementFocus || 'Imported Positions'}`,
       candidates: opts.candidates,
-      staysLocal: upgradePractice || loc.effectiveLocality === 'local_only',
+      staysLocal: markLibraryLocal,
+      existingMarkdown: currentContent,
+      minLocality:
+        opts.localityResolution === 'confirm_anonymized' ? 'standard' : loc.effectiveLocality,
     });
   } else {
     currentContent = opts.workspace.exists('practice/practice.md')
       ? opts.workspace.readText('practice/practice.md')
       : '# Your Practice\n';
     expectedVersion = opts.workspace.version('practice/practice.md');
+    markedLocalOnly = upgradeTargetToLocalOnly;
     proposedContent = mergePositionsIntoPracticeMarkdown({
       existingMarkdown: currentContent,
       candidates: opts.candidates,
-      upgradePracticeToLocalOnly: upgradePractice,
-      draftingVoiceNote: opts.includeDraftingVoiceNote ? session.draftingVoiceNote : undefined,
+      upgradePracticeToLocalOnly: upgradeTargetToLocalOnly,
+      draftingVoiceNote: effectiveVoiceNote,
     });
   }
 
@@ -1614,12 +1762,12 @@ export async function createPlaybookImportSlip(opts: {
     opts.db.createThread({ title: 'Playbook Import from Past Redlines' }).id;
 
   const rationaleParts = [
-    `Import ${opts.candidates.length} Green/Yellow/Red playbook position${opts.candidates.length === 1 ? '' : 's'} extracted from ${session.files.length} past redlined Word document${session.files.length === 1 ? '' : 's'}.`,
+    `Import ${opts.candidates.length} Green/Yellow/Red playbook position${opts.candidates.length === 1 ? '' : 's'} extracted from ${session.files.length} past redlined Word document${session.files.length === 1 ? '' : 's'} into ${targetPath}.`,
   ];
-  if (upgradePractice) {
-    rationaleParts.push('Marks practice/practice.md as Local Only (stays_local: true) to match source privacy.');
+  if (upgradeTargetToLocalOnly || (opts.targetMode === 'library' && markedLocalOnly)) {
+    rationaleParts.push(`Marks ${targetPath} as Local Only (stays_local: true) to match source privacy.`);
   } else if (loc.requiresLocalityDecision && opts.localityResolution === 'confirm_anonymized') {
-    rationaleParts.push('Lawyer attested positions are generalized & anonymized for standard Practice.');
+    rationaleParts.push(`Lawyer attested positions are generalized & anonymized for standard Practice (${targetPath}).`);
   }
 
   const approval = opts.db.createApproval({

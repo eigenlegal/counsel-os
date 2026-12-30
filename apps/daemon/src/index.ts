@@ -2063,6 +2063,7 @@ export async function dispatchRpc(
             librarySlug: z.string().max(80).optional(),
             saveToBenchmarks: z.boolean().default(false),
             includeDraftingVoiceNote: z.boolean().default(false),
+            draftingVoiceNote: z.string().max(600).optional(),
           })
           .parse(req.params);
         const res = await createPlaybookImportSlip({
@@ -2076,6 +2077,7 @@ export async function dispatchRpc(
           librarySlug: input.librarySlug,
           saveToBenchmarks: input.saveToBenchmarks,
           includeDraftingVoiceNote: input.includeDraftingVoiceNote,
+          draftingVoiceNote: input.draftingVoiceNote,
           workspaceLocality: engine.getWorkspaceLocality(),
         });
         broadcast({ event: 'approval.created', payload: res.approval });
@@ -2088,12 +2090,13 @@ export async function dispatchRpc(
 
       case 'playbook.importDiscard': {
         const { sessionId } = z.object({ sessionId: z.string().min(1) }).parse(req.params);
+        const discarded = discardPlaybookImportSession(engine.workspace, sessionId);
         const ac = activePlaybookImports.get(sessionId);
         if (ac) {
           ac.abort(new Error('playbook import session discarded'));
           activePlaybookImports.delete(sessionId);
         }
-        return ok({ discarded: discardPlaybookImportSession(engine.workspace, sessionId) });
+        return ok({ discarded });
       }
 
       default:

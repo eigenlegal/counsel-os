@@ -446,4 +446,133 @@ describe('@counsel-os/engine', () => {
       engine.close();
     }
   });
+
+  test('F1: enforces stays_local frontmatter on practice/practice.md and practice/library/* across chat, tools, and search', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'counsel-v2-f1-practice-'));
+    const cloudReqs: Array<{ system: string; toolNames: string[]; enableWebSearch?: boolean }> = [];
+    const cloudToolResults: Record<string, unknown> = {};
+    const cloudDriver = {
+      id: 'openai/gpt-4o',
+      vendor: 'openai',
+      kind: 'direct' as const,
+      capabilities: {
+        tools: true,
+        caching: false,
+        thinking: false,
+        vision: false,
+        webSearch: true,
+        contextTokens: 128_000,
+        auth: 'apikey' as const,
+        locality: 'cloud' as const,
+      },
+      async *runTurn(req: { system: string; tools: Array<{ name: string; execute: Function }>; enableWebSearch?: boolean; signal: AbortSignal }) {
+        cloudReqs.push({
+          system: req.system,
+          toolNames: req.tools.map(t => t.name),
+          enableWebSearch: req.enableWebSearch,
+        });
+        const readTool = req.tools.find(t => t.name === 'workspace_read')!;
+        const listTool = req.tools.find(t => t.name === 'workspace_list')!;
+        const searchTool = req.tools.find(t => t.name === 'workspace_search')!;
+        try {
+          cloudToolResults['readPractice'] = await readTool.execute({ path: 'practice/practice.md' }, { signal: req.signal });
+        } catch (err) {
+          cloudToolResults['readPractice'] = `DENIED:${(err as Error).message}`;
+        }
+        try {
+          cloudToolResults['readLibrary'] = await readTool.execute({ path: 'practice/library/secret.md' }, { signal: req.signal });
+        } catch (err) {
+          cloudToolResults['readLibrary'] = `DENIED:${(err as Error).message}`;
+        }
+        cloudToolResults['listPractice'] = await listTool.execute({ dir: 'practice' }, { signal: req.signal });
+        cloudToolResults['listLibrary'] = await listTool.execute({ dir: 'practice/library' }, { signal: req.signal });
+        cloudToolResults['searchCanary'] = await searchTool.execute({ query: 'LOCALCANARY' }, { signal: req.signal });
+        yield { type: 'text' as const, text: 'Checked.' };
+        yield { type: 'done' as const, output: 'Checked.', usage: { inputTokens: 10, outputTokens: 5, costUsd: 0 } };
+      },
+    };
+
+    const localReqs: Array<{ system: string; toolNames: string[]; enableWebSearch?: boolean }> = [];
+    const localDriver = {
+      id: 'ollama/legal',
+      vendor: 'ollama',
+      kind: 'direct' as const,
+      capabilities: {
+        tools: true,
+        caching: false,
+        thinking: false,
+        vision: false,
+        webSearch: false,
+        contextTokens: 32_000,
+        auth: 'local' as const,
+        locality: 'local' as const,
+      },
+      async *runTurn(req: { system: string; tools: Array<{ name: string; execute: Function }>; enableWebSearch?: boolean; signal: AbortSignal }) {
+        localReqs.push({
+          system: req.system,
+          toolNames: req.tools.map(t => t.name),
+          enableWebSearch: req.enableWebSearch,
+        });
+        yield { type: 'text' as const, text: 'Local OK.' };
+        yield { type: 'done' as const, output: 'Local OK.', usage: { inputTokens: 10, outputTokens: 5, costUsd: 0 } };
+      },
+    };
+
+    const engine = new CounselEngine({
+      workspaceRoot: root,
+      drivers: [cloudDriver, localDriver],
+      defaultProviderId: 'ollama/legal',
+    });
+
+    try {
+      // Case 1: practice/practice.md is standard, practice/library/secret.md is stays_local: true
+      engine.workspace.writeText('practice/practice.md', '# Your Practice\nStandardRuleVisible\n');
+      engine.workspace.writeText(
+        'practice/library/secret.md',
+        '---\nstays_local: true\nlocality: local_only\n---\n\n# Secret Playbook\nLOCALCANARY_LIB\n',
+      );
+      await engine.reindex();
+
+      const th = engine.createThread({ title: 'General Chat' });
+      const evs1 = [];
+      for await (const ev of engine.runTurn({ threadId: th.id, message: 'Hello', providerId: 'openai/gpt-4o' })) {
+        evs1.push(ev);
+      }
+      expect(cloudReqs[0]!.system).toContain('StandardRuleVisible');
+      expect(cloudReqs[0]!.system).not.toContain('LOCALCANARY_LIB');
+      expect(String(cloudToolResults['readLibrary'])).toMatch(/^DENIED:/);
+      expect(JSON.stringify(cloudToolResults['listLibrary'])).not.toContain('secret.md');
+      expect(JSON.stringify(cloudToolResults['searchCanary'])).not.toContain('LOCALCANARY_LIB');
+
+      // Case 2: practice/practice.md itself marked stays_local: true
+      engine.workspace.writeText(
+        'practice/practice.md',
+        '---\nstays_local: true\nlocality: local_only\n---\n\n# Your Practice\nLOCALCANARY_PRACTICE\n',
+      );
+      await engine.reindex();
+
+      const evs2 = [];
+      for await (const ev of engine.runTurn({ threadId: th.id, message: 'Check rules', providerId: 'openai/gpt-4o' })) {
+        evs2.push(ev);
+      }
+      expect(cloudReqs[1]!.system).not.toContain('LOCALCANARY_PRACTICE');
+      expect(cloudReqs[1]!.system).toContain('Withheld for Privacy');
+      expect(evs2.some(e => e.type === 'warning' && /Local Only/i.test(e.message))).toBe(true);
+      expect(String(cloudToolResults['readPractice'])).toMatch(/^DENIED:/);
+      expect(JSON.stringify(cloudToolResults['listPractice'])).not.toContain('practice.md');
+      expect(JSON.stringify(cloudToolResults['searchCanary'])).not.toContain('LOCALCANARY_PRACTICE');
+
+      // Case 3: Local model receives local_only Practice AND cloud tools / webSearch are tightened off
+      for await (const _ev of engine.runTurn({ threadId: th.id, message: 'Local check', providerId: 'ollama/legal' })) {
+        /* drain */
+      }
+      expect(localReqs[0]!.system).toContain('LOCALCANARY_PRACTICE');
+      expect(localReqs[0]!.enableWebSearch).toBe(false);
+      expect(localReqs[0]!.toolNames).not.toContain('web_search');
+      expect(localReqs[0]!.toolNames).not.toContain('ecfr_lookup');
+    } finally {
+      engine.close();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
 });

@@ -124,6 +124,8 @@ export function PlaybookImportFlow({
   const [acknowledgeLeaks, setAcknowledgeLeaks] = useState(false);
   const [targetMode, setTargetMode] = useState<'practice' | 'library'>('practice');
   const [librarySlug, setLibrarySlug] = useState('commercial-playbook');
+  const [includeDraftingVoiceNote, setIncludeDraftingVoiceNote] = useState(false);
+  const [draftingVoiceNote, setDraftingVoiceNote] = useState('');
   const [saveToBenchmarks, setSaveToBenchmarks] = useState(true);
   const [creatingSlip, setCreatingSlip] = useState(false);
   const [slipError, setSlipError] = useState<string | null>(null);
@@ -201,6 +203,10 @@ export function PlaybookImportFlow({
             setLocalityResolution(
               payload.session.requiresLocalityDecision ? 'upgrade_practice_local_only' : 'standard',
             );
+            const voiceText = payload.session.draftingVoiceNote ?? '';
+            const voiceHasLeaks = (payload.session.draftingVoiceLeakWarnings?.length ?? 0) > 0;
+            setDraftingVoiceNote(voiceText);
+            setIncludeDraftingVoiceNote(Boolean(voiceText.trim()) && !voiceHasLeaks);
             setStep(4);
             return;
           }
@@ -400,7 +406,12 @@ export function PlaybookImportFlow({
         targetMode,
         librarySlug: targetMode === 'library' ? librarySlug : undefined,
         saveToBenchmarks,
-        includeDraftingVoiceNote: Boolean(session.draftingVoiceNote),
+        includeDraftingVoiceNote:
+          targetMode === 'practice' && includeDraftingVoiceNote && Boolean(draftingVoiceNote.trim()),
+        draftingVoiceNote:
+          targetMode === 'practice' && includeDraftingVoiceNote && draftingVoiceNote.trim()
+            ? draftingVoiceNote.trim()
+            : undefined,
       });
       setSession(res.session);
       setCreatedSlip({
@@ -460,7 +471,14 @@ export function PlaybookImportFlow({
   }, [rows, filterTab]);
 
   const selectedCount = rows.filter(r => r.selected).length;
-  const selectedHaveLeaks = rows.some(r => r.selected && r.leakWarnings.length > 0);
+  const voiceLeakWarnings = session?.draftingVoiceLeakWarnings ?? [];
+  const selectedHaveLeaks =
+    rows.some(r => r.selected && r.leakWarnings.length > 0) ||
+    (targetMode === 'practice' && includeDraftingVoiceNote && voiceLeakWarnings.length > 0);
+  const resolvedTargetPath =
+    targetMode === 'library'
+      ? `practice/library/${(librarySlug || agreementFocus || 'imported-playbook').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 48) || 'imported-playbook'}.md`
+      : 'practice/practice.md';
 
   if (initError) {
     return (
@@ -1056,6 +1074,36 @@ export function PlaybookImportFlow({
                 ))}
               </div>
 
+              {/* Extracted Drafting Voice note (F2: visible, editable, opt-in checkbox + leak warnings) */}
+              {session.draftingVoiceNote && targetMode === 'practice' && (
+                <Card style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                  <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 13, fontWeight: 600 }}>
+                    <input
+                      type="checkbox"
+                      checked={includeDraftingVoiceNote}
+                      onChange={e => setIncludeDraftingVoiceNote(e.target.checked)}
+                    />
+                    <span>Include extracted Drafting Voice note in <code>practice/practice.md</code></span>
+                  </label>
+                  <div className="muted" style={{ fontSize: 12 }}>
+                    Added only if <code>practice/practice.md</code> does not already define a <code>## Drafting Voice</code> section.
+                  </div>
+                  {voiceLeakWarnings.length > 0 && (
+                    <Card tone="danger" style={{ padding: '8px 10px', fontSize: 12.5 }}>
+                      <strong>Identifier check (Drafting Voice):</strong> {voiceLeakWarnings.join(' ')}
+                    </Card>
+                  )}
+                  <textarea
+                    aria-label="Drafting Voice note"
+                    className="ui-input"
+                    rows={2}
+                    disabled={!includeDraftingVoiceNote}
+                    value={draftingVoiceNote}
+                    onChange={e => setDraftingVoiceNote(e.target.value)}
+                  />
+                </Card>
+              )}
+
               {/* Privacy downgrade gate when effectiveLocality > practiceLocality */}
               {session.requiresLocalityDecision && (
                 <Card tone="warm" style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
@@ -1064,7 +1112,7 @@ export function PlaybookImportFlow({
                     {localityLabel(session.practiceLocality)} Your Practice
                   </div>
                   <div style={{ fontSize: 12.5 }}>
-                    Choose how to protect confidentiality before creating a Review Slip for <code>practice/practice.md</code>:
+                    Choose how to protect confidentiality before creating a Review Slip for <code>{resolvedTargetPath}</code>:
                   </div>
                   <RadioCardGroup
                     value={localityResolution}
@@ -1073,15 +1121,15 @@ export function PlaybookImportFlow({
                     className="playbook-radio-stack"
                   >
                     <RadioCard value="upgrade_practice_local_only">
-                      <strong>Mark Your Practice as Local Only (`stays_local: true`)</strong>
+                      <strong>Mark <code>{resolvedTargetPath}</code> as Local Only (<code>stays_local: true</code>)</strong>
                       <div className="muted" style={{ fontSize: 12, marginTop: 2 }}>
-                        Recommended. Updates `practice/practice.md` frontmatter so Your Practice stays strictly on your computer.
+                        Recommended. Updates <code>{resolvedTargetPath}</code> frontmatter so cloud chat turns, workspace tools, and cloud MCP clients never receive it.
                       </div>
                     </RadioCard>
                     <RadioCard value="confirm_anonymized">
-                      <strong>Keep Your Practice as Standard (Generalized &amp; Anonymized Rules)</strong>
+                      <strong>Keep {targetMode === 'library' ? 'Library File' : 'Your Practice'} as Standard (Generalized &amp; Anonymized Rules)</strong>
                       <div className="muted" style={{ fontSize: 12, marginTop: 2 }}>
-                        Requires confirming that all selected positions contain zero client names or confidential matter facts.
+                        Requires confirming that all selected positions (and any Drafting Voice note) contain zero client names or confidential matter facts.
                       </div>
                     </RadioCard>
                   </RadioCardGroup>

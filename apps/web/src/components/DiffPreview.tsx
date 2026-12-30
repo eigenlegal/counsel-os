@@ -1,8 +1,59 @@
-import React, { useMemo } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 
 export interface DiffLine {
   kind: 'ctx' | 'add' | 'del';
   text: string;
+}
+
+export interface VisibleDiffRow {
+  kind: DiffLine['kind'];
+  text: string;
+  key: string;
+  ellipsis?: boolean;
+}
+
+/**
+ * Collapses long unchanged context runs (keeping 2 context lines around every change)
+ * and explicitly reports any lines truncated past `maxLines` so a reviewer can never
+ * unknowingly approve hidden diff lines (F6).
+ */
+export function buildVisibleDiffRows(
+  lines: DiffLine[],
+  maxLines: number,
+  expanded: boolean,
+): { rows: VisibleDiffRow[]; totalCount: number; hiddenCount: number } {
+  const changedIdx = new Set<number>();
+  lines.forEach((l, idx) => {
+    if (l.kind !== 'ctx') {
+      for (let k = Math.max(0, idx - 2); k <= Math.min(lines.length - 1, idx + 2); k++) {
+        changedIdx.add(k);
+      }
+    }
+  });
+
+  let allRows: VisibleDiffRow[];
+  if (changedIdx.size === 0) {
+    allRows = lines.map((l, idx) => ({ ...l, key: `c-${idx}`, ellipsis: false }));
+  } else {
+    allRows = [];
+    let skipped = false;
+    lines.forEach((l, idx) => {
+      if (changedIdx.has(idx)) {
+        if (skipped) {
+          allRows.push({ kind: 'ctx', text: '…', key: `gap-${idx}`, ellipsis: true });
+          skipped = false;
+        }
+        allRows.push({ ...l, key: `l-${idx}` });
+      } else {
+        skipped = true;
+      }
+    });
+  }
+
+  const limit = Math.max(1, maxLines);
+  const hiddenCount = !expanded && allRows.length > limit ? allRows.length - limit : 0;
+  const rows = hiddenCount > 0 ? allRows.slice(0, limit) : allRows;
+  return { rows, totalCount: allRows.length, hiddenCount };
 }
 
 /**
@@ -65,42 +116,31 @@ export function LineDiffPreview({
   afterText: string;
   maxLines?: number;
 }) {
+  const [expanded, setExpanded] = useState(false);
+
+  useEffect(() => {
+    setExpanded(false);
+  }, [beforeText, afterText]);
+
   const lines = useMemo(() => computeLineDiff(beforeText, afterText), [beforeText, afterText]);
   const addedCount = lines.filter(l => l.kind === 'add').length;
   const removedCount = lines.filter(l => l.kind === 'del').length;
 
-  // Collapse long unchanged context runs (show 2 context lines around each change)
-  const visible = useMemo(() => {
-    const changedIdx = new Set<number>();
-    lines.forEach((l, idx) => {
-      if (l.kind !== 'ctx') {
-        for (let k = Math.max(0, idx - 2); k <= Math.min(lines.length - 1, idx + 2); k++) {
-          changedIdx.add(k);
-        }
-      }
-    });
-    if (changedIdx.size === 0) return lines.slice(0, 20).map((l, idx) => ({ ...l, key: `c-${idx}`, ellipsis: false }));
-    const res: Array<{ kind: DiffLine['kind']; text: string; key: string; ellipsis?: boolean }> = [];
-    let skipped = false;
-    lines.forEach((l, idx) => {
-      if (changedIdx.has(idx)) {
-        if (skipped) {
-          res.push({ kind: 'ctx', text: '…', key: `gap-${idx}`, ellipsis: true });
-          skipped = false;
-        }
-        res.push({ ...l, key: `l-${idx}` });
-      } else {
-        skipped = true;
-      }
-    });
-    return res.slice(0, maxLines);
-  }, [lines, maxLines]);
+  const { rows: visible, totalCount, hiddenCount } = useMemo(
+    () => buildVisibleDiffRows(lines, maxLines, expanded),
+    [lines, maxLines, expanded],
+  );
 
   return (
     <div className="diff-preview" aria-label="Proposed changes diff">
       <div className="diff-preview-bar">
         <span className="diff-stat-add">+{addedCount} added</span>
         <span className="diff-stat-del">−{removedCount} removed</span>
+        {hiddenCount > 0 && (
+          <span className="diff-stat-trunc">
+            Showing {visible.length} of {totalCount} lines ({hiddenCount} more)
+          </span>
+        )}
       </div>
       <div className="diff-preview-body">
         {visible.map(row => (
@@ -123,6 +163,33 @@ export function LineDiffPreview({
           </div>
         ))}
       </div>
+      {(hiddenCount > 0 || (expanded && totalCount > maxLines)) && (
+        <div className="diff-preview-footer">
+          {hiddenCount > 0 ? (
+            <>
+              <span>{hiddenCount} more diff {hiddenCount === 1 ? 'line' : 'lines'} not shown</span>
+              <button
+                type="button"
+                className="diff-expand-btn"
+                onClick={() => setExpanded(true)}
+              >
+                Show all {totalCount} lines (+{hiddenCount} more)
+              </button>
+            </>
+          ) : (
+            <>
+              <span>Showing all {totalCount} diff lines</span>
+              <button
+                type="button"
+                className="diff-expand-btn"
+                onClick={() => setExpanded(false)}
+              >
+                Collapse to first {maxLines} lines
+              </button>
+            </>
+          )}
+        </div>
+      )}
     </div>
   );
 }

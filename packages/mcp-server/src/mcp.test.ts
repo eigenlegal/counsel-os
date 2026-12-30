@@ -108,4 +108,67 @@ describe('@counsel-os/mcp-server', () => {
       await server.close();
     }
   });
+
+  test('F1: counsel://practice resource and practice/library/* tools enforce stays_local for cloud vs local MCP hosts', async () => {
+    engine.workspace.writeText(
+      'practice/practice.md',
+      '---\nstays_local: true\nlocality: local_only\n---\n\n# Your Practice\nMCP_PRACTICE_CANARY\n',
+    );
+    engine.workspace.writeText(
+      'practice/library/nda.md',
+      '---\nstays_local: true\nlocality: local_only\n---\n\n# NDA\nMCP_LIB_CANARY\n',
+    );
+    await engine.reindex();
+
+    // Cloud MCP client (default allowLocalMatters: false) cannot read counsel://practice, tools, or search
+    const cloudServer = createCounselMcpServer(engine, { allowLocalMatters: false });
+    const [cClientT, cServerT] = InMemoryTransport.createLinkedPair();
+    const cloudClient = new Client({ name: 'cloud-mcp', version: '1.0.0' });
+    await Promise.all([cloudServer.connect(cServerT), cloudClient.connect(cClientT)]);
+    try {
+      await expect(cloudClient.readResource({ uri: 'counsel://practice' })).rejects.toThrow(/local_only|Access denied/i);
+
+      const readPrac = await cloudClient.callTool({
+        name: 'workspace_read',
+        arguments: { path: 'practice/practice.md' },
+      });
+      expect(readPrac.isError).toBe(true);
+
+      const readLib = await cloudClient.callTool({
+        name: 'workspace_read',
+        arguments: { path: 'practice/library/nda.md' },
+      });
+      expect(readLib.isError).toBe(true);
+
+      const search = await cloudClient.callTool({
+        name: 'workspace_search',
+        arguments: { query: 'MCP_PRACTICE_CANARY' },
+      });
+      expect(JSON.stringify(search.content)).not.toContain('MCP_PRACTICE_CANARY');
+    } finally {
+      await cloudClient.close();
+      await cloudServer.close();
+    }
+
+    // Local MCP host (allowLocalMatters: true) CAN read local_only Practice & library cleanly
+    const localServer = createCounselMcpServer(engine, { allowLocalMatters: true });
+    const [lClientT, lServerT] = InMemoryTransport.createLinkedPair();
+    const localClient = new Client({ name: 'local-mcp', version: '1.0.0' });
+    await Promise.all([localServer.connect(lServerT), localClient.connect(lClientT)]);
+    try {
+      const pracRes = await localClient.readResource({ uri: 'counsel://practice' });
+      const text = pracRes.contents[0] && 'text' in pracRes.contents[0] ? pracRes.contents[0].text : '';
+      expect(text).toContain('MCP_PRACTICE_CANARY');
+
+      const readLib = await localClient.callTool({
+        name: 'workspace_read',
+        arguments: { path: 'practice/library/nda.md' },
+      });
+      expect(readLib.isError).toBeFalsy();
+      expect(JSON.stringify(readLib.content)).toContain('MCP_LIB_CANARY');
+    } finally {
+      await localClient.close();
+      await localServer.close();
+    }
+  });
 });

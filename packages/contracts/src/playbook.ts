@@ -48,6 +48,7 @@ export const PlaybookRedlineSnippet = z.object({
   original: z.string(),
   revised: z.string(),
   authors: z.array(z.string()),
+  authorRole: z.enum(['ours', 'other', 'all']).optional(),
   commentText: z.string().optional(),
 });
 export type PlaybookRedlineSnippet = z.infer<typeof PlaybookRedlineSnippet>;
@@ -127,6 +128,7 @@ export const PlaybookImportSessionView = z.object({
   providerUsed: z.string().optional(),
   candidates: z.array(PlaybookCandidatePosition),
   draftingVoiceNote: z.string().optional(),
+  draftingVoiceLeakWarnings: z.array(z.string()).default([]),
   fileIssues: z.array(z.object({ fileId: z.string(), fileName: z.string(), issue: z.string() })),
   approvalId: z.string().optional(),
   error: z.string().optional(),
