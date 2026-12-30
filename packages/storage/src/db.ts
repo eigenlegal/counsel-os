@@ -42,6 +42,7 @@ export interface StoredThreadEvent {
   runId: string | null;
   type: string;
   payload: unknown;
+  policyLocality: MatterLocality | null;
   createdAt: string;
 }
 
@@ -139,6 +140,7 @@ CREATE TABLE IF NOT EXISTS threads (
   matter_id TEXT REFERENCES matters(id) ON DELETE SET NULL,
   title TEXT NOT NULL DEFAULT 'New conversation',
   task TEXT,
+  min_locality TEXT NOT NULL DEFAULT 'standard',
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL
 );
@@ -149,6 +151,7 @@ CREATE TABLE IF NOT EXISTS thread_events (
   run_id TEXT,
   type TEXT NOT NULL,
   payload_json TEXT NOT NULL,
+  policy_locality TEXT,
   created_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_thread_events_thread ON thread_events(thread_id, seq);
@@ -290,10 +293,18 @@ export class StateDb {
     }
     this.db = new Database(dbPath);
     this.db.exec(SCHEMA_SQL);
-    // Additive migration if opening an older v2 db without owner_pid
-    const cols = this.db.query(`PRAGMA table_info(runs)`).all() as Array<{ name: string }>;
-    if (!cols.some(c => c.name === 'owner_pid')) {
+    // Additive migrations when opening an older v2 db
+    const runCols = this.db.query(`PRAGMA table_info(runs)`).all() as Array<{ name: string }>;
+    if (!runCols.some(c => c.name === 'owner_pid')) {
       this.db.exec(`ALTER TABLE runs ADD COLUMN owner_pid INTEGER`);
+    }
+    const threadCols = this.db.query(`PRAGMA table_info(threads)`).all() as Array<{ name: string }>;
+    if (!threadCols.some(c => c.name === 'min_locality')) {
+      this.db.exec(`ALTER TABLE threads ADD COLUMN min_locality TEXT NOT NULL DEFAULT 'standard'`);
+    }
+    const eventCols = this.db.query(`PRAGMA table_info(thread_events)`).all() as Array<{ name: string }>;
+    if (!eventCols.some(c => c.name === 'policy_locality')) {
+      this.db.exec(`ALTER TABLE thread_events ADD COLUMN policy_locality TEXT`);
     }
     this.db.query(`INSERT OR IGNORE INTO meta (key, value) VALUES ('schema_version', '2')`).run();
     if (dbPath !== ':memory:') {
@@ -562,11 +573,23 @@ export class StateDb {
     }));
   }
 
-  appendEvent(threadId: string, type: string, payload: unknown, runId?: string): StoredThreadEvent {
+  appendEvent(
+    threadId: string,
+    type: string,
+    payload: unknown,
+    runId?: string,
+    policyLocality?: MatterLocality,
+  ): StoredThreadEvent {
     const now = nowIso();
     const res = this.db
-      .query(`INSERT INTO thread_events (thread_id, run_id, type, payload_json, created_at) VALUES (?, ?, ?, ?, ?)`)
-      .run(threadId, runId ?? null, type, JSON.stringify(payload), now);
+      .query(
+        `INSERT INTO thread_events (thread_id, run_id, type, payload_json, policy_locality, created_at)
+         VALUES (?, ?, ?, ?, ?, ?)`,
+      )
+      .run(threadId, runId ?? null, type, JSON.stringify(payload), policyLocality ?? null, now);
+    if (policyLocality) {
+      this.tightenThreadLocality(threadId, policyLocality);
+    }
     this.db.query(`UPDATE threads SET updated_at = ? WHERE id = ?`).run(now, threadId);
     return {
       seq: Number(res.lastInsertRowid),
@@ -574,6 +597,7 @@ export class StateDb {
       runId: runId ?? null,
       type,
       payload,
+      policyLocality: policyLocality ?? null,
       createdAt: now,
     };
   }
@@ -582,14 +606,19 @@ export class StateDb {
     const rows = this.db
       .query(`SELECT * FROM thread_events WHERE thread_id = ? AND seq > ? ORDER BY seq ASC`)
       .all(threadId, afterSeq) as Array<Record<string, unknown>>;
-    return rows.map(r => ({
-      seq: Number(r.seq),
-      threadId: String(r.thread_id),
-      runId: (r.run_id as string | null) ?? null,
-      type: String(r.type),
-      payload: JSON.parse(String(r.payload_json)),
-      createdAt: String(r.created_at),
-    }));
+    return rows.map(r => {
+      const rawLoc = r.policy_locality as string | null | undefined;
+      const parsedLoc = rawLoc ? MatterLocality.safeParse(rawLoc) : null;
+      return {
+        seq: Number(r.seq),
+        threadId: String(r.thread_id),
+        runId: (r.run_id as string | null) ?? null,
+        type: String(r.type),
+        payload: JSON.parse(String(r.payload_json)),
+        policyLocality: rawLoc ? (parsedLoc?.success ? parsedLoc.data : 'local_only') : null,
+        createdAt: String(r.created_at),
+      };
+    });
   }
 
   // ── Runs ─────────────────────────────────────────────────────────────────
@@ -621,6 +650,7 @@ export class StateDb {
         input.policyLocality,
         now,
       );
+    this.tightenThreadLocality(input.threadId, input.policyLocality);
     return this.getRun(id)!;
   }
 
@@ -686,6 +716,97 @@ export class StateDb {
       ? this.db.query(`SELECT id FROM runs WHERE thread_id = ? ORDER BY started_at DESC`).all(threadId)
       : this.db.query(`SELECT id FROM runs ORDER BY started_at DESC LIMIT 100`).all()) as Array<{ id: string }>;
     return rows.map(r => this.getRun(r.id)!);
+  }
+
+  /**
+   * Monotonically tightens a thread's persisted `min_locality` (never weakens).
+   * Ensures thread-level history locks survive batch summaries, partial runs, and restarts (G1/H1).
+   */
+  tightenThreadLocality(threadId: string, locality: MatterLocality): MatterLocality {
+    const row = this.db.query(`SELECT min_locality FROM threads WHERE id = ?`).get(threadId) as
+      | { min_locality: string | null }
+      | null;
+    if (!row) return locality;
+    const parsedCur = MatterLocality.safeParse(row.min_locality ?? 'standard');
+    const cur: MatterLocality = parsedCur.success ? parsedCur.data : 'local_only';
+    const next = stricterLocality(cur, locality);
+    if (next !== cur) {
+      this.db.query(`UPDATE threads SET min_locality = ? WHERE id = ?`).run(next, threadId);
+    }
+    return next;
+  }
+
+  /**
+   * Monotonically tightens a run's persisted `policy_locality` and its owning thread's
+   * `min_locality` (never weakens). Called synchronously before returning stricter
+   * Practice/library content to a model so thread history cannot later be replayed to a
+   * weaker provider (G1/H1).
+   */
+  tightenRunLocality(runId: string, locality: MatterLocality): MatterLocality {
+    const cur = this.getRun(runId);
+    if (!cur) return locality;
+    const next = stricterLocality(cur.policyLocality, locality);
+    if (next !== cur.policyLocality) {
+      this.db.query(`UPDATE runs SET policy_locality = ? WHERE id = ?`).run(next, runId);
+    }
+    this.tightenThreadLocality(cur.threadId, next);
+    return next;
+  }
+
+  /**
+   * Returns the strictest locality persisted across `threads.min_locality`, all `runs`,
+   * and all `thread_events` in `threadId` (default `'standard'` when none exist).
+   * Fails closed to `'local_only'` on unrecognized values OR any assistant event lacking
+   * both `run_id` and `policy_locality` (G1/H1).
+   */
+  strictestThreadLocality(threadId: string): MatterLocality {
+    let strictest: MatterLocality = 'standard';
+    const threadRow = this.db.query(`SELECT min_locality FROM threads WHERE id = ?`).get(threadId) as
+      | { min_locality: string | null }
+      | null;
+    if (threadRow?.min_locality) {
+      const parsed = MatterLocality.safeParse(threadRow.min_locality);
+      if (parsed.success) {
+        strictest = stricterLocality(strictest, parsed.data);
+      } else {
+        return 'local_only';
+      }
+    }
+
+    const runRows = this.db
+      .query(`SELECT DISTINCT policy_locality FROM runs WHERE thread_id = ?`)
+      .all(threadId) as Array<{ policy_locality: string }>;
+    for (const r of runRows) {
+      const parsed = MatterLocality.safeParse(r.policy_locality);
+      if (parsed.success) {
+        strictest = stricterLocality(strictest, parsed.data);
+      } else {
+        return 'local_only';
+      }
+    }
+
+    const evRows = this.db
+      .query(`SELECT DISTINCT policy_locality FROM thread_events WHERE thread_id = ? AND policy_locality IS NOT NULL`)
+      .all(threadId) as Array<{ policy_locality: string }>;
+    for (const r of evRows) {
+      const parsed = MatterLocality.safeParse(r.policy_locality);
+      if (parsed.success) {
+        strictest = stricterLocality(strictest, parsed.data);
+      } else {
+        return 'local_only';
+      }
+    }
+
+    const untaggedAssistant = this.db
+      .query(
+        `SELECT 1 FROM thread_events WHERE thread_id = ? AND type = 'assistant' AND run_id IS NULL AND policy_locality IS NULL LIMIT 1`,
+      )
+      .get(threadId);
+    if (untaggedAssistant) {
+      return 'local_only';
+    }
+
+    return strictest;
   }
 
   // ── Approvals (Atomic Claim Proposal Gate) ───────────────────────────────
@@ -1041,7 +1162,13 @@ export class StateDb {
 
   search(
     query: string,
-    opts: { kind?: string; matterId?: string; excludeMatterIds?: ReadonlySet<string>; limit?: number } = {},
+    opts: {
+      kind?: string;
+      matterId?: string;
+      excludeMatterIds?: ReadonlySet<string>;
+      excludePaths?: ReadonlySet<string>;
+      limit?: number;
+    } = {},
   ): SearchHit[] {
     const fts = toFtsQuery(query);
     if (!fts) return [];
@@ -1062,6 +1189,16 @@ export class StateDb {
       clauses.push(`(d.matter_id IS NULL OR lower(d.matter_id) NOT IN (${placeholders}))`);
       params.push(...excluded);
     }
+    const excludedPathSet =
+      opts.excludePaths && opts.excludePaths.size > 0
+        ? new Set([...opts.excludePaths].map(p => p.normalize('NFKC').toLowerCase()))
+        : null;
+    if (excludedPathSet && excludedPathSet.size > 0) {
+      const excluded = [...excludedPathSet];
+      const placeholders = excluded.map(() => '?').join(', ');
+      clauses.push(`lower(d.path) NOT IN (${placeholders})`);
+      params.push(...excluded);
+    }
     params.push(limit);
 
     const sql = `
@@ -1075,14 +1212,16 @@ export class StateDb {
       LIMIT ?
     `;
     const rows = this.db.query(sql).all(...params) as Array<Record<string, unknown>>;
-    return rows.map(r => ({
-      path: String(r.path),
-      kind: String(r.kind),
-      matterId: (r.matter_id as string | null) ?? null,
-      title: String(r.title),
-      snippet: String(r.snippet ?? ''),
-      rank: Number(r.rank),
-    }));
+    return rows
+      .filter(r => !excludedPathSet || !excludedPathSet.has(String(r.path).normalize('NFKC').toLowerCase()))
+      .map(r => ({
+        path: String(r.path),
+        kind: String(r.kind),
+        matterId: (r.matter_id as string | null) ?? null,
+        title: String(r.title),
+        snippet: String(r.snippet ?? ''),
+        rank: Number(r.rank),
+      }));
   }
 
   /** Helper for persisting a RunEvent cleanly onto a thread. */

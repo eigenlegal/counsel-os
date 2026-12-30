@@ -98,6 +98,8 @@ export interface ToolAssemblyContext {
   db: StateDb;
   driver: ProviderDriver;
   policy: MatterPolicy;
+  /** Un-tightened matter/workspace policy used for cross-matter isolation (Gate 4 C2). */
+  basePolicy?: MatterPolicy;
   workspaceLocality?: MatterLocality;
   connectors?: ConnectorRegistry;
   activeMatterId: string | null;
@@ -114,6 +116,10 @@ export interface ToolAssemblyContext {
     data: Record<string, unknown>;
   }) => void;
   onLedgerUpdated?: (info: { matterId: string }) => void;
+  /** Emits a visible non-fatal warning RunEvent to the active thread (e.g. redline saved into standard matter during a locked turn). */
+  onWarning?: (message: string) => void;
+  /** Invoked synchronously when a tool reads a `practice/` file stricter than the current turn locality (G1/G2). */
+  onLocalityTightened?: (locality: MatterLocality) => void;
 }
 
 const PROTECTED_TEXT_EXTS = new Set(['.md', '.txt']);
@@ -220,12 +226,144 @@ export function computeDisallowedMatters(
   return blocked;
 }
 
+/** Parses `stays_local` / `locality` from YAML frontmatter of any workspace markdown file. */
+export function parseDocLocalityFromFrontmatter(text: string): MatterLocality | null {
+  const { frontmatter } = parseFrontmatter(text);
+  const staysLocal =
+    frontmatter['stays_local'] === true || String(frontmatter['stays_local']).toLowerCase() === 'true';
+  if (staysLocal) return 'local_only';
+  const parsed = MatterLocality.safeParse(frontmatter['locality']);
+  return parsed.success ? parsed.data : null;
+}
+
+/**
+ * Resolves the live strictest locality for any path under `practice/` (`practice/practice.md`,
+ * `practice/library/*`, `practice/authorities/*`). Combines:
+ * 1. `workspaceDefault`
+ * 2. `practice/practice.md` frontmatter (so marking Your Practice Local Only protects all practice files)
+ * 3. The specific file's own frontmatter (so individual `practice/library/*.md` files can be Local Only
+ *    even when `practice/practice.md` is Standard).
+ * Fails closed to `local_only` if an existing file cannot be read cleanly.
+ */
+export function resolvePracticePathLocality(
+  workspace: WorkspaceStore,
+  relPath: string,
+  workspaceDefault: MatterLocality = 'standard',
+): MatterLocality {
+  let loc: MatterLocality = workspaceDefault;
+  const { normalized, abs } = workspace.resolveSafe(relPath);
+
+  if (workspace.exists('practice/practice.md')) {
+    try {
+      const pLoc = parseDocLocalityFromFrontmatter(workspace.readText('practice/practice.md'));
+      if (pLoc) loc = stricterLocality(loc, pLoc);
+    } catch {
+      return 'local_only';
+    }
+  }
+
+  const folded = normalized.normalize('NFKC').toLowerCase();
+  if (folded !== 'practice/practice.md' && workspace.exists(normalized)) {
+    try {
+      if (statSync(abs).isFile() && WorkspaceStore.isTextFile(normalized)) {
+        const docLoc = parseDocLocalityFromFrontmatter(workspace.readText(normalized));
+        if (docLoc) loc = stricterLocality(loc, docLoc);
+      }
+    } catch {
+      return 'local_only';
+    }
+  }
+
+  return loc;
+}
+
+/**
+ * Checks whether a specific `practice/` file may be read by `driver`.
+ * Practice files are workspace-wide guidance usable across General Chat and
+ * Standard Matters whenever the active driver satisfies the file's locality;
+ * reading a stricter Practice file dynamically tightens the turn's effective
+ * locality (blocking subsequent cloud tools and locking thread history) (G1/G2).
+ */
+export function isPracticePathReadable(
+  workspace: WorkspaceStore,
+  relPath: string,
+  driver: ProviderDriver,
+  workspaceDefault: MatterLocality = 'standard',
+): { allowed: boolean; locality: MatterLocality } {
+  const locality = resolvePracticePathLocality(workspace, relPath, workspaceDefault);
+  if (!isProviderAllowedByLocality(driver, locality)) {
+    return { allowed: false, locality };
+  }
+  return { allowed: true, locality };
+}
+
+/**
+ * Computes every `practice/` file path that a run/MCP client is NOT allowed to read or search,
+ * freshly scanning `practice/` on disk.
+ */
+export function computeDisallowedPracticePaths(
+  workspace: WorkspaceStore,
+  driver: ProviderDriver,
+  workspaceDefault: MatterLocality = 'standard',
+): Set<string> {
+  const blocked = new Set<string>();
+  const seen = new Set<string>();
+  if (workspace.exists('practice/practice.md')) seen.add('practice/practice.md');
+  if (workspace.exists('practice')) {
+    for (const file of workspace.walkFiles('practice')) {
+      seen.add(file.path);
+    }
+  }
+  for (const relPath of seen) {
+    const check = isPracticePathReadable(workspace, relPath, driver, workspaceDefault);
+    if (!check.allowed) {
+      blocked.add(relPath);
+    }
+  }
+  return blocked;
+}
+
+/**
+ * Returns true if any `practice/` file readable by `driver` has a locality strictly
+ * higher than `baseLocality`. Used to disable native provider web search (`enableWebSearch`)
+ * up front when a local or enterprise driver could dynamically read a stricter library
+ * playbook mid-turn (G2).
+ */
+export function hasStricterReadablePracticeFiles(
+  workspace: WorkspaceStore,
+  driver: ProviderDriver,
+  workspaceDefault: MatterLocality = 'standard',
+  baseLocality: MatterLocality = 'standard',
+): boolean {
+  const seen = new Set<string>();
+  if (workspace.exists('practice/practice.md')) seen.add('practice/practice.md');
+  if (workspace.exists('practice')) {
+    for (const file of workspace.walkFiles('practice')) {
+      seen.add(file.path);
+    }
+  }
+  for (const relPath of seen) {
+    const check = isPracticePathReadable(workspace, relPath, driver, workspaceDefault);
+    if (check.allowed && LOCALITY_RANK[check.locality] > LOCALITY_RANK[baseLocality]) {
+      return true;
+    }
+  }
+  return false;
+}
+
+interface PracticeAccessCheck {
+  driver: ProviderDriver;
+  workspaceDefault: MatterLocality;
+  onAccess?: (locality: MatterLocality) => void;
+}
+
 function assertPathReadableByDriver(
   workspace: WorkspaceStore,
   relPath: string,
   disallowedMatters: ReadonlySet<string>,
+  practiceCheck?: PracticeAccessCheck,
 ): void {
-  const { normalized } = workspace.resolveSafe(relPath);
+  const { normalized, abs } = workspace.resolveSafe(relPath);
   if (isEvalPath(normalized)) {
     throw new PrivacyViolationError(
       'Access denied: evals/ benchmark artifacts are isolated from chat workspace tools.',
@@ -237,6 +375,28 @@ function assertPathReadableByDriver(
       `Access denied: matter "${matterId}" has stricter data locality than the active model.`,
     );
   }
+  if (kind === 'practice' && practiceCheck) {
+    const folded = normalized.normalize('NFKC').toLowerCase();
+    const isDir =
+      folded === 'practice' ||
+      folded === 'practice/library' ||
+      folded === 'practice/authorities' ||
+      (workspace.exists(normalized) && statSync(abs).isDirectory());
+    if (!isDir) {
+      const check = isPracticePathReadable(
+        workspace,
+        normalized,
+        practiceCheck.driver,
+        practiceCheck.workspaceDefault,
+      );
+      if (!check.allowed) {
+        throw new PrivacyViolationError(
+          `Access denied: "${normalized}" has stricter data locality (${check.locality}) than the active model/session.`,
+        );
+      }
+      practiceCheck.onAccess?.(check.locality);
+    }
+  }
 }
 
 function assertTargetMatterWritable(
@@ -244,7 +404,9 @@ function assertTargetMatterWritable(
   targetPath: string,
   sourcePaths: string[],
   disallowed: ReadonlySet<string>,
-): { normalized: string; targetMatterId: string } {
+  turnPolicy?: MatterPolicy,
+  opts?: { allowStricterTurnWithWarning?: boolean },
+): { normalized: string; targetMatterId: string; targetPolicy: MatterPolicy; localityWarning?: string } {
   const { normalized } = ctx.workspace.resolveSafe(targetPath);
   if (!isMatterPath(normalized)) {
     throw new Error(`Output must be saved inside matters/: got ${normalized}`);
@@ -278,9 +440,29 @@ function assertTargetMatterWritable(
           `Cannot write output from "${srcInfo.matterId}" (${srcPolicy.locality}) into "${foldedTarget}" (${targetPolicy.locality}).`,
         );
       }
+    } else if (srcInfo.kind === 'practice') {
+      const srcLoc = resolvePracticePathLocality(ctx.workspace, src, ctx.workspaceLocality ?? 'standard');
+      if (LOCALITY_RANK[targetPolicy.locality] < LOCALITY_RANK[srcLoc]) {
+        throw new PrivacyViolationError(
+          `Cannot write output from "${src}" (${srcLoc}) into "${foldedTarget}" (${targetPolicy.locality}).`,
+        );
+      }
     }
   }
-  return { normalized, targetMatterId: foldedTarget };
+
+  // Never silently write freeform model output from a stricter-locality turn into a weaker-locality matter (H2).
+  let localityWarning: string | undefined;
+  const effectiveTurn = turnPolicy ?? ctx.policy;
+  if (LOCALITY_RANK[targetPolicy.locality] < LOCALITY_RANK[effectiveTurn.locality]) {
+    if (!opts?.allowStricterTurnWithWarning) {
+      throw new PrivacyViolationError(
+        `Cannot write to "${normalized}" in ${targetPolicy.locality} matter "${foldedTarget}" during a ${effectiveTurn.locality} turn: this turn loaded stricter-locality content that could later be read by cloud models in a ${targetPolicy.locality} matter. Mark matter "${foldedTarget}" as ${effectiveTurn.locality} or start a new standard thread.`,
+      );
+    }
+    localityWarning = `Saved Word output to ${targetPolicy.locality} matter "${foldedTarget}" during a ${effectiveTurn.locality} turn. Review wording before sending or opening this matter with cloud models.`;
+  }
+
+  return { normalized, targetMatterId: foldedTarget, targetPolicy, ...(localityWarning ? { localityWarning } : {}) };
 }
 
 function pickUniquePath(workspace: WorkspaceStore, target: string): string {
@@ -338,11 +520,33 @@ function isToolPermittedByPolicy(
  */
 export function buildEngineTools(ctx: ToolAssemblyContext): ToolDef[] {
   const wsDefault = ctx.workspaceLocality ?? 'standard';
-  const freshPolicy = () =>
+  let turnLocality: MatterLocality = ctx.policy.locality;
+  const tightenTurnLocality = (loc: MatterLocality): void => {
+    const next = stricterLocality(turnLocality, loc);
+    if (next !== turnLocality) {
+      turnLocality = next;
+      ctx.onLocalityTightened?.(next);
+    }
+  };
+  // Base policy governs cross-matter isolation (Gate 4 C2): tightening for a Practice read
+  // must block cloud tools and lock thread history WITHOUT widening access to local_only matters.
+  const basePolicy = (): MatterPolicy =>
     ctx.activeMatterId
       ? resolveMatterPolicyLive(ctx.db, ctx.workspace, ctx.activeMatterId, wsDefault)
-      : ctx.policy;
-  const freshDisallowed = () => computeDisallowedMatters(ctx.db, ctx.workspace, ctx.driver, wsDefault, freshPolicy());
+      : (ctx.basePolicy ?? ctx.policy);
+  const effectiveTurnPolicy = (): MatterPolicy => {
+    const base = basePolicy();
+    const loc = stricterLocality(base.locality, turnLocality);
+    return loc === base.locality ? base : { ...base, locality: loc };
+  };
+  const freshDisallowed = () => computeDisallowedMatters(ctx.db, ctx.workspace, ctx.driver, wsDefault, basePolicy());
+  const freshPracticeCheck = (): PracticeAccessCheck => ({
+    driver: ctx.driver,
+    workspaceDefault: wsDefault,
+    onAccess: tightenTurnLocality,
+  });
+  const assertReadable = (path: string, disallowed?: ReadonlySet<string>) =>
+    assertPathReadableByDriver(ctx.workspace, path, disallowed ?? freshDisallowed(), freshPracticeCheck());
 
   const all: PolicyScopedTool[] = [
     {
@@ -353,7 +557,7 @@ export function buildEngineTools(ctx: ToolAssemblyContext): ToolDef[] {
       description: 'Read and extract text from any supported document (.pdf, .docx, .md, .txt) in the local workspace.',
       inputSchema: z.object({ path: z.string() }),
       execute: async ({ path }: { path: string }) => {
-        assertPathReadableByDriver(ctx.workspace, path, freshDisallowed());
+        assertReadable(path);
         const ext = extname(path).slice(1).toLowerCase();
         if (WorkspaceStore.isTextFile(path)) {
           return { path, text: ctx.workspace.readText(path), version: ctx.workspace.version(path) };
@@ -376,8 +580,7 @@ export function buildEngineTools(ctx: ToolAssemblyContext): ToolDef[] {
       description: 'Read a text/markdown file from the local workspace by workspace-relative path (e.g. practice/practice.md).',
       inputSchema: z.object({ path: z.string() }),
       execute: async ({ path }: { path: string }) => {
-        const disallowed = freshDisallowed();
-        assertPathReadableByDriver(ctx.workspace, path, disallowed);
+        assertReadable(path);
         return {
           path,
           content: ctx.workspace.readText(path),
@@ -393,12 +596,20 @@ export function buildEngineTools(ctx: ToolAssemblyContext): ToolDef[] {
       description: 'List files and folders inside a workspace-relative directory (use "." for root).',
       inputSchema: z.object({ dir: z.string().default('.') }),
       execute: async ({ dir }: { dir: string }) => {
-        const disallowed = freshDisallowed();
-        assertPathReadableByDriver(ctx.workspace, dir, disallowed);
+        const policy = basePolicy();
+        const disallowed = computeDisallowedMatters(ctx.db, ctx.workspace, ctx.driver, wsDefault, policy);
+        assertPathReadableByDriver(ctx.workspace, dir, disallowed, {
+          driver: ctx.driver,
+          workspaceDefault: wsDefault,
+        });
         return ctx.workspace.list(dir).filter(entry => {
           if (isEvalPath(entry.path)) return false;
           const { kind, matterId } = ctx.workspace.classifyPath(entry.path);
-          return !(kind === 'matter' && matterId && disallowed.has(foldSegment(matterId)));
+          if (kind === 'matter' && matterId && disallowed.has(foldSegment(matterId))) return false;
+          if (kind === 'practice' && entry.kind === 'file') {
+            return isPracticePathReadable(ctx.workspace, entry.path, ctx.driver, wsDefault).allowed;
+          }
+          return true;
         });
       },
     },
@@ -415,7 +626,9 @@ export function buildEngineTools(ctx: ToolAssemblyContext): ToolDef[] {
         limit: z.number().int().min(1).max(50).optional(),
       }),
       execute: async ({ query, kind, matterId, limit }: { query: string; kind?: string; matterId?: string; limit?: number }) => {
-        const disallowed = freshDisallowed();
+        const policy = basePolicy();
+        const disallowed = computeDisallowedMatters(ctx.db, ctx.workspace, ctx.driver, wsDefault, policy);
+        const disallowedPractice = computeDisallowedPracticePaths(ctx.workspace, ctx.driver, wsDefault);
         if (matterId && disallowed.has(foldSegment(matterId))) {
           throw new PrivacyViolationError(`Access denied: matter "${matterId}" cannot be searched from this provider.`);
         }
@@ -423,7 +636,21 @@ export function buildEngineTools(ctx: ToolAssemblyContext): ToolDef[] {
         if (!ctx.db.hasIndexedDocs()) {
           await ctx.db.indexWorkspace(ctx.workspace);
         }
-        return ctx.db.search(query, { kind, matterId, excludeMatterIds: disallowed, limit });
+        const hits = ctx.db.search(query, {
+          kind,
+          matterId,
+          excludeMatterIds: disallowed,
+          excludePaths: disallowedPractice,
+          limit,
+        });
+        // Tighten turn locality synchronously before returning snippets from stricter Practice files (G1/G2).
+        for (const hit of hits) {
+          if (hit.kind === 'practice') {
+            const hitLoc = resolvePracticePathLocality(ctx.workspace, hit.path, wsDefault);
+            tightenTurnLocality(hitLoc);
+          }
+        }
+        return hits;
       },
     },
     {
@@ -454,7 +681,13 @@ export function buildEngineTools(ctx: ToolAssemblyContext): ToolDef[] {
       }),
       execute: async ({ path, content, expectedVersion }: { path: string; content: string; expectedVersion?: string | null }) => {
         const disallowed = freshDisallowed();
-        const { normalized, targetMatterId } = assertTargetMatterWritable(ctx, path, [], disallowed);
+        const { normalized, targetMatterId } = assertTargetMatterWritable(
+          ctx,
+          path,
+          [],
+          disallowed,
+          effectiveTurnPolicy(),
+        );
         const lower = normalized.toLowerCase();
         if (isProtectedKnowledgePath(normalized)) {
           throw new Error(`matter_write only writes inside matters/. Use propose_update for ${normalized}.`);
@@ -517,12 +750,33 @@ export function buildEngineTools(ctx: ToolAssemblyContext): ToolDef[] {
           throw new Error(`propose_update only accepts .md or .txt files (got ${normalized}).`);
         }
         const kind = normalized.toLowerCase().startsWith('counterparties/') ? 'counterparty_update' : 'practice_update';
+        const liveTurnLoc = effectiveTurnPolicy().locality;
+        const proposedDocLoc = parseDocLocalityFromFrontmatter(content) ?? 'standard';
+        const isRootPractice = normalized.normalize('NFKC').toLowerCase() === 'practice/practice.md';
+        const existingTargetLoc: MatterLocality =
+          kind === 'practice_update'
+            ? resolvePracticePathLocality(ctx.workspace, normalized, wsDefault)
+            : wsDefault;
+        const postApprovalLoc: MatterLocality =
+          kind === 'practice_update'
+            ? isRootPractice
+              ? stricterLocality(wsDefault, proposedDocLoc)
+              : stricterLocality(
+                  resolvePracticePathLocality(ctx.workspace, 'practice/practice.md', wsDefault),
+                  proposedDocLoc,
+                )
+            : wsDefault;
+        const stricterSourceLoc = stricterLocality(liveTurnLoc, existingTargetLoc);
+        const finalRationale =
+          LOCALITY_RANK[stricterSourceLoc] > LOCALITY_RANK[postApprovalLoc]
+            ? `[Privacy Notice: Drafted during a ${liveTurnLoc} turn targeting ${postApprovalLoc} file "${normalized}". Verify no confidential ${stricterSourceLoc === 'local_only' ? 'Local Only' : 'Enterprise'} details are exposed before approving.] ${rationale}`
+            : rationale;
         const approval = ctx.db.createApproval({
           threadId: ctx.threadId,
           runId: ctx.runId,
           kind,
           targetPath: normalized,
-          rationale,
+          rationale: finalRationale,
           proposedContent: content,
           expectedVersion,
         });
@@ -541,7 +795,7 @@ export function buildEngineTools(ctx: ToolAssemblyContext): ToolDef[] {
         changes: z.enum(['all', 'accept', 'reject']).default('all'),
       }),
       execute: async ({ path, changes }: { path: string; changes: 'all' | 'accept' | 'reject' }) => {
-        assertPathReadableByDriver(ctx.workspace, path, freshDisallowed());
+        assertReadable(path);
         const pkg = openDocx(ctx.workspace.readBytes(path));
         return docxToMarkdown(pkg, { changes, comments: true });
       },
@@ -554,7 +808,7 @@ export function buildEngineTools(ctx: ToolAssemblyContext): ToolDef[] {
       description: 'Extract counterparty tracked changes and margin comments from a returned .docx.',
       inputSchema: z.object({ path: z.string() }),
       execute: async ({ path }: { path: string }) => {
-        assertPathReadableByDriver(ctx.workspace, path, freshDisallowed());
+        assertReadable(path);
         const pkg = openDocx(ctx.workspace.readBytes(path));
         return extractRedlines(pkg, path);
       },
@@ -567,7 +821,7 @@ export function buildEngineTools(ctx: ToolAssemblyContext): ToolDef[] {
       description: 'Run deterministic mechanical QA (dangling cross-references, undefined terms, exhibits, party-name drift) on a .docx or .md.',
       inputSchema: z.object({ path: z.string() }),
       execute: async ({ path }: { path: string }) => {
-        assertPathReadableByDriver(ctx.workspace, path, freshDisallowed());
+        assertReadable(path);
         const fmt = detectFormat(path);
         const bytes = ctx.workspace.readBytes(path);
         return fmt === 'docx'
@@ -588,9 +842,9 @@ export function buildEngineTools(ctx: ToolAssemblyContext): ToolDef[] {
       }),
       execute: async ({ ours, theirs, base }: { ours: string; theirs: string; base?: string }) => {
         const disallowed = freshDisallowed();
-        assertPathReadableByDriver(ctx.workspace, ours, disallowed);
-        assertPathReadableByDriver(ctx.workspace, theirs, disallowed);
-        if (base) assertPathReadableByDriver(ctx.workspace, base, disallowed);
+        assertReadable(ours, disallowed);
+        assertReadable(theirs, disallowed);
+        if (base) assertReadable(base, disallowed);
         return diffRounds({
           ours: openDocx(ctx.workspace.readBytes(ours)),
           theirs: openDocx(ctx.workspace.readBytes(theirs)),
@@ -634,9 +888,17 @@ export function buildEngineTools(ctx: ToolAssemblyContext): ToolDef[] {
         output?: string;
       }) => {
         const disallowed = freshDisallowed();
-        assertPathReadableByDriver(ctx.workspace, original, disallowed);
+        assertReadable(original, disallowed);
         const target = output ?? redlineOutputName(original, new Date());
-        const { normalized, targetMatterId } = assertTargetMatterWritable(ctx, target, [original], disallowed);
+        const liveTurnPolicy = effectiveTurnPolicy();
+        const { normalized, targetMatterId, targetPolicy, localityWarning } = assertTargetMatterWritable(
+          ctx,
+          target,
+          [original],
+          disallowed,
+          liveTurnPolicy,
+          { allowStricterTurnWithWarning: true },
+        );
 
         // Base-lock check: warn cleanly if a newer counterparty return exists in this matter!
         const roundsBefore = analyzeMatterRounds(ctx.workspace, targetMatterId);
@@ -685,10 +947,11 @@ export function buildEngineTools(ctx: ToolAssemblyContext): ToolDef[] {
             providerId: ctx.driver.id,
             modelLocality: ctx.driver.capabilities.locality,
             author,
-            matterLocality: ctx.policy.locality,
+            matterLocality: targetPolicy.locality,
             gates: {
               appliedEdits: result.applied.length,
               skippedEdits: result.skipped.length,
+              ...(localityWarning ? { turnLocality: liveTurnPolicy.locality } : {}),
             },
           });
         } catch (err) {
@@ -704,6 +967,7 @@ export function buildEngineTools(ctx: ToolAssemblyContext): ToolDef[] {
           bytes: bytes.byteLength,
         };
         ctx.onArtifactProduced?.({ id: randomUUID(), path: finalPath, kind, summary });
+        if (localityWarning) ctx.onWarning?.(localityWarning);
         return {
           output: finalPath,
           kind,
@@ -713,6 +977,7 @@ export function buildEngineTools(ctx: ToolAssemblyContext): ToolDef[] {
           skipped: result.skipped,
           skippedCount: result.skipped.length,
           ...(baseWarning ? { baseWarning } : {}),
+          ...(localityWarning ? { localityWarning } : {}),
           ...(provenanceWarning ? { provenanceWarning } : {}),
         };
       },
@@ -727,7 +992,7 @@ export function buildEngineTools(ctx: ToolAssemblyContext): ToolDef[] {
       inputSchema: z.object({ path: z.string() }),
       execute: async ({ path }: { path: string }) => {
         const disallowed = freshDisallowed();
-        assertPathReadableByDriver(ctx.workspace, path, disallowed);
+        assertReadable(path, disallowed);
         const { normalized } = ctx.workspace.resolveSafe(path);
         const lower = normalized.toLowerCase();
         const report = lower.endsWith('.docx')
@@ -806,7 +1071,7 @@ export function buildEngineTools(ctx: ToolAssemblyContext): ToolDef[] {
       inputSchema: z.object({ path: z.string() }),
       execute: async ({ path }: { path: string }) => {
         const disallowed = freshDisallowed();
-        assertPathReadableByDriver(ctx.workspace, path, disallowed);
+        assertReadable(path, disallowed);
         const { normalized } = ctx.workspace.resolveSafe(path);
         const report = analyzeRedlineRestraint(openDocx(ctx.workspace.readBytes(normalized)), normalized);
         ctx.onCard?.({
@@ -854,9 +1119,9 @@ export function buildEngineTools(ctx: ToolAssemblyContext): ToolDef[] {
         saveToBenchmarks: boolean;
       }) => {
         const disallowed = freshDisallowed();
-        assertPathReadableByDriver(ctx.workspace, lawyerFinalPath, disallowed);
-        if (aiDraftPath) assertPathReadableByDriver(ctx.workspace, aiDraftPath, disallowed);
-        if (basePath) assertPathReadableByDriver(ctx.workspace, basePath, disallowed);
+        assertReadable(lawyerFinalPath, disallowed);
+        if (aiDraftPath) assertReadable(aiDraftPath, disallowed);
+        if (basePath) assertReadable(basePath, disallowed);
 
         const { normalized } = ctx.workspace.resolveSafe(lawyerFinalPath);
         const info = ctx.workspace.classifyPath(normalized);
@@ -986,7 +1251,7 @@ export function buildEngineTools(ctx: ToolAssemblyContext): ToolDef[] {
         const verifiedAttachments: Array<{ path: string; name: string }> = [];
         const seenAttachments = new Set<string>();
         for (const rawPath of input.attachments ?? []) {
-          assertPathReadableByDriver(ctx.workspace, rawPath, disallowed);
+          assertReadable(rawPath, disallowed);
           const { abs, normalized } = ctx.workspace.resolveSafe(rawPath);
           if (!ctx.workspace.exists(normalized)) {
             throw new Error(`Attachment does not exist: "${rawPath}". Remove it or verify the file path.`);
@@ -1109,7 +1374,7 @@ export function buildEngineTools(ctx: ToolAssemblyContext): ToolDef[] {
         author: string;
       }) => {
         const disallowed = freshDisallowed();
-        assertPathReadableByDriver(ctx.workspace, original, disallowed);
+        assertReadable(original, disallowed);
         const normalizedOrig = ctx.workspace.resolveSafe(original).normalized;
         if (!normalizedOrig.toLowerCase().endsWith('.docx')) {
           throw new Error('docx_create_execution_package requires a .docx file.');
@@ -1153,14 +1418,23 @@ export function buildEngineTools(ctx: ToolAssemblyContext): ToolDef[] {
         let suffixNum = 1;
         let finalRedlinePath = '';
         let finalCleanPath = '';
+        let execTargetPolicy: MatterPolicy | null = null;
+        let execLocalityWarning: string | undefined;
+        const liveTurnPolicy = effectiveTurnPolicy();
         while (suffixNum < 200) {
           const candR = `${matterDir}/${addPairSuffix(pkgResult.redlineFileName, suffixNum)}`;
           const candC = `${matterDir}/${addPairSuffix(pkgResult.cleanFileName, suffixNum)}`;
-          const checkedR = assertTargetMatterWritable(ctx, candR, [normalizedOrig], disallowed).normalized;
-          const checkedC = assertTargetMatterWritable(ctx, candC, [normalizedOrig], disallowed).normalized;
-          if (!ctx.workspace.exists(checkedR) && !ctx.workspace.exists(checkedC)) {
-            finalRedlinePath = checkedR;
-            finalCleanPath = checkedC;
+          const checkedR = assertTargetMatterWritable(ctx, candR, [normalizedOrig], disallowed, liveTurnPolicy, {
+            allowStricterTurnWithWarning: true,
+          });
+          const checkedC = assertTargetMatterWritable(ctx, candC, [normalizedOrig], disallowed, liveTurnPolicy, {
+            allowStricterTurnWithWarning: true,
+          });
+          if (!ctx.workspace.exists(checkedR.normalized) && !ctx.workspace.exists(checkedC.normalized)) {
+            finalRedlinePath = checkedR.normalized;
+            finalCleanPath = checkedC.normalized;
+            execTargetPolicy = checkedR.targetPolicy;
+            execLocalityWarning = checkedR.localityWarning ?? checkedC.localityWarning;
             break;
           }
           suffixNum += 1;
@@ -1203,13 +1477,14 @@ export function buildEngineTools(ctx: ToolAssemblyContext): ToolDef[] {
             providerId: ctx.driver.id,
             modelLocality: ctx.driver.capabilities.locality,
             author,
-            matterLocality: ctx.policy.locality,
+            matterLocality: execTargetPolicy?.locality ?? ctx.policy.locality,
             gates: {
               appliedEdits: pkgResult.applied,
               skippedEdits: pkgResult.skipped.length,
               openBrackets: pkgResult.brackets.count,
               qaErrors: qaErrCount,
               readyToSign: pkgResult.readyToSign,
+              ...(execLocalityWarning ? { turnLocality: liveTurnPolicy.locality } : {}),
             },
           });
           recordProvenanceReceipt(ctx.workspace, {
@@ -1222,7 +1497,7 @@ export function buildEngineTools(ctx: ToolAssemblyContext): ToolDef[] {
             providerId: ctx.driver.id,
             modelLocality: ctx.driver.capabilities.locality,
             author,
-            matterLocality: ctx.policy.locality,
+            matterLocality: execTargetPolicy?.locality ?? ctx.policy.locality,
             gates: {
               appliedEdits: pkgResult.applied,
               skippedEdits: pkgResult.skipped.length,
@@ -1230,6 +1505,7 @@ export function buildEngineTools(ctx: ToolAssemblyContext): ToolDef[] {
               qaErrors: qaErrCount,
               cleanCommentsStripped: pkgResult.cleanCommentsCount === 0,
               readyToSign: pkgResult.readyToSign,
+              ...(execLocalityWarning ? { turnLocality: liveTurnPolicy.locality } : {}),
             },
           });
         } catch (err) {
@@ -1258,6 +1534,7 @@ export function buildEngineTools(ctx: ToolAssemblyContext): ToolDef[] {
 
         ctx.onArtifactProduced?.({ id: randomUUID(), path: finalRedlinePath, kind: 'docx-redline', summary: redlineSummary });
         ctx.onArtifactProduced?.({ id: randomUUID(), path: finalCleanPath, kind: 'docx-clean', summary: cleanSummary });
+        if (execLocalityWarning) ctx.onWarning?.(execLocalityWarning);
 
         const qaErrors = pkgResult.qa.findings.filter(f => f.severity === 'error');
         const qaWarnings = pkgResult.qa.findings.filter(f => f.severity === 'warning');
@@ -1288,6 +1565,7 @@ export function buildEngineTools(ctx: ToolAssemblyContext): ToolDef[] {
             qaErrorsCount: qaErrors.length,
             qaWarningsCount: qaWarnings.length,
             ...(baseWarning ? { baseWarning } : {}),
+            ...(execLocalityWarning ? { localityWarning: execLocalityWarning } : {}),
             ...(provenanceWarning ? { provenanceWarning } : {}),
           },
         });
@@ -1303,6 +1581,7 @@ export function buildEngineTools(ctx: ToolAssemblyContext): ToolDef[] {
           openBrackets: pkgResult.brackets.count,
           qaErrors: qaErrors.length,
           ...(baseWarning ? { baseWarning } : {}),
+          ...(execLocalityWarning ? { localityWarning: execLocalityWarning } : {}),
           ...(provenanceWarning ? { provenanceWarning } : {}),
         };
       },
@@ -1321,10 +1600,17 @@ export function buildEngineTools(ctx: ToolAssemblyContext): ToolDef[] {
       }),
       execute: async ({ original, revised, author, output }: { original: string; revised: string; author: string; output?: string }) => {
         const disallowed = freshDisallowed();
-        assertPathReadableByDriver(ctx.workspace, original, disallowed);
-        assertPathReadableByDriver(ctx.workspace, revised, disallowed);
+        assertReadable(original, disallowed);
+        assertReadable(revised, disallowed);
         const target = output ?? compareOutputName(original, new Date());
-        const { normalized } = assertTargetMatterWritable(ctx, target, [original, revised], disallowed);
+        const { normalized, targetPolicy, localityWarning } = assertTargetMatterWritable(
+          ctx,
+          target,
+          [original, revised],
+          disallowed,
+          effectiveTurnPolicy(),
+          { allowStricterTurnWithWarning: true },
+        );
 
         const origBytes = ctx.workspace.readBytes(original);
         const revBytes = ctx.workspace.readBytes(revised);
@@ -1349,7 +1635,7 @@ export function buildEngineTools(ctx: ToolAssemblyContext): ToolDef[] {
               providerId: ctx.driver.id,
               modelLocality: ctx.driver.capabilities.locality,
               author,
-              matterLocality: ctx.policy.locality,
+              matterLocality: targetPolicy.locality,
             });
           }
         } catch {
@@ -1365,7 +1651,8 @@ export function buildEngineTools(ctx: ToolAssemblyContext): ToolDef[] {
           bytes: bytes.byteLength,
         };
         ctx.onArtifactProduced?.({ id: randomUUID(), path: finalPath, kind: 'docx-compare', summary });
-        return { output: finalPath, summary };
+        if (localityWarning) ctx.onWarning?.(localityWarning);
+        return { output: finalPath, summary, ...(localityWarning ? { localityWarning } : {}) };
       },
     },
     {
@@ -1453,10 +1740,10 @@ export function buildEngineTools(ctx: ToolAssemblyContext): ToolDef[] {
         const targetLedgerPath = ledgerPathForMatter(ctx.activeMatterId);
         const sourcePaths: string[] = [];
         if (input.executedPath) {
-          assertPathReadableByDriver(ctx.workspace, input.executedPath, disallowed);
+          assertReadable(input.executedPath, disallowed);
           sourcePaths.push(input.executedPath);
         }
-        assertTargetMatterWritable(ctx, targetLedgerPath, sourcePaths, disallowed);
+        assertTargetMatterWritable(ctx, targetLedgerPath, sourcePaths, disallowed, effectiveTurnPolicy());
 
         const { record, path, warnings, updatedExisting } = recordExecutedContract(ctx.workspace, ctx.activeMatterId, input);
         await ctx.db.indexFile(ctx.workspace, path).catch(() => {});
@@ -1587,7 +1874,7 @@ export function buildEngineTools(ctx: ToolAssemblyContext): ToolDef[] {
         const seen = new Set<string>();
 
         for (const raw of paths) {
-          assertPathReadableByDriver(ctx.workspace, raw, disallowed);
+          assertReadable(raw, disallowed);
           const { abs, normalized } = ctx.workspace.resolveSafe(raw);
           const info = ctx.workspace.classifyPath(normalized);
           if (info.kind !== 'matter' || !info.matterId) {
@@ -1650,7 +1937,7 @@ export function buildEngineTools(ctx: ToolAssemblyContext): ToolDef[] {
           );
         }
         if (artifactPath) {
-          assertPathReadableByDriver(ctx.workspace, artifactPath, disallowed);
+          assertReadable(artifactPath, disallowed);
           const { normalized } = ctx.workspace.resolveSafe(artifactPath);
           const info = ctx.workspace.classifyPath(normalized);
           if (info.kind !== 'matter' || !info.matterId || foldSegment(info.matterId) !== foldSegment(ctx.activeMatterId)) {
@@ -1703,7 +1990,7 @@ export function buildEngineTools(ctx: ToolAssemblyContext): ToolDef[] {
       }),
       execute: async ({ path, requesterContext }: { path: string; requesterContext?: string }) => {
         const disallowed = freshDisallowed();
-        assertPathReadableByDriver(ctx.workspace, path, disallowed);
+        assertReadable(path, disallowed);
         const { abs, normalized } = ctx.workspace.resolveSafe(path);
         const info = ctx.workspace.classifyPath(normalized);
         if (info.kind !== 'matter' || !info.matterId) {
@@ -1716,9 +2003,17 @@ export function buildEngineTools(ctx: ToolAssemblyContext): ToolDef[] {
           throw new Error(`Document not found or is a directory: "${path}".`);
         }
 
-        const practiceText = ctx.workspace.exists('practice/practice.md')
-          ? ctx.workspace.readText('practice/practice.md')
-          : null;
+        const practiceCheck = isPracticePathReadable(
+          ctx.workspace,
+          'practice/practice.md',
+          ctx.driver,
+          wsDefault,
+        );
+        let practiceText: string | null = null;
+        if (practiceCheck.allowed && ctx.workspace.exists('practice/practice.md')) {
+          tightenTurnLocality(practiceCheck.locality);
+          practiceText = ctx.workspace.readText('practice/practice.md');
+        }
         const report = await evaluateClientIntake({
           path: normalized,
           bytes: ctx.workspace.readBytes(normalized),
@@ -1887,10 +2182,8 @@ export function buildEngineTools(ctx: ToolAssemblyContext): ToolDef[] {
           if (execCtx.signal.aborted) {
             throw new Error('run cancelled');
           }
-          // Re-check policy + connector toggles at execution time (H2, H7, M4).
-          const livePolicy = ctx.activeMatterId
-            ? resolveMatterPolicyLive(ctx.db, ctx.workspace, ctx.activeMatterId, wsDefault)
-            : ctx.policy;
+          // Re-check policy + connector toggles at execution time, honoring any dynamic turn tightening (H2, H7, M4, G2).
+          const livePolicy = effectiveTurnPolicy();
           if (!isToolPermittedByPolicy(tool, livePolicy, ctx.connectors)) {
             throw new PrivacyViolationError(
               `Tool "${tool.name}" is disabled or blocked under current matter policy (${livePolicy.locality} / ${livePolicy.interactionMode}).`,

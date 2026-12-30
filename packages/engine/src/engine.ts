@@ -1,15 +1,18 @@
 import { createHash, randomUUID } from 'node:crypto';
-import type {
-  ApprovalRequest,
-  InteractionMode,
-  MatterLocality,
-  RunEvent,
-  TaskId,
+import {
+  PrivacyViolationError,
+  type ApprovalRequest,
+  type InteractionMode,
+  type MatterLocality,
+  type MatterPolicy,
+  type RunEvent,
+  type TaskId,
 } from '@counsel-os/contracts';
 import { ConnectorRegistry } from '@counsel-os/connectors';
 import { assembleSystemPrompt } from '@counsel-os/methodology';
 import {
   ProviderRouter,
+  isProviderAllowedByLocality,
   type ImageAttachment,
   type ProviderDriver,
   type TurnMessage,
@@ -18,6 +21,7 @@ import {
   StateDb,
   WorkspaceStore,
   parseFrontmatter,
+  stricterLocality,
   sweepDocket,
   type DocketReport,
   type MatterRecord,
@@ -25,7 +29,19 @@ import {
   type ThreadRecord,
 } from '@counsel-os/storage';
 import { classifyTaskByRules } from './classify';
-import { buildEngineTools, resolveMatterPolicyLive, type PolicyScopedTool } from './tools';
+import {
+  buildEngineTools,
+  hasStricterReadablePracticeFiles,
+  resolveMatterPolicyLive,
+  resolvePracticePathLocality,
+  type PolicyScopedTool,
+} from './tools';
+
+const LOCALITY_RANK: Readonly<Record<MatterLocality, number>> = {
+  standard: 0,
+  enterprise_only: 1,
+  local_only: 2,
+};
 
 export interface EngineNotification {
   event: string;
@@ -124,16 +140,6 @@ function nextWithAbort<T>(
       },
     );
   });
-}
-
-const LOCALITY_RANK: Readonly<Record<MatterLocality, number>> = {
-  standard: 0,
-  enterprise_only: 1,
-  local_only: 2,
-};
-
-function stricterLocality(a: MatterLocality, b: MatterLocality): MatterLocality {
-  return LOCALITY_RANK[a] >= LOCALITY_RANK[b] ? a : b;
 }
 
 /**
@@ -344,6 +350,68 @@ export class CounselEngine {
 
   // ── Turn Execution ───────────────────────────────────────────────────────
 
+  /**
+   * Resolves the live dispatch policy for a thread, combining the matter/workspace
+   * policy with the strictest persisted locality from earlier turns in the same thread (G1).
+   */
+  resolveThreadDispatchPolicy(threadId: string): {
+    basePolicy: MatterPolicy;
+    historyLocality: MatterLocality;
+    dispatchPolicy: MatterPolicy;
+  } {
+    const thread = this.db.getThread(threadId);
+    if (!thread) throw new Error(`unknown thread: ${threadId}`);
+    const basePolicy =
+      thread.matterId !== null
+        ? resolveMatterPolicyLive(this.db, this.workspace, thread.matterId, this.workspaceLocality)
+        : this.db.policyForMatter(null, this.workspaceLocality, this.workspace);
+    const historyLocality = this.db.strictestThreadLocality(thread.id);
+    const effectiveLoc = stricterLocality(basePolicy.locality, historyLocality);
+    const dispatchPolicy =
+      effectiveLoc === basePolicy.locality ? basePolicy : { ...basePolicy, locality: effectiveLoc };
+    return { basePolicy, historyLocality, dispatchPolicy };
+  }
+
+  /**
+   * Validates and routes a provider for a thread, enforcing both live matter/workspace
+   * locality and persisted thread-history locality (G1).
+   */
+  routeForThread(
+    threadId: string,
+    opts: { requestedId?: string; task?: TaskId } = {},
+  ): {
+    routed: ReturnType<ProviderRouter['route']>;
+    basePolicy: MatterPolicy;
+    historyLocality: MatterLocality;
+    dispatchPolicy: MatterPolicy;
+  } {
+    const { basePolicy, historyLocality, dispatchPolicy } = this.resolveThreadDispatchPolicy(threadId);
+    const scores = opts.task ? this.db.scoresForTask(opts.task) : undefined;
+    try {
+      const routed = this.router.route({
+        requestedId: opts.requestedId,
+        task: opts.task,
+        locality: dispatchPolicy.locality,
+        ...(scores ? { scores } : {}),
+      });
+      return { routed, basePolicy, historyLocality, dispatchPolicy };
+    } catch (err) {
+      if (
+        err instanceof PrivacyViolationError &&
+        LOCALITY_RANK[historyLocality] > LOCALITY_RANK[basePolicy.locality]
+      ) {
+        const locLabel = historyLocality === 'local_only' ? 'Local Only' : 'Enterprise Cloud Only';
+        const allowedModels =
+          historyLocality === 'local_only' ? 'a local model' : 'a local or enterprise model';
+        const targetDesc = opts.requestedId ? `"${opts.requestedId}"` : 'a cloud model';
+        throw new PrivacyViolationError(
+          `This thread contains ${locLabel} content from an earlier turn, so it cannot be sent to ${targetDesc}. Switch to ${allowedModels} or start a new thread.`,
+        );
+      }
+      throw err;
+    }
+  }
+
   async *runTurn(input: RunTurnInput): AsyncIterable<RunEvent & { runId: string }> {
     const thread = this.db.getThread(input.threadId);
     if (!thread) {
@@ -352,31 +420,18 @@ export class CounselEngine {
       return;
     }
 
-    let policy;
-    try {
-      policy =
-        thread.matterId !== null
-          ? resolveMatterPolicyLive(this.db, this.workspace, thread.matterId, this.workspaceLocality)
-          : this.db.policyForMatter(null, this.workspaceLocality, this.workspace);
-    } catch (err) {
-      const errId = randomUUID();
-      yield { type: 'error', message: err instanceof Error ? err.message : String(err), runId: errId };
-      return;
-    }
-
     const task: TaskId = input.task ?? thread.task ?? classifyTaskByRules(input.message);
 
     // Pre-dispatch policy & provider routing — happens BEFORE user message persistence
-    // so a refused `local_only` step leaves no unanswered user prompt.
+    // so a refused `local_only` / thread-history-locked step leaves no unanswered user prompt (G1).
     let routed;
+    let basePolicy: MatterPolicy;
+    let policy: MatterPolicy;
     try {
-      const scores = this.db.scoresForTask(task);
-      routed = this.router.route({
-        requestedId: input.providerId,
-        task,
-        locality: policy.locality,
-        scores,
-      });
+      const res = this.routeForThread(thread.id, { requestedId: input.providerId, task });
+      routed = res.routed;
+      basePolicy = res.basePolicy;
+      policy = res.dispatchPolicy;
     } catch (err) {
       const runId = randomUUID();
       const message = err instanceof Error ? err.message : String(err);
@@ -411,17 +466,52 @@ export class CounselEngine {
     let assistantText = '';
     let finalized = false;
     let iterator: AsyncIterator<RunEvent> | null = null;
+    let effectivePolicy = policy;
 
     // Single try/finally immediately after createRun so setup failures never orphan a 'running' record (M3).
     try {
       this.db.appendEvent(thread.id, 'user', { content: input.message }, runId);
       this.emit('run.started', run);
 
-      const history = this.buildTurnMessages(thread.id, input.images);
+      const history = this.buildTurnMessages(thread.id, input.images, routed.driver);
 
-      const practiceText = this.workspace.exists('practice/practice.md')
-        ? this.workspace.readText('practice/practice.md')
-        : null;
+      // Enforce practice/practice.md frontmatter locality before loading into the system prompt (F1).
+      const practiceLoc = resolvePracticePathLocality(
+        this.workspace,
+        'practice/practice.md',
+        this.workspaceLocality,
+      );
+      const practiceAllowedForDriver = isProviderAllowedByLocality(routed.driver, practiceLoc);
+      let practiceText: string | null = null;
+      const extraSections: Array<{ heading: string; body: string }> = [];
+
+      if (practiceAllowedForDriver) {
+        if (this.workspace.exists('practice/practice.md')) {
+          practiceText = this.workspace.readText('practice/practice.md');
+        }
+        // If Practice is stricter than the thread policy (e.g. local model on a general chat with
+        // local_only Practice), tighten the turn's tool policy AND persist on the run record so
+        // later turns in this thread cannot switch to a cloud model (F1, G1).
+        const tightenedLoc = stricterLocality(policy.locality, practiceLoc);
+        if (tightenedLoc !== policy.locality) {
+          effectivePolicy = { ...policy, locality: tightenedLoc };
+          this.db.tightenRunLocality(runId, tightenedLoc);
+        }
+      } else if (this.workspace.exists('practice/practice.md')) {
+        const locLabel = practiceLoc === 'local_only' ? 'Local Only' : 'Enterprise Cloud Only';
+        const warningEv: RunEvent = {
+          type: 'warning',
+          message: `Your Practice (practice/practice.md) is marked ${locLabel} and was omitted from this ${routed.driver.capabilities.locality} turn. Switch to a ${practiceLoc === 'local_only' ? 'local' : 'local or enterprise'} model to apply your Practice standards (once loaded, this thread stays ${locLabel}).`,
+        };
+        this.db.appendRunEvent(thread.id, runId, warningEv);
+        this.emit('run.event', { threadId: thread.id, runId, event: warningEv });
+        yield { ...warningEv, runId };
+        extraSections.push({
+          heading: 'Your Practice (Withheld for Privacy)',
+          body: `\`practice/practice.md\` is marked \`${practiceLoc}\` and was intentionally omitted from this ${routed.driver.capabilities.locality} model turn. Do not claim to have read Your Practice; tell the lawyer they can switch to a ${practiceLoc === 'local_only' ? 'local' : 'local or enterprise'} model to apply their Practice standards.`,
+        });
+      }
+
       let matterText: string | null = null;
       let counterpartyText: string | null = null;
       if (thread.matterId) {
@@ -439,7 +529,8 @@ export class CounselEngine {
         workspace: this.workspace,
         db: this.db,
         driver: routed.driver,
-        policy,
+        policy: effectivePolicy,
+        basePolicy,
         workspaceLocality: this.workspaceLocality,
         connectors: this.connectors,
         activeMatterId: thread.matterId,
@@ -463,21 +554,47 @@ export class CounselEngine {
         onLedgerUpdated: info => {
           this.emit('ledger.updated', info);
         },
+        onWarning: message => {
+          synthesizedEvents.push({ type: 'warning', message });
+        },
+        onLocalityTightened: newLocality => {
+          const prevLoc = effectivePolicy.locality;
+          const nextLoc = stricterLocality(prevLoc, newLocality);
+          if (nextLoc !== prevLoc) {
+            effectivePolicy = { ...effectivePolicy, locality: nextLoc };
+            this.db.tightenRunLocality(runId, nextLoc);
+            const locLabel = nextLoc === 'local_only' ? 'Local Only' : 'Enterprise Cloud Only';
+            synthesizedEvents.push({
+              type: 'warning',
+              message: `This thread loaded ${locLabel} Practice content and is now locked to ${locLabel} (cloud tools and weaker models are blocked for this thread).`,
+            });
+          }
+        },
       });
 
       const system = assembleSystemPrompt({
         practiceText,
         matterText,
         counterpartyText,
-        policy,
+        policy: effectivePolicy,
         availableTools: tools.map(t => t.name),
+        ...(extraSections.length > 0 ? { extraSections } : {}),
       });
+
+      const allowNativeWebSearch =
+        effectivePolicy.locality === 'standard' &&
+        !hasStricterReadablePracticeFiles(
+          this.workspace,
+          routed.driver,
+          this.workspaceLocality,
+          effectivePolicy.locality,
+        );
 
       const stream = routed.driver.runTurn({
         system,
         messages: history,
         tools,
-        enableWebSearch: policy.locality === 'standard',
+        enableWebSearch: allowNativeWebSearch,
         signal: ac.signal,
       });
       iterator = stream[Symbol.asyncIterator]();
@@ -515,8 +632,14 @@ export class CounselEngine {
         }
 
         if (ev.type === 'done') {
+          while (synthesizedEvents.length > 0) {
+            const synth = synthesizedEvents.shift()!;
+            this.db.appendRunEvent(thread.id, runId, synth);
+            this.emit('run.event', { threadId: thread.id, runId, event: synth });
+            yield { ...synth, runId };
+          }
           if (assistantText) {
-            this.db.appendEvent(thread.id, 'assistant', { content: assistantText }, runId);
+            this.db.appendEvent(thread.id, 'assistant', { content: assistantText }, runId, effectivePolicy.locality);
           }
           this.db.appendRunEvent(thread.id, runId, ev);
           const finished = this.db.updateRun(runId, {
@@ -534,7 +657,13 @@ export class CounselEngine {
 
         if (ev.type === 'error') {
           if (assistantText) {
-            this.db.appendEvent(thread.id, 'assistant', { content: assistantText, partial: true }, runId);
+            this.db.appendEvent(
+              thread.id,
+              'assistant',
+              { content: assistantText, partial: true },
+              runId,
+              effectivePolicy.locality,
+            );
           }
           this.db.appendRunEvent(thread.id, runId, ev);
           this.emit('run.event', { threadId: thread.id, runId, event: ev });
@@ -557,7 +686,13 @@ export class CounselEngine {
 
       if (!finalized) {
         if (assistantText) {
-          this.db.appendEvent(thread.id, 'assistant', { content: assistantText, partial: true }, runId);
+          this.db.appendEvent(
+            thread.id,
+            'assistant',
+            { content: assistantText, partial: true },
+            runId,
+            effectivePolicy.locality,
+          );
         }
         const msg = ac.signal.aborted
           ? ac.signal.reason instanceof Error
@@ -575,7 +710,13 @@ export class CounselEngine {
       }
     } catch (err) {
       if (assistantText) {
-        this.db.appendEvent(thread.id, 'assistant', { content: assistantText, partial: true }, runId);
+        this.db.appendEvent(
+          thread.id,
+          'assistant',
+          { content: assistantText, partial: true },
+          runId,
+          effectivePolicy.locality,
+        );
       }
       const msg = err instanceof Error ? err.message : String(err);
       const status = ac.signal.aborted && !timedOut ? 'cancelled' : 'failed';
@@ -599,7 +740,13 @@ export class CounselEngine {
       this.activeRuns.delete(runId);
       if (!finalized) {
         if (assistantText) {
-          this.db.appendEvent(thread.id, 'assistant', { content: assistantText, partial: true }, runId);
+          this.db.appendEvent(
+            thread.id,
+            'assistant',
+            { content: assistantText, partial: true },
+            runId,
+            effectivePolicy.locality,
+          );
         }
         const finished = this.db.updateRun(runId, {
           status: 'cancelled',
@@ -624,15 +771,11 @@ export class CounselEngine {
     const parentThread = this.db.getThread(input.parentThreadId);
     if (!parentThread) throw new Error(`unknown parent thread: ${input.parentThreadId}`);
 
-    // Pre-check matter policy + provider routing BEFORE creating any child threads so a refused local_only batch creates 0 empty threads (M5).
-    const policy =
-      parentThread.matterId !== null
-        ? resolveMatterPolicyLive(this.db, this.workspace, parentThread.matterId, this.workspaceLocality)
-        : this.db.policyForMatter(null, this.workspaceLocality, this.workspace);
-    this.router.route({
+    // Pre-check matter + thread-history policy + provider routing BEFORE creating any child threads
+    // so a refused local_only / history-locked batch creates 0 empty threads (M5, G1).
+    this.routeForThread(parentThread.id, {
       requestedId: input.providerId,
       task: input.items[0]?.task,
-      locality: policy.locality,
     });
 
     const validParentRunId =
@@ -653,13 +796,15 @@ export class CounselEngine {
           input.onItemComplete?.(results[idx]!, completedCount, input.items.length);
           continue;
         }
+        let childThreadId: string | null = null;
+        let runId = '';
         try {
           const childThread = this.createThread({
             title: item.label,
             matterId: parentThread.matterId ?? undefined,
             task: item.task,
           });
-          let runId = '';
+          childThreadId = childThread.id;
           let status: 'completed' | 'failed' | 'cancelled' = 'failed';
           let output: unknown = null;
           let error: string | undefined;
@@ -686,11 +831,22 @@ export class CounselEngine {
         } catch (err) {
           results[idx] = {
             label: item.label,
-            runId: '',
+            runId,
             status: input.signal?.aborted ? 'cancelled' : 'failed',
             output: null,
             error: err instanceof Error ? err.message : String(err),
           };
+        } finally {
+          // Propagate the strictest locality of every child thread (including failed/cancelled runs)
+          // onto the parent thread BEFORE any batch summary can be appended or replayed (H1).
+          if (childThreadId) {
+            let childLoc = this.db.strictestThreadLocality(childThreadId);
+            if (runId) {
+              const rec = this.db.getRun(runId);
+              childLoc = stricterLocality(childLoc, rec ? rec.policyLocality : 'local_only');
+            }
+            this.db.tightenThreadLocality(parentThread.id, childLoc);
+          }
         }
         completedCount++;
         input.onItemComplete?.(results[idx]!, completedCount, input.items.length);
@@ -701,8 +857,16 @@ export class CounselEngine {
     return results;
   }
 
-  /** Rebuilds clean alternating user/assistant history without consecutive duplicate user roles (M8). */
-  private buildTurnMessages(threadId: string, latestImages?: ImageAttachment[]): TurnMessage[] {
+  /**
+   * Rebuilds clean alternating user/assistant history without consecutive duplicate user roles (M8).
+   * Defense-in-depth (H1): fails closed if any historical assistant event has a stricter locality
+   * than `driver` (or lacks both `policyLocality` and a valid `runId`).
+   */
+  private buildTurnMessages(
+    threadId: string,
+    latestImages?: ImageAttachment[],
+    driver?: ProviderDriver,
+  ): TurnMessage[] {
     const events = this.db.listEvents(threadId);
     const messages: TurnMessage[] = [];
     for (const ev of events) {
@@ -715,6 +879,23 @@ export class CounselEngine {
           messages.push({ role: 'user', content });
         }
       } else if (ev.type === 'assistant') {
+        if (driver) {
+          let evLoc: MatterLocality;
+          if (ev.policyLocality) {
+            evLoc = ev.policyLocality;
+          } else if (ev.runId) {
+            const rec = this.db.getRun(ev.runId);
+            evLoc = rec ? rec.policyLocality : 'local_only';
+          } else {
+            evLoc = 'local_only';
+          }
+          if (!isProviderAllowedByLocality(driver, evLoc)) {
+            const locLabel = evLoc === 'local_only' ? 'Local Only' : 'Enterprise Cloud Only';
+            throw new PrivacyViolationError(
+              `This thread contains ${locLabel} content from an earlier turn, so it cannot be sent to "${driver.id}". Switch to a ${evLoc === 'local_only' ? 'local' : 'local or enterprise'} model or start a new thread.`,
+            );
+          }
+        }
         const content = String((ev.payload as { content?: string }).content ?? '');
         const prev = messages[messages.length - 1];
         if (prev && prev.role === 'assistant') {

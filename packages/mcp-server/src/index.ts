@@ -1,9 +1,14 @@
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { z } from 'zod';
-import type { MatterPolicy } from '@counsel-os/contracts';
-import { buildEngineTools, computeDisallowedMatters, type CounselEngine } from '@counsel-os/engine';
-import type { ProviderDriver } from '@counsel-os/providers';
+import { PrivacyViolationError, type MatterPolicy } from '@counsel-os/contracts';
+import {
+  buildEngineTools,
+  computeDisallowedMatters,
+  resolvePracticePathLocality,
+  type CounselEngine,
+} from '@counsel-os/engine';
+import { isProviderAllowedByLocality, type ProviderDriver } from '@counsel-os/providers';
 import { foldSegment } from '@counsel-os/storage';
 
 export interface CounselMcpOptions {
@@ -122,17 +127,29 @@ export function createCounselMcpServer(engine: CounselEngine, opts: CounselMcpOp
 
   // ── MCP Resources (freshly filtered via computeDisallowedMatters on EVERY read — H3) ──
 
-  server.resource('practice', 'counsel://practice', async uri => ({
-    contents: [
-      {
-        uri: uri.href,
-        mimeType: 'text/markdown',
-        text: engine.workspace.exists('practice/practice.md')
-          ? engine.workspace.readText('practice/practice.md')
-          : '# Your Practice\n',
-      },
-    ],
-  }));
+  server.resource('practice', 'counsel://practice', async uri => {
+    const practiceLoc = resolvePracticePathLocality(
+      engine.workspace,
+      'practice/practice.md',
+      engine.getWorkspaceLocality(),
+    );
+    if (!isProviderAllowedByLocality(driver, practiceLoc)) {
+      throw new PrivacyViolationError(
+        `Access denied: practice/practice.md is marked ${practiceLoc} and is hidden from cloud MCP clients. Restart with --allow-local-matters for a local-only model host.`,
+      );
+    }
+    return {
+      contents: [
+        {
+          uri: uri.href,
+          mimeType: 'text/markdown',
+          text: engine.workspace.exists('practice/practice.md')
+            ? engine.workspace.readText('practice/practice.md')
+            : '# Your Practice\n',
+        },
+      ],
+    };
+  });
 
   server.resource('matters', 'counsel://matters', async uri => {
     const blocked = computeDisallowedMatters(engine.db, engine.workspace, driver, wsLocality);

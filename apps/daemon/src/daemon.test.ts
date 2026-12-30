@@ -1,9 +1,10 @@
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { createSampleRedlinePack } from '@counsel-os/documents';
 import { buildDocx } from '@counsel-os/documents/testing';
-import { memoryStore } from '@counsel-os/platform';
+import { createVault, memoryStore } from '@counsel-os/platform';
 import { FakeDriver } from '@counsel-os/providers';
 import { startDaemon, type RunningDaemon } from './index';
 
@@ -614,5 +615,536 @@ describe('@counsel-os/daemon', () => {
       await d.stop();
       rmSync(homeDir, { recursive: true, force: true });
     }
+  });
+
+  test('supports playbook import HTTP upload, stays_local enforcement, async WS extraction, Review Slip approval, and staging wipe', async () => {
+    const wsRoot = mkdtempSync(join(tmpdir(), 'counsel-v2-daemon-playbook-'));
+    const cloudDriver = new FakeDriver([{ text: '{}' }], {
+      id: 'openai/gpt-4o',
+      capabilities: { locality: 'cloud', auth: 'apikey' },
+    });
+
+    // Local driver that parses supplied refIds from each prompt and emits valid Phase A + Phase B JSON
+    const localDriver = {
+      id: 'ollama/legal-local',
+      vendor: 'ollama',
+      kind: 'direct' as const,
+      capabilities: {
+        tools: true,
+        caching: false,
+        thinking: false,
+        vision: false,
+        webSearch: false,
+        contextTokens: 32_000,
+        auth: 'local' as const,
+        locality: 'local' as const,
+      },
+      async *runTurn(req: { messages: Array<{ content: string }>; signal: AbortSignal }) {
+        const prompt = req.messages[0]?.content ?? '';
+        const parsed = JSON.parse(prompt) as {
+          snippets?: Array<{ refId: string; section: string }>;
+          observations?: Array<{ topic: string; refIds: string[] }>;
+        };
+        if (parsed.snippets) {
+          const first = parsed.snippets[0]!;
+          const out = JSON.stringify({
+            observations: [
+              {
+                topic: 'data_privacy',
+                clauseTitle: 'Breach Notification',
+                ourPosture: '48-hour written notice of confirmed security breaches.',
+                counterpartyAsk: 'Vague or slow notice window.',
+                tierSignal: 'green',
+                refIds: [first.refId],
+              },
+            ],
+          });
+          yield { type: 'text' as const, text: out };
+          yield { type: 'done' as const, output: out, usage: { inputTokens: 80, outputTokens: 40, costUsd: 0 } };
+          return;
+        }
+        const refs = (parsed.observations ?? []).flatMap(o => o.refIds);
+        const out = JSON.stringify({
+          candidates: [
+            {
+              topic: 'data_privacy',
+              title: 'Security Breach Notification',
+              action: 'add',
+              green: '48-hour written notice of confirmed security incidents.',
+              yellow: '72-hour notice for low-risk non-PII systems.',
+              red: 'Vague "commercially reasonable time" notice.',
+              evidenceRefIds: refs,
+            },
+          ],
+        });
+        yield { type: 'text' as const, text: out };
+        yield { type: 'done' as const, output: out, usage: { inputTokens: 80, outputTokens: 40, costUsd: 0 } };
+      },
+    };
+
+    const d = await startDaemon({
+      workspaceRoot: wsRoot,
+      drivers: [cloudDriver, localDriver],
+      defaultProviderId: 'ollama/legal-local',
+      secrets: memoryStore(),
+    });
+
+    try {
+      const authHeaders = { Authorization: `Bearer ${d.token}`, 'Content-Type': 'application/json' };
+      const rpc = async (method: string, params?: unknown) =>
+        (await (
+          await fetch(`${d.url}/rpc`, {
+            method: 'POST',
+            headers: authHeaders,
+            body: JSON.stringify({ id: Math.random().toString(36).slice(2), method, params }),
+          })
+        ).json()) as { ok: boolean; code?: string; message?: string; result?: unknown };
+
+      // 1. Create session (defaults keepLocalOnly=true because local provider exists)
+      const created = await rpc('playbook.importCreate', {});
+      expect(created.ok).toBe(true);
+      const sessionId = (created.result as { sessionId: string; config: { keepLocalOnly: boolean } }).sessionId;
+      expect((created.result as { config: { keepLocalOnly: boolean } }).config.keepLocalOnly).toBe(true);
+
+      // 2. Unauthenticated upload rejected (401)
+      const samples = createSampleRedlinePack();
+      const unauthUp = await fetch(
+        `${d.url}/playbook-import/upload?sessionId=${encodeURIComponent(sessionId)}&name=${encodeURIComponent(samples[0]!.name)}`,
+        { method: 'POST', body: samples[0]!.bytes },
+      );
+      expect(unauthUp.status).toBe(401);
+
+      // 3. Authenticated upload of 2 synthetic redlines + duplicate detection
+      for (const sample of samples.slice(0, 2)) {
+        const up = await fetch(
+          `${d.url}/playbook-import/upload?sessionId=${encodeURIComponent(sessionId)}&name=${encodeURIComponent(sample.name)}`,
+          { method: 'POST', headers: { Authorization: `Bearer ${d.token}` }, body: sample.bytes },
+        );
+        expect(up.status).toBe(200);
+      }
+      const dupUp = await fetch(
+        `${d.url}/playbook-import/upload?sessionId=${encodeURIComponent(sessionId)}&name=dup.docx`,
+        { method: 'POST', headers: { Authorization: `Bearer ${d.token}` }, body: samples[0]!.bytes },
+      );
+      expect(dupUp.status).toBe(200);
+      expect(((await dupUp.json()) as { duplicate: boolean }).duplicate).toBe(true);
+
+      // 4. Non-.docx upload rejected with 400
+      const badExt = await fetch(
+        `${d.url}/playbook-import/upload?sessionId=${encodeURIComponent(sessionId)}&name=notes.pdf`,
+        { method: 'POST', headers: { Authorization: `Bearer ${d.token}` }, body: samples[0]!.bytes },
+      );
+      expect(badExt.status).toBe(400);
+
+      // 5. Attempting to run with cloud provider while keepLocalOnly=true fails closed with privacy_violation
+      const blocked = await rpc('playbook.importStart', {
+        sessionId,
+        config: { ourAuthors: ['Jordan Vance'], keepLocalOnly: true, providerId: 'openai/gpt-4o' },
+      });
+      expect(blocked.ok).toBe(false);
+      expect(blocked.code).toBe('privacy_violation');
+
+      // 6. Run async extraction over WS with local model & await playbook.import.finished
+      const ws = new WebSocket(d.wsUrl);
+      const events: Array<{ event: string; payload: unknown }> = [];
+      await new Promise<void>((resolve, reject) => {
+        const timeout = setTimeout(() => reject(new Error('WS playbook extraction timed out')), 10_000);
+        ws.onopen = () => ws.send(JSON.stringify({ type: 'auth', token: d.token }));
+        ws.onerror = err => {
+          clearTimeout(timeout);
+          reject(err);
+        };
+        ws.onmessage = ev => {
+          const msg = JSON.parse(String(ev.data)) as { event?: string; payload?: unknown; id?: string; ok?: boolean };
+          if (msg.event === 'auth.ok') {
+            ws.send(
+              JSON.stringify({
+                id: 'start-1',
+                method: 'playbook.importStart',
+                params: {
+                  sessionId,
+                  config: { ourAuthors: ['Jordan Vance'], keepLocalOnly: true, providerId: 'ollama/legal-local' },
+                },
+              }),
+            );
+          } else if (msg.event === 'playbook.import.progress') {
+            events.push({ event: msg.event, payload: msg.payload });
+          } else if (msg.event === 'playbook.import.finished') {
+            events.push({ event: msg.event, payload: msg.payload });
+            clearTimeout(timeout);
+            resolve();
+          }
+        };
+      });
+      ws.close();
+
+      expect(events.some(e => e.event === 'playbook.import.progress')).toBe(true);
+      const finished = events.find(e => e.event === 'playbook.import.finished')!.payload as {
+        session: { status: string; candidates: Array<{ id: string; topic: string; title: string; action: 'add' | 'update_existing'; green: string; yellow: string; red: string }> };
+      };
+      expect(finished.session.status).toBe('ready');
+      expect(finished.session.candidates).toHaveLength(1);
+
+      // 7. Create Review Slip upgrading practice.md to stays_local: true, then approve -> writes practice.md + wipes staging
+      const slip = await rpc('playbook.importCreateSlip', {
+        sessionId,
+        candidates: finished.session.candidates,
+        localityResolution: 'upgrade_practice_local_only',
+      });
+      expect(slip.ok).toBe(true);
+      const approvalId = (slip.result as { approval: { id: string } }).approval.id;
+      expect(existsSync(join(wsRoot, '.counsel', 'playbook-imports', sessionId))).toBe(true);
+
+      const approved = await rpc('approvals.decide', { id: approvalId, decision: 'approve' });
+      expect(approved.ok).toBe(true);
+
+      // Verify practice/practice.md updated & indexed and ephemeral staging wiped immediately
+      const practiceRes = (await (
+        await fetch(`${d.url}/practice`, { headers: { Authorization: `Bearer ${d.token}` } })
+      ).json()) as { content: string };
+      expect(practiceRes.content).toContain('stays_local: true');
+      expect(practiceRes.content).toContain('### Security Breach Notification');
+      expect(existsSync(join(wsRoot, '.counsel', 'playbook-imports', sessionId))).toBe(false);
+    } finally {
+      await d.stop();
+      rmSync(wsRoot, { recursive: true, force: true });
+    }
+  });
+
+  test('playbook import QA regressions: discard mid-run, voice-note leak gate, counterparty-only drop, and post-approval local_only Practice isolation', async () => {
+    const wsRoot = mkdtempSync(join(tmpdir(), 'counsel-v2-daemon-playbook-qa-'));
+    const cloudReqs: Array<{ system: string }> = [];
+    const cloudToolOut: string[] = [];
+
+    const cloudDriver = {
+      id: 'openai/gpt-4o',
+      vendor: 'openai',
+      kind: 'direct' as const,
+      capabilities: {
+        tools: true, caching: false, thinking: false, vision: false, webSearch: true,
+        contextTokens: 128_000, auth: 'apikey' as const, locality: 'cloud' as const,
+      },
+      async *runTurn(req: { system: string; tools: Array<{ name: string; execute: Function }>; signal: AbortSignal }) {
+        cloudReqs.push({ system: req.system });
+        const readTool = req.tools.find(t => t.name === 'workspace_read')!;
+        for (const p of ['practice/practice.md', 'practice/library/qa.md']) {
+          try {
+            cloudToolOut.push(JSON.stringify(await readTool.execute({ path: p }, { signal: req.signal })));
+          } catch (err) {
+            cloudToolOut.push(`DENIED:${p}:${(err as Error).message}`);
+          }
+        }
+        yield { type: 'text' as const, text: 'ok' };
+        yield { type: 'done' as const, output: 'ok', usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } };
+      },
+    };
+
+    const slowLocalDriver = {
+      id: 'ollama/qa-local',
+      vendor: 'ollama',
+      kind: 'direct' as const,
+      capabilities: {
+        tools: true, caching: false, thinking: false, vision: false, webSearch: false,
+        contextTokens: 32_000, auth: 'local' as const, locality: 'local' as const,
+      },
+      async *runTurn(req: { messages: Array<{ content: string }> }) {
+        await new Promise(r => setTimeout(r, 150));
+        const p = JSON.parse(req.messages[0]!.content) as {
+          snippets?: Array<{ refId: string; authorRole: string }>;
+          observations?: Array<{ refIds: string[] }>;
+        };
+        const out = p.snippets
+          ? JSON.stringify({
+              observations: [{ topic: 't', clauseTitle: 'c', ourPosture: 'p', tierSignal: 'green', refIds: [p.snippets[0]!.refId] }],
+            })
+          : JSON.stringify({
+              candidates: [{ topic: 't', title: 'Pos', action: 'add', green: 'g', yellow: 'y', red: 'r', evidenceRefIds: p.observations!.flatMap(o => o.refIds) }],
+              draftingVoiceNote: 'Write as we did for Meridian AI Ltd.',
+            });
+        yield { type: 'text' as const, text: out };
+        yield { type: 'done' as const, output: out, usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } };
+      },
+    };
+
+    const d = await startDaemon({
+      workspaceRoot: wsRoot,
+      drivers: [cloudDriver, slowLocalDriver],
+      defaultProviderId: 'ollama/qa-local',
+      secrets: memoryStore(),
+    });
+    const rpc = async (method: string, params?: unknown) =>
+      (await (await fetch(`${d.url}/rpc`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${d.token}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ id: crypto.randomUUID(), method, params }),
+      })).json()) as { ok: boolean; code?: string; result?: Record<string, unknown> };
+
+    try {
+      // 1. P2 / F3: Discard during a running extraction leaves no staged directory or session.json
+      const sDisc = ((await rpc('playbook.importCreate', { defaultKeepLocalOnly: true })).result as { sessionId: string }).sessionId;
+      await rpc('playbook.importLoadSample', { sessionId: sDisc });
+      await rpc('playbook.importStart', {
+        sessionId: sDisc,
+        config: { ourAuthors: ['Jordan Vance'], keepLocalOnly: true, providerId: 'ollama/qa-local' },
+      });
+      await new Promise(r => setTimeout(r, 50));
+      const disc = await rpc('playbook.importDiscard', { sessionId: sDisc });
+      expect(disc.ok).toBe(true);
+      await new Promise(r => setTimeout(r, 300));
+      expect(existsSync(join(wsRoot, '.counsel', 'playbook-imports', sDisc, 'session.json'))).toBe(false);
+
+      // 2. P7 / F1 (library + practice): After approving a Local Only slip, cloud chat turns never receive the canary
+      const sLib = ((await rpc('playbook.importCreate', { defaultKeepLocalOnly: true })).result as { sessionId: string }).sessionId;
+      await rpc('playbook.importLoadSample', { sessionId: sLib });
+      const libSlip = await rpc('playbook.importCreateSlip', {
+        sessionId: sLib,
+        candidates: [{ id: '1', topic: 't', title: 'Local Lib Rule', action: 'add', green: 'CANARY_LIB_ONLY', yellow: 'y', red: 'r' }],
+        localityResolution: 'upgrade_practice_local_only',
+        targetMode: 'library',
+        librarySlug: 'qa',
+      });
+      expect(libSlip.ok).toBe(true);
+      await rpc('approvals.decide', { id: (libSlip.result!.approval as { id: string }).id, decision: 'approve' });
+
+      const sPrac = ((await rpc('playbook.importCreate', { defaultKeepLocalOnly: true })).result as { sessionId: string }).sessionId;
+      await rpc('playbook.importLoadSample', { sessionId: sPrac });
+      const pracSlip = await rpc('playbook.importCreateSlip', {
+        sessionId: sPrac,
+        candidates: [{ id: '2', topic: 't', title: 'Local Practice Rule', action: 'add', green: 'CANARY_PRAC_ONLY', yellow: 'y', red: 'r' }],
+        localityResolution: 'upgrade_practice_local_only',
+        targetMode: 'practice',
+      });
+      expect(pracSlip.ok).toBe(true);
+      await rpc('approvals.decide', { id: (pracSlip.result!.approval as { id: string }).id, decision: 'approve' });
+
+      const th = d.engine.createThread({ title: 'General' });
+      const evs = [];
+      for await (const ev of d.engine.runTurn({ threadId: th.id, message: 'What are our standards?', providerId: 'openai/gpt-4o' })) {
+        evs.push(ev);
+      }
+      expect(cloudReqs.some(r => r.system.includes('CANARY_PRAC_ONLY') || r.system.includes('CANARY_LIB_ONLY'))).toBe(false);
+      expect(cloudToolOut.some(t => t.includes('CANARY_PRAC_ONLY') || t.includes('CANARY_LIB_ONLY'))).toBe(false);
+      expect(evs.some(e => e.type === 'warning' && /Local Only/i.test(e.message))).toBe(true);
+
+      // 3. G1 (daemon RPC runs.start): local turn loads Local Only Practice -> subsequent cloud runs.start fails synchronously!
+      const lockedThread = d.engine.createThread({ title: 'Local Then Cloud' });
+      const localDriverForTurn = {
+        id: 'ollama/chat-local',
+        vendor: 'ollama',
+        kind: 'direct' as const,
+        capabilities: {
+          tools: true, caching: false, thinking: false, vision: false, webSearch: false,
+          contextTokens: 32_000, auth: 'local' as const, locality: 'local' as const,
+        },
+        async *runTurn(req: { system: string }) {
+          const out = req.system.includes('CANARY_PRAC_ONLY') ? 'Quoted: CANARY_PRAC_ONLY' : 'none';
+          yield { type: 'text' as const, text: out };
+          yield { type: 'done' as const, output: out, usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } };
+        },
+      };
+      d.engine.router.register(localDriverForTurn);
+      for await (const _ev of d.engine.runTurn({
+        threadId: lockedThread.id,
+        message: 'Check practice',
+        providerId: 'ollama/chat-local',
+      })) {
+        /* drain */
+      }
+      const cloudCountBefore = cloudReqs.length;
+      const refusedStart = await rpc('runs.start', {
+        threadId: lockedThread.id,
+        message: 'Summarize on cloud',
+        providerId: 'openai/gpt-4o',
+      });
+      expect(refusedStart.ok).toBe(false);
+      expect(cloudReqs.length).toBe(cloudCountBefore);
+
+      // 4. H1 (runs.batch -> parent thread lock in BOTH standard matter and general threads, plus failed child):
+      for (const scope of ['standard_matter', 'general'] as const) {
+        const m =
+          scope === 'standard_matter'
+            ? d.engine.createMatter({ title: 'Batch Standard Deal', locality: 'standard' })
+            : null;
+        const parentTh = d.engine.createThread({
+          title: `Batch Parent (${scope})`,
+          ...(m ? { matterId: m.id } : {}),
+        });
+        const started = await rpc('runs.batch', {
+          parentThreadId: parentTh.id,
+          providerId: 'ollama/chat-local',
+          items: [{ label: 'a.docx', prompt: 'Triage against Your Practice standards.', task: 'review' }],
+        });
+        expect(started.ok).toBe(true);
+        for (let i = 0; i < 100 && !d.engine.db.listEvents(parentTh.id).some(ev => ev.type === 'assistant'); i++) {
+          await new Promise(r => setTimeout(r, 20));
+        }
+        expect(d.engine.db.strictestThreadLocality(parentTh.id)).toBe('local_only');
+        const cloudBeforeBatchFollowup = cloudReqs.length;
+        const refusedAfterBatch = await rpc('runs.start', {
+          threadId: parentTh.id,
+          message: 'Summarize the batch on cloud.',
+          providerId: 'openai/gpt-4o',
+        });
+        expect(refusedAfterBatch.ok).toBe(false);
+        expect(cloudReqs.length).toBe(cloudBeforeBatchFollowup);
+      }
+
+      // Failed child run after loading Local Only Practice STILL locks the parent thread (H1)
+      d.engine.router.register({
+        id: 'ollama/failing-local',
+        vendor: 'ollama',
+        kind: 'direct' as const,
+        capabilities: {
+          tools: true, caching: false, thinking: false, vision: false, webSearch: false,
+          contextTokens: 32_000, auth: 'local' as const, locality: 'local' as const,
+        },
+        async *runTurn(req: { system: string }) {
+          yield { type: 'text' as const, text: req.system.includes('CANARY_PRAC_ONLY') ? 'Partial CANARY_PRAC_ONLY' : 'none' };
+          yield { type: 'error' as const, message: 'simulated child failure' };
+        },
+      });
+      const failParentTh = d.engine.createThread({ title: 'Batch Failing Child Parent' });
+      const failBatch = await rpc('runs.batch', {
+        parentThreadId: failParentTh.id,
+        providerId: 'ollama/failing-local',
+        items: [{ label: 'fail.docx', prompt: 'Triage', task: 'review' }],
+      });
+      expect(failBatch.ok).toBe(true);
+      for (let i = 0; i < 100 && !d.engine.db.listEvents(failParentTh.id).some(ev => ev.type === 'assistant'); i++) {
+        await new Promise(r => setTimeout(r, 20));
+      }
+      expect(d.engine.db.strictestThreadLocality(failParentTh.id)).toBe('local_only');
+      const refusedAfterFailBatch = await rpc('runs.start', {
+        threadId: failParentTh.id,
+        message: 'Try cloud after failed batch',
+        providerId: 'openai/gpt-4o',
+      });
+      expect(refusedAfterFailBatch.ok).toBe(false);
+    } finally {
+      await d.stop();
+      rmSync(wsRoot, { recursive: true, force: true });
+    }
+  });
+
+  test('playbook import J2 regressions: vault.update tightening defaultLocality or changing credentialScope aborts in-flight cloud imports', async () => {
+    const runScenario = async (opts: {
+      initialIsolated?: boolean;
+      patch: Record<string, unknown> | null;
+    }) => {
+      const wsRoot = mkdtempSync(join(tmpdir(), 'counsel-v2-daemon-j2-'));
+      const homeRoot = `${wsRoot}-home`;
+      let calls = 0;
+      let callsAtPatch = -1;
+      let abortedInFlight = false;
+      let openGate!: () => void;
+      const gate = new Promise<void>(r => {
+        openGate = r;
+      });
+      let notifyFirstCall!: () => void;
+      const firstCall = new Promise<void>(r => {
+        notifyFirstCall = r;
+      });
+
+      if (opts.initialIsolated) {
+        createVault(
+          {
+            path: wsRoot,
+            id: 'j2-iso',
+            name: 'J2 Isolated Vault',
+            kind: 'company',
+            defaultLocality: 'standard',
+            credentialScope: 'isolated',
+          },
+          { ...process.env, COUNSEL_OS_HOME: homeRoot },
+        );
+      }
+
+      const cloudDriver = {
+        id: 'openai/gpt-4o',
+        vendor: 'openai',
+        kind: 'direct' as const,
+        capabilities: {
+          tools: true, caching: false, thinking: false, vision: false, webSearch: false,
+          contextTokens: 32_000, auth: 'apikey' as const, locality: 'cloud' as const,
+        },
+        async *runTurn(req: { signal?: AbortSignal }) {
+          calls += 1;
+          const mine = calls;
+          notifyFirstCall();
+          if (mine === 1) {
+            await gate;
+            abortedInFlight = Boolean(req.signal?.aborted);
+          }
+          yield { type: 'text' as const, text: '{"observations":[]}' };
+          yield {
+            type: 'done' as const,
+            output: '{"observations":[]}',
+            usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 },
+          };
+        },
+      };
+
+      const d = await startDaemon({
+        workspaceRoot: wsRoot,
+        drivers: [cloudDriver],
+        defaultProviderId: cloudDriver.id,
+        secrets: memoryStore(),
+        env: { ...process.env, COUNSEL_OS_HOME: homeRoot },
+      });
+      const rpc = async (method: string, params?: unknown) =>
+        (await (await fetch(`${d.url}/rpc`, {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${d.token}`, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ id: crypto.randomUUID(), method, params }),
+        })).json()) as { ok: boolean; result?: Record<string, unknown> };
+
+      try {
+        const created = await rpc('playbook.importCreate', { defaultKeepLocalOnly: false });
+        expect(created.ok).toBe(true);
+        const sessionId = (created.result as { sessionId: string }).sessionId;
+        expect((await rpc('playbook.importLoadSample', { sessionId })).ok).toBe(true);
+        const started = await rpc('playbook.importStart', {
+          sessionId,
+          config: { includeAllAuthors: true, keepLocalOnly: false, providerId: cloudDriver.id },
+        });
+        expect(started.ok).toBe(true);
+        await firstCall;
+        if (opts.patch) {
+          const updated = await rpc('vault.update', opts.patch);
+          expect(updated.ok).toBe(true);
+        }
+        callsAtPatch = calls;
+        openGate();
+        let last = -1;
+        for (let i = 0; i < 30 && last !== calls; i++) {
+          last = calls;
+          await new Promise(r => setTimeout(r, 80));
+        }
+        return { calls, callsAtPatch, after: calls - callsAtPatch, abortedInFlight };
+      } finally {
+        await d.stop();
+        rmSync(wsRoot, { recursive: true, force: true });
+        rmSync(homeRoot, { recursive: true, force: true });
+      }
+    };
+
+    // Control: without vault changes, extraction proceeds through all 5 documents
+    const control = await runScenario({ patch: null });
+    expect(control.after).toBeGreaterThan(0);
+
+    // S1: tightening vault defaultLocality to local_only aborts in-flight call & prevents further cloud calls
+    const s1 = await runScenario({ patch: { defaultLocality: 'local_only' } });
+    expect(s1.after).toBe(0);
+    expect(s1.abortedInFlight).toBe(true);
+
+    // S2a: changing credentialScope (shared_local_only -> isolated) aborts in-flight call & prevents further cloud calls
+    const s2a = await runScenario({ patch: { credentialScope: 'isolated' } });
+    expect(s2a.after).toBe(0);
+    expect(s2a.abortedInFlight).toBe(true);
+
+    // S2b: changing credentialScope (isolated -> shared_local_only) aborts in-flight call & prevents further cloud calls
+    const s2b = await runScenario({ initialIsolated: true, patch: { credentialScope: 'shared_local_only' } });
+    expect(s2b.after).toBe(0);
+    expect(s2b.abortedInFlight).toBe(true);
   });
 });

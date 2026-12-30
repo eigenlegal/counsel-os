@@ -9,6 +9,10 @@ import {
   EvalCase,
   InteractionMode,
   MatterLocality,
+  PlaybookEditableCandidate,
+  PlaybookImportConfig,
+  PlaybookLocalityResolution,
+  PrivacyViolationError,
   RpcRequest,
   TaskId,
   VaultActorIdentity,
@@ -60,17 +64,29 @@ import {
 } from '@counsel-os/documents';
 import {
   addCustomEvalCase,
+  addUploadedDocxToSession,
+  addWorkspaceDocxToSession,
   analyzeMatterRounds,
   analyzeSentDocDelta,
+  cleanupExpiredPlaybookImports,
+  cleanupPlaybookImportForApproval,
   CounselEngine,
+  createPlaybookImportSession,
+  createPlaybookImportSlip,
   detectWordEdits,
+  discardPlaybookImportSession,
   dismissWordEditBanner,
   generateEvalSuite,
+  getPlaybookImportSession,
   loadEvalSuite,
   loadLastEvalRun,
+  loadSampleRedlinesIntoSession,
   recordGeneratedRedlineSnapshot,
+  removeFileFromPlaybookSession,
   resolveMatterPolicyLive,
   runEvalSuite,
+  runPlaybookExtraction,
+  sessionReferencesMatter,
 } from '@counsel-os/engine';
 import {
   counselHome,
@@ -117,6 +133,7 @@ import {
   readMatterLedger,
   recordExecutedContract,
   recordProvenanceReceipt,
+  stricterLocality,
   updateContractStatus,
   updateObligationStatus,
   verifyMatterProvenance,
@@ -445,6 +462,7 @@ export async function dispatchRpc(
     oauthStates: OAuthStateStore;
     activeBatches: Map<string, AbortController>;
     activeEvalRuns: Map<string, AbortController>;
+    activePlaybookImports?: Map<string, AbortController>;
     broadcast: (notif: { event: string; payload: unknown }) => void;
     getBaseUrl: () => string;
     secrets: SecretStore;
@@ -467,6 +485,7 @@ export async function dispatchRpc(
     vaultState,
     registerInRegistry,
   } = ctx;
+  const activePlaybookImports = ctx.activePlaybookImports ?? new Map<string, AbortController>();
   const effectiveEnv = envForVault(env, vaultState);
   const ok = (result: unknown): RpcResponse => ({ id: req.id, ok: true, result });
   const fail = (code: string, message: string): RpcResponse => ({ id: req.id, ok: false, code, message });
@@ -584,16 +603,26 @@ export async function dispatchRpc(
           mcpServers: wasOnDisk ? prev.mcpServers : isolatingLegacy ? [] : mcpManager.snapshot(),
         };
 
+        const prevLocality = engine.getWorkspaceLocality();
         const saved = saveVaultManifest(engine.workspace.root, nextCandidate);
         vaultState.manifest = saved;
         vaultState.existsOnDisk = true;
         vaultState.corrupt = false;
         engine.setWorkspaceLocality(saved.defaultLocality);
 
+        // Abort in-flight playbook imports whenever vault defaultLocality tightens
+        // (playbook extraction invokes drivers directly outside engine.activeRuns).
+        if (stricterLocality(saved.defaultLocality, prevLocality) !== prevLocality) {
+          for (const ac of activePlaybookImports.values()) {
+            ac.abort(new Error(`vault privacy tightened to ${saved.defaultLocality}`));
+          }
+          activePlaybookImports.clear();
+        }
+
         // On any credentialScope transition (e.g. shared_local_only -> isolated),
-        // immediately abort in-flight runs/batches/evals and rebuild live drivers,
-        // connectors, and external MCP connections under the new scope so shared
-        // credentials cannot survive in memory until restart (B6).
+        // immediately abort in-flight runs/batches/evals/playbook imports and rebuild
+        // live drivers, connectors, and external MCP connections under the new scope
+        // so shared credentials cannot survive in memory until restart (B6).
         if (prevScope !== saved.credentialScope || isolatingLegacy) {
           engine.abortAllRuns(`vault credential scope changed to ${saved.credentialScope}`);
           for (const ac of activeBatches.values()) {
@@ -604,6 +633,10 @@ export async function dispatchRpc(
             ac.abort(new Error(`vault credential scope changed to ${saved.credentialScope}`));
           }
           activeEvalRuns.clear();
+          for (const ac of activePlaybookImports.values()) {
+            ac.abort(new Error(`vault credential scope changed to ${saved.credentialScope}`));
+          }
+          activePlaybookImports.clear();
 
           const nextEffectiveEnv = envForVault(env, vaultState);
           const rebuilt = loadPersistedRuntimeConfig(secrets, env, vaultState);
@@ -749,26 +782,44 @@ export async function dispatchRpc(
             basePath: docxPath,
           });
           await engine.db.indexFile(engine.workspace, redlinePath).catch(() => {});
-          engine.db.appendEvent(thread.id, 'user', {
-            content: 'Review Sample-Mutual-NDA.docx for Northstar Technologies and prepare a tracked-changes redline.',
-          });
-          engine.db.appendEvent(thread.id, 'assistant', {
-            content: [
-              '### Sample Review (Demonstration — no AI model required)',
-              '',
-              'Representing **Northstar Technologies Inc.** against **Acme Innovations Inc.**:',
-              '',
-              '| Section | Risk | Issue & Proposed Fix |',
-              '|---|---|---|',
-              '| **Sec. 3 — Residual Knowledge** | **Red** | Lets Acme freely commercialize anything remembered by personnel. Deleted and replaced with Purpose-only limitation. |',
-              '| **Sec. 5 — Liability Cap** | **Red** | One-sided **$5,000 cap** protecting only Acme even for confidentiality breaches. Replaced with mutual exclusion of consequential damages and uncapped confidentiality breach liability. |',
-              '| **Sec. 4 — Non-Solicitation** | **Yellow** | One-way 24-month restriction binding only Northstar. Recommend striking or making mutual and narrowing to personnel involved in the Purpose. |',
-              '| **Sec. 2 — Survival** | **Yellow** | 5-year survival shortened to **3 years**, with trade secrets protected as long as legally protected. |',
-              '',
-              'Click **Preview in Studio** below to inspect the tracked insertions and deletions, or **Open in Word** to view native Word redlines and margin comments.',
-            ].join('\n'),
-          });
-          engine.db.appendEvent(thread.id, 'artifact', { path: redlinePath, kind: 'docx-redline' });
+          engine.db.appendEvent(
+            thread.id,
+            'user',
+            {
+              content: 'Review Sample-Mutual-NDA.docx for Northstar Technologies and prepare a tracked-changes redline.',
+            },
+            undefined,
+            'standard',
+          );
+          engine.db.appendEvent(
+            thread.id,
+            'assistant',
+            {
+              content: [
+                '### Sample Review (Demonstration — no AI model required)',
+                '',
+                'Representing **Northstar Technologies Inc.** against **Acme Innovations Inc.**:',
+                '',
+                '| Section | Risk | Issue & Proposed Fix |',
+                '|---|---|---|',
+                '| **Sec. 3 — Residual Knowledge** | **Red** | Lets Acme freely commercialize anything remembered by personnel. Deleted and replaced with Purpose-only limitation. |',
+                '| **Sec. 5 — Liability Cap** | **Red** | One-sided **$5,000 cap** protecting only Acme even for confidentiality breaches. Replaced with mutual exclusion of consequential damages and uncapped confidentiality breach liability. |',
+                '| **Sec. 4 — Non-Solicitation** | **Yellow** | One-way 24-month restriction binding only Northstar. Recommend striking or making mutual and narrowing to personnel involved in the Purpose. |',
+                '| **Sec. 2 — Survival** | **Yellow** | 5-year survival shortened to **3 years**, with trade secrets protected as long as legally protected. |',
+                '',
+                'Click **Preview in Studio** below to inspect the tracked insertions and deletions, or **Open in Word** to view native Word redlines and margin comments.',
+              ].join('\n'),
+            },
+            undefined,
+            'standard',
+          );
+          engine.db.appendEvent(
+            thread.id,
+            'artifact',
+            { path: redlinePath, kind: 'docx-redline' },
+            undefined,
+            'standard',
+          );
         }
 
         return ok({ matter, thread, samplePath: redlinePath ?? docxPath, originalPath: docxPath, redlinePath });
@@ -783,7 +834,15 @@ export async function dispatchRpc(
             stage: z.enum(['intake', 'working', 'closed']).optional(),
           })
           .parse(req.params);
-        return ok(engine.updateMatterPolicy(input.id, input));
+        const updated = engine.updateMatterPolicy(input.id, input);
+        if (input.locality) {
+          for (const [sid, ac] of activePlaybookImports.entries()) {
+            if (sessionReferencesMatter(engine.workspace, sid, input.id)) {
+              ac.abort(new Error(`matter policy updated to ${updated.locality}`));
+            }
+          }
+        }
+        return ok(updated);
       }
 
       case 'matters.rounds': {
@@ -910,12 +969,8 @@ export async function dispatchRpc(
             `Active matter changed before message was sent (expected ${input.expectedMatterId ?? 'none'}, thread belongs to ${thread.matterId ?? 'none'}).`,
           );
         }
-        const policy =
-          thread.matterId !== null
-            ? resolveMatterPolicyLive(engine.db, engine.workspace, thread.matterId, engine.getWorkspaceLocality())
-            : engine.db.policyForMatter(null, engine.getWorkspaceLocality(), engine.workspace);
-        // Verify provider routing up front so policy errors fail synchronously.
-        engine.router.route({ requestedId: input.providerId, task: input.task, locality: policy.locality });
+        // Verify provider routing up front (including persisted thread-history locality) so policy errors fail synchronously (G1).
+        engine.routeForThread(thread.id, { requestedId: input.providerId, task: input.task });
 
         let resolvedRunId: string | null = null;
         const onStarted = (notif: { event: string; payload: unknown }) => {
@@ -987,15 +1042,10 @@ export async function dispatchRpc(
         if (input.expectedMatterId !== undefined && thread.matterId !== input.expectedMatterId) {
           return fail('matter_mismatch', 'Active matter changed before batch triage started.');
         }
-        // Pre-validate policy & provider synchronously so refused batches fail fast with 0 empty threads (H6, M5).
-        const policy =
-          thread.matterId !== null
-            ? resolveMatterPolicyLive(engine.db, engine.workspace, thread.matterId, engine.getWorkspaceLocality())
-            : engine.db.policyForMatter(null, engine.getWorkspaceLocality(), engine.workspace);
-        engine.router.route({
+        // Pre-validate policy (including thread-history locality) & provider synchronously so refused batches fail fast with 0 empty threads (H6, M5, G1).
+        engine.routeForThread(thread.id, {
           requestedId: input.providerId,
           task: input.items[0]?.task,
-          locality: policy.locality,
         });
 
         const batchId = randomUUID();
@@ -1029,12 +1079,28 @@ export async function dispatchRpc(
                 });
               },
             });
+            // Tighten parent thread locality across ALL child runs (including failed/cancelled)
+            // BEFORE appending the batch summary event to the parent thread (H1).
+            let batchLocality: MatterLocality = engine.db.strictestThreadLocality(input.parentThreadId);
+            for (const r of results) {
+              if (r.runId) {
+                const childRun = engine.db.getRun(r.runId);
+                batchLocality = stricterLocality(batchLocality, childRun ? childRun.policyLocality : 'local_only');
+              }
+            }
+            engine.db.tightenThreadLocality(input.parentThreadId, batchLocality);
             const summaryText =
               `Batch Triage (${results.length} items):\n` +
               results
                 .map(r => `• ${r.label} [${r.status}]: ${String(r.output ?? r.error ?? '').slice(0, 400)}`)
                 .join('\n');
-            engine.db.appendEvent(input.parentThreadId, 'assistant', { content: summaryText, batchId });
+            engine.db.appendEvent(
+              input.parentThreadId,
+              'assistant',
+              { content: summaryText, batchId },
+              undefined,
+              batchLocality,
+            );
             broadcast({
               event: 'batch.finished',
               payload: {
@@ -1271,7 +1337,11 @@ export async function dispatchRpc(
 
       case 'approvals.decide': {
         const { id, decision } = z.object({ id: z.string(), decision: z.enum(['approve', 'reject']) }).parse(req.params);
-        return ok(await engine.decideApproval(id, decision));
+        const res = await engine.decideApproval(id, decision);
+        if (res.approval.status === 'approved') {
+          cleanupPlaybookImportForApproval(engine.workspace, res.approval.id);
+        }
+        return ok(res);
       }
 
       case 'providers.test': {
@@ -2230,10 +2300,235 @@ export async function dispatchRpc(
         );
       }
 
+      case 'playbook.importCreate': {
+        const input = z
+          .object({ defaultKeepLocalOnly: z.boolean().optional() })
+          .parse(req.params ?? {});
+        const hasLocalProvider = engine.router.list().some(d => d.capabilities.locality === 'local');
+        const defaultKeepLocalOnly =
+          input.defaultKeepLocalOnly ??
+          (hasLocalProvider || engine.getWorkspaceLocality() === 'local_only');
+        return ok(
+          createPlaybookImportSession({
+            workspace: engine.workspace,
+            db: engine.db,
+            workspaceLocality: engine.getWorkspaceLocality(),
+            defaultKeepLocalOnly,
+          }),
+        );
+      }
+
+      case 'playbook.importGet': {
+        const { sessionId } = z.object({ sessionId: z.string().min(1) }).parse(req.params);
+        return ok(
+          getPlaybookImportSession({
+            workspace: engine.workspace,
+            db: engine.db,
+            sessionId,
+            workspaceLocality: engine.getWorkspaceLocality(),
+          }),
+        );
+      }
+
+      case 'playbook.importAddWorkspaceFile': {
+        const input = z
+          .object({ sessionId: z.string().min(1), workspacePath: z.string().min(1) })
+          .parse(req.params);
+        return ok(
+          addWorkspaceDocxToSession({
+            workspace: engine.workspace,
+            db: engine.db,
+            sessionId: input.sessionId,
+            workspacePath: input.workspacePath,
+            workspaceLocality: engine.getWorkspaceLocality(),
+          }),
+        );
+      }
+
+      case 'playbook.importLoadSample': {
+        const { sessionId } = z.object({ sessionId: z.string().min(1) }).parse(req.params);
+        return ok(
+          loadSampleRedlinesIntoSession({
+            workspace: engine.workspace,
+            db: engine.db,
+            sessionId,
+            workspaceLocality: engine.getWorkspaceLocality(),
+          }),
+        );
+      }
+
+      case 'playbook.importRemoveFile': {
+        const input = z
+          .object({ sessionId: z.string().min(1), fileId: z.string().min(1) })
+          .parse(req.params);
+        return ok(
+          removeFileFromPlaybookSession({
+            workspace: engine.workspace,
+            db: engine.db,
+            sessionId: input.sessionId,
+            fileId: input.fileId,
+            workspaceLocality: engine.getWorkspaceLocality(),
+          }),
+        );
+      }
+
+      case 'playbook.importStart': {
+        const input = z
+          .object({
+            sessionId: z.string().min(1),
+            config: PlaybookImportConfig.partial().default({}),
+          })
+          .parse(req.params);
+        if (activePlaybookImports.has(input.sessionId)) {
+          return fail('already_running', 'Playbook extraction is already running for this session.');
+        }
+
+        // Synchronous pre-flight validation & fail-closed locality check so privacy errors return immediately
+        const current = getPlaybookImportSession({
+          workspace: engine.workspace,
+          db: engine.db,
+          sessionId: input.sessionId,
+          workspaceLocality: engine.getWorkspaceLocality(),
+        });
+        if (current.files.length === 0) {
+          return fail('bad_request', 'Upload or select at least one redlined .docx file first.');
+        }
+        const hasRedlines = current.files.some(f => f.changedParagraphs > 0 || f.commentCount > 0);
+        if (!hasRedlines) {
+          return fail('bad_request', 'None of the supplied .docx files contain tracked changes or margin comments.');
+        }
+        const ourAuthors = input.config.ourAuthors ?? current.config.ourAuthors;
+        const includeAllAuthors = input.config.includeAllAuthors ?? current.config.includeAllAuthors;
+        if (!includeAllAuthors && ourAuthors.length === 0) {
+          return fail(
+            'bad_request',
+            'Select at least one Word author representing your team, or explicitly toggle "Include all authors".',
+          );
+        }
+        const keepLocal = input.config.keepLocalOnly ?? current.config.keepLocalOnly;
+        const preflightLocality: MatterLocality = keepLocal ? 'local_only' : current.effectiveLocality;
+        const providerId = input.config.providerId ?? current.config.providerId;
+        const preflightRoute = engine.router.route({
+          requestedId: providerId,
+          locality: preflightLocality,
+          task: 'extract',
+        });
+
+        const ac = new AbortController();
+        activePlaybookImports.set(input.sessionId, ac);
+
+        void (async () => {
+          try {
+            const session = await runPlaybookExtraction({
+              workspace: engine.workspace,
+              db: engine.db,
+              router: engine.router,
+              sessionId: input.sessionId,
+              config: input.config,
+              workspaceLocality: () => engine.getWorkspaceLocality(),
+              signal: ac.signal,
+              onProgress: progress => {
+                broadcast({ event: 'playbook.import.progress', payload: progress });
+              },
+            });
+            broadcast({ event: 'playbook.import.finished', payload: { sessionId: input.sessionId, session } });
+          } catch (err) {
+            let latestSession = null;
+            try {
+              latestSession = getPlaybookImportSession({
+                workspace: engine.workspace,
+                db: engine.db,
+                sessionId: input.sessionId,
+                workspaceLocality: engine.getWorkspaceLocality(),
+              });
+            } catch {
+              /* session may have been discarded */
+            }
+            broadcast({
+              event: 'playbook.import.finished',
+              payload: {
+                sessionId: input.sessionId,
+                session: latestSession,
+                error: err instanceof Error ? err.message : String(err),
+              },
+            });
+          } finally {
+            if (activePlaybookImports.get(input.sessionId) === ac) {
+              activePlaybookImports.delete(input.sessionId);
+            }
+          }
+        })();
+
+        return ok({
+          started: true,
+          sessionId: input.sessionId,
+          providerId: preflightRoute.driver.id,
+          effectiveLocality: preflightLocality,
+        });
+      }
+
+      case 'playbook.importCancel': {
+        const { sessionId } = z.object({ sessionId: z.string().min(1) }).parse(req.params);
+        const ac = activePlaybookImports.get(sessionId);
+        if (!ac) return ok({ cancelled: false });
+        ac.abort(new Error('playbook extraction cancelled by user'));
+        return ok({ cancelled: true });
+      }
+
+      case 'playbook.importCreateSlip': {
+        const input = z
+          .object({
+            sessionId: z.string().min(1),
+            candidates: z.array(PlaybookEditableCandidate).min(1).max(25),
+            localityResolution: PlaybookLocalityResolution.default('standard'),
+            acknowledgeLeakWarnings: z.boolean().optional(),
+            targetMode: z.enum(['practice', 'library']).default('practice'),
+            librarySlug: z.string().max(80).optional(),
+            saveToBenchmarks: z.boolean().default(false),
+            includeDraftingVoiceNote: z.boolean().default(false),
+            draftingVoiceNote: z.string().max(600).optional(),
+          })
+          .parse(req.params);
+        const res = await createPlaybookImportSlip({
+          workspace: engine.workspace,
+          db: engine.db,
+          sessionId: input.sessionId,
+          candidates: input.candidates,
+          localityResolution: input.localityResolution,
+          acknowledgeLeakWarnings: input.acknowledgeLeakWarnings,
+          targetMode: input.targetMode,
+          librarySlug: input.librarySlug,
+          saveToBenchmarks: input.saveToBenchmarks,
+          includeDraftingVoiceNote: input.includeDraftingVoiceNote,
+          draftingVoiceNote: input.draftingVoiceNote,
+          workspaceLocality: engine.getWorkspaceLocality(),
+        });
+        broadcast({ event: 'approval.created', payload: res.approval });
+        if (res.benchmarksAdded > 0) {
+          const suite = loadEvalSuite(engine.workspace).suite;
+          if (suite) broadcast({ event: 'eval.suite.updated', payload: { suite } });
+        }
+        return ok(res);
+      }
+
+      case 'playbook.importDiscard': {
+        const { sessionId } = z.object({ sessionId: z.string().min(1) }).parse(req.params);
+        const discarded = discardPlaybookImportSession(engine.workspace, sessionId);
+        const ac = activePlaybookImports.get(sessionId);
+        if (ac) {
+          ac.abort(new Error('playbook import session discarded'));
+          activePlaybookImports.delete(sessionId);
+        }
+        return ok({ discarded });
+      }
+
       default:
         return fail('not_implemented', `RPC method not implemented: ${req.method}`);
     }
   } catch (err) {
+    if (err instanceof PrivacyViolationError) {
+      return fail('privacy_violation', err.message);
+    }
     return fail('error', err instanceof Error ? err.message : String(err));
   }
 }
@@ -2252,14 +2547,21 @@ export async function startDaemon(opts: DaemonOptions): Promise<RunningDaemon> {
   const oauthStates = new OAuthStateStore();
   const activeBatches = new Map<string, AbortController>();
   const activeEvalRuns = new Map<string, AbortController>();
+  const activePlaybookImports = new Map<string, AbortController>();
   const allowNullOrigin = opts.allowNullOrigin === true;
 
   // Bind engine WITHOUT reconciling runs yet until the port bind succeeds (H6).
   // Enforce persisted `.counsel/vault.json` defaultLocality as the workspace floor.
+  const resolvedDrivers = opts.drivers ?? persisted.drivers;
+  const resolvedDefaultProviderId =
+    opts.defaultProviderId ??
+    (persisted.defaultProviderId && resolvedDrivers.some(d => d.id === persisted.defaultProviderId)
+      ? persisted.defaultProviderId
+      : undefined);
   const engine = new CounselEngine({
     workspaceRoot: opts.workspaceRoot,
-    drivers: opts.drivers ?? persisted.drivers,
-    defaultProviderId: opts.defaultProviderId ?? persisted.defaultProviderId,
+    drivers: resolvedDrivers,
+    defaultProviderId: resolvedDefaultProviderId,
     connectors,
     workspaceLocality: vaultState.manifest.defaultLocality,
     skipReconcileOnStart: true,
@@ -2396,6 +2698,7 @@ export async function startDaemon(opts: DaemonOptions): Promise<RunningDaemon> {
             oauthStates,
             activeBatches,
             activeEvalRuns,
+            activePlaybookImports,
             broadcast,
             getBaseUrl: () => `http://127.0.0.1:${srv.port}`,
             secrets,
@@ -2461,6 +2764,41 @@ export async function startDaemon(opts: DaemonOptions): Promise<RunningDaemon> {
             /* write succeeded; indexing will retry */
           }
           return Response.json({ version }, { headers: cors });
+        }
+
+        if (url.pathname === '/playbook-import/upload' && req.method === 'POST') {
+          if (!authOk(req)) return Response.json({ error: 'unauthorized' }, { status: 401, headers: cors });
+          const contentLen = Number(req.headers.get('content-length') ?? '0');
+          if (Number.isFinite(contentLen) && contentLen > MAX_UPLOAD_BYTES) {
+            return Response.json({ error: 'File exceeds the 25 MB upload limit.' }, { status: 413, headers: cors });
+          }
+          const sessionId = url.searchParams.get('sessionId');
+          const rawName = url.searchParams.get('name') ?? 'redline.docx';
+          if (!sessionId) {
+            return Response.json({ error: 'sessionId is required' }, { status: 400, headers: cors });
+          }
+          const buf = new Uint8Array(await req.arrayBuffer());
+          if (buf.byteLength === 0 || buf.byteLength > MAX_UPLOAD_BYTES) {
+            return Response.json(
+              { error: 'File must be between 1 byte and 25 MB.' },
+              { status: buf.byteLength > MAX_UPLOAD_BYTES ? 413 : 400, headers: cors },
+            );
+          }
+          try {
+            const added = addUploadedDocxToSession({
+              workspace: engine.workspace,
+              db: engine.db,
+              sessionId,
+              fileName: rawName,
+              bytes: buf,
+              workspaceLocality: engine.getWorkspaceLocality(),
+            });
+            return Response.json(added, { headers: cors });
+          } catch (err) {
+            const message = err instanceof Error ? err.message : 'Could not scan uploaded .docx file.';
+            const status = /not found/i.test(message) ? 404 : /100 MB/i.test(message) ? 413 : 400;
+            return Response.json({ error: message }, { status, headers: cors });
+          }
         }
 
         if (url.pathname === '/files/upload' && req.method === 'POST') {
@@ -2625,6 +2963,7 @@ export async function startDaemon(opts: DaemonOptions): Promise<RunningDaemon> {
             oauthStates,
             activeBatches,
             activeEvalRuns,
+            activePlaybookImports,
             broadcast,
             getBaseUrl: () => `http://127.0.0.1:${server.port}`,
             secrets,
@@ -2641,8 +2980,9 @@ export async function startDaemon(opts: DaemonOptions): Promise<RunningDaemon> {
     throw err;
   }
 
-  // Port bind succeeded — now safely reconcile stale dead-PID runs, warm FTS5 index, and connect enabled external MCP servers (H3, H6, H10).
+  // Port bind succeeded — now safely reconcile stale dead-PID runs, clean expired playbook staging, warm FTS5 index, and connect enabled external MCP servers (H3, H6, H10).
   engine.db.reconcileStaleRuns();
+  cleanupExpiredPlaybookImports(engine.workspace);
   void engine.reindex().catch(() => {});
   void mcpManager.connectAllEnabled().catch(() => {});
 
@@ -2719,6 +3059,8 @@ export async function startDaemon(opts: DaemonOptions): Promise<RunningDaemon> {
       activeBatches.clear();
       for (const ac of activeEvalRuns.values()) ac.abort(new Error('daemon stopping'));
       activeEvalRuns.clear();
+      for (const ac of activePlaybookImports.values()) ac.abort(new Error('daemon stopping'));
+      activePlaybookImports.clear();
       await mcpManager.closeAll();
       for (const ws of sockets) ws.close();
       sockets.clear();

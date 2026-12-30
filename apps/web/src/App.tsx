@@ -19,6 +19,7 @@ import {
   Scale,
   Send,
   Settings2,
+  Sparkles,
   Square,
   Upload,
 } from 'lucide-react';
@@ -51,6 +52,8 @@ import { MarkdownContent, RedlinePreview } from './components/RichText';
 import { InlineLegalCard } from './components/InlineCards';
 import { ModelBenchmarks } from './components/ModelBenchmarks';
 import { OnboardingWizard } from './components/OnboardingWizard';
+import { LineDiffPreview } from './components/DiffPreview';
+import { PlaybookImportFlow, type PlaybookProviderOption } from './components/PlaybookImportFlow';
 import { VaultSwitcher } from './components/VaultSwitcher';
 import { buildPracticeMarkdown, PRACTICE_TEMPLATES, type PracticeTemplate } from './components/practiceTemplates';
 import {
@@ -85,7 +88,7 @@ interface WorkspaceFile {
 
 interface ChatItem {
   id: string;
-  role: 'user' | 'assistant' | 'error' | 'artifact' | 'citation' | 'tool' | 'card';
+  role: 'user' | 'assistant' | 'error' | 'warning' | 'artifact' | 'citation' | 'tool' | 'card';
   text: string;
   meta?: Record<string, unknown>;
 }
@@ -342,6 +345,8 @@ function eventsToChatItems(
       items.push({ id: `a-${ev.seq}`, role: 'assistant', text: String(ev.payload['content'] ?? '') });
     } else if (ev.type === 'error') {
       items.push({ id: `e-${ev.seq}`, role: 'error', text: String(ev.payload['message'] ?? 'Error') });
+    } else if (ev.type === 'warning') {
+      items.push({ id: `w-${ev.seq}`, role: 'warning', text: String(ev.payload['message'] ?? '') });
     } else if (ev.type === 'artifact') {
       items.push({
         id: `art-${ev.seq}`,
@@ -420,6 +425,7 @@ export function App({ client }: { client: CounselClient }) {
   } | null>(null);
 
   const [approvals, setApprovals] = useState<ApprovalRequest[]>([]);
+  const [approvalTargetTextByPath, setApprovalTargetTextByPath] = useState<Record<string, string>>({});
   const [decidingApprovalIds, setDecidingApprovalIds] = useState<Record<string, boolean>>({});
   const [approvalFeedback, setApprovalFeedback] = useState<Record<string, string>>({});
   const [connectors, setConnectors] = useState<ConnectorStatus[]>([]);
@@ -464,6 +470,7 @@ export function App({ client }: { client: CounselClient }) {
   const [practiceConflict, setPracticeConflict] = useState(false);
   const [practiceStatus, setPracticeStatus] = useState('');
   const [practiceTab, setPracticeTab] = useState<'view' | 'edit'>('view');
+  const [practiceImportOpen, setPracticeImportOpen] = useState(false);
   const [pendingTemplateReplace, setPendingTemplateReplace] = useState<PracticeTemplate | null>(null);
 
   // Quick new matter form
@@ -856,6 +863,8 @@ export function App({ client }: { client: CounselClient }) {
           });
         } else if (ev.type === 'error') {
           buf.items.push({ id: `err-${p.runId}-${buf.items.length}`, role: 'error', text: ev.message ?? 'Run failed' });
+        } else if (ev.type === 'warning' && ev.message) {
+          buf.items.push({ id: `warn-${p.runId}-${buf.items.length}`, role: 'warning', text: ev.message });
         } else if (ev.type === 'artifact') {
           buf.items.push({
             id: `art-${p.runId}-${buf.items.length}`,
@@ -889,6 +898,7 @@ export function App({ client }: { client: CounselClient }) {
                 !item.id.startsWith(`tool-${p.runId}-`) &&
                 !item.id.startsWith(`toolr-${p.runId}-`) &&
                 !item.id.startsWith(`err-${p.runId}-`) &&
+                !item.id.startsWith(`warn-${p.runId}-`) &&
                 !item.id.startsWith(`art-${p.runId}-`) &&
                 !item.id.startsWith(`cit-${p.runId}-`) &&
                 !item.id.startsWith(`card-${p.runId}-`),
@@ -1567,6 +1577,24 @@ export function App({ client }: { client: CounselClient }) {
           ...prev,
           [approval.id]: decision === 'approve' ? 'Approved and applied.' : 'Rejected.',
         }));
+        if (decision === 'approve' && approval.kind === 'practice_update' && approval.targetPath === 'practice/practice.md') {
+          try {
+            const latest = await client.getPractice();
+            setPracticeText(latest.content);
+            setSavedPracticeText(latest.content);
+            setPracticeVersion(latest.version);
+            setPracticeLoaded(true);
+          } catch {
+            /* non-fatal refresh */
+          }
+        } else if (
+          decision === 'approve' &&
+          (approval.kind === 'practice_update' || approval.kind === 'counterparty_update') &&
+          approval.targetPath &&
+          approval.proposedContent !== undefined
+        ) {
+          setApprovalTargetTextByPath(prev => ({ ...prev, [approval.targetPath!]: approval.proposedContent! }));
+        }
         if (autoContinue && decision === 'approve' && approval.kind === 'tool_call') {
           const tDetail = await client.call<{ thread: ThreadSummary }>('threads.get', { id: approval.threadId });
           await sendPromptToThread(
@@ -1709,6 +1737,63 @@ export function App({ client }: { client: CounselClient }) {
       setMcpMsg(err instanceof Error ? err.message : String(err));
     }
   }
+
+  async function handleStartNewThread() {
+    stopVoiceIfActive(true);
+    setDraft('');
+    setActionError(null);
+    try {
+      const created = await client.call<ThreadSummary>('threads.create', {
+        title: 'New conversation',
+        ...(surface === 'matter' && activeMatterId ? { matterId: activeMatterId } : {}),
+      });
+      setThreads(prev => [created, ...prev]);
+      activeThreadIdRef.current = created.id;
+      setActiveThreadId(created.id);
+      setChatItems([]);
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  // Load current on-disk content for non-practice.md Review Slips (e.g. practice/library/*.md) so the
+  // Review Slips queue and inline thread slips show accurate line diffs (G3).
+  useEffect(() => {
+    const paths = new Set<string>();
+    for (const a of approvals) {
+      if (
+        (a.kind === 'practice_update' || a.kind === 'counterparty_update') &&
+        a.targetPath &&
+        a.targetPath !== 'practice/practice.md' &&
+        a.proposedContent !== undefined &&
+        (a.status === 'pending' || a.status === 'conflict')
+      ) {
+        paths.add(a.targetPath);
+      }
+    }
+    if (paths.size === 0) return;
+    let cancelled = false;
+    void Promise.all(
+      [...paths].map(async p => {
+        try {
+          const blob = await client.downloadFile(p);
+          return [p, await blob.text()] as const;
+        } catch {
+          return [p, ''] as const;
+        }
+      }),
+    ).then(entries => {
+      if (cancelled) return;
+      setApprovalTargetTextByPath(prev => {
+        const next = { ...prev };
+        for (const [p, text] of entries) next[p] = text;
+        return next;
+      });
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [approvals, client, surface]);
 
   async function handleBatchTriageMatterFiles() {
     const targetMatterId = activeMatterIdRef.current;
@@ -1911,6 +1996,15 @@ export function App({ client }: { client: CounselClient }) {
         <OnboardingWizard
           client={client}
           probeReports={probeReports}
+          providers={providers.map(
+            (p): PlaybookProviderOption => ({
+              id: p.id,
+              vendor: p.vendor,
+              locality: p.locality === 'local' ? 'local' : 'cloud',
+              auth: p.capabilities?.auth,
+            }),
+          )}
+          defaultProviderId={defaultProviderId}
           secretStorage={secretStorage}
           hasLocalModel={hasLocalModel}
           existingPracticeText={practiceText}
@@ -2415,10 +2509,32 @@ export function App({ client }: { client: CounselClient }) {
                         </div>
                       );
                     }
+                    if (item.role === 'warning') {
+                      return (
+                        <Card key={item.id} tone="warm" style={{ padding: '8px 12px', fontSize: 12.5 }}>
+                          {item.text}
+                        </Card>
+                      );
+                    }
                     if (item.role === 'assistant') {
                       return (
                         <div key={item.id} className="msg msg-assistant">
                           <MarkdownContent content={item.text} />
+                        </div>
+                      );
+                    }
+                    if (item.role === 'error') {
+                      const canStartNewThread = /start a new thread/i.test(item.text);
+                      return (
+                        <div key={item.id} className="msg msg-error">
+                          <div>{item.text}</div>
+                          {canStartNewThread && (
+                            <div style={{ marginTop: 8 }}>
+                              <Button size="sm" variant="secondary" onClick={() => void handleStartNewThread()}>
+                                <Plus size={12} /> Start a New Thread
+                              </Button>
+                            </div>
+                          )}
                         </div>
                       );
                     }
@@ -2439,6 +2555,15 @@ export function App({ client }: { client: CounselClient }) {
                     const preview = formatApprovalPreview(approval);
                     const fb = approvalFeedback[approval.id];
                     const busy = Boolean(decidingApprovalIds[approval.id]);
+                    const showDiff =
+                      (approval.kind === 'practice_update' || approval.kind === 'counterparty_update') &&
+                      Boolean(approval.targetPath) &&
+                      approval.proposedContent !== undefined &&
+                      (approval.status === 'pending' || approval.status === 'conflict');
+                    const beforeText =
+                      approval.targetPath === 'practice/practice.md'
+                        ? practiceText
+                        : (approvalTargetTextByPath[approval.targetPath ?? ''] ?? '');
                     return (
                       <div key={approval.id} className="action-card">
                         <div className="action-card-header">
@@ -2450,7 +2575,11 @@ export function App({ client }: { client: CounselClient }) {
                         </div>
                         <div className="action-card-body">
                           <div style={{ fontSize: 13.5, lineHeight: 1.5 }}>{approval.rationale}</div>
-                          {preview && <pre className="slip-preview">{preview}</pre>}
+                          {showDiff && approval.proposedContent !== undefined ? (
+                            <LineDiffPreview beforeText={beforeText} afterText={approval.proposedContent} />
+                          ) : (
+                            preview && <pre className="slip-preview">{preview}</pre>
+                          )}
                           {fb && <div className="muted">{fb}</div>}
                           <div className="slip-actions">
                             {approval.kind === 'tool_call' ? (
@@ -2593,16 +2722,22 @@ export function App({ client }: { client: CounselClient }) {
             )}
 
             {surface === 'practice' && (
-              <div style={{ padding: '24px 28px', display: 'flex', flexDirection: 'column', gap: 16, height: '100%', maxWidth: 860, width: '100%', margin: '0 auto' }}>
-                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: 12 }}>
+              <div style={{ padding: '24px 28px', display: 'flex', flexDirection: 'column', gap: 16, height: '100%', maxWidth: 860, width: '100%', margin: '0 auto', overflowY: 'auto' }}>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: 12, flexWrap: 'wrap' }}>
                   <div>
                     <h2 className="page-title">Your Practice</h2>
                     <div className="muted" style={{ marginTop: 4 }}>
                       One plain-language document capturing your role, fallback positions, drafting voice, and escalation thresholds.
                     </div>
                   </div>
-                  <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
-                    {practiceDirty && (
+                  <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
+                    <Button
+                      variant={practiceImportOpen ? 'primary' : 'secondary'}
+                      onClick={() => setPracticeImportOpen(v => !v)}
+                    >
+                      <Sparkles size={14} /> {practiceImportOpen ? 'Back to Practice Document' : 'Build from Past Redlines'}
+                    </Button>
+                    {!practiceImportOpen && practiceDirty && (
                       <Button
                         size="sm"
                         onClick={() => {
@@ -2614,31 +2749,68 @@ export function App({ client }: { client: CounselClient }) {
                         Revert
                       </Button>
                     )}
-                    <Button
-                      variant="primary"
-                      onClick={async () => {
-                        setPracticeStatus('');
-                        setPracticeConflict(false);
-                        try {
-                          const saved = await client.savePractice(practiceText, practiceVersion);
-                          setPracticeVersion(saved.version);
-                          setSavedPracticeText(practiceText);
-                          setPracticeStatus('Saved.');
-                        } catch (err) {
-                          if ((err as Error & { status?: number }).status === 409) {
-                            setPracticeConflict(true);
-                            setPracticeStatus('Conflict: Your Practice changed on disk while you were editing.');
-                          } else {
-                            setPracticeStatus(err instanceof Error ? err.message : 'Save failed');
+                    {!practiceImportOpen && (
+                      <Button
+                        variant="primary"
+                        onClick={async () => {
+                          setPracticeStatus('');
+                          setPracticeConflict(false);
+                          try {
+                            const saved = await client.savePractice(practiceText, practiceVersion);
+                            setPracticeVersion(saved.version);
+                            setSavedPracticeText(practiceText);
+                            setPracticeStatus('Saved.');
+                          } catch (err) {
+                            if ((err as Error & { status?: number }).status === 409) {
+                              setPracticeConflict(true);
+                              setPracticeStatus('Conflict: Your Practice changed on disk while you were editing.');
+                            } else {
+                              setPracticeStatus(err instanceof Error ? err.message : 'Save failed');
+                            }
                           }
-                        }
-                      }}
-                    >
-                      Save Practice
-                    </Button>
+                        }}
+                      >
+                        Save Practice
+                      </Button>
+                    )}
                   </div>
                 </div>
 
+                {practiceImportOpen ? (
+                  <PlaybookImportFlow
+                    client={client}
+                    providers={providers.map(
+                      (p): PlaybookProviderOption => ({
+                        id: p.id,
+                        vendor: p.vendor,
+                        locality: p.locality === 'local' ? 'local' : 'cloud',
+                        auth: p.capabilities?.auth,
+                      }),
+                    )}
+                    defaultProviderId={defaultProviderId}
+                    workspaceDocxChoices={matterFiles
+                      .filter(f => f.kind === 'file' && f.path.toLowerCase().endsWith('.docx'))
+                      .map(f => ({
+                        path: f.path,
+                        matterTitle: activeMatter?.title ?? 'Active Matter',
+                        locality: activeMatter?.locality ?? 'standard',
+                      }))}
+                    onClose={() => setPracticeImportOpen(false)}
+                    onApproved={async () => {
+                      const [latest, nextApprovals] = await Promise.all([
+                        client.getPractice(),
+                        client.call<ApprovalRequest[]>('approvals.list'),
+                      ]);
+                      setPracticeText(latest.content);
+                      setSavedPracticeText(latest.content);
+                      setPracticeVersion(latest.version);
+                      setPracticeLoaded(true);
+                      setApprovals(nextApprovals);
+                      setPracticeStatus('Imported positions approved and saved to Your Practice.');
+                    }}
+                  />
+                ) : (
+                  <>
                 <Tabs
                   value={practiceTab}
                   onValueChange={v => setPracticeTab(v as 'view' | 'edit')}
@@ -2736,6 +2908,8 @@ export function App({ client }: { client: CounselClient }) {
                     ))}
                   </div>
                 </Disclosure>
+                  </>
+                )}
               </div>
             )}
 
@@ -3026,7 +3200,21 @@ export function App({ client }: { client: CounselClient }) {
                       </div>
                       <div className="action-card-body">
                         <div style={{ fontSize: 13.5 }}>{a.rationale}</div>
-                        {preview && <pre className="slip-preview">{preview}</pre>}
+                        {(a.kind === 'practice_update' || a.kind === 'counterparty_update') &&
+                        a.targetPath &&
+                        a.proposedContent !== undefined &&
+                        (a.status === 'pending' || a.status === 'conflict') ? (
+                          <LineDiffPreview
+                            beforeText={
+                              a.targetPath === 'practice/practice.md'
+                                ? practiceText
+                                : (approvalTargetTextByPath[a.targetPath] ?? '')
+                            }
+                            afterText={a.proposedContent}
+                          />
+                        ) : (
+                          preview && <pre className="slip-preview">{preview}</pre>
+                        )}
                         {fb && <div className="muted">{fb}</div>}
                         {a.status === 'pending' && (
                           <div className="slip-actions">
