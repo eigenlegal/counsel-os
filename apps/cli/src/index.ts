@@ -27,6 +27,7 @@ import {
   renderReport,
 } from '@counsel-os/documents';
 import { CounselEngine, generateEvalSuite, loadEvalSuite, runEvalSuite } from '@counsel-os/engine';
+import { KernelStore } from '@counsel-os/kernel';
 import { runMcpStdio } from '@counsel-os/mcp-server';
 import {
   createVault,
@@ -56,6 +57,7 @@ Usage:
   counsel-os mcp [--vault <id|name> | --workspace <dir>] [--allow-local-matters] [--read-only]
   counsel-os ask [--vault <id|name> | --workspace <dir>] [--matter <id>] [--provider <vendor/model>] "<prompt>"
   counsel-os docket [--vault <id|name> | --workspace <dir>] [--days <n>] [--json]
+  counsel-os disengagements [--vault <id|name> | --workspace <dir>] [--task <taskClass>] [--matter <id>] [--days <n>] [--json]
   counsel-os eval generate [--vault <id|name> | --workspace <dir>] [--use-model] [--json]
   counsel-os eval run [--vault <id|name> | --workspace <dir>] [--providers <id1,id2>] [--fake] [--json]
   counsel-os vault list [--json]
@@ -164,6 +166,7 @@ export async function runCli(argv: string[]): Promise<number> {
         providers: { type: 'string' },
         'use-model': { type: 'boolean' },
         matter: { type: 'string' },
+        task: { type: 'string' },
         days: { type: 'string' },
         json: { type: 'boolean' },
         fake: { type: 'boolean' },
@@ -494,6 +497,73 @@ export async function runCli(argv: string[]): Promise<number> {
       return 0;
     } finally {
       engine.close();
+    }
+  }
+
+  if (cmd === 'disengagements') {
+    if ((values.workspace || values.vault) && !existsSync(workspaceRoot)) {
+      console.error(`Workspace not found: ${workspaceRoot}`);
+      return 1;
+    }
+    const days = values.days ? parsePositiveInt(values.days, 'days') : undefined;
+    const kernel = KernelStore.forWorkspace(workspaceRoot, { sync: true });
+    try {
+      const summary = kernel.disengagementRate(values.task, {
+        ...(values.matter ? { matterId: values.matter } : {}),
+        ...(days !== undefined ? { days } : {}),
+      });
+      const recent = kernel.listJudgments({
+        ...(values.matter ? { matterId: values.matter } : {}),
+        ...(values.task ? { taskClass: values.task } : {}),
+        ...(days !== undefined ? { days } : {}),
+        limit: 10,
+      });
+      if (values.json) {
+        console.log(JSON.stringify({ summary, recent }, null, 2));
+      } else {
+        const windowLabel =
+          summary.window.days !== null ? `last ${summary.window.days} day(s)` : 'all time';
+        const scopeLabel = values.matter ? ` · matter: ${values.matter}` : '';
+        console.log(
+          `Disengagement Summary (taskClass: ${summary.taskClass} · window: ${windowLabel}${scopeLabel})`,
+        );
+        console.log(
+          `  Total judgments: ${summary.totalJudgments} · Accepted as-is: ${summary.acceptedAsIs} · Edited: ${summary.edited} · Rejected: ${summary.rejected}`,
+        );
+        console.log(
+          `  Disengagements: ${summary.disengagements} (${(summary.disengagementRate * 100).toFixed(1)}% · ${summary.per100Runs}/100 runs) · Verifier pass rate: ${(summary.verifierPassRate * 100).toFixed(1)}%`,
+        );
+        console.log(
+          `  Autonomy levels: L2=${summary.byAutonomyLevel.L2} · L3=${summary.byAutonomyLevel.L3}`,
+        );
+        if (summary.byTaskClass.length > 0) {
+          console.log('  By task class:');
+          for (const row of summary.byTaskClass) {
+            console.log(
+              `    - ${row.taskClass}: ${row.disengagements}/${row.totalJudgments} (${row.per100Runs}/100 runs; accepted=${row.acceptedAsIs}, edited=${row.edited}, rejected=${row.rejected})`,
+            );
+          }
+        }
+        const categories = Object.entries(summary.byCategory);
+        if (categories.length > 0) {
+          console.log('  By category:');
+          for (const [cat, count] of categories) {
+            console.log(`    - ${cat}: ${count}`);
+          }
+        }
+        if (recent.length > 0) {
+          console.log(`  Recent judgments (${recent.length}):`);
+          for (const j of recent) {
+            const catSuffix = j.disengagementCategory ? ` [${j.disengagementCategory}]` : '';
+            console.log(
+              `    - ${j.createdAt} · ${j.taskClass} · ${j.outcome}${catSuffix} · ${j.autonomyLevel} · actor=${j.decidedByActorId}`,
+            );
+          }
+        }
+      }
+      return 0;
+    } finally {
+      kernel.close();
     }
   }
 

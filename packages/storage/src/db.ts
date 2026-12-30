@@ -874,6 +874,7 @@ export class StateDb {
     id: string,
     decision: 'approve' | 'reject',
     workspace?: WorkspaceStore,
+    opts?: { editedContent?: string },
   ): { approval: ApprovalRequest; version?: string; conflict?: { expected: string | null; actual: string | null } } {
     const now = nowIso();
     if (decision === 'reject') {
@@ -899,13 +900,14 @@ export class StateDb {
     }
 
     const existing = this.getApproval(id)!;
-    if (existing.targetPath && existing.proposedContent !== undefined) {
+    const finalContent = opts?.editedContent !== undefined ? opts.editedContent : existing.proposedContent;
+    if (existing.targetPath && finalContent !== undefined) {
       if (!workspace) {
         this.db.query(`UPDATE approvals SET status = 'pending' WHERE id = ?`).run(id);
         throw new Error('workspace is required to apply file approval');
       }
       try {
-        const version = workspace.writeText(existing.targetPath, existing.proposedContent, {
+        const version = workspace.writeText(existing.targetPath, finalContent, {
           expectedVersion: existing.expectedVersion ?? null,
         });
         this.db.query(`UPDATE approvals SET status = 'approved', decided_at = ? WHERE id = ?`).run(now, id);

@@ -15,6 +15,7 @@
     "@counsel-os/daemon": "workspace:*",
     "@counsel-os/documents": "workspace:*",
     "@counsel-os/engine": "workspace:*",
+    "@counsel-os/kernel": "workspace:*",
     "@counsel-os/mcp-server": "workspace:*",
     "@counsel-os/platform": "workspace:*",
     "@counsel-os/providers": "workspace:*",
