@@ -857,4 +857,223 @@ describe('@counsel-os/engine', () => {
       rmSync(root, { recursive: true, force: true });
     }
   });
+
+  test('H2/H3 & locked-turn storage guards: matter_write & record_executed_contract refused, docx_apply_redlines warns, propose_update flags privacy, loosened matter message accurate, untagged assistant fails closed', async () => {
+    const h2Root = mkdtempSync(join(tmpdir(), 'counsel-v2-h2-h3-'));
+    const cloudCalls: Array<{ system: string; messages: unknown }> = [];
+    const results: Record<string, string> = {};
+
+    const callTool = async (
+      req: { tools: Array<{ name: string; execute: Function }>; signal: AbortSignal },
+      name: string,
+      input: Record<string, unknown>,
+    ): Promise<string> => {
+      const t = req.tools.find(x => x.name === name);
+      if (!t) return 'NO_TOOL';
+      try {
+        return JSON.stringify(await t.execute(input, { signal: req.signal }));
+      } catch (err) {
+        return `DENIED:${(err as Error).message}`;
+      }
+    };
+
+    const mkDriver = (
+      id: string,
+      locality: 'local' | 'cloud',
+      onTurn: (req: {
+        system: string;
+        messages: unknown;
+        tools: Array<{ name: string; execute: Function }>;
+        signal: AbortSignal;
+      }) => Promise<string> | string,
+    ): ProviderDriver => ({
+      id,
+      vendor: id.split('/')[0]!,
+      kind: 'direct',
+      capabilities: {
+        tools: true,
+        caching: false,
+        thinking: false,
+        vision: false,
+        webSearch: false,
+        contextTokens: 32_000,
+        auth: locality === 'local' ? 'local' : 'apikey',
+        locality,
+      },
+      async *runTurn(req) {
+        const text = await onTurn(req as unknown as Parameters<typeof onTurn>[0]);
+        yield { type: 'text', text };
+        yield { type: 'done', output: text, usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } };
+      },
+    });
+
+    let stdMatterId = '';
+    let localMatterId = '';
+    const cloudDriver = mkDriver('openai/gpt-4o', 'cloud', async req => {
+      cloudCalls.push({ system: req.system, messages: req.messages });
+      results['cloudReadNote'] = await callTool(req, 'workspace_read', {
+        path: `matters/${stdMatterId}/triage.md`,
+      });
+      return 'cloud ok';
+    });
+
+    const localDriver = mkDriver('ollama/legal', 'local', async req => {
+      const msg = String((req.messages as Array<{ content: string }>).at(-1)?.content ?? '');
+      if (msg === 'TEST_MATTER_WRITE_STD') {
+        results['matterWriteStd'] = await callTool(req, 'matter_write', {
+          path: `matters/${stdMatterId}/triage.md`,
+          content: '# Triage\nCANARY_H2_RULE',
+          expectedVersion: null,
+        });
+        results['recordContractStd'] = await callTool(req, 'record_executed_contract', {
+          title: 'Synthetic MSA',
+          counterparty: 'Acme Corp',
+          liabilityCap: 'CANARY_H2_RULE',
+        });
+        results['proposeCp'] = await callTool(req, 'propose_update', {
+          path: 'counterparties/acme.md',
+          content: '# Acme\nNotes',
+          rationale: 'Update counterparty profile.',
+          expectedVersion: null,
+        });
+        results['proposePracticeDowngrade'] = await callTool(req, 'propose_update', {
+          path: 'practice/practice.md',
+          content: '# Your Practice\nNo frontmatter here.',
+          rationale: 'Clean up Practice.',
+          expectedVersion: null,
+        });
+        results['redlineStd'] = await callTool(req, 'docx_apply_redlines', {
+          original: `matters/${stdMatterId}/originals/nda.docx`,
+          items: [{ current: 'Acme Innovations Inc.', proposed: 'Acme Corp.' }],
+          track: true,
+        });
+        return 'done std';
+      }
+      if (msg === 'TEST_MATTER_WRITE_LOCAL') {
+        results['matterWriteLocal'] = await callTool(req, 'matter_write', {
+          path: `matters/${localMatterId}/triage.md`,
+          content: '# Local Triage\nCANARY_H2_RULE',
+          expectedVersion: null,
+        });
+        return 'done local';
+      }
+      return 'hello';
+    });
+
+    const engine = new CounselEngine({
+      workspaceRoot: h2Root,
+      drivers: [cloudDriver, localDriver],
+      defaultProviderId: 'ollama/legal',
+    });
+
+    try {
+      // 1. H3: Matter loosened from local_only to standard with NO Practice file -> accurate message
+      const loosenedMatter = engine.createMatter({ title: 'Loosened Deal', locality: 'local_only' });
+      const loosenedThread = engine.createThread({ title: 'Loosened Chat', matterId: loosenedMatter.id });
+      for await (const _ev of engine.runTurn({
+        threadId: loosenedThread.id,
+        message: 'Initial local turn',
+        providerId: 'ollama/legal',
+      })) {
+        /* drain */
+      }
+      engine.updateMatterPolicy(loosenedMatter.id, { locality: 'standard' });
+      const loosenedCloudEvs = [];
+      for await (const ev of engine.runTurn({
+        threadId: loosenedThread.id,
+        message: 'Now try cloud',
+        providerId: 'openai/gpt-4o',
+      })) {
+        loosenedCloudEvs.push(ev);
+      }
+      const errMsg = loosenedCloudEvs.filter(e => e.type === 'error').map(e => e.message).join(' ');
+      expect(cloudCalls).toHaveLength(0);
+      expect(errMsg).toContain('Local Only content from an earlier turn');
+      expect(errMsg).not.toContain('Practice content');
+
+      // 2. Untagged assistant event (no runId, no policyLocality) fails closed to local_only
+      const untaggedThread = engine.createThread({ title: 'Untagged History' });
+      engine.db.appendEvent(untaggedThread.id, 'assistant', { content: 'legacy untagged output' });
+      expect(engine.db.strictestThreadLocality(untaggedThread.id)).toBe('local_only');
+      const untaggedEvs = [];
+      for await (const ev of engine.runTurn({
+        threadId: untaggedThread.id,
+        message: 'Try cloud on untagged',
+        providerId: 'openai/gpt-4o',
+      })) {
+        untaggedEvs.push(ev);
+      }
+      expect(cloudCalls).toHaveLength(0);
+      expect(untaggedEvs.some(e => e.type === 'error' && /Local Only/i.test(e.message))).toBe(true);
+
+      // 3. H2 + Items 3, 4, 5: Local Only Practice + Standard Matter vs Local Only Matter
+      engine.workspace.writeText(
+        'practice/practice.md',
+        '---\nstays_local: true\nlocality: local_only\n---\n\n# Your Practice\nCANARY_H2_RULE twelve months.\n',
+      );
+      const stdMatter = engine.createMatter({ title: 'Standard Deal', locality: 'standard' });
+      stdMatterId = stdMatter.id;
+      engine.workspace.writeBytesExclusive(
+        `matters/${stdMatter.id}/originals/nda.docx`,
+        buildDocx({ blocks: [{ runs: ['Acme Innovations Inc. agrees to keep information confidential.'] }] }),
+      );
+
+      const stdThread = engine.createThread({ title: 'Std Local Turn', matterId: stdMatter.id });
+      const stdEvs = [];
+      for await (const ev of engine.runTurn({
+        threadId: stdThread.id,
+        message: 'TEST_MATTER_WRITE_STD',
+        providerId: 'ollama/legal',
+      })) {
+        stdEvs.push(ev);
+      }
+
+      // H2: matter_write refused in standard matter during local_only turn
+      expect(results['matterWriteStd']).toMatch(/^DENIED:/);
+      expect(engine.workspace.exists(`matters/${stdMatter.id}/triage.md`)).toBe(false);
+
+      // Item 5: record_executed_contract refused in standard matter during local_only turn
+      expect(results['recordContractStd']).toMatch(/^DENIED:/);
+
+      // Item 4: propose_update to counterparties/ and downgrading practice.md include explicit Privacy Notice
+      const approvals = engine.listApprovals('pending');
+      const cpApproval = approvals.find(a => a.targetPath === 'counterparties/acme.md');
+      const pracApproval = approvals.find(a => a.targetPath === 'practice/practice.md');
+      expect(cpApproval?.rationale).toContain('[Privacy Notice:');
+      expect(pracApproval?.rationale).toContain('[Privacy Notice:');
+
+      // Item 3: docx_apply_redlines permitted with explicit localityWarning & visible warning RunEvent
+      expect(results['redlineStd']).not.toMatch(/^DENIED:/);
+      expect(results['redlineStd']).toContain('localityWarning');
+      expect(stdEvs.some(e => e.type === 'warning' && /Saved Word output to standard matter/i.test(e.message))).toBe(true);
+
+      // Cloud turn in a fresh thread on standard matter cannot read any leaked triage note
+      const freshCloudThread = engine.createThread({ title: 'Fresh Cloud', matterId: stdMatter.id });
+      for await (const _ev of engine.runTurn({
+        threadId: freshCloudThread.id,
+        message: 'Read triage note',
+        providerId: 'openai/gpt-4o',
+      })) {
+        /* drain */
+      }
+      expect(results['cloudReadNote']).not.toContain('CANARY_H2_RULE');
+
+      // Control: matter_write SUCCEEDS when target matter is itself local_only
+      const localMatter = engine.createMatter({ title: 'Local Deal', locality: 'local_only' });
+      localMatterId = localMatter.id;
+      const localThread = engine.createThread({ title: 'Local Matter Chat', matterId: localMatter.id });
+      for await (const _ev of engine.runTurn({
+        threadId: localThread.id,
+        message: 'TEST_MATTER_WRITE_LOCAL',
+        providerId: 'ollama/legal',
+      })) {
+        /* drain */
+      }
+      expect(results['matterWriteLocal']).not.toMatch(/^DENIED:/);
+      expect(engine.workspace.readText(`matters/${localMatter.id}/triage.md`)).toContain('CANARY_H2_RULE');
+    } finally {
+      engine.close();
+      rmSync(h2Root, { recursive: true, force: true });
+    }
+  });
 });

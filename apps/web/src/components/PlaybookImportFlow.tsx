@@ -1123,7 +1123,7 @@ export function PlaybookImportFlow({
                     <RadioCard value="upgrade_practice_local_only">
                       <strong>Mark <code>{resolvedTargetPath}</code> as Local Only (<code>stays_local: true</code>)</strong>
                       <div className="muted" style={{ fontSize: 12, marginTop: 2 }}>
-                        Recommended. Updates <code>{resolvedTargetPath}</code> frontmatter so cloud chat turns, workspace tools, and cloud MCP clients never receive it.
+                        Recommended. Updates <code>{resolvedTargetPath}</code> frontmatter so cloud chat turns, workspace tools, and cloud MCP clients never receive these Practice files (threads that load them stay Local Only; review redlines saved into Standard matters before using cloud models).
                       </div>
                     </RadioCard>
                     <RadioCard value="confirm_anonymized">

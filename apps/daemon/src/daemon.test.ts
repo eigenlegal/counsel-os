@@ -958,6 +958,68 @@ describe('@counsel-os/daemon', () => {
       });
       expect(refusedStart.ok).toBe(false);
       expect(cloudReqs.length).toBe(cloudCountBefore);
+
+      // 4. H1 (runs.batch -> parent thread lock in BOTH standard matter and general threads, plus failed child):
+      for (const scope of ['standard_matter', 'general'] as const) {
+        const m =
+          scope === 'standard_matter'
+            ? d.engine.createMatter({ title: 'Batch Standard Deal', locality: 'standard' })
+            : null;
+        const parentTh = d.engine.createThread({
+          title: `Batch Parent (${scope})`,
+          ...(m ? { matterId: m.id } : {}),
+        });
+        const started = await rpc('runs.batch', {
+          parentThreadId: parentTh.id,
+          providerId: 'ollama/chat-local',
+          items: [{ label: 'a.docx', prompt: 'Triage against Your Practice standards.', task: 'review' }],
+        });
+        expect(started.ok).toBe(true);
+        for (let i = 0; i < 100 && !d.engine.db.listEvents(parentTh.id).some(ev => ev.type === 'assistant'); i++) {
+          await new Promise(r => setTimeout(r, 20));
+        }
+        expect(d.engine.db.strictestThreadLocality(parentTh.id)).toBe('local_only');
+        const cloudBeforeBatchFollowup = cloudReqs.length;
+        const refusedAfterBatch = await rpc('runs.start', {
+          threadId: parentTh.id,
+          message: 'Summarize the batch on cloud.',
+          providerId: 'openai/gpt-4o',
+        });
+        expect(refusedAfterBatch.ok).toBe(false);
+        expect(cloudReqs.length).toBe(cloudBeforeBatchFollowup);
+      }
+
+      // Failed child run after loading Local Only Practice STILL locks the parent thread (H1)
+      d.engine.router.register({
+        id: 'ollama/failing-local',
+        vendor: 'ollama',
+        kind: 'direct' as const,
+        capabilities: {
+          tools: true, caching: false, thinking: false, vision: false, webSearch: false,
+          contextTokens: 32_000, auth: 'local' as const, locality: 'local' as const,
+        },
+        async *runTurn(req: { system: string }) {
+          yield { type: 'text' as const, text: req.system.includes('CANARY_PRAC_ONLY') ? 'Partial CANARY_PRAC_ONLY' : 'none' };
+          yield { type: 'error' as const, message: 'simulated child failure' };
+        },
+      });
+      const failParentTh = d.engine.createThread({ title: 'Batch Failing Child Parent' });
+      const failBatch = await rpc('runs.batch', {
+        parentThreadId: failParentTh.id,
+        providerId: 'ollama/failing-local',
+        items: [{ label: 'fail.docx', prompt: 'Triage', task: 'review' }],
+      });
+      expect(failBatch.ok).toBe(true);
+      for (let i = 0; i < 100 && !d.engine.db.listEvents(failParentTh.id).some(ev => ev.type === 'assistant'); i++) {
+        await new Promise(r => setTimeout(r, 20));
+      }
+      expect(d.engine.db.strictestThreadLocality(failParentTh.id)).toBe('local_only');
+      const refusedAfterFailBatch = await rpc('runs.start', {
+        threadId: failParentTh.id,
+        message: 'Try cloud after failed batch',
+        providerId: 'openai/gpt-4o',
+      });
+      expect(refusedAfterFailBatch.ok).toBe(false);
     } finally {
       await d.stop();
       rmSync(wsRoot, { recursive: true, force: true });

@@ -388,7 +388,7 @@ export class CounselEngine {
           historyLocality === 'local_only' ? 'a local model' : 'a local or enterprise model';
         const targetDesc = opts.requestedId ? `"${opts.requestedId}"` : 'a cloud model';
         throw new PrivacyViolationError(
-          `This thread already loaded ${locLabel} Practice content in an earlier turn, so it cannot be sent to ${targetDesc}. Switch to ${allowedModels} or start a new thread.`,
+          `This thread contains ${locLabel} content from an earlier turn, so it cannot be sent to ${targetDesc}. Switch to ${allowedModels} or start a new thread.`,
         );
       }
       throw err;
@@ -449,13 +449,14 @@ export class CounselEngine {
     let assistantText = '';
     let finalized = false;
     let iterator: AsyncIterator<RunEvent> | null = null;
+    let effectivePolicy = policy;
 
     // Single try/finally immediately after createRun so setup failures never orphan a 'running' record (M3).
     try {
       this.db.appendEvent(thread.id, 'user', { content: input.message }, runId);
       this.emit('run.started', run);
 
-      const history = this.buildTurnMessages(thread.id, input.images);
+      const history = this.buildTurnMessages(thread.id, input.images, routed.driver);
 
       // Enforce practice/practice.md frontmatter locality before loading into the system prompt (F1).
       const practiceLoc = resolvePracticePathLocality(
@@ -466,7 +467,6 @@ export class CounselEngine {
       const practiceAllowedForDriver = isProviderAllowedByLocality(routed.driver, practiceLoc);
       let practiceText: string | null = null;
       const extraSections: Array<{ heading: string; body: string }> = [];
-      let effectivePolicy = policy;
 
       if (practiceAllowedForDriver) {
         if (this.workspace.exists('practice/practice.md')) {
@@ -536,6 +536,9 @@ export class CounselEngine {
         },
         onLedgerUpdated: info => {
           this.emit('ledger.updated', info);
+        },
+        onWarning: message => {
+          synthesizedEvents.push({ type: 'warning', message });
         },
         onLocalityTightened: newLocality => {
           const prevLoc = effectivePolicy.locality;
@@ -619,7 +622,7 @@ export class CounselEngine {
             yield { ...synth, runId };
           }
           if (assistantText) {
-            this.db.appendEvent(thread.id, 'assistant', { content: assistantText }, runId);
+            this.db.appendEvent(thread.id, 'assistant', { content: assistantText }, runId, effectivePolicy.locality);
           }
           this.db.appendRunEvent(thread.id, runId, ev);
           const finished = this.db.updateRun(runId, {
@@ -637,7 +640,13 @@ export class CounselEngine {
 
         if (ev.type === 'error') {
           if (assistantText) {
-            this.db.appendEvent(thread.id, 'assistant', { content: assistantText, partial: true }, runId);
+            this.db.appendEvent(
+              thread.id,
+              'assistant',
+              { content: assistantText, partial: true },
+              runId,
+              effectivePolicy.locality,
+            );
           }
           this.db.appendRunEvent(thread.id, runId, ev);
           this.emit('run.event', { threadId: thread.id, runId, event: ev });
@@ -660,7 +669,13 @@ export class CounselEngine {
 
       if (!finalized) {
         if (assistantText) {
-          this.db.appendEvent(thread.id, 'assistant', { content: assistantText, partial: true }, runId);
+          this.db.appendEvent(
+            thread.id,
+            'assistant',
+            { content: assistantText, partial: true },
+            runId,
+            effectivePolicy.locality,
+          );
         }
         const msg = ac.signal.aborted
           ? ac.signal.reason instanceof Error
@@ -678,7 +693,13 @@ export class CounselEngine {
       }
     } catch (err) {
       if (assistantText) {
-        this.db.appendEvent(thread.id, 'assistant', { content: assistantText, partial: true }, runId);
+        this.db.appendEvent(
+          thread.id,
+          'assistant',
+          { content: assistantText, partial: true },
+          runId,
+          effectivePolicy.locality,
+        );
       }
       const msg = err instanceof Error ? err.message : String(err);
       const status = ac.signal.aborted && !timedOut ? 'cancelled' : 'failed';
@@ -702,7 +723,13 @@ export class CounselEngine {
       this.activeRuns.delete(runId);
       if (!finalized) {
         if (assistantText) {
-          this.db.appendEvent(thread.id, 'assistant', { content: assistantText, partial: true }, runId);
+          this.db.appendEvent(
+            thread.id,
+            'assistant',
+            { content: assistantText, partial: true },
+            runId,
+            effectivePolicy.locality,
+          );
         }
         const finished = this.db.updateRun(runId, {
           status: 'cancelled',
@@ -752,13 +779,15 @@ export class CounselEngine {
           input.onItemComplete?.(results[idx]!, completedCount, input.items.length);
           continue;
         }
+        let childThreadId: string | null = null;
+        let runId = '';
         try {
           const childThread = this.createThread({
             title: item.label,
             matterId: parentThread.matterId ?? undefined,
             task: item.task,
           });
-          let runId = '';
+          childThreadId = childThread.id;
           let status: 'completed' | 'failed' | 'cancelled' = 'failed';
           let output: unknown = null;
           let error: string | undefined;
@@ -785,11 +814,22 @@ export class CounselEngine {
         } catch (err) {
           results[idx] = {
             label: item.label,
-            runId: '',
+            runId,
             status: input.signal?.aborted ? 'cancelled' : 'failed',
             output: null,
             error: err instanceof Error ? err.message : String(err),
           };
+        } finally {
+          // Propagate the strictest locality of every child thread (including failed/cancelled runs)
+          // onto the parent thread BEFORE any batch summary can be appended or replayed (H1).
+          if (childThreadId) {
+            let childLoc = this.db.strictestThreadLocality(childThreadId);
+            if (runId) {
+              const rec = this.db.getRun(runId);
+              childLoc = stricterLocality(childLoc, rec ? rec.policyLocality : 'local_only');
+            }
+            this.db.tightenThreadLocality(parentThread.id, childLoc);
+          }
         }
         completedCount++;
         input.onItemComplete?.(results[idx]!, completedCount, input.items.length);
@@ -800,8 +840,16 @@ export class CounselEngine {
     return results;
   }
 
-  /** Rebuilds clean alternating user/assistant history without consecutive duplicate user roles (M8). */
-  private buildTurnMessages(threadId: string, latestImages?: ImageAttachment[]): TurnMessage[] {
+  /**
+   * Rebuilds clean alternating user/assistant history without consecutive duplicate user roles (M8).
+   * Defense-in-depth (H1): fails closed if any historical assistant event has a stricter locality
+   * than `driver` (or lacks both `policyLocality` and a valid `runId`).
+   */
+  private buildTurnMessages(
+    threadId: string,
+    latestImages?: ImageAttachment[],
+    driver?: ProviderDriver,
+  ): TurnMessage[] {
     const events = this.db.listEvents(threadId);
     const messages: TurnMessage[] = [];
     for (const ev of events) {
@@ -814,6 +862,23 @@ export class CounselEngine {
           messages.push({ role: 'user', content });
         }
       } else if (ev.type === 'assistant') {
+        if (driver) {
+          let evLoc: MatterLocality;
+          if (ev.policyLocality) {
+            evLoc = ev.policyLocality;
+          } else if (ev.runId) {
+            const rec = this.db.getRun(ev.runId);
+            evLoc = rec ? rec.policyLocality : 'local_only';
+          } else {
+            evLoc = 'local_only';
+          }
+          if (!isProviderAllowedByLocality(driver, evLoc)) {
+            const locLabel = evLoc === 'local_only' ? 'Local Only' : 'Enterprise Cloud Only';
+            throw new PrivacyViolationError(
+              `This thread contains ${locLabel} content from an earlier turn, so it cannot be sent to "${driver.id}". Switch to a ${evLoc === 'local_only' ? 'local' : 'local or enterprise'} model or start a new thread.`,
+            );
+          }
+        }
         const content = String((ev.payload as { content?: string }).content ?? '');
         const prev = messages[messages.length - 1];
         if (prev && prev.role === 'assistant') {

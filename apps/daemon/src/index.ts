@@ -113,6 +113,7 @@ import {
   readMatterLedger,
   recordExecutedContract,
   recordProvenanceReceipt,
+  stricterLocality,
   updateContractStatus,
   updateObligationStatus,
   verifyMatterProvenance,
@@ -463,26 +464,44 @@ export async function dispatchRpc(
             basePath: docxPath,
           });
           await engine.db.indexFile(engine.workspace, redlinePath).catch(() => {});
-          engine.db.appendEvent(thread.id, 'user', {
-            content: 'Review Sample-Mutual-NDA.docx for Northstar Technologies and prepare a tracked-changes redline.',
-          });
-          engine.db.appendEvent(thread.id, 'assistant', {
-            content: [
-              '### Sample Review (Demonstration — no AI model required)',
-              '',
-              'Representing **Northstar Technologies Inc.** against **Acme Innovations Inc.**:',
-              '',
-              '| Section | Risk | Issue & Proposed Fix |',
-              '|---|---|---|',
-              '| **Sec. 3 — Residual Knowledge** | **Red** | Lets Acme freely commercialize anything remembered by personnel. Deleted and replaced with Purpose-only limitation. |',
-              '| **Sec. 5 — Liability Cap** | **Red** | One-sided **$5,000 cap** protecting only Acme even for confidentiality breaches. Replaced with mutual exclusion of consequential damages and uncapped confidentiality breach liability. |',
-              '| **Sec. 4 — Non-Solicitation** | **Yellow** | One-way 24-month restriction binding only Northstar. Recommend striking or making mutual and narrowing to personnel involved in the Purpose. |',
-              '| **Sec. 2 — Survival** | **Yellow** | 5-year survival shortened to **3 years**, with trade secrets protected as long as legally protected. |',
-              '',
-              'Click **Preview in Studio** below to inspect the tracked insertions and deletions, or **Open in Word** to view native Word redlines and margin comments.',
-            ].join('\n'),
-          });
-          engine.db.appendEvent(thread.id, 'artifact', { path: redlinePath, kind: 'docx-redline' });
+          engine.db.appendEvent(
+            thread.id,
+            'user',
+            {
+              content: 'Review Sample-Mutual-NDA.docx for Northstar Technologies and prepare a tracked-changes redline.',
+            },
+            undefined,
+            'standard',
+          );
+          engine.db.appendEvent(
+            thread.id,
+            'assistant',
+            {
+              content: [
+                '### Sample Review (Demonstration — no AI model required)',
+                '',
+                'Representing **Northstar Technologies Inc.** against **Acme Innovations Inc.**:',
+                '',
+                '| Section | Risk | Issue & Proposed Fix |',
+                '|---|---|---|',
+                '| **Sec. 3 — Residual Knowledge** | **Red** | Lets Acme freely commercialize anything remembered by personnel. Deleted and replaced with Purpose-only limitation. |',
+                '| **Sec. 5 — Liability Cap** | **Red** | One-sided **$5,000 cap** protecting only Acme even for confidentiality breaches. Replaced with mutual exclusion of consequential damages and uncapped confidentiality breach liability. |',
+                '| **Sec. 4 — Non-Solicitation** | **Yellow** | One-way 24-month restriction binding only Northstar. Recommend striking or making mutual and narrowing to personnel involved in the Purpose. |',
+                '| **Sec. 2 — Survival** | **Yellow** | 5-year survival shortened to **3 years**, with trade secrets protected as long as legally protected. |',
+                '',
+                'Click **Preview in Studio** below to inspect the tracked insertions and deletions, or **Open in Word** to view native Word redlines and margin comments.',
+              ].join('\n'),
+            },
+            undefined,
+            'standard',
+          );
+          engine.db.appendEvent(
+            thread.id,
+            'artifact',
+            { path: redlinePath, kind: 'docx-redline' },
+            undefined,
+            'standard',
+          );
         }
 
         return ok({ matter, thread, samplePath: redlinePath ?? docxPath, originalPath: docxPath, redlinePath });
@@ -742,12 +761,28 @@ export async function dispatchRpc(
                 });
               },
             });
+            // Tighten parent thread locality across ALL child runs (including failed/cancelled)
+            // BEFORE appending the batch summary event to the parent thread (H1).
+            let batchLocality: MatterLocality = engine.db.strictestThreadLocality(input.parentThreadId);
+            for (const r of results) {
+              if (r.runId) {
+                const childRun = engine.db.getRun(r.runId);
+                batchLocality = stricterLocality(batchLocality, childRun ? childRun.policyLocality : 'local_only');
+              }
+            }
+            engine.db.tightenThreadLocality(input.parentThreadId, batchLocality);
             const summaryText =
               `Batch Triage (${results.length} items):\n` +
               results
                 .map(r => `• ${r.label} [${r.status}]: ${String(r.output ?? r.error ?? '').slice(0, 400)}`)
                 .join('\n');
-            engine.db.appendEvent(input.parentThreadId, 'assistant', { content: summaryText, batchId });
+            engine.db.appendEvent(
+              input.parentThreadId,
+              'assistant',
+              { content: summaryText, batchId },
+              undefined,
+              batchLocality,
+            );
             broadcast({
               event: 'batch.finished',
               payload: {
