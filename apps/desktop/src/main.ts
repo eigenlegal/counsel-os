@@ -37,6 +37,8 @@ import {
   VaultAlreadyExistsError,
   writeFileAtomic,
 } from '@counsel-os/platform';
+import { ALLOWED_EXTERNAL_OPEN_EXTS, extractExternalFileArgs } from './external-open';
+import { buildApplicationMenuTemplate } from './menu';
 import { isAllowedAppOrigin, isSafeExternalUrl, resolveSafeDesktopOpenPath } from './security';
 
 let mainWindow: BrowserWindow | null = null;
@@ -50,7 +52,6 @@ let isQuitting = false;
 const daemonLogs: string[] = [];
 const pendingExternalFiles: Array<{ name: string; base64: string }> = [];
 
-const ALLOWED_EXTERNAL_OPEN_EXTS = new Set(['.docx', '.pdf', '.md', '.txt']);
 const MAX_EXTERNAL_OPEN_BYTES = 25 * 1024 * 1024;
 
 function readExternalDropFile(absPath: string): { name: string; base64: string } | null {
@@ -141,7 +142,7 @@ function runtimeDir(): string {
   return join(app.getAppPath(), 'dist');
 }
 
-function resolveRuntimeAssets(): { cmd: string; argsPrefix: string[]; webDistDir: string } {
+function resolveRuntimeAssets(): { cmd: string; argsPrefix: string[]; webDistDir: string; pdfResourcesDir: string } {
   const exeName = process.platform === 'win32' ? 'counsel-os.exe' : 'counsel-os';
   const resources = process.resourcesPath ?? '';
 
@@ -153,31 +154,36 @@ function resolveRuntimeAssets(): { cmd: string; argsPrefix: string[]; webDistDir
       throw new Error(`Packaged Counsel OS daemon binary not found at ${packagedBin}`);
     }
     const packagedWeb = join(resources, 'web-dist');
+    const packagedPdf = join(resources, 'pdfjs-resources');
     return {
       cmd: packagedBin,
       argsPrefix: [],
       webDistDir: existsSync(packagedWeb) ? packagedWeb : '',
+      pdfResourcesDir: existsSync(packagedPdf) ? packagedPdf : '',
     };
   }
 
   // Dev / unpacked mode: prefer explicit COUNSEL_OS_BIN or compiled dist/bin/counsel-os, else bun + CLI source.
   const baseDir = runtimeDir();
   const webDistDir = resolve(baseDir, '../../web/dist');
+  const localPdf = resolve(baseDir, 'pdfjs-resources');
+  const pdfResourcesDir = existsSync(localPdf) ? localPdf : '';
   const overrideBin = process.env['COUNSEL_OS_BIN'];
   const localCompiled = resolve(baseDir, 'bin', exeName);
   const cliEntry = resolve(baseDir, '../../cli/src/index.ts');
 
   if (overrideBin && existsSync(overrideBin)) {
-    return { cmd: overrideBin, argsPrefix: [], webDistDir: existsSync(webDistDir) ? webDistDir : '' };
+    return { cmd: overrideBin, argsPrefix: [], webDistDir: existsSync(webDistDir) ? webDistDir : '', pdfResourcesDir };
   }
   if (existsSync(localCompiled)) {
-    return { cmd: localCompiled, argsPrefix: [], webDistDir: existsSync(webDistDir) ? webDistDir : '' };
+    return { cmd: localCompiled, argsPrefix: [], webDistDir: existsSync(webDistDir) ? webDistDir : '', pdfResourcesDir };
   }
   const bunBin = process.env['COUNSEL_OS_BUN'] ?? 'bun';
   return {
     cmd: bunBin,
     argsPrefix: [cliEntry],
     webDistDir: existsSync(webDistDir) ? webDistDir : '',
+    pdfResourcesDir,
   };
 }
 
@@ -203,7 +209,7 @@ async function verifyDaemonIdentity(url: string, token: string): Promise<void> {
 async function spawnAndVerifyDaemon(workspaceRoot: string): Promise<{ proc: ChildProcess; conn: DaemonConnection }> {
   const token = randomBytes(32).toString('hex');
   const requestedPort = process.env['COUNSEL_OS_PORT'] ?? '0';
-  const { cmd, argsPrefix, webDistDir } = resolveRuntimeAssets();
+  const { cmd, argsPrefix, webDistDir, pdfResourcesDir } = resolveRuntimeAssets();
 
   const args = [
     ...argsPrefix,
@@ -226,6 +232,7 @@ async function spawnAndVerifyDaemon(workspaceRoot: string): Promise<{ proc: Chil
     env: {
       ...childBaseEnv,
       COUNSEL_OS_WEB_DIST: webDistDir,
+      ...(pdfResourcesDir ? { COUNSEL_OS_PDF_RESOURCES_DIR: pdfResourcesDir } : {}),
     },
   });
 
@@ -678,7 +685,7 @@ ipcMain.handle('counsel:voiceStatus', async event => {
   });
 });
 
-ipcMain.handle('counsel:voiceStart', event => {
+ipcMain.handle('counsel:voiceStart', async event => {
   assertAuthorizedSender(event);
   const bin = resolveVoiceHelperBinary();
   if (!bin) {
@@ -686,6 +693,30 @@ ipcMain.handle('counsel:voiceStart', event => {
   }
   stopVoiceHelper(true);
   const myGen = ++voiceGeneration;
+
+  // On macOS, request microphone TCC permission from the host .app bundle BEFORE spawning
+  // the child `counsel-voice` helper so macOS 15+ hardened runtime attributes permission cleanly.
+  if (process.platform === 'darwin' && typeof systemPreferences.getMediaAccessStatus === 'function') {
+    const micStatus = systemPreferences.getMediaAccessStatus('microphone');
+    if (micStatus === 'not-determined' && typeof systemPreferences.askForMediaAccess === 'function') {
+      const granted = await systemPreferences.askForMediaAccess('microphone');
+      if (voiceGeneration !== myGen) {
+        return { ok: false, error: 'Voice dictation was cancelled before starting.' };
+      }
+      if (!granted) {
+        return {
+          ok: false,
+          error: 'Microphone access was denied. Enable Counsel OS in System Settings → Privacy & Security → Microphone.',
+        };
+      }
+    } else if (micStatus === 'denied' || micStatus === 'restricted') {
+      return {
+        ok: false,
+        error: 'Microphone access is disabled. Enable Counsel OS in System Settings → Privacy & Security → Microphone.',
+      };
+    }
+  }
+
   let proc: ChildProcess;
   try {
     proc = spawn(bin, [], { stdio: ['pipe', 'pipe', 'pipe'] });
@@ -801,8 +832,12 @@ async function switchToWorkspacePath(
   }
 }
 
-ipcMain.handle('counsel:switchWorkspace', async event => {
-  assertAuthorizedSender(event);
+async function promptAndSwitchWorkspace(): Promise<{
+  ok: boolean;
+  workspaceRoot?: string;
+  canceled?: boolean;
+  error?: string;
+}> {
   if (!mainWindow) return { ok: false, error: 'No window' };
   const picked = await dialog.showOpenDialog(mainWindow, {
     title: 'Switch Counsel OS Workspace Folder',
@@ -811,6 +846,11 @@ ipcMain.handle('counsel:switchWorkspace', async event => {
   const nextPath = picked.canceled ? null : picked.filePaths[0] ?? null;
   if (!nextPath) return { ok: false, canceled: true };
   return switchToWorkspacePath(nextPath);
+}
+
+ipcMain.handle('counsel:switchWorkspace', async event => {
+  assertAuthorizedSender(event);
+  return promptAndSwitchWorkspace();
 });
 
 ipcMain.handle('counsel:listVaults', event => {
@@ -971,13 +1011,31 @@ ipcMain.handle('counsel:exportVault', async event => {
   }
 });
 
+function handleExternalOpenFile(filePath: string): void {
+  const payload = readExternalDropFile(filePath);
+  if (!payload) return;
+  if (mainWindow && !mainWindow.isDestroyed() && windowPageLoaded) {
+    mainWindow.show();
+    mainWindow.focus();
+    mainWindow.webContents.send('counsel:externalFile', payload);
+  } else {
+    pendingExternalFiles.push(payload);
+    if (!mainWindow && activeConn) {
+      void createMainWindow(activeConn);
+    }
+  }
+}
+
 const singleInstance =
   process.env['COUNSEL_OS_ALLOW_MULTI_INSTANCE'] === '1' ? true : app.requestSingleInstanceLock();
 
 if (!singleInstance) {
   app.quit();
 } else {
-  app.on('second-instance', () => {
+  app.on('second-instance', (_event, commandLine, workingDirectory) => {
+    for (const filePath of extractExternalFileArgs(commandLine, app.isPackaged, workingDirectory)) {
+      handleExternalOpenFile(filePath);
+    }
     if (mainWindow) {
       if (mainWindow.isMinimized()) mainWindow.restore();
       mainWindow.focus();
@@ -990,6 +1048,41 @@ if (!singleInstance) {
     // Deny all browser permissions (camera, microphone, geolocation, notifications) by default (M2).
     session.defaultSession.setPermissionRequestHandler((_wc, _permission, callback) => callback(false));
     session.defaultSession.setPermissionCheckHandler(() => false);
+
+    const noticesDir = app.isPackaged
+      ? join(process.resourcesPath ?? '', 'notices')
+      : resolve(runtimeDir(), '../notices');
+    Menu.setApplicationMenu(
+      Menu.buildFromTemplate(
+        buildApplicationMenuTemplate({
+          appName: app.name || 'Counsel OS',
+          isMac: process.platform === 'darwin',
+          isPackaged: app.isPackaged,
+          onSwitchWorkspace: () => {
+            void promptAndSwitchWorkspace();
+          },
+          onOpenWorkspaceFolder: () => {
+            if (activeConn?.workspaceRoot) void shell.openPath(activeConn.workspaceRoot);
+          },
+          onOpenExternalUrl: url => {
+            if (isSafeExternalUrl(url)) void shell.openExternal(url);
+          },
+          ...(existsSync(noticesDir)
+            ? {
+                onOpenNoticesFolder: () => {
+                  void shell.openPath(noticesDir);
+                },
+              }
+            : {}),
+        }),
+      ),
+    );
+
+    // Queue any document paths passed on initial launch (Windows/Linux file associations).
+    for (const filePath of extractExternalFileArgs(process.argv, app.isPackaged)) {
+      const payload = readExternalDropFile(filePath);
+      if (payload) pendingExternalFiles.push(payload);
+    }
 
     try {
       activeConn = await startLocalDaemon(defaultWorkspace());
@@ -1005,18 +1098,7 @@ if (!singleInstance) {
 
   app.on('open-file', (event, filePath) => {
     event.preventDefault();
-    const payload = readExternalDropFile(filePath);
-    if (!payload) return;
-    if (mainWindow && !mainWindow.isDestroyed() && windowPageLoaded) {
-      mainWindow.show();
-      mainWindow.focus();
-      mainWindow.webContents.send('counsel:externalFile', payload);
-    } else {
-      pendingExternalFiles.push(payload);
-      if (!mainWindow && activeConn) {
-        void createMainWindow(activeConn);
-      }
-    }
+    handleExternalOpenFile(filePath);
   });
 
   app.on('activate', () => {

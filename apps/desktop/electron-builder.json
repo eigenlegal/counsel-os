@@ -1,6 +1,9 @@
 {
   "appId": "com.eigenlegal.counsel-os",
   "productName": "Counsel OS",
+  "copyright": "Copyright © 2026 Eigen Software LLC",
+  "npmRebuild": false,
+  "artifactName": "Counsel-OS-${version}-${os}-${arch}.${ext}",
   "directories": {
     "output": "release"
   },
@@ -16,9 +19,22 @@
       "filter": ["counsel-os", "counsel-os.exe"]
     },
     {
+      "from": "dist/pdfjs-resources",
+      "to": "pdfjs-resources",
+      "filter": ["**/*"]
+    },
+    {
       "from": "../web/dist",
       "to": "web-dist",
       "filter": ["**/*"]
+    },
+    {
+      "from": "../../LICENSE",
+      "to": "notices/LICENSE"
+    },
+    {
+      "from": "notices/THIRD-PARTY-NOTICES.txt",
+      "to": "notices/THIRD-PARTY-NOTICES.txt"
     }
   ],
   "fileAssociations": [
@@ -35,6 +51,8 @@
   ],
   "mac": {
     "category": "public.app-category.productivity",
+    "icon": "build/icon.icns",
+    "notarize": true,
     "extraResources": [
       {
         "from": "dist/bin/${arch}",
@@ -55,6 +73,7 @@
     "hardenedRuntime": true
   },
   "win": {
+    "icon": "build/icon.ico",
     "target": [
       { "target": "nsis", "arch": ["x64"] }
     ]

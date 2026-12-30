@@ -13,6 +13,7 @@ import {
 import { DAEMON_VERSION, exportVaultZip, loadWorkspaceRuntime, startDaemon, WorkspaceStore } from '@counsel-os/daemon';
 import {
   applyRedlines,
+  autoRegisterPdfResources,
   checkDocx,
   checkText,
   compareDocuments,
@@ -138,6 +139,7 @@ function sameResolvedPath(a: string, b: string): boolean {
 }
 
 export async function runCli(argv: string[]): Promise<number> {
+  autoRegisterPdfResources();
   let parsed;
   try {
     parsed = parseArgs({

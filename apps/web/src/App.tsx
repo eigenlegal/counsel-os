@@ -491,6 +491,8 @@ export function App({ client }: { client: CounselClient }) {
   const composerInputRef = useRef<HTMLTextAreaElement | null>(null);
   const voiceSessionRef = useRef<VoiceSessionState | null>(null);
   const voiceListeningRef = useRef<boolean>(false);
+  const voiceStartingRef = useRef<boolean>(false);
+  const voiceRequestSeqRef = useRef<number>(0);
   const draftRef = useRef<string>('');
   const messagesScrollRef = useRef<HTMLDivElement | null>(null);
   const shouldStickToBottomRef = useRef(true);
@@ -589,7 +591,7 @@ export function App({ client }: { client: CounselClient }) {
 
   // Stop dictation if the active matter becomes blocked by privacy policy (M7).
   useEffect(() => {
-    if (matterBlockedByNoAllowedModel && voiceListeningRef.current) {
+    if (matterBlockedByNoAllowedModel && (voiceListeningRef.current || voiceStartingRef.current)) {
       stopVoiceIfActive(true);
     }
   }, [matterBlockedByNoAllowedModel]);
@@ -1105,7 +1107,9 @@ export function App({ client }: { client: CounselClient }) {
       unsubExternalFile?.();
       unsubFocusComposer?.();
       unsubVoiceEvent?.();
-      if (voiceListeningRef.current || voiceSessionRef.current) {
+      if (voiceListeningRef.current || voiceSessionRef.current || voiceStartingRef.current) {
+        voiceRequestSeqRef.current += 1;
+        voiceStartingRef.current = false;
         voiceSessionRef.current = null;
         void window.counselDesktop?.voiceStop?.({ discard: true });
       }
@@ -1244,7 +1248,11 @@ export function App({ client }: { client: CounselClient }) {
   }
 
   function stopVoiceIfActive(discard = false) {
-    if (!voiceListeningRef.current && !voiceSessionRef.current) return;
+    if (discard) {
+      voiceRequestSeqRef.current += 1;
+    }
+    if (!voiceListeningRef.current && !voiceSessionRef.current && !voiceStartingRef.current) return;
+    voiceStartingRef.current = false;
     if (discard) {
       voiceSessionRef.current = null;
     }
@@ -1254,14 +1262,34 @@ export function App({ client }: { client: CounselClient }) {
 
   async function toggleVoiceDictation() {
     setVoiceError(null);
-    if (voiceListeningRef.current) {
-      stopVoiceIfActive(false);
+    if (voiceListeningRef.current || voiceStartingRef.current) {
+      stopVoiceIfActive(voiceStartingRef.current);
       return;
     }
     if (!window.counselDesktop?.voiceStart) return;
     const matterId = surfaceRef.current === 'general' ? null : activeMatterIdRef.current;
     const threadId = activeThreadIdRef.current;
-    const res = await window.counselDesktop.voiceStart();
+    const reqSeq = ++voiceRequestSeqRef.current;
+    voiceStartingRef.current = true;
+    let res: { ok: boolean; sessionId?: number; error?: string };
+    try {
+      res = await window.counselDesktop.voiceStart();
+    } finally {
+      if (voiceRequestSeqRef.current === reqSeq) {
+        voiceStartingRef.current = false;
+      }
+    }
+    const currentMatterId = surfaceRef.current === 'general' ? null : activeMatterIdRef.current;
+    if (
+      voiceRequestSeqRef.current !== reqSeq ||
+      currentMatterId !== matterId ||
+      activeThreadIdRef.current !== threadId
+    ) {
+      if (res.ok) {
+        void window.counselDesktop?.voiceStop?.({ discard: true });
+      }
+      return;
+    }
     if (!res.ok) {
       voiceSessionRef.current = null;
       setVoiceError(res.error ?? 'Could not start on-device voice dictation.');

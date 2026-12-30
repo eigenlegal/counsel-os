@@ -10,7 +10,9 @@
   ],
   "scripts": {
     "typecheck": "bun run --filter '*' typecheck",
-    "test": "bun test packages/*/src apps/*/src",
+    "version:check": "bun scripts/bump-version.ts --check",
+    "notices:check": "bun apps/desktop/scripts/generate-notices.ts --check",
+    "test": "bun test packages/*/src apps/*/src scripts",
     "test:contracts": "bun test packages/contracts/src",
     "test:platform": "bun test packages/platform/src",
     "test:documents": "bun test packages/documents/src",

@@ -1,6 +1,8 @@
 {
   "name": "@counsel-os/desktop",
   "version": "2.0.0-alpha.0",
+  "description": "Counsel OS — provider-agnostic local-first legal workbench",
+  "author": "Eigen Software LLC",
   "private": true,
   "type": "module",
   "main": "./dist/main.cjs",
@@ -8,21 +10,24 @@
     "typecheck": "tsc --noEmit -p tsconfig.json",
     "test": "bun test src",
     "build:app": "bun build src/main.ts --target=node --format=cjs --external electron --outfile dist/main.cjs && bun build src/preload.ts --target=node --format=cjs --external electron --outfile dist/preload.cjs",
+    "build:icons": "bun scripts/build-icons.ts",
+    "build:notices": "bun scripts/generate-notices.ts",
+    "check:notices": "bun scripts/generate-notices.ts --check",
+    "build:pdf-resources": "bun scripts/stage-pdf-resources.ts",
     "build:voice": "sh -c 'if [ \"$(uname -s)\" = \"Darwin\" ] && command -v swiftc >/dev/null 2>&1; then ARCH=$(uname -m); mkdir -p dist/bin && swiftc -O -target ${ARCH}-apple-macos12.0 native/counsel-voice.swift -o dist/bin/counsel-voice; fi'",
     "build:voice:mac": "sh -c 'if ! command -v swiftc >/dev/null 2>&1; then echo \"ERROR: swiftc is required to build macOS on-device voice helper\" >&2; exit 1; fi; mkdir -p dist/bin/arm64 dist/bin/x64 && swiftc -O -target arm64-apple-macos12.0 native/counsel-voice.swift -o dist/bin/arm64/counsel-voice && swiftc -O -target x86_64-apple-macos12.0 native/counsel-voice.swift -o dist/bin/x64/counsel-voice'",
-    "build:daemon": "bun build ../cli/src/index.ts --compile --outfile dist/bin/counsel-os",
-    "build:daemon:mac": "bun build ../cli/src/index.ts --compile --target=bun-darwin-arm64 --outfile dist/bin/arm64/counsel-os && bun build ../cli/src/index.ts --compile --target=bun-darwin-x64 --outfile dist/bin/x64/counsel-os",
-    "build:daemon:win": "bun build ../cli/src/index.ts --compile --target=bun-windows-x64 --outfile dist/bin/x64/counsel-os.exe",
+    "build:daemon": "bun run build:pdf-resources && bun build ../cli/src/index.ts --compile --external playwright --outfile dist/bin/counsel-os",
+    "build:daemon:mac": "bun run build:pdf-resources && bun build ../cli/src/index.ts --compile --external playwright --target=bun-darwin-arm64 --outfile dist/bin/arm64/counsel-os && bun build ../cli/src/index.ts --compile --external playwright --target=bun-darwin-x64 --outfile dist/bin/x64/counsel-os",
+    "build:daemon:win": "bun run build:pdf-resources && bun build ../cli/src/index.ts --compile --external playwright --target=bun-windows-x64 --outfile dist/bin/x64/counsel-os.exe",
     "build": "bun run build:app && bun run build:voice",
     "package:mac": "bun run --cwd ../web build && bun run build:app && bun run build:voice:mac && bun run build:daemon:mac && electron-builder --mac",
     "package:win": "bun run --cwd ../web build && bun run build:app && bun run build:daemon:win && electron-builder --win",
+    "smoke:packaged": "bun scripts/smoke-packaged-app.ts",
     "start": "electron ."
   },
-  "dependencies": {
-    "@counsel-os/contracts": "workspace:*",
-    "@counsel-os/platform": "workspace:*"
-  },
   "devDependencies": {
+    "@counsel-os/contracts": "workspace:*",
+    "@counsel-os/platform": "workspace:*",
     "electron": "^35.2.0",
     "electron-builder": "^26.0.12"
   }
