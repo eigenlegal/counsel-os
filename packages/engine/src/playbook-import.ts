@@ -899,8 +899,13 @@ async function runJsonTurn<T>(opts: {
   schema: z.ZodType<T>;
   signal?: AbortSignal;
   timeoutMs?: number;
+  beforeCall?: () => void;
 }): Promise<T> {
   const callOnce = async (prompt: string): Promise<string> => {
+    if (opts.signal?.aborted) {
+      throw opts.signal.reason instanceof Error ? opts.signal.reason : new Error('extraction cancelled');
+    }
+    opts.beforeCall?.();
     const ac = new AbortController();
     const onParentAbort = () => ac.abort(opts.signal?.reason ?? new Error('extraction cancelled'));
     if (opts.signal) {
@@ -1034,12 +1039,15 @@ export async function runPlaybookExtraction(opts: {
   router: ProviderRouter;
   sessionId: string;
   config: Partial<PlaybookImportConfig>;
-  workspaceLocality?: MatterLocality;
+  workspaceLocality?: MatterLocality | (() => MatterLocality);
   signal?: AbortSignal;
   callTimeoutMs?: number;
   onProgress?: (progress: PlaybookImportProgress) => void;
 }): Promise<PlaybookImportSessionView> {
-  const wsLocality = opts.workspaceLocality ?? 'standard';
+  const getWorkspaceLocality = (): MatterLocality =>
+    typeof opts.workspaceLocality === 'function'
+      ? opts.workspaceLocality()
+      : (opts.workspaceLocality ?? 'standard');
   const session = loadSession(opts.workspace, opts.sessionId);
 
   if (session.files.length === 0) {
@@ -1073,7 +1081,7 @@ export async function runPlaybookExtraction(opts: {
   session.config = mergedConfig;
 
   // Fail-closed locality check BEFORE Phase A
-  const preLoc = computeEffectiveSessionLocality(opts.workspace, opts.db, session, wsLocality);
+  const preLoc = computeEffectiveSessionLocality(opts.workspace, opts.db, session, getWorkspaceLocality());
   const routed = opts.router.route({
     requestedId: mergedConfig.providerId,
     locality: preLoc.effectiveLocality,
@@ -1085,6 +1093,20 @@ export async function runPlaybookExtraction(opts: {
       `Session locality is "${preLoc.effectiveLocality}", so "${driver.id}" cannot be used.`,
     );
   }
+
+  const assertLiveDriverAllowed = (phaseLabel: string): void => {
+    const liveLoc = computeEffectiveSessionLocality(
+      opts.workspace,
+      opts.db,
+      session,
+      getWorkspaceLocality(),
+    );
+    if (!isProviderAllowedByLocality(driver, liveLoc.effectiveLocality)) {
+      throw new PrivacyViolationError(
+        `Privacy policy tightened to "${liveLoc.effectiveLocality}" — aborted ${phaseLabel} on "${driver.id}".`,
+      );
+    }
+  };
 
   session.status = 'running';
   session.providerUsed = driver.id;
@@ -1110,12 +1132,7 @@ export async function runPlaybookExtraction(opts: {
       }
 
       // Re-verify live locality before each document in case policy tightened mid-run
-      const liveLoc = computeEffectiveSessionLocality(opts.workspace, opts.db, session, wsLocality);
-      if (!isProviderAllowedByLocality(driver, liveLoc.effectiveLocality)) {
-        throw new PrivacyViolationError(
-          `Privacy policy tightened to "${liveLoc.effectiveLocality}" — aborted cloud model "${driver.id}".`,
-        );
-      }
+      assertLiveDriverAllowed('cloud model');
 
       const file = filesWithRedlines[i]!;
       opts.onProgress?.({
@@ -1191,6 +1208,7 @@ export async function runPlaybookExtraction(opts: {
           schema: PhaseAResponseSchema,
           signal: opts.signal,
           timeoutMs: opts.callTimeoutMs,
+          beforeCall: () => assertLiveDriverAllowed('cloud model'),
         });
 
         for (const obs of res.observations) {
@@ -1234,12 +1252,7 @@ export async function runPlaybookExtraction(opts: {
     }
 
     // Re-verify live locality BEFORE Phase B
-    const phaseBLoc = computeEffectiveSessionLocality(opts.workspace, opts.db, session, wsLocality);
-    if (!isProviderAllowedByLocality(driver, phaseBLoc.effectiveLocality)) {
-      throw new PrivacyViolationError(
-        `Privacy policy tightened to "${phaseBLoc.effectiveLocality}" — aborted synthesis on "${driver.id}".`,
-      );
-    }
+    assertLiveDriverAllowed('synthesis');
 
     opts.onProgress?.({
       sessionId: session.sessionId,
@@ -1295,6 +1308,7 @@ export async function runPlaybookExtraction(opts: {
       schema: PhaseBResponseSchema,
       signal: opts.signal,
       timeoutMs: opts.callTimeoutMs,
+      beforeCall: () => assertLiveDriverAllowed('synthesis'),
     });
 
     const sensitiveTerms = collectSensitiveTerms(session);
@@ -1383,7 +1397,7 @@ export async function runPlaybookExtraction(opts: {
       message: `Extracted ${verifiedCandidates.length} candidate playbook position${verifiedCandidates.length === 1 ? '' : 's'}.`,
     });
 
-    return toSessionView(opts.workspace, opts.db, session, wsLocality);
+    return toSessionView(opts.workspace, opts.db, session, getWorkspaceLocality());
   } catch (err) {
     // F3: Never recreate or write session.json back to disk if the session was discarded mid-run.
     if (!isSessionDiscardedOrMissing(opts.workspace, session.sessionId)) {

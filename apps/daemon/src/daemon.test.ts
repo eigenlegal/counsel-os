@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createSampleRedlinePack } from '@counsel-os/documents';
 import { buildDocx } from '@counsel-os/documents/testing';
-import { memoryStore } from '@counsel-os/platform';
+import { createVault, memoryStore } from '@counsel-os/platform';
 import { FakeDriver } from '@counsel-os/providers';
 import { startDaemon, type RunningDaemon } from './index';
 
@@ -1024,5 +1024,127 @@ describe('@counsel-os/daemon', () => {
       await d.stop();
       rmSync(wsRoot, { recursive: true, force: true });
     }
+  });
+
+  test('playbook import J2 regressions: vault.update tightening defaultLocality or changing credentialScope aborts in-flight cloud imports', async () => {
+    const runScenario = async (opts: {
+      initialIsolated?: boolean;
+      patch: Record<string, unknown> | null;
+    }) => {
+      const wsRoot = mkdtempSync(join(tmpdir(), 'counsel-v2-daemon-j2-'));
+      const homeRoot = `${wsRoot}-home`;
+      let calls = 0;
+      let callsAtPatch = -1;
+      let abortedInFlight = false;
+      let openGate!: () => void;
+      const gate = new Promise<void>(r => {
+        openGate = r;
+      });
+      let notifyFirstCall!: () => void;
+      const firstCall = new Promise<void>(r => {
+        notifyFirstCall = r;
+      });
+
+      if (opts.initialIsolated) {
+        createVault(
+          {
+            path: wsRoot,
+            id: 'j2-iso',
+            name: 'J2 Isolated Vault',
+            kind: 'company',
+            defaultLocality: 'standard',
+            credentialScope: 'isolated',
+          },
+          { ...process.env, COUNSEL_OS_HOME: homeRoot },
+        );
+      }
+
+      const cloudDriver = {
+        id: 'openai/gpt-4o',
+        vendor: 'openai',
+        kind: 'direct' as const,
+        capabilities: {
+          tools: true, caching: false, thinking: false, vision: false, webSearch: false,
+          contextTokens: 32_000, auth: 'apikey' as const, locality: 'cloud' as const,
+        },
+        async *runTurn(req: { signal?: AbortSignal }) {
+          calls += 1;
+          const mine = calls;
+          notifyFirstCall();
+          if (mine === 1) {
+            await gate;
+            abortedInFlight = Boolean(req.signal?.aborted);
+          }
+          yield { type: 'text' as const, text: '{"observations":[]}' };
+          yield {
+            type: 'done' as const,
+            output: '{"observations":[]}',
+            usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 },
+          };
+        },
+      };
+
+      const d = await startDaemon({
+        workspaceRoot: wsRoot,
+        drivers: [cloudDriver],
+        defaultProviderId: cloudDriver.id,
+        secrets: memoryStore(),
+        env: { ...process.env, COUNSEL_OS_HOME: homeRoot },
+      });
+      const rpc = async (method: string, params?: unknown) =>
+        (await (await fetch(`${d.url}/rpc`, {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${d.token}`, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ id: crypto.randomUUID(), method, params }),
+        })).json()) as { ok: boolean; result?: Record<string, unknown> };
+
+      try {
+        const created = await rpc('playbook.importCreate', { defaultKeepLocalOnly: false });
+        expect(created.ok).toBe(true);
+        const sessionId = (created.result as { sessionId: string }).sessionId;
+        expect((await rpc('playbook.importLoadSample', { sessionId })).ok).toBe(true);
+        const started = await rpc('playbook.importStart', {
+          sessionId,
+          config: { includeAllAuthors: true, keepLocalOnly: false, providerId: cloudDriver.id },
+        });
+        expect(started.ok).toBe(true);
+        await firstCall;
+        if (opts.patch) {
+          const updated = await rpc('vault.update', opts.patch);
+          expect(updated.ok).toBe(true);
+        }
+        callsAtPatch = calls;
+        openGate();
+        let last = -1;
+        for (let i = 0; i < 30 && last !== calls; i++) {
+          last = calls;
+          await new Promise(r => setTimeout(r, 80));
+        }
+        return { calls, callsAtPatch, after: calls - callsAtPatch, abortedInFlight };
+      } finally {
+        await d.stop();
+        rmSync(wsRoot, { recursive: true, force: true });
+        rmSync(homeRoot, { recursive: true, force: true });
+      }
+    };
+
+    // Control: without vault changes, extraction proceeds through all 5 documents
+    const control = await runScenario({ patch: null });
+    expect(control.after).toBeGreaterThan(0);
+
+    // S1: tightening vault defaultLocality to local_only aborts in-flight call & prevents further cloud calls
+    const s1 = await runScenario({ patch: { defaultLocality: 'local_only' } });
+    expect(s1.after).toBe(0);
+    expect(s1.abortedInFlight).toBe(true);
+
+    // S2a: changing credentialScope (shared_local_only -> isolated) aborts in-flight call & prevents further cloud calls
+    const s2a = await runScenario({ patch: { credentialScope: 'isolated' } });
+    expect(s2a.after).toBe(0);
+    expect(s2a.abortedInFlight).toBe(true);
+
+    // S2b: changing credentialScope (isolated -> shared_local_only) aborts in-flight call & prevents further cloud calls
+    const s2b = await runScenario({ initialIsolated: true, patch: { credentialScope: 'shared_local_only' } });
+    expect(s2b.after).toBe(0);
+    expect(s2b.abortedInFlight).toBe(true);
   });
 });

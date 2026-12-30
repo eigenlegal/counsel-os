@@ -791,4 +791,70 @@ describe('playbook import from past .docx redlines', () => {
     expect(libSlip.approval.rationale).toContain('practice/library/nda.md');
     expect(libSlip.approval.rationale).not.toContain('practice/practice.md');
   });
+
+  test('J2 live locality getter re-checks workspaceLocality and practice.md before every model call (including repair retries)', async () => {
+    // 1. Live workspaceLocality getter tightens from standard -> local_only mid-run
+    let liveLocality: 'standard' | 'local_only' = 'standard';
+    let callsGetter = 0;
+    const cloudDriver1 = {
+      id: 'openai/gpt-4o',
+      vendor: 'openai',
+      kind: 'direct' as const,
+      capabilities: {
+        tools: true, caching: false, thinking: false, vision: false, webSearch: false,
+        contextTokens: 32_000, auth: 'apikey' as const, locality: 'cloud' as const,
+      },
+      async *runTurn() {
+        callsGetter += 1;
+        // Tighten workspace locality during the first call (and return invalid JSON to also verify repair retry is blocked!)
+        liveLocality = 'local_only';
+        yield { type: 'text' as const, text: 'not valid json' };
+        yield { type: 'done' as const, output: 'not valid json', usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } };
+      },
+    };
+    const s1 = createPlaybookImportSession({ workspace: engine.workspace, db: engine.db, defaultKeepLocalOnly: false });
+    loadSampleRedlinesIntoSession({ workspace: engine.workspace, db: engine.db, sessionId: s1.sessionId });
+    await expect(
+      runPlaybookExtraction({
+        workspace: engine.workspace,
+        db: engine.db,
+        router: new ProviderRouter([cloudDriver1]),
+        sessionId: s1.sessionId,
+        config: { includeAllAuthors: true, keepLocalOnly: false, providerId: 'openai/gpt-4o' },
+        workspaceLocality: () => liveLocality,
+      }),
+    ).rejects.toThrow(PrivacyViolationError);
+    expect(callsGetter).toBe(1);
+
+    // 2. practice/practice.md flips to stays_local: true mid-run -> next cloud call is blocked immediately
+    let callsPractice = 0;
+    const cloudDriver2 = {
+      id: 'openai/gpt-4o',
+      vendor: 'openai',
+      kind: 'direct' as const,
+      capabilities: {
+        tools: true, caching: false, thinking: false, vision: false, webSearch: false,
+        contextTokens: 32_000, auth: 'apikey' as const, locality: 'cloud' as const,
+      },
+      async *runTurn() {
+        callsPractice += 1;
+        engine.workspace.writeText('practice/practice.md', '---\nstays_local: true\n---\n\n# Practice\n');
+        yield { type: 'text' as const, text: '{"observations":[]}' };
+        yield { type: 'done' as const, output: '{"observations":[]}', usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } };
+      },
+    };
+    const s2 = createPlaybookImportSession({ workspace: engine.workspace, db: engine.db, defaultKeepLocalOnly: false });
+    loadSampleRedlinesIntoSession({ workspace: engine.workspace, db: engine.db, sessionId: s2.sessionId });
+    await expect(
+      runPlaybookExtraction({
+        workspace: engine.workspace,
+        db: engine.db,
+        router: new ProviderRouter([cloudDriver2]),
+        sessionId: s2.sessionId,
+        config: { includeAllAuthors: true, keepLocalOnly: false, providerId: 'openai/gpt-4o' },
+        workspaceLocality: () => 'standard',
+      }),
+    ).rejects.toThrow(PrivacyViolationError);
+    expect(callsPractice).toBe(1);
+  });
 });

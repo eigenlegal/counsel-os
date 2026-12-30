@@ -198,10 +198,11 @@ export class CounselEngine {
   }
 
   setWorkspaceLocality(locality: MatterLocality): void {
+    const prev = this.workspaceLocality;
     this.workspaceLocality = locality;
-    if (locality === 'local_only') {
+    if (LOCALITY_RANK[locality] > LOCALITY_RANK[prev]) {
       for (const entry of this.activeRuns.values()) {
-        entry.ac.abort(new Error('workspace privacy tightened to local_only'));
+        entry.ac.abort(new Error(`workspace privacy tightened to ${locality}`));
       }
     }
   }
@@ -220,7 +221,8 @@ export class CounselEngine {
     locality?: MatterLocality;
     interactionMode?: InteractionMode;
   }): MatterRecord {
-    const effectiveLocality = input.locality ?? this.workspaceLocality;
+    // Vault/workspace defaultLocality acts as an unbreakable floor: no matter can be weaker.
+    const effectiveLocality = stricterLocality(input.locality ?? this.workspaceLocality, this.workspaceLocality);
     const effectiveMode = input.interactionMode ?? 'working';
     const matter = this.db.createMatter({
       title: input.title,
@@ -265,6 +267,11 @@ export class CounselEngine {
   ): MatterRecord {
     const before = this.db.getMatter(matterId);
     if (!before) throw new Error(`unknown matter: ${matterId}`);
+    if (patch.locality && LOCALITY_RANK[patch.locality] < LOCALITY_RANK[this.workspaceLocality]) {
+      throw new Error(
+        `Cannot set matter locality to "${patch.locality}" because this vault enforces a "${this.workspaceLocality}" privacy floor.`,
+      );
+    }
     const updated = this.db.updateMatterPolicy(matterId, patch);
 
     // Keep `matter.md` in sync so deleting/rebuilding `.counsel/state.db` never loses privacy posture (H1).
@@ -329,6 +336,16 @@ export class CounselEngine {
     if (!entry) return false;
     entry.ac.abort(new Error('cancelled by user'));
     return true;
+  }
+
+  /** Aborts every currently running turn (e.g. when vault credential scope changes). */
+  abortAllRuns(reason: string): number {
+    let count = 0;
+    for (const entry of this.activeRuns.values()) {
+      entry.ac.abort(new Error(reason));
+      count += 1;
+    }
+    return count;
   }
 
   // ── Turn Execution ───────────────────────────────────────────────────────

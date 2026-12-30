@@ -56,16 +56,56 @@ export function buildSafeMcpToolName(serverId: string, originalName: string): st
   return `mcp_${sPart}_${tPart}_${hash}`;
 }
 
+const ISOLATED_STDIO_ENV_ALLOWLIST = new Set([
+  'PATH',
+  'HOME',
+  'USER',
+  'LOGNAME',
+  'SHELL',
+  'LANG',
+  'LC_ALL',
+  'LC_CTYPE',
+  'TERM',
+  'TMPDIR',
+  'TEMP',
+  'TMP',
+  'XDG_CONFIG_HOME',
+  'XDG_CACHE_HOME',
+  'XDG_DATA_HOME',
+  'XDG_RUNTIME_DIR',
+  'SYSTEMROOT',
+  'COMSPEC',
+  'PATHEXT',
+  'WINDIR',
+  'TZ',
+  'NO_COLOR',
+  'SSL_CERT_FILE',
+  'SSL_CERT_DIR',
+  'NODE_EXTRA_CA_CERTS',
+]);
+
 /**
- * Builds an augmented PATH for stdio MCP servers so commands like `npx`, `node`,
- * `python3`, or `uvx` resolve cleanly even when launched from macOS Finder (M7).
+ * Builds the environment for stdio MCP child processes:
+ * - In `isolated` vaults, starts ONLY from a minimal OS allowlist (`PATH`, `HOME`,
+ *   `LANG`, `TMPDIR`, etc.) so host API keys, AWS/GCP credentials, and tokens from
+ *   the parent shell NEVER leak into external MCP child processes.
+ * - In non-isolated vaults, uses the provided `baseEnv` (already vault-filtered).
+ * - Always augments `PATH` so `npx`, `node`, `python3`, `uvx` resolve from Finder (M7),
+ *   then overlays ONLY this server's vault-scoped `extraEnv`.
  */
-function augmentedStdioEnv(extraEnv?: Record<string, string>): Record<string, string> {
+export function buildStdioMcpEnv(opts: {
+  baseEnv?: NodeJS.ProcessEnv;
+  isolated?: boolean;
+  extraEnv?: Record<string, string>;
+} = {}): Record<string, string> {
+  const source = opts.baseEnv ?? process.env;
   const base: Record<string, string> = {};
-  for (const [k, v] of Object.entries(process.env)) {
-    if (typeof v === 'string') base[k] = v;
+  for (const [k, v] of Object.entries(source)) {
+    if (typeof v !== 'string') continue;
+    if (opts.isolated && !ISOLATED_STDIO_ENV_ALLOWLIST.has(k)) continue;
+    base[k] = v;
   }
-  const home = homedir();
+  const home = base['HOME'] || homedir();
   const extraPaths = [
     join(home, '.bun', 'bin'),
     join(home, '.local', 'bin'),
@@ -79,8 +119,8 @@ function augmentedStdioEnv(extraEnv?: Record<string, string>): Record<string, st
     if (!current.includes(p)) current.push(p);
   }
   base['PATH'] = current.join(':');
-  if (extraEnv) {
-    for (const [k, v] of Object.entries(extraEnv)) {
+  if (opts.extraEnv) {
+    for (const [k, v] of Object.entries(opts.extraEnv)) {
       if (k && typeof v === 'string') base[k] = v;
     }
   }
@@ -126,12 +166,19 @@ function readStoredCredentials(
  * `local_only`, `enterprise_only`, `advisory`, and `supervised` policies apply
  * identically to every external MCP tool.
  */
+export interface ExternalMcpManagerOptions {
+  baseEnv?: NodeJS.ProcessEnv;
+  isolated?: boolean;
+}
+
 export class ExternalMcpManager {
   private readonly configs = new Map<string, ExternalMcpServerConfig>();
   private readonly connections = new Map<string, ActiveConnection>();
   private readonly errors = new Map<string, string>();
   private readonly generations = new Map<string, number>();
   private readonly secrets?: SecretStore;
+  private baseEnv?: NodeJS.ProcessEnv;
+  private isolated: boolean;
 
   private bumpGeneration(id: string): number {
     const next = (this.generations.get(id) ?? 0) + 1;
@@ -139,11 +186,30 @@ export class ExternalMcpManager {
     return next;
   }
 
-  constructor(initial: ExternalMcpServerConfig[] = [], secrets?: SecretStore) {
+  constructor(
+    initial: ExternalMcpServerConfig[] = [],
+    secrets?: SecretStore,
+    opts: ExternalMcpManagerOptions = {},
+  ) {
     this.secrets = secrets;
+    this.baseEnv = opts.baseEnv;
+    this.isolated = opts.isolated === true;
     for (const cfg of initial) {
       this.configs.set(cfg.id, cfg);
     }
+  }
+
+  /** Tears down all active MCP connections, updates environment/configs, and reconnects enabled servers. */
+  async reload(configs: ExternalMcpServerConfig[], opts: ExternalMcpManagerOptions): Promise<void> {
+    await this.closeAll();
+    this.configs.clear();
+    this.errors.clear();
+    this.baseEnv = opts.baseEnv;
+    this.isolated = opts.isolated === true;
+    for (const cfg of configs) {
+      this.configs.set(cfg.id, cfg);
+    }
+    await this.connectAllEnabled();
   }
 
   snapshot(): ExternalMcpServerConfig[] {
@@ -283,7 +349,11 @@ export class ExternalMcpManager {
         const transport = new StdioClientTransport({
           command: cfg.command!,
           args: cfg.args ?? [],
-          env: augmentedStdioEnv(envVars),
+          env: buildStdioMcpEnv({
+            baseEnv: this.baseEnv,
+            isolated: this.isolated,
+            extraEnv: envVars,
+          }),
           stderr: 'pipe',
         });
         // Only `onclose` removes a connection; non-fatal `onerror` events (e.g. stdout log lines or SSE hiccups) only record `lastError` (Blocker 2).

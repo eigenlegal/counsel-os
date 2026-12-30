@@ -28,7 +28,7 @@ import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { writeFileAtomic } from './atomic-write';
 import { counselHome } from './home';
-import { prefixOf, vendorSecretShapeFor } from '@counsel-os/contracts';
+import { prefixOf, VaultId, vendorSecretShapeFor, type CredentialScope } from '@counsel-os/contracts';
 
 export type SecretStoreKind = 'keychain' | 'libsecret' | 'file';
 
@@ -339,4 +339,74 @@ export function readKey(store: SecretStore | undefined, id: string, entry: { bas
   } catch {
     return null;
   }
+}
+
+const STRICT_VAULT_KEY_PREFIXES = ['oauth:', 'oauth_client:', 'oauth_secret:', 'mcp_creds:', 'vault:'] as const;
+
+/**
+ * Hard rule: OAuth tokens (`google_drive`, `microsoft_365`), OAuth client secrets,
+ * and external MCP credentials are ALWAYS strictly vault-scoped and NEVER fall back
+ * to shared/global Keychain entries, even when `credentialScope === 'shared_local_only'`.
+ */
+export function isStrictlyVaultScopedKey(keyId: string): boolean {
+  const lower = keyId.trim().toLowerCase();
+  return STRICT_VAULT_KEY_PREFIXES.some(prefix => lower.startsWith(prefix));
+}
+
+/**
+ * Builds the vault-namespaced Keychain key (`vault:<vaultId>:<keyId>`).
+ * Rejects nested `vault:` prefixes or invalid vault IDs to prevent cross-vault escapes.
+ */
+export function vaultSecretKey(vaultId: string, keyId: string): string {
+  const parsedVaultId = VaultId.parse(vaultId);
+  if (!keyId || keyId.includes('\0') || keyId.includes('\n') || keyId.includes('\r')) {
+    throw new Error('invalid secret key id');
+  }
+  if (keyId.trim().toLowerCase().startsWith('vault:')) {
+    throw new Error('nested vault key prefix is not allowed');
+  }
+  return `vault:${parsedVaultId}:${keyId}`;
+}
+
+export interface VaultSecretStoreOptions {
+  vaultId: string;
+  /** Static credential scope or dynamic getter (for live `vault.update` changes). */
+  credentialScope: CredentialScope | (() => CredentialScope);
+}
+
+/**
+ * Wraps a base `SecretStore` (Keychain, libsecret, file, or memory) in a strict
+ * per-vault namespace (`vault:<vaultId>:<keyId>`):
+ * - All writes (`set`) and deletes (`delete`) target ONLY `vault:<vaultId>:<keyId>`,
+ *   never mutating global keys or any other vault's keys.
+ * - OAuth tokens (`oauth:*`, `oauth_client:*`, `oauth_secret:*`) and external MCP
+ *   credentials (`mcp_creds:*`) NEVER fall back to unscoped/global entries.
+ * - Provider / search API keys may fall back to unscoped `<keyId>` on read ONLY
+ *   when `credentialScope === 'shared_local_only'`.
+ * - Keys beginning with `vault:` are blocked to prevent cross-vault probing.
+ */
+export function createVaultSecretStore(base: SecretStore, opts: VaultSecretStoreOptions): SecretStore {
+  const vaultId = VaultId.parse(opts.vaultId);
+  const resolveScope =
+    typeof opts.credentialScope === 'function' ? opts.credentialScope : () => opts.credentialScope as CredentialScope;
+
+  return {
+    where: () => base.where(),
+    get(id) {
+      if (!id || id.trim().toLowerCase().startsWith('vault:')) return null;
+      const scoped = base.get(vaultSecretKey(vaultId, id));
+      if (scoped !== null) return scoped;
+      if (isStrictlyVaultScopedKey(id)) return null;
+      if (resolveScope() === 'shared_local_only') {
+        return base.get(id);
+      }
+      return null;
+    },
+    set(id, value) {
+      base.set(vaultSecretKey(vaultId, id), value);
+    },
+    delete(id) {
+      base.delete(vaultSecretKey(vaultId, id));
+    },
+  };
 }

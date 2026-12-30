@@ -1,4 +1,14 @@
-import type { RpcMethod, RpcNotification, RpcResponse } from '@counsel-os/contracts';
+import type {
+  AutonomyCeiling,
+  CredentialScope,
+  MatterLocality,
+  RpcMethod,
+  RpcNotification,
+  RpcResponse,
+  VaultKind,
+  VaultManifest,
+  VaultRegistry,
+} from '@counsel-os/contracts';
 
 export interface DesktopBridge {
   platform?: string;
@@ -8,6 +18,36 @@ export interface DesktopBridge {
   copyRichText?: (payload: { text: string; html?: string }) => Promise<{ ok: boolean; error?: string }>;
   chooseWorkspace(): Promise<{ path: string | null }>;
   switchWorkspace(): Promise<{ ok: boolean; canceled?: boolean; workspaceRoot?: string; error?: string }>;
+  listVaults?: () => Promise<VaultRegistry>;
+  switchVault?: (vaultId: string) => Promise<{ ok: boolean; workspaceRoot?: string; error?: string }>;
+  createVault?: (input: {
+    name: string;
+    kind: VaultKind;
+    principal?: string;
+    defaultLocality?: MatterLocality;
+    autonomyCeiling?: AutonomyCeiling;
+    credentialScope?: CredentialScope;
+    path?: string;
+    switchNow?: boolean;
+  }) => Promise<{
+    ok: boolean;
+    canceled?: boolean;
+    alreadyExists?: boolean;
+    openedExisting?: boolean;
+    existingPath?: string;
+    manifest?: VaultManifest;
+    workspaceRoot?: string;
+    error?: string;
+  }>;
+  exportVault?: () => Promise<{
+    ok: boolean;
+    canceled?: boolean;
+    outputPath?: string;
+    fileName?: string;
+    bytes?: number;
+    fileCount?: number;
+    error?: string;
+  }>;
   consumePendingExternalFiles?: () => Promise<Array<{ name: string; base64: string }>>;
   onOpenExternalFile?: (cb: (payload: { name: string; base64: string }) => void) => () => void;
   onFocusComposer?: (cb: () => void) => () => void;
@@ -324,5 +364,20 @@ export class CounselClient {
     });
     if (!res.ok) throw new Error(`Download failed (${res.status})`);
     return res.blob();
+  }
+
+  async exportVaultZip(): Promise<{ blob: Blob; fileName: string }> {
+    const res = await fetch(`${this.conn.url}/vault/export`, {
+      headers: { Authorization: `Bearer ${this.conn.token}` },
+      signal: AbortSignal.timeout(60_000),
+    });
+    if (!res.ok) {
+      const err = (await res.json().catch(() => ({}))) as { error?: string };
+      throw new Error(err.error ?? `Vault export failed (${res.status})`);
+    }
+    const cd = res.headers.get('content-disposition') ?? '';
+    const match = /filename="([^"]+)"/i.exec(cd);
+    const fileName = match?.[1] ?? 'vault-export.zip';
+    return { blob: await res.blob(), fileName };
   }
 }

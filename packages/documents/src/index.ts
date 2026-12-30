@@ -11,3 +11,4 @@ export * from './image-types';
 export * from './pdf-resources';
 export * from './sample-nda';
 export * from './sample-redlines';
+export * from './zip';

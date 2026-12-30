@@ -1,6 +1,6 @@
 import { jsonSchema, Output, stepCountIs, streamText, tool, type LanguageModel, type ModelMessage } from 'ai';
 import { isLoopbackURL, type ProviderCapabilities, type RunEvent } from '@counsel-os/contracts';
-import { findVendor, parseProviderId, resolveLocality, validateProviderBaseURL } from './catalog';
+import { findVendor, parseProviderId, parseVertexCredentialsJson, resolveLocality, validateProviderBaseURL } from './catalog';
 import { runToolSafely, type ProviderDriver, type TurnMessage, type TurnRequest } from './types';
 
 function toSdkMessages(messages: TurnMessage[]): ModelMessage[] {
@@ -137,6 +137,7 @@ export function createDirectDriver(
     secrets?: Record<string, string>;
     capabilities?: Partial<ProviderCapabilities>;
     env?: NodeJS.ProcessEnv;
+    isolated?: boolean;
   } = {},
 ): DirectDriver {
   const { prefix, model } = parseProviderId(id);
@@ -146,13 +147,14 @@ export function createDirectDriver(
   validateProviderBaseURL(effectiveBaseURL);
 
   const env = opts.env ?? process.env;
-  // Never hand the vendor's env key to a custom/moved baseURL (H4).
+  const isolated = Boolean(opts.isolated);
+  // Never hand the vendor's env key to a custom/moved baseURL (H4) or an isolated vault.
   const customEndpoint =
     opts.baseURL !== undefined &&
     opts.baseURL.trim() !== '' &&
     opts.baseURL.trim().replace(/\/+$/, '') !== (vendor.defaultBaseURL ?? '').trim().replace(/\/+$/, '');
   const resolvedApiKey =
-    opts.apiKey ?? (!customEndpoint && vendor.keyEnv ? env[vendor.keyEnv] : undefined);
+    opts.apiKey ?? (!isolated && !customEndpoint && vendor.keyEnv ? env[vendor.keyEnv] : undefined);
 
   // Enforce required credentials up front so configuration never reports false success (H9).
   if (vendor.auth === 'apikey') {
@@ -173,18 +175,56 @@ export function createDirectDriver(
     }
   } else if (vendor.auth === 'sigv4') {
     const hasRegion = Boolean(
-      opts.extra?.['region']?.trim() || env['AWS_REGION']?.trim() || env['AWS_DEFAULT_REGION']?.trim(),
+      opts.extra?.['region']?.trim() ||
+        (!isolated && (env['AWS_REGION']?.trim() || env['AWS_DEFAULT_REGION']?.trim())),
     );
-    const hasCreds = Boolean(
+    const hasVaultCreds = Boolean(
       (opts.secrets?.['accessKeyId']?.trim() && opts.secrets?.['secretAccessKey']?.trim()) ||
-        (env['AWS_ACCESS_KEY_ID']?.trim() && env['AWS_SECRET_ACCESS_KEY']?.trim()) ||
-        env['AWS_PROFILE']?.trim(),
+        opts.secrets?.['apiKey']?.trim() ||
+        opts.apiKey?.trim(),
     );
+    const hasEnvCreds =
+      !isolated &&
+      Boolean(
+        (env['AWS_ACCESS_KEY_ID']?.trim() && env['AWS_SECRET_ACCESS_KEY']?.trim()) ||
+          env['AWS_BEARER_TOKEN_BEDROCK']?.trim() ||
+          env['AWS_PROFILE']?.trim() ||
+          env['AWS_DEFAULT_PROFILE']?.trim(),
+      );
     if (!hasRegion) throw new Error('Amazon Bedrock requires an AWS region (e.g. us-east-1).');
-    if (!hasCreds) throw new Error('Amazon Bedrock requires AWS credentials (accessKeyId + secretAccessKey or AWS_PROFILE).');
+    if (!hasVaultCreds && !hasEnvCreds) {
+      throw new Error(
+        isolated
+          ? 'Amazon Bedrock in an isolated vault requires vault-scoped AWS credentials (accessKeyId + secretAccessKey or Bedrock API key).'
+          : 'Amazon Bedrock requires AWS credentials (accessKeyId + secretAccessKey, Bedrock API key, or AWS_PROFILE).',
+      );
+    }
   } else if (vendor.auth === 'gcp') {
-    const hasProject = Boolean(opts.extra?.['project']?.trim() || env['GOOGLE_CLOUD_PROJECT']?.trim());
-    if (!hasProject) throw new Error('Google Vertex AI requires a GCP project ID (extra.project or GOOGLE_CLOUD_PROJECT).');
+    const rawCredsJson = opts.secrets?.['credentialsJson']?.trim() || opts.secrets?.['credentials']?.trim();
+    const parsedCreds = rawCredsJson ? parseVertexCredentialsJson(rawCredsJson) : undefined;
+    const vaultVertexApiKey = opts.secrets?.['apiKey']?.trim() || opts.apiKey?.trim();
+    const envVertexApiKey = !isolated ? env['GOOGLE_VERTEX_API_KEY']?.trim() : undefined;
+    const credsProject =
+      typeof parsedCreds?.['project_id'] === 'string' && parsedCreds['project_id'].trim()
+        ? parsedCreds['project_id'].trim()
+        : undefined;
+    const hasProject = Boolean(
+      opts.extra?.['project']?.trim() ||
+        credsProject ||
+        (!isolated &&
+          (env['GOOGLE_VERTEX_PROJECT']?.trim() ||
+            env['GOOGLE_CLOUD_PROJECT']?.trim() ||
+            env['GCLOUD_PROJECT']?.trim() ||
+            env['CLOUDSDK_CORE_PROJECT']?.trim())),
+    );
+    if (isolated && !parsedCreds && !vaultVertexApiKey) {
+      throw new Error(
+        'Google Vertex AI in an isolated vault requires vault-scoped credentials (secrets.credentialsJson service account JSON or a vault-scoped Vertex API key). Ambient GOOGLE_VERTEX_API_KEY, GOOGLE_APPLICATION_CREDENTIALS, and gcloud ADC are disabled.',
+      );
+    }
+    if (!hasProject && !vaultVertexApiKey && !envVertexApiKey) {
+      throw new Error('Google Vertex AI requires a GCP project ID (extra.project or GOOGLE_CLOUD_PROJECT).');
+    }
   }
 
   const sdkModel = vendor.make({
@@ -193,6 +233,8 @@ export function createDirectDriver(
     baseURL: effectiveBaseURL,
     extra: opts.extra,
     secrets: opts.secrets,
+    env,
+    isolated,
   });
   const locality = resolveLocality(vendor, effectiveBaseURL, model);
   const capabilities: ProviderCapabilities = {

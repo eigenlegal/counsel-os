@@ -1,9 +1,11 @@
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync, statSync, unlinkSync, watch, type FSWatcher } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync, statSync, unlinkSync, watch, writeFileSync, type FSWatcher } from 'node:fs';
 import { dirname, extname, join, resolve, sep } from 'node:path';
 import type { ServerWebSocket } from 'bun';
 import { z } from 'zod';
 import {
+  AutonomyCeiling,
+  CredentialScope,
   EvalCase,
   InteractionMode,
   MatterLocality,
@@ -13,7 +15,11 @@ import {
   PrivacyViolationError,
   RpcRequest,
   TaskId,
+  VaultActorIdentity,
+  VaultId,
+  VaultKind,
   type RpcResponse,
+  type VaultManifest,
 } from '@counsel-os/contracts';
 import {
   buildOAuthAuthorizeUrl,
@@ -83,13 +89,24 @@ import {
 } from '@counsel-os/engine';
 import {
   counselHome,
+  createVault,
+  createVaultSecretStore,
+  ensureUniqueVaultManifest,
   ExternalMcpServerEntry,
   keyIdFor,
   loadCounselConfig,
+  loadVaultManifest,
+  loadVaultRegistry,
   openSecretStore,
   readKey,
+  registerVault,
+  sanitizeVaultManifest,
   saveCounselConfig,
+  saveVaultManifest,
+  stripIsolatedVaultEnv,
+  VaultAlreadyExistsError,
   writeFileAtomic,
+  type LoadedVaultManifest,
   type SecretStore,
 } from '@counsel-os/platform';
 import {
@@ -98,6 +115,7 @@ import {
   normalizeOllamaBaseURL,
   parseProviderId,
   probeProviders,
+  VENDOR_CATALOG,
   type ProviderDriver,
 } from '@counsel-os/providers';
 import {
@@ -108,6 +126,7 @@ import {
   ObligationStatus,
   WorkspaceConflictError,
   WorkspaceStore,
+  exportVaultZip,
   ledgerPathForMatter,
   queryPortfolio,
   readMatterLedger,
@@ -120,6 +139,7 @@ import {
 } from '@counsel-os/storage';
 
 export const DAEMON_VERSION = '2.0.0-alpha.0';
+export { exportVaultZip, WorkspaceStore };
 const MAX_UPLOAD_BYTES = 25_000_000;
 
 export interface DaemonOptions {
@@ -132,6 +152,7 @@ export interface DaemonOptions {
   connectors?: ConnectorRegistry;
   webDistDir?: string;
   writeStateFile?: boolean;
+  registerInRegistry?: boolean;
   allowNullOrigin?: boolean;
   env?: NodeJS.ProcessEnv;
 }
@@ -144,6 +165,8 @@ export interface RunningDaemon {
   engine: CounselEngine;
   connectors: ConnectorRegistry;
   mcpManager: ExternalMcpManager;
+  vault: VaultManifest;
+  vaultSecrets: SecretStore;
   stop(): Promise<void>;
 }
 
@@ -152,24 +175,76 @@ interface WsData {
   authTimer?: ReturnType<typeof setTimeout>;
 }
 
-/** Loads persisted providers and connectors from `<counselHome>/config.json` + secret store (H4, H5, H7). */
+const CATALOG_KEY_ENVS: readonly string[] = VENDOR_CATALOG.map(v => v.keyEnv).filter((k): k is string => Boolean(k));
+const PROVIDER_EXTRA_SECRET_FIELDS = [
+  'apiKey',
+  'accessKeyId',
+  'secretAccessKey',
+  'sessionToken',
+  'credentialsJson',
+  'credentials',
+] as const;
+
+/**
+ * Strips shared shell API-key env vars when a vault runs with `credentialScope === 'isolated'`
+ * so an isolated company/client vault never silently inherits personal shell credentials.
+ */
+export function envForVault(env: NodeJS.ProcessEnv, vault?: LoadedVaultManifest): NodeJS.ProcessEnv {
+  if (!vault || vault.manifest.credentialScope !== 'isolated') return env;
+  return stripIsolatedVaultEnv(env, CATALOG_KEY_ENVS);
+}
+
+/**
+ * Loads persisted providers, connectors, and MCP servers for a workspace.
+ * - When `.counsel/vault.json` exists on disk: connectors & MCP servers are loaded
+ *   EXCLUSIVELY from the vault manifest (zero cross-vault leakage). Providers are
+ *   strictly vault-only when `credentialScope === 'isolated'`, or merged with
+ *   shared local/personal config when `credentialScope === 'shared_local_only'`.
+ * - Legacy single-folder workspaces without `.counsel/vault.json` fall back to
+ *   `<counselHome>/config.json` while keeping OAuth & MCP credentials vault-scoped.
+ */
 export function loadPersistedRuntimeConfig(
   secrets: SecretStore,
   env: NodeJS.ProcessEnv = process.env,
+  vault?: LoadedVaultManifest,
 ): {
   drivers: ProviderDriver[];
   defaultProviderId?: string;
   connectors: ConnectorRegistry;
   mcpManager: ExternalMcpManager;
 } {
-  const cfg = loadCounselConfig(env);
+  const effectiveEnv = envForVault(env, vault);
+  const globalCfg = loadCounselConfig(env);
+
+  let providerEntries = globalCfg.providers;
+  let defaultProviderCandidate = globalCfg.defaultProvider;
+  let connectorToggles = globalCfg.connectors;
+  let mcpServers = globalCfg.mcpServers;
+
+  if (vault?.existsOnDisk) {
+    connectorToggles = vault.manifest.connectors;
+    mcpServers = vault.manifest.mcpServers;
+    if (vault.manifest.credentialScope === 'isolated') {
+      providerEntries = vault.manifest.providers ?? [];
+      defaultProviderCandidate = vault.manifest.defaultProvider;
+    } else {
+      const merged = new Map(globalCfg.providers.map(p => [p.id, p]));
+      for (const vp of vault.manifest.providers ?? []) {
+        merged.set(vp.id, vp);
+      }
+      providerEntries = [...merged.values()];
+      defaultProviderCandidate = vault.manifest.defaultProvider ?? globalCfg.defaultProvider;
+    }
+  }
+
   const drivers: ProviderDriver[] = [];
-  for (const entry of cfg.providers) {
+  const isolated = vault?.manifest.credentialScope === 'isolated';
+  for (const entry of providerEntries) {
     try {
       const apiKey = readKey(secrets, entry.id, { baseURL: entry.baseURL }) ?? undefined;
       const baseKeyId = keyIdFor(entry.id, { baseURL: entry.baseURL });
       const extraSecrets: Record<string, string> = {};
-      for (const field of ['apiKey', 'accessKeyId', 'secretAccessKey', 'sessionToken']) {
+      for (const field of PROVIDER_EXTRA_SECRET_FIELDS) {
         const val = secrets.get(`${baseKeyId}:${field}`);
         if (val) extraSecrets[field] = val;
       }
@@ -179,7 +254,8 @@ export function loadPersistedRuntimeConfig(
           baseURL: entry.baseURL,
           extra: entry.extra,
           ...(Object.keys(extraSecrets).length > 0 ? { secrets: extraSecrets } : {}),
-          env,
+          env: effectiveEnv,
+          isolated,
         }),
       );
     } catch {
@@ -187,8 +263,8 @@ export function loadPersistedRuntimeConfig(
     }
   }
   const connectors = new ConnectorRegistry({
-    env,
-    initialEnabled: cfg.connectors,
+    env: effectiveEnv,
+    initialEnabled: connectorToggles,
     courtListenerToken: secrets.get('courtlistener') ?? undefined,
     googleDriveConnected: Boolean(secrets.get('oauth:google_drive')),
     microsoft365Connected: Boolean(secrets.get('oauth:microsoft_365')),
@@ -198,15 +274,44 @@ export function loadPersistedRuntimeConfig(
       exaApiKey: secrets.get('exa') ?? undefined,
     },
   });
-  const mcpManager = new ExternalMcpManager(cfg.mcpServers, secrets);
+  const mcpManager = new ExternalMcpManager(mcpServers, secrets, {
+    baseEnv: effectiveEnv,
+    isolated: vault?.manifest.credentialScope === 'isolated',
+  });
   return {
     drivers,
-    ...(cfg.defaultProvider && drivers.some(d => d.id === cfg.defaultProvider)
-      ? { defaultProviderId: cfg.defaultProvider }
+    ...(defaultProviderCandidate && drivers.some(d => d.id === defaultProviderCandidate)
+      ? { defaultProviderId: defaultProviderCandidate }
       : {}),
     connectors,
     mcpManager,
   };
+}
+
+/**
+ * Loads `.counsel/vault.json`, detects & re-keys any live Vault ID collision
+ * (e.g. a copied vault folder), wraps the Keychain store in a vault-scoped store,
+ * and resolves persisted providers/connectors/MCP servers for CLI or daemon use.
+ */
+export function loadWorkspaceRuntime(
+  workspaceRoot: string,
+  baseSecrets?: SecretStore,
+  env: NodeJS.ProcessEnv = process.env,
+): {
+  vaultState: LoadedVaultManifest;
+  vaultSecrets: SecretStore;
+  effectiveEnv: NodeJS.ProcessEnv;
+  persisted: ReturnType<typeof loadPersistedRuntimeConfig>;
+} {
+  const vaultState = ensureUniqueVaultManifest(workspaceRoot, loadVaultManifest(workspaceRoot), env);
+  const rawSecrets = baseSecrets ?? openSecretStore({ env });
+  const vaultSecrets = createVaultSecretStore(rawSecrets, {
+    vaultId: vaultState.manifest.id,
+    credentialScope: () => vaultState.manifest.credentialScope,
+  });
+  const effectiveEnv = envForVault(env, vaultState);
+  const persisted = loadPersistedRuntimeConfig(vaultSecrets, env, vaultState);
+  return { vaultState, vaultSecrets, effectiveEnv, persisted };
 }
 
 function safeEqual(a: string, b: string): boolean {
@@ -361,10 +466,26 @@ export async function dispatchRpc(
     getBaseUrl: () => string;
     secrets: SecretStore;
     env: NodeJS.ProcessEnv;
+    vaultState: LoadedVaultManifest;
+    registerInRegistry?: boolean;
   },
 ): Promise<RpcResponse> {
-  const { engine, connectors, mcpManager, oauthStates, activeBatches, activeEvalRuns, broadcast, getBaseUrl, secrets, env } = ctx;
+  const {
+    engine,
+    connectors,
+    mcpManager,
+    oauthStates,
+    activeBatches,
+    activeEvalRuns,
+    broadcast,
+    getBaseUrl,
+    secrets,
+    env,
+    vaultState,
+    registerInRegistry,
+  } = ctx;
   const activePlaybookImports = ctx.activePlaybookImports ?? new Map<string, AbortController>();
+  const effectiveEnv = envForVault(env, vaultState);
   const ok = (result: unknown): RpcResponse => ({ id: req.id, ok: true, result });
   const fail = (code: string, message: string): RpcResponse => ({ id: req.id, ok: false, code, message });
 
@@ -374,7 +495,10 @@ export async function dispatchRpc(
         return ok({
           version: DAEMON_VERSION,
           workspaceRoot: engine.workspace.root,
+          workspaceLocality: engine.getWorkspaceLocality(),
           secretStorage: secrets.where(),
+          vault: sanitizeVaultManifest(vaultState.manifest),
+          vaultExistsOnDisk: vaultState.existsOnDisk,
           mattersCount: engine.db.listMatters().length,
           pendingApprovals: engine.listApprovals('pending').length,
           defaultProviderId: engine.router.getDefaultId(),
@@ -385,6 +509,199 @@ export async function dispatchRpc(
             capabilities: d.capabilities,
           })),
         });
+
+      case 'vault.info':
+        return ok({
+          manifest: sanitizeVaultManifest(vaultState.manifest),
+          workspaceRoot: engine.workspace.root,
+          existsOnDisk: vaultState.existsOnDisk,
+          effectiveLocality: engine.getWorkspaceLocality(),
+          secretStorage: secrets.where(),
+          ...(vaultState.corrupt ? { corrupt: true } : {}),
+        });
+
+      case 'vault.list':
+        return ok(loadVaultRegistry(env));
+
+      case 'vault.create': {
+        const input = z
+          .object({
+            path: z.string().trim().min(1),
+            name: z.string().trim().min(1).max(120),
+            kind: VaultKind.default('personal'),
+            id: VaultId.optional(),
+            principal: z.string().trim().max(200).optional(),
+            defaultLocality: MatterLocality.optional(),
+            autonomyCeiling: AutonomyCeiling.optional(),
+            defaultActor: VaultActorIdentity.optional(),
+            credentialScope: CredentialScope.optional(),
+            defaultProvider: z.string().trim().min(1).optional(),
+          })
+          .parse(req.params);
+        try {
+          const created = createVault(input, env);
+          return ok({
+            manifest: sanitizeVaultManifest(created.manifest),
+            path: created.path,
+            registry: created.registry,
+          });
+        } catch (err) {
+          if (err instanceof VaultAlreadyExistsError) {
+            return fail('vault_exists', err.message);
+          }
+          throw err;
+        }
+      }
+
+      case 'vault.update': {
+        const patch = z
+          .object({
+            name: z.string().trim().min(1).max(120).optional(),
+            kind: VaultKind.optional(),
+            principal: z.string().trim().max(200).nullable().optional(),
+            defaultLocality: MatterLocality.optional(),
+            autonomyCeiling: AutonomyCeiling.optional(),
+            defaultActor: VaultActorIdentity.nullable().optional(),
+            credentialScope: CredentialScope.optional(),
+            defaultProvider: z.string().trim().min(1).nullable().optional(),
+          })
+          .parse(req.params);
+
+        const prev = vaultState.manifest;
+        const wasOnDisk = vaultState.existsOnDisk;
+        const prevScope = prev.credentialScope;
+        const nextScope = patch.credentialScope ?? prevScope;
+        const isolatingLegacy = !wasOnDisk && nextScope === 'isolated';
+
+        const nextCandidate: VaultManifest = {
+          ...prev,
+          ...(patch.name !== undefined ? { name: patch.name } : {}),
+          ...(patch.kind !== undefined ? { kind: patch.kind } : {}),
+          ...(patch.principal === null
+            ? { principal: undefined }
+            : patch.principal !== undefined
+              ? { principal: patch.principal || undefined }
+              : {}),
+          ...(patch.defaultLocality !== undefined ? { defaultLocality: patch.defaultLocality } : {}),
+          ...(patch.autonomyCeiling !== undefined ? { autonomyCeiling: patch.autonomyCeiling } : {}),
+          ...(patch.defaultActor === null
+            ? { defaultActor: undefined }
+            : patch.defaultActor !== undefined
+              ? { defaultActor: patch.defaultActor }
+              : {}),
+          credentialScope: nextScope,
+          ...(patch.defaultProvider === null
+            ? { defaultProvider: undefined }
+            : patch.defaultProvider !== undefined
+              ? { defaultProvider: patch.defaultProvider }
+              : {}),
+          // When upgrading a legacy workspace directly to `isolated`, never copy global
+          // providers or global MCP servers into the newly isolated vault manifest.
+          ...(isolatingLegacy ? { providers: [], defaultProvider: undefined } : {}),
+          connectors: wasOnDisk ? prev.connectors : connectors.snapshot(),
+          mcpServers: wasOnDisk ? prev.mcpServers : isolatingLegacy ? [] : mcpManager.snapshot(),
+        };
+
+        const prevLocality = engine.getWorkspaceLocality();
+        const saved = saveVaultManifest(engine.workspace.root, nextCandidate);
+        vaultState.manifest = saved;
+        vaultState.existsOnDisk = true;
+        vaultState.corrupt = false;
+        engine.setWorkspaceLocality(saved.defaultLocality);
+
+        // Abort in-flight playbook imports whenever vault defaultLocality tightens
+        // (playbook extraction invokes drivers directly outside engine.activeRuns).
+        if (stricterLocality(saved.defaultLocality, prevLocality) !== prevLocality) {
+          for (const ac of activePlaybookImports.values()) {
+            ac.abort(new Error(`vault privacy tightened to ${saved.defaultLocality}`));
+          }
+          activePlaybookImports.clear();
+        }
+
+        // On any credentialScope transition (e.g. shared_local_only -> isolated),
+        // immediately abort in-flight runs/batches/evals/playbook imports and rebuild
+        // live drivers, connectors, and external MCP connections under the new scope
+        // so shared credentials cannot survive in memory until restart (B6).
+        if (prevScope !== saved.credentialScope || isolatingLegacy) {
+          engine.abortAllRuns(`vault credential scope changed to ${saved.credentialScope}`);
+          for (const ac of activeBatches.values()) {
+            ac.abort(new Error(`vault credential scope changed to ${saved.credentialScope}`));
+          }
+          activeBatches.clear();
+          for (const ac of activeEvalRuns.values()) {
+            ac.abort(new Error(`vault credential scope changed to ${saved.credentialScope}`));
+          }
+          activeEvalRuns.clear();
+          for (const ac of activePlaybookImports.values()) {
+            ac.abort(new Error(`vault credential scope changed to ${saved.credentialScope}`));
+          }
+          activePlaybookImports.clear();
+
+          const nextEffectiveEnv = envForVault(env, vaultState);
+          const rebuilt = loadPersistedRuntimeConfig(secrets, env, vaultState);
+          engine.router.replaceAll(rebuilt.drivers, rebuilt.defaultProviderId ?? null);
+          connectors.reconfigure({
+            env: nextEffectiveEnv,
+            initialEnabled: saved.connectors,
+            courtListenerToken: secrets.get('courtlistener') ?? undefined,
+            googleDriveConnected: Boolean(secrets.get('oauth:google_drive')),
+            microsoft365Connected: Boolean(secrets.get('oauth:microsoft_365')),
+            webSearch: {
+              braveApiKey: secrets.get('brave') ?? undefined,
+              tavilyApiKey: secrets.get('tavily') ?? undefined,
+              exaApiKey: secrets.get('exa') ?? undefined,
+            },
+          });
+          await mcpManager.reload(saved.mcpServers, {
+            baseEnv: nextEffectiveEnv,
+            isolated: saved.credentialScope === 'isolated',
+          });
+          broadcast({ event: 'connector.updated', payload: connectors.list() });
+        }
+
+        if (registerInRegistry || env['COUNSEL_OS_HOME']) {
+          registerVault(engine.workspace.root, saved, { env });
+        }
+        const sanitized = sanitizeVaultManifest(saved);
+        broadcast({ event: 'vault.updated', payload: { manifest: sanitized, effectiveLocality: engine.getWorkspaceLocality() } });
+        return ok({ manifest: sanitized, effectiveLocality: engine.getWorkspaceLocality() });
+      }
+
+      case 'vault.export': {
+        const input = z
+          .object({
+            outputPath: z.string().trim().min(1).optional(),
+            overwrite: z.boolean().optional(),
+            includeBase64: z.boolean().optional(),
+          })
+          .parse(req.params ?? {});
+        const exported = exportVaultZip(engine.workspace, vaultState.manifest);
+        if (input.outputPath) {
+          const resolvedOut = resolve(input.outputPath);
+          const forbiddenPrefix = `${join(engine.workspace.root, '.counsel')}${sep}`;
+          if (resolvedOut === join(engine.workspace.root, '.counsel') || resolvedOut.startsWith(forbiddenPrefix)) {
+            return fail('invalid_path', 'Refusing to write vault export inside .counsel/.');
+          }
+          if (input.overwrite) {
+            writeFileAtomic(resolvedOut, Buffer.from(exported.zipBytes), { mode: 0o600, dirMode: 0o700 });
+          } else {
+            mkdirSync(dirname(resolvedOut), { recursive: true, mode: 0o700 });
+            writeFileSync(resolvedOut, exported.zipBytes, { flag: 'wx', mode: 0o600 });
+          }
+          return ok({
+            outputPath: resolvedOut,
+            fileName: exported.fileName,
+            bytes: exported.zipBytes.byteLength,
+            manifest: exported.manifest,
+          });
+        }
+        return ok({
+          fileName: exported.fileName,
+          bytes: exported.zipBytes.byteLength,
+          manifest: exported.manifest,
+          ...(input.includeBase64 ? { base64: Buffer.from(exported.zipBytes).toString('base64') } : {}),
+        });
+      }
 
       case 'matters.list':
         return ok(engine.db.listMatters());
@@ -1036,15 +1353,22 @@ export async function dispatchRpc(
             secrets: z.record(z.string(), z.string()).optional(),
           })
           .parse(req.params);
+        const baseKeyId = keyIdFor(input.id, { baseURL: input.baseURL });
         const existingKey = readKey(secrets, input.id, { baseURL: input.baseURL }) ?? undefined;
         const effectiveKey = input.apiKey ?? existingKey;
+        const mergedTestSecrets: Record<string, string> = {};
+        for (const field of PROVIDER_EXTRA_SECRET_FIELDS) {
+          const val = input.secrets?.[field] ?? secrets.get(`${baseKeyId}:${field}`) ?? undefined;
+          if (val) mergedTestSecrets[field] = val;
+        }
         // Validate credentials & URL rules first.
         const driver = createDirectDriver(input.id, {
           apiKey: effectiveKey,
           baseURL: input.baseURL,
           extra: input.extra,
-          secrets: input.secrets,
-          env,
+          ...(Object.keys(mergedTestSecrets).length > 0 ? { secrets: mergedTestSecrets } : {}),
+          env: effectiveEnv,
+          isolated: vaultState.manifest.credentialScope === 'isolated',
         });
         const { prefix, model } = parseProviderId(input.id);
         const signal = AbortSignal.timeout(6_000);
@@ -1120,15 +1444,22 @@ export async function dispatchRpc(
           return fail('unknown_provider', `Unknown provider: ${id}`);
         }
         // Persist to disk BEFORE mutating in-memory router so failed saves leave state atomic (M7)
-        const cfg = loadCounselConfig(env);
-        saveCounselConfig({ ...cfg, defaultProvider: id }, env);
+        if (vaultState.existsOnDisk) {
+          vaultState.manifest = saveVaultManifest(engine.workspace.root, {
+            ...vaultState.manifest,
+            defaultProvider: id,
+          });
+        } else {
+          const cfg = loadCounselConfig(env);
+          saveCounselConfig({ ...cfg, defaultProvider: id }, env);
+        }
         engine.router.setDefault(id);
         broadcast({ event: 'providers.updated', payload: { defaultProviderId: id } });
         return ok({ defaultProviderId: id });
       }
 
       case 'providers.probe':
-        return ok(await probeProviders({ secrets, env }));
+        return ok(await probeProviders({ secrets, env: effectiveEnv }));
 
       case 'providers.configure': {
         const input = z
@@ -1147,7 +1478,7 @@ export async function dispatchRpc(
         const existingKey = readKey(secrets, input.id, { baseURL: input.baseURL }) ?? undefined;
         const effectiveKey = input.apiKey ?? existingKey;
         const mergedSecrets: Record<string, string> = {};
-        for (const field of ['apiKey', 'accessKeyId', 'secretAccessKey', 'sessionToken']) {
+        for (const field of PROVIDER_EXTRA_SECRET_FIELDS) {
           const val = input.secrets?.[field] ?? secrets.get(`${baseKeyId}:${field}`) ?? undefined;
           if (val) mergedSecrets[field] = val;
         }
@@ -1156,7 +1487,8 @@ export async function dispatchRpc(
           baseURL: input.baseURL,
           extra: input.extra,
           ...(Object.keys(mergedSecrets).length > 0 ? { secrets: mergedSecrets } : {}),
-          env,
+          env: effectiveEnv,
+          isolated: vaultState.manifest.credentialScope === 'isolated',
         });
 
         if (input.apiKey) {
@@ -1170,22 +1502,34 @@ export async function dispatchRpc(
         engine.router.register(driver);
         if (input.makeDefault) engine.router.setDefault(driver.id);
 
-        // Persist non-secret provider config to <counselHome>/config.json so it survives restarts (H5).
-        const cfg = loadCounselConfig(env);
-        const nextProviders = cfg.providers.filter(p => p.id !== input.id);
-        nextProviders.push({
+        const nextEntry = {
           id: input.id,
           ...(input.baseURL ? { baseURL: input.baseURL } : {}),
           ...(input.extra ? { extra: input.extra } : {}),
-        });
-        saveCounselConfig(
-          {
-            ...cfg,
+        };
+        if (vaultState.existsOnDisk) {
+          const existingProviders = vaultState.manifest.providers ?? [];
+          const nextProviders = existingProviders.filter(p => p.id !== input.id);
+          nextProviders.push(nextEntry);
+          vaultState.manifest = saveVaultManifest(engine.workspace.root, {
+            ...vaultState.manifest,
             providers: nextProviders,
-            ...(input.makeDefault || !cfg.defaultProvider ? { defaultProvider: driver.id } : {}),
-          },
-          env,
-        );
+            ...(input.makeDefault || !vaultState.manifest.defaultProvider ? { defaultProvider: driver.id } : {}),
+          });
+        } else {
+          // Legacy single-folder workspace: persist to <counselHome>/config.json so it survives restarts (H5).
+          const cfg = loadCounselConfig(env);
+          const nextProviders = cfg.providers.filter(p => p.id !== input.id);
+          nextProviders.push(nextEntry);
+          saveCounselConfig(
+            {
+              ...cfg,
+              providers: nextProviders,
+              ...(input.makeDefault || !cfg.defaultProvider ? { defaultProvider: driver.id } : {}),
+            },
+            env,
+          );
+        }
         return ok({ id: driver.id, locality: driver.capabilities.locality });
       }
 
@@ -1195,8 +1539,15 @@ export async function dispatchRpc(
       case 'connectors.toggle': {
         const { id, enabled } = z.object({ id: z.string(), enabled: z.boolean() }).parse(req.params);
         const updated = connectors.setEnabled(id, enabled);
-        const cfg = loadCounselConfig(env);
-        saveCounselConfig({ ...cfg, connectors: connectors.snapshot() }, env);
+        if (vaultState.existsOnDisk) {
+          vaultState.manifest = saveVaultManifest(engine.workspace.root, {
+            ...vaultState.manifest,
+            connectors: connectors.snapshot(),
+          });
+        } else {
+          const cfg = loadCounselConfig(env);
+          saveCounselConfig({ ...cfg, connectors: connectors.snapshot() }, env);
+        }
         return ok(updated);
       }
 
@@ -1231,7 +1582,7 @@ export async function dispatchRpc(
         const envKey = input.id === 'google_drive' ? 'GOOGLE_OAUTH_CLIENT_ID' : 'MICROSOFT_OAUTH_CLIENT_ID';
         const secretEnvKey =
           input.id === 'google_drive' ? 'GOOGLE_OAUTH_CLIENT_SECRET' : 'MICROSOFT_OAUTH_CLIENT_SECRET';
-        const clientId = input.clientId ?? secrets.get(`oauth_client:${input.id}`) ?? env[envKey];
+        const clientId = input.clientId ?? secrets.get(`oauth_client:${input.id}`) ?? effectiveEnv[envKey];
         if (!clientId) {
           return fail(
             'missing_client_id',
@@ -1239,7 +1590,8 @@ export async function dispatchRpc(
           );
         }
         if (input.clientId) secrets.set(`oauth_client:${input.id}`, input.clientId);
-        const clientSecret = input.clientSecret ?? secrets.get(`oauth_secret:${input.id}`) ?? env[secretEnvKey];
+        const clientSecret =
+          input.clientSecret ?? secrets.get(`oauth_secret:${input.id}`) ?? effectiveEnv[secretEnvKey];
         if (input.clientSecret) secrets.set(`oauth_secret:${input.id}`, input.clientSecret);
         const tenant = input.tenant ?? 'common';
         const redirectUri = `${getBaseUrl()}/oauth/callback`;
@@ -1276,7 +1628,7 @@ export async function dispatchRpc(
         if (!connectors.isEnabled(input.id)) {
           return fail('connector_disabled', `Connector "${input.id}" is disabled.`);
         }
-        const token = await getValidCloudAccessToken(input.id, secrets, connectors, env);
+        const token = await getValidCloudAccessToken(input.id, secrets, connectors, effectiveEnv);
         const files =
           input.id === 'google_drive'
             ? await listDriveFiles(token, { query: input.query, limit: input.limit })
@@ -1309,7 +1661,7 @@ export async function dispatchRpc(
         if (policy.locality === 'local_only') {
           return fail('privacy_violation', 'Cloud connectors are paused for Local Only matters.');
         }
-        const token = await getValidCloudAccessToken(input.id, secrets, connectors, env);
+        const token = await getValidCloudAccessToken(input.id, secrets, connectors, effectiveEnv);
         let bytes: Uint8Array;
         let finalName = input.name;
         if (input.id === 'google_drive') {
@@ -1344,8 +1696,15 @@ export async function dispatchRpc(
           mcpManager.setCredentials(parsed.id, { ...(headers ? { headers } : {}), ...(envVars ? { env: envVars } : {}) });
         }
         let status = await mcpManager.addOrUpdate(parsed);
-        const cfg = loadCounselConfig(env);
-        saveCounselConfig({ ...cfg, mcpServers: mcpManager.snapshot() }, env);
+        if (vaultState.existsOnDisk) {
+          vaultState.manifest = saveVaultManifest(engine.workspace.root, {
+            ...vaultState.manifest,
+            mcpServers: mcpManager.snapshot(),
+          });
+        } else {
+          const cfg = loadCounselConfig(env);
+          saveCounselConfig({ ...cfg, mcpServers: mcpManager.snapshot() }, env);
+        }
         if (connectNow && parsed.enabled) {
           try {
             status = await mcpManager.connect(parsed.id);
@@ -1359,8 +1718,15 @@ export async function dispatchRpc(
       case 'mcp.remove': {
         const { id } = z.object({ id: z.string() }).parse(req.params);
         const removed = await mcpManager.remove(id);
-        const cfg = loadCounselConfig(env);
-        saveCounselConfig({ ...cfg, mcpServers: mcpManager.snapshot() }, env);
+        if (vaultState.existsOnDisk) {
+          vaultState.manifest = saveVaultManifest(engine.workspace.root, {
+            ...vaultState.manifest,
+            mcpServers: mcpManager.snapshot(),
+          });
+        } else {
+          const cfg = loadCounselConfig(env);
+          saveCounselConfig({ ...cfg, mcpServers: mcpManager.snapshot() }, env);
+        }
         return ok({ removed });
       }
 
@@ -1369,8 +1735,15 @@ export async function dispatchRpc(
           .object({ id: z.string(), enabled: z.boolean(), connectNow: z.boolean().optional() })
           .parse(req.params);
         let status = await mcpManager.setEnabled(id, enabled);
-        const cfg = loadCounselConfig(env);
-        saveCounselConfig({ ...cfg, mcpServers: mcpManager.snapshot() }, env);
+        if (vaultState.existsOnDisk) {
+          vaultState.manifest = saveVaultManifest(engine.workspace.root, {
+            ...vaultState.manifest,
+            mcpServers: mcpManager.snapshot(),
+          });
+        } else {
+          const cfg = loadCounselConfig(env);
+          saveCounselConfig({ ...cfg, mcpServers: mcpManager.snapshot() }, env);
+        }
         if (enabled && connectNow !== false) {
           try {
             status = await mcpManager.connect(id);
@@ -1522,7 +1895,12 @@ export async function dispatchRpc(
         }
         let provenanceWarning: string | undefined;
         try {
-          const m = engine.db.getMatter(info.matterId);
+          const effectiveLocality = resolveMatterPolicyLive(
+            engine.db,
+            engine.workspace,
+            info.matterId,
+            engine.getWorkspaceLocality(),
+          ).locality;
           const qaErrs = pkgRes.qa.findings.filter(f => f.severity === 'error').length;
           recordProvenanceReceipt(engine.workspace, {
             matterId: info.matterId,
@@ -1532,7 +1910,7 @@ export async function dispatchRpc(
             sourceInputs: [{ path: normalizedOrig, bytes: origBytes }],
             tool: 'documents.executionPackage',
             author: input.author,
-            matterLocality: m?.locality,
+            matterLocality: effectiveLocality,
             gates: {
               appliedEdits: pkgRes.applied,
               skippedEdits: pkgRes.skipped.length,
@@ -1549,7 +1927,7 @@ export async function dispatchRpc(
             sourceInputs: [{ path: normalizedOrig, bytes: origBytes }],
             tool: 'documents.executionPackage',
             author: input.author,
-            matterLocality: m?.locality,
+            matterLocality: effectiveLocality,
             gates: {
               appliedEdits: pkgRes.applied,
               skippedEdits: pkgRes.skipped.length,
@@ -1613,13 +1991,19 @@ export async function dispatchRpc(
         engine.workspace.writeBytesExclusive(targetPath, pdfBytes);
         let provenanceWarning: string | undefined;
         try {
+          const effectiveLocality = resolveMatterPolicyLive(
+            engine.db,
+            engine.workspace,
+            matter.id,
+            engine.getWorkspaceLocality(),
+          ).locality;
           recordProvenanceReceipt(engine.workspace, {
             matterId: matter.id,
             artifactPath: targetPath,
             artifactKind: 'brief',
             artifactBytes: pdfBytes,
             tool: 'documents.exportBrief',
-            matterLocality: matter.locality,
+            matterLocality: effectiveLocality,
           });
         } catch (err) {
           provenanceWarning = `Audit receipt not saved: ${err instanceof Error ? err.message : String(err)}`;
@@ -1823,7 +2207,12 @@ export async function dispatchRpc(
         let provenanceWarning: string | undefined;
         if (info.matterId) {
           try {
-            const m = engine.db.getMatter(info.matterId);
+            const effectiveLocality = resolveMatterPolicyLive(
+              engine.db,
+              engine.workspace,
+              info.matterId,
+              engine.getWorkspaceLocality(),
+            ).locality;
             recordProvenanceReceipt(engine.workspace, {
               matterId: info.matterId,
               artifactPath: finalPath,
@@ -1832,7 +2221,7 @@ export async function dispatchRpc(
               sourceInputs: [{ path: normalizedOrig, bytes: origBytes }],
               tool: 'documents.redline',
               author: input.author,
-              matterLocality: m?.locality,
+              matterLocality: effectiveLocality,
               gates: { appliedEdits: res.applied.length, skippedEdits: res.skipped.length },
             });
           } catch (err) {
@@ -1867,7 +2256,12 @@ export async function dispatchRpc(
         const info = engine.workspace.classifyPath(finalPath);
         if (info.matterId) {
           try {
-            const m = engine.db.getMatter(info.matterId);
+            const effectiveLocality = resolveMatterPolicyLive(
+              engine.db,
+              engine.workspace,
+              info.matterId,
+              engine.getWorkspaceLocality(),
+            ).locality;
             recordProvenanceReceipt(engine.workspace, {
               matterId: info.matterId,
               artifactPath: finalPath,
@@ -1879,7 +2273,7 @@ export async function dispatchRpc(
               ],
               tool: 'documents.compare',
               author: input.author,
-              matterLocality: m?.locality,
+              matterLocality: effectiveLocality,
             });
           } catch (err) {
             provenanceWarning = `Audit receipt not saved: ${err instanceof Error ? err.message : String(err)}`;
@@ -2030,7 +2424,7 @@ export async function dispatchRpc(
               router: engine.router,
               sessionId: input.sessionId,
               config: input.config,
-              workspaceLocality: engine.getWorkspaceLocality(),
+              workspaceLocality: () => engine.getWorkspaceLocality(),
               signal: ac.signal,
               onProgress: progress => {
                 broadcast({ event: 'playbook.import.progress', payload: progress });
@@ -2058,7 +2452,9 @@ export async function dispatchRpc(
               },
             });
           } finally {
-            activePlaybookImports.delete(input.sessionId);
+            if (activePlaybookImports.get(input.sessionId) === ac) {
+              activePlaybookImports.delete(input.sessionId);
+            }
           }
         })();
 
@@ -2139,8 +2535,11 @@ export async function dispatchRpc(
 export async function startDaemon(opts: DaemonOptions): Promise<RunningDaemon> {
   const env = opts.env ?? process.env;
   const token = opts.token ?? randomBytes(32).toString('hex');
-  const secrets = opts.secrets ?? openSecretStore({ env });
-  const persisted = loadPersistedRuntimeConfig(secrets, env);
+  const { vaultState, vaultSecrets: secrets, persisted } = loadWorkspaceRuntime(
+    opts.workspaceRoot,
+    opts.secrets,
+    env,
+  );
   const connectors = opts.connectors ?? persisted.connectors;
   const mcpManager = persisted.mcpManager;
   const oauthStates = new OAuthStateStore();
@@ -2150,14 +2549,26 @@ export async function startDaemon(opts: DaemonOptions): Promise<RunningDaemon> {
   const allowNullOrigin = opts.allowNullOrigin === true;
 
   // Bind engine WITHOUT reconciling runs yet until the port bind succeeds (H6).
+  // Enforce persisted `.counsel/vault.json` defaultLocality as the workspace floor.
+  const resolvedDrivers = opts.drivers ?? persisted.drivers;
+  const resolvedDefaultProviderId =
+    opts.defaultProviderId ??
+    (persisted.defaultProviderId && resolvedDrivers.some(d => d.id === persisted.defaultProviderId)
+      ? persisted.defaultProviderId
+      : undefined);
   const engine = new CounselEngine({
     workspaceRoot: opts.workspaceRoot,
-    drivers: opts.drivers ?? persisted.drivers,
-    defaultProviderId: opts.defaultProviderId ?? persisted.defaultProviderId,
+    drivers: resolvedDrivers,
+    defaultProviderId: resolvedDefaultProviderId,
     connectors,
+    workspaceLocality: vaultState.manifest.defaultLocality,
     skipReconcileOnStart: true,
     extraTools: () => mcpManager.getActiveTools(),
   });
+
+  if (opts.writeStateFile || opts.registerInRegistry) {
+    registerVault(engine.workspace.root, vaultState.manifest, { setActive: true, env });
+  }
 
   const sockets = new Set<ServerWebSocket<WsData>>();
   const broadcast = (notification: { event: string; payload: unknown }) => {
@@ -2290,8 +2701,30 @@ export async function startDaemon(opts: DaemonOptions): Promise<RunningDaemon> {
             getBaseUrl: () => `http://127.0.0.1:${srv.port}`,
             secrets,
             env,
+            vaultState,
+            registerInRegistry: opts.writeStateFile || opts.registerInRegistry,
           });
           return Response.json(resp, { headers: cors });
+        }
+
+        if (url.pathname === '/vault/export' && req.method === 'GET') {
+          if (!authOk(req)) return Response.json({ error: 'unauthorized' }, { status: 401, headers: cors });
+          try {
+            const exported = exportVaultZip(engine.workspace, vaultState.manifest);
+            return new Response(new Uint8Array(exported.zipBytes), {
+              headers: {
+                ...cors,
+                'Content-Type': 'application/zip',
+                'Content-Disposition': contentDispositionHeader(exported.fileName),
+                'X-Content-Type-Options': 'nosniff',
+              },
+            });
+          } catch (err) {
+            return Response.json(
+              { error: err instanceof Error ? err.message : 'Vault export failed.' },
+              { status: 500, headers: cors },
+            );
+          }
         }
 
         if (url.pathname === '/practice' && req.method === 'GET') {
@@ -2533,6 +2966,8 @@ export async function startDaemon(opts: DaemonOptions): Promise<RunningDaemon> {
             getBaseUrl: () => `http://127.0.0.1:${server.port}`,
             secrets,
             env,
+            vaultState,
+            registerInRegistry: opts.writeStateFile || opts.registerInRegistry,
           });
           ws.send(JSON.stringify(resp));
         },
@@ -2603,6 +3038,10 @@ export async function startDaemon(opts: DaemonOptions): Promise<RunningDaemon> {
     engine,
     connectors,
     mcpManager,
+    get vault() {
+      return sanitizeVaultManifest(vaultState.manifest);
+    },
+    vaultSecrets: secrets,
     async stop() {
       unsubscribe();
       if (watchTimer) clearTimeout(watchTimer);
