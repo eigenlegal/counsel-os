@@ -15,7 +15,7 @@
  *    connects cleanly, and exits with code 0 and zero orphan daemon processes.
  */
 import { spawn } from 'node:child_process';
-import { existsSync, mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 
@@ -53,6 +53,20 @@ for (const reqPath of requiredPaths) {
   if (!existsSync(reqPath)) {
     throw new Error(`Packaged bundle is missing required asset: ${reqPath}`);
   }
+}
+
+const repoNoticesPath = resolve(import.meta.dirname, '../notices/THIRD-PARTY-NOTICES.txt');
+const packagedNotices = readFileSync(join(resourcesDir, 'notices', 'THIRD-PARTY-NOTICES.txt'), 'utf8');
+const expectedNotices = readFileSync(repoNoticesPath, 'utf8');
+if (packagedNotices !== expectedNotices) {
+  throw new Error('Packaged THIRD-PARTY-NOTICES.txt does not match apps/desktop/notices/THIRD-PARTY-NOTICES.txt.');
+}
+if (
+  !packagedNotices.includes('GNU LIBRARY GENERAL PUBLIC LICENSE') ||
+  !packagedNotices.includes('GNU LESSER GENERAL PUBLIC LICENSE') ||
+  !packagedNotices.includes('IN NO EVENT SHALL THE COPYRIGHT')
+) {
+  throw new Error('Packaged THIRD-PARTY-NOTICES.txt is missing required LGPL or BSD full disclaimer text.');
 }
 
 const ws = mkdtempSync(join(tmpdir(), 'counsel-v2-packaged-app-ws-'));

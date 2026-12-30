@@ -2,7 +2,7 @@ import { afterEach, describe, expect, test } from 'bun:test';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { bumpVersions, checkVersions } from './bump-version';
+import { bumpVersions, checkReleaseTag, checkVersions } from './bump-version';
 
 const tempDirs: string[] = [];
 
@@ -63,5 +63,37 @@ describe('bump-version', () => {
     expect(readFileSync(join(root, 'packages/connectors/src/mcp/mcp-client.ts'), 'utf8')).toContain(
       "version: '2.0.0'",
     );
+  });
+
+  test('checkReleaseTag enforces exact v<version> match and rejects empty tags unless allowEmpty', () => {
+    const root = createFixtureRepo('2.0.0-alpha.0');
+
+    expect(checkReleaseTag(root, { tag: 'v2.0.0-alpha.0' })).toEqual({
+      ok: true,
+      version: '2.0.0-alpha.0',
+      tag: 'v2.0.0-alpha.0',
+    });
+
+    const mismatch = checkReleaseTag(root, { tag: 'v2.0.0' });
+    expect(mismatch.ok).toBe(false);
+    expect(mismatch.error).toContain('does not match package version "2.0.0-alpha.0"');
+
+    const emptyStrict = checkReleaseTag(root, { tag: '' });
+    expect(emptyStrict.ok).toBe(false);
+    expect(emptyStrict.error).toContain('Release tag is required');
+
+    expect(checkReleaseTag(root, { tag: '', allowEmpty: true })).toEqual({
+      ok: true,
+      version: '2.0.0-alpha.0',
+      tag: null,
+    });
+
+    const dryRunMismatch = checkReleaseTag(root, { tag: 'v2.0.0', allowEmpty: true });
+    expect(dryRunMismatch.ok).toBe(false);
+
+    writeFileSync(join(root, 'apps/daemon/src/index.ts'), "export const DAEMON_VERSION = '2.0.1';\n");
+    const drifted = checkReleaseTag(root, { tag: 'v2.0.0-alpha.0' });
+    expect(drifted.ok).toBe(false);
+    expect(drifted.error).toContain('Version drift detected');
   });
 });

@@ -31,6 +31,9 @@ jobs:
       - name: Check version sync across workspace packages
         run: bun run version:check
 
+      - name: Verify bundled third-party redistribution notices
+        run: bun run notices:check
+
       - name: Typecheck all workspace packages
         run: bun run typecheck
 

@@ -34,12 +34,15 @@ Create a protected GitHub Environment named **`desktop-release`** in `eigenlegal
 
 The Windows job is gated behind `inputs.build_windows: true` (manual dispatch) or `vars.WIN_SIGNING_ENABLED == 'true'` (on `v2.*` tags).
 
+> **Important (`WIN_SIGNING_ENABLED` scope):** Because GitHub Actions evaluates job-level `if:` conditions **before** entering the `desktop-release` environment, `WIN_SIGNING_ENABLED=true` MUST be configured as a **Repository variable** (**Settings → Secrets and variables → Actions → Variables**), not an Environment variable inside `desktop-release`. All signing secrets and Azure signing variables below stay scoped to the `desktop-release` Environment.
+
 - **Option A (Recommended — Microsoft Azure Trusted Signing):**
-  - Secrets: `AZURE_TENANT_ID`, `AZURE_CLIENT_ID`, `AZURE_CLIENT_SECRET`
-  - Variables: `AZURE_SIGN_ENDPOINT`, `AZURE_SIGN_ACCOUNT`, `AZURE_SIGN_PROFILE`, `WIN_SIGNING_ENABLED=true`
+  - `desktop-release` Environment Secrets: `AZURE_TENANT_ID`, `AZURE_CLIENT_ID`, `AZURE_CLIENT_SECRET`
+  - `desktop-release` Environment Variables: `AZURE_SIGN_ENDPOINT`, `AZURE_SIGN_ACCOUNT`, `AZURE_SIGN_PROFILE`
+  - **Repository Variable:** `WIN_SIGNING_ENABLED=true`
 - **Option B (Standard `.pfx` Authenticode Certificate):**
-  - Secrets: `WIN_CSC_LINK` (base64 `.pfx`), `WIN_CSC_KEY_PASSWORD`
-  - Variable: `WIN_SIGNING_ENABLED=true`
+  - `desktop-release` Environment Secrets: `WIN_CSC_LINK` (base64 `.pfx`), `WIN_CSC_KEY_PASSWORD`
+  - **Repository Variable:** `WIN_SIGNING_ENABLED=true`
 
 > **Windows Security Note:** On macOS, API keys and OAuth tokens are stored in the login Keychain (`security`); on Linux, `libsecret` (`secret-tool`) is used when available. On Windows, `packages/platform/src/secrets.ts` currently falls back to `<counselHome>/secrets.json` (unencrypted on NTFS). Disclose this clearly or integrate Windows DPAPI / Electron `safeStorage` before Windows GA.
 
@@ -73,7 +76,7 @@ Before tagging `v2.0.0`:
    bun test packages/*/src apps/*/src scripts
    ```
    Open and merge the version-bump PR to `main`.
-2. **Tag & stage Draft Release:** Push tag `v2.0.0` (or run `desktop-release.yml` with `dry_run: false`, `tag: v2.0.0`). The workflow builds, signs, notarizes, verifies, generates `SHA256SUMS.txt`, and creates a **Draft** GitHub Release.
+2. **Tag & stage Draft Release:** Push tag `v2.0.0` (or run `desktop-release.yml` with `dry_run: false`, `tag: v2.0.0`). The workflow runs on `macos-26` (Apple Silicon), fails fast before signing unless the release tag matches `v<package.json version>` and `bun run notices:check` passes, builds, signs, notarizes, verifies, generates `SHA256SUMS.txt`, and creates a **Draft** GitHub Release.
 3. **Update `v1-final` Release Body (Founder action):** Replace the legacy `v1-final` release notes with a clear retirement notice pointing users to `docs/migration/v1-to-v2-cutover.md` and `v2.0.0`.
 4. **Publish:** Review the Draft `v2.0.0` GitHub Release (artifacts, checksums, v1 retirement notice, "not legal advice" disclaimer, Eigen Software LLC MIT copyright) and click **Publish release** (marked as `Latest`).
 
@@ -81,5 +84,6 @@ Before tagging `v2.0.0`:
 
 ## 4. Bundled Redistribution Notices & Updates Disclosure
 
-- Every packaged app bundles `LICENSE` and `apps/desktop/notices/THIRD-PARTY-NOTICES.txt` (including Bun `1.3.14` LGPL-2.0/2.1 relinking instructions for JavaScriptCore/WebCore & `tinycc`, explicit permissive elections for `zstd` BSD-3-Clause and `picohttp` MIT, and `pdfjs-dist` font/CMap notices) inside `Contents/Resources/notices/`, alongside Electron's `LICENSES.chromium.html`.
+- Every packaged app bundles `LICENSE` and `apps/desktop/notices/THIRD-PARTY-NOTICES.txt` inside `Contents/Resources/notices/`, alongside Electron's `LICENSES.chromium.html`.
+- `THIRD-PARTY-NOTICES.txt` is generated deterministically from the exact compiler input graphs (`bun run --cwd apps/desktop build:notices`) and verified in CI (`bun run notices:check`). It includes verbatim copyright and license notices for every bundled direct and transitive npm package (including `pdfjs-dist` CMap and Foxit/Liberation font notices), vendored verbatim upstream notices for every Bun `1.3.14` statically linked native library (`apps/desktop/notices/bun-1.3.14-linked-notices.txt`), explicit permissive elections (`zstd` BSD-3-Clause, `picohttp` MIT), and full verbatim GNU LGPL-2.0, GNU LGPL-2.1, and Apache-2.0 texts with relinking instructions.
 - Automatic in-app updates (`electron-updater`) are deferred to `v2.0.1`; `v2.0.0` users update by downloading signed releases from GitHub Releases.

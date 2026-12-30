@@ -29,4 +29,18 @@ describe('extractExternalFileArgs', () => {
     ];
     expect(extractExternalFileArgs(argv, false)).toEqual(['-leading-dash.docx', 'notes.md', 'readme.txt']);
   });
+
+  test('resolves relative paths against second-instance workingDirectory while preserving absolute paths', () => {
+    const argv = [
+      '/Applications/Counsel OS.app/Contents/MacOS/Counsel OS',
+      'drafts/MSA-v3.docx',
+      '/abs/Exhibit-B.pdf',
+      'C:\\Users\\lawyer\\Desktop\\Schedule.docx',
+    ];
+    expect(extractExternalFileArgs(argv, true, '/tmp/second-instance-cwd')).toEqual([
+      '/tmp/second-instance-cwd/drafts/MSA-v3.docx',
+      '/abs/Exhibit-B.pdf',
+      'C:\\Users\\lawyer\\Desktop\\Schedule.docx',
+    ]);
+  });
 });

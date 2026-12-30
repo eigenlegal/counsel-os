@@ -95,6 +95,54 @@ export function checkVersions(repoRoot: string): { ok: boolean; expected: string
   return { ok: mismatches.length === 0 && SEMVER_RE.test(expected), expected, mismatches, total: all.length };
 }
 
+export interface ReleaseTagCheckResult {
+  ok: boolean;
+  version: string;
+  tag: string | null;
+  error?: string;
+}
+
+export function checkReleaseTag(
+  repoRoot: string,
+  opts: { tag: string; allowEmpty?: boolean },
+): ReleaseTagCheckResult {
+  const versions = checkVersions(repoRoot);
+  if (!versions.ok) {
+    const details = versions.mismatches.map(m => `${m.relPath}=${m.version}`).join(', ');
+    return {
+      ok: false,
+      version: versions.expected,
+      tag: opts.tag.trim() || null,
+      error: `Version drift detected across workspace (expected "${versions.expected}"${details ? `; mismatches: ${details}` : ''}).`,
+    };
+  }
+
+  const trimmed = opts.tag.trim();
+  const expectedTag = `v${versions.expected}`;
+  if (!trimmed) {
+    if (opts.allowEmpty) {
+      return { ok: true, version: versions.expected, tag: null };
+    }
+    return {
+      ok: false,
+      version: versions.expected,
+      tag: null,
+      error: `Release tag is required and must match package version (${expectedTag}).`,
+    };
+  }
+
+  if (trimmed !== expectedTag) {
+    return {
+      ok: false,
+      version: versions.expected,
+      tag: trimmed,
+      error: `Release tag "${trimmed}" does not match package version "${versions.expected}" (expected "${expectedTag}").`,
+    };
+  }
+
+  return { ok: true, version: versions.expected, tag: trimmed };
+}
+
 export function bumpVersions(repoRoot: string, nextVersion: string, opts: { dryRun?: boolean } = {}): string[] {
   if (!SEMVER_RE.test(nextVersion)) {
     throw new Error(`Invalid semver version "${nextVersion}". Expected e.g. 2.0.0 or 2.0.0-rc.1`);
@@ -136,6 +184,25 @@ if (import.meta.main) {
   const args = Bun.argv.slice(2);
   const isCheck = args.includes('--check');
   const isDryRun = args.includes('--dry-run');
+  const allowEmpty = args.includes('--allow-empty');
+  const checkTagIdx = args.indexOf('--check-tag');
+
+  if (checkTagIdx !== -1) {
+    const nextArg = args[checkTagIdx + 1];
+    const tag = nextArg && !nextArg.startsWith('--') ? nextArg : '';
+    const result = checkReleaseTag(repoRoot, { tag, allowEmpty });
+    if (!result.ok) {
+      console.error(result.error);
+      process.exit(1);
+    }
+    if (result.tag) {
+      console.log(`Release tag ${result.tag} matches all workspace package versions (${result.version}).`);
+    } else {
+      console.log(`Dry-run without release tag verified against workspace package version ${result.version}.`);
+    }
+    process.exit(0);
+  }
+
   const positional = args.filter(a => !a.startsWith('-'));
 
   if (isCheck) {
@@ -153,7 +220,9 @@ if (import.meta.main) {
 
   const nextVersion = positional[0];
   if (!nextVersion) {
-    console.error('Usage:\n  bun scripts/bump-version.ts --check\n  bun scripts/bump-version.ts <semver> [--dry-run]');
+    console.error(
+      'Usage:\n  bun scripts/bump-version.ts --check\n  bun scripts/bump-version.ts --check-tag <tag> [--allow-empty]\n  bun scripts/bump-version.ts <semver> [--dry-run]',
+    );
     process.exit(2);
   }
 

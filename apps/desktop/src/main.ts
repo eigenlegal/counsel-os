@@ -825,8 +825,8 @@ const singleInstance =
 if (!singleInstance) {
   app.quit();
 } else {
-  app.on('second-instance', (_event, commandLine) => {
-    for (const filePath of extractExternalFileArgs(commandLine, app.isPackaged)) {
+  app.on('second-instance', (_event, commandLine, workingDirectory) => {
+    for (const filePath of extractExternalFileArgs(commandLine, app.isPackaged, workingDirectory)) {
       handleExternalOpenFile(filePath);
     }
     if (mainWindow) {
