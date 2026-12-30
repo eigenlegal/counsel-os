@@ -43,6 +43,76 @@ describe('THIRD-PARTY-NOTICES redistribution completeness', () => {
     expect(checkedIn).toContain('--- standard_fonts/LICENSE_FOXIT ---');
     expect(checkedIn).toContain('--- standard_fonts/LICENSE_LIBERATION ---');
 
+    // Bun 1.3.14 embedded JavaScript polyfills (Section 2E) — every direct entry
+    // in Bun's LICENSE.md Polyfills table plus react-refresh & transitive fallbacks.
+    const polyfillStart = checkedIn.indexOf('2E. Embedded JavaScript Polyfills & React Refresh Verbatim Notices (Bun 1.3.14)');
+    const polyfillEnd = checkedIn.indexOf('2F. Full Verbatim Texts of LGPL-2.0, LGPL-2.1, and Apache-2.0');
+    expect(polyfillStart).toBeGreaterThan(-1);
+    expect(polyfillEnd).toBeGreaterThan(polyfillStart);
+    const polyfillSection = checkedIn.slice(polyfillStart, polyfillEnd);
+
+    const bunTablePolyfills = [
+      'assert',
+      'browserify-zlib',
+      'buffer',
+      'constants-browserify',
+      'crypto-browserify',
+      'domain-browser',
+      'events',
+      'https-browserify',
+      'os-browserify',
+      'path-browserify',
+      'process',
+      'punycode',
+      'querystring-es3',
+      'stream-browserify',
+      'stream-http',
+      'string_decoder',
+      'timers-browserify',
+      'tty-browserify',
+      'url',
+      'util',
+      'vm-browserify',
+    ];
+    for (const pkg of bunTablePolyfills) {
+      expect(polyfillSection).toMatch(new RegExp(`^>>> ${pkg.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?:@|\\s)`, 'm'));
+    }
+
+    for (const extraPkg of [
+      'console-browserify',
+      'readable-stream',
+      'react-refresh',
+      'elliptic',
+      'bn.js',
+      'hash.js',
+      'pako',
+      'qs',
+      'ieee754',
+      'base64-js',
+    ]) {
+      expect(polyfillSection).toMatch(new RegExp(`^>>> ${extraPkg.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}@`, 'm'));
+    }
+
+    // Key embedded polyfill copyright / author attributions
+    for (const author of [
+      'Dominic Tarr',
+      'Devon Govett',
+      'James Halliday',
+      'Fedor Indutny',
+      'John Hiesey',
+      'Roman Shtylman',
+      'Joyent',
+      'Gozalishvili',
+      'Mathias Bynens',
+      'Jean-loup Gailly',
+      'Bevry Pty Ltd',
+    ]) {
+      expect(polyfillSection).toContain(author);
+    }
+
+    // Build-tool esbuild platform binaries must not be listed in embedded polyfills
+    expect(polyfillSection).not.toContain('@esbuild/');
+
     // External non-bundled tools and personal paths must not appear
     expect(checkedIn).not.toMatch(/^\s+-\s+playwright@/m);
     expect(checkedIn).not.toContain('/Users/');
