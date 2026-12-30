@@ -632,12 +632,8 @@ export async function dispatchRpc(
             `Active matter changed before message was sent (expected ${input.expectedMatterId ?? 'none'}, thread belongs to ${thread.matterId ?? 'none'}).`,
           );
         }
-        const policy =
-          thread.matterId !== null
-            ? resolveMatterPolicyLive(engine.db, engine.workspace, thread.matterId, engine.getWorkspaceLocality())
-            : engine.db.policyForMatter(null, engine.getWorkspaceLocality(), engine.workspace);
-        // Verify provider routing up front so policy errors fail synchronously.
-        engine.router.route({ requestedId: input.providerId, task: input.task, locality: policy.locality });
+        // Verify provider routing up front (including persisted thread-history locality) so policy errors fail synchronously (G1).
+        engine.routeForThread(thread.id, { requestedId: input.providerId, task: input.task });
 
         let resolvedRunId: string | null = null;
         const onStarted = (notif: { event: string; payload: unknown }) => {
@@ -709,15 +705,10 @@ export async function dispatchRpc(
         if (input.expectedMatterId !== undefined && thread.matterId !== input.expectedMatterId) {
           return fail('matter_mismatch', 'Active matter changed before batch triage started.');
         }
-        // Pre-validate policy & provider synchronously so refused batches fail fast with 0 empty threads (H6, M5).
-        const policy =
-          thread.matterId !== null
-            ? resolveMatterPolicyLive(engine.db, engine.workspace, thread.matterId, engine.getWorkspaceLocality())
-            : engine.db.policyForMatter(null, engine.getWorkspaceLocality(), engine.workspace);
-        engine.router.route({
+        // Pre-validate policy (including thread-history locality) & provider synchronously so refused batches fail fast with 0 empty threads (H6, M5, G1).
+        engine.routeForThread(thread.id, {
           requestedId: input.providerId,
           task: input.items[0]?.task,
-          locality: policy.locality,
         });
 
         const batchId = randomUUID();

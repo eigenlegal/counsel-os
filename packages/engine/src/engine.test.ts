@@ -575,4 +575,286 @@ describe('@counsel-os/engine', () => {
       rmSync(root, { recursive: true, force: true });
     }
   });
+
+  test('G1 & G2: persists thread locality across turns (general, standard matter, enterprise_only, restart) and tightens local library reads without leaking to cloud tools or weakening cross-matter isolation', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'counsel-v2-g1-g2-'));
+    const cloudCalls: Array<{ system: string; messages: unknown }> = [];
+    const enterpriseCalls: Array<{ system: string; messages: unknown; enableWebSearch?: boolean }> = [];
+    const localOut: Record<string, string> = {};
+
+    const mkDriver = (
+      id: string,
+      locality: 'local' | 'cloud',
+      auth: 'local' | 'apikey' | 'azure',
+      onTurn: (req: {
+        system: string;
+        messages: unknown;
+        tools: Array<{ name: string; execute: Function }>;
+        enableWebSearch?: boolean;
+        signal: AbortSignal;
+      }) => Promise<string> | string,
+    ) => ({
+      id,
+      vendor: id.split('/')[0]!,
+      kind: 'direct' as const,
+      capabilities: {
+        tools: true,
+        caching: false,
+        thinking: false,
+        vision: false,
+        webSearch: locality === 'cloud',
+        contextTokens: 64_000,
+        auth,
+        locality,
+      },
+      async *runTurn(req: {
+        system: string;
+        messages: unknown;
+        tools: Array<{ name: string; execute: Function }>;
+        enableWebSearch?: boolean;
+        signal: AbortSignal;
+      }) {
+        const out = await onTurn(req);
+        yield { type: 'text' as const, text: out };
+        yield { type: 'done' as const, output: out, usage: { inputTokens: 5, outputTokens: 5, costUsd: 0 } };
+      },
+    });
+
+    const callTool = async (
+      req: { tools: Array<{ name: string; execute: Function }>; signal: AbortSignal },
+      name: string,
+      input: Record<string, unknown>,
+    ): Promise<string> => {
+      const t = req.tools.find(x => x.name === name);
+      if (!t) return 'NO_TOOL';
+      try {
+        return JSON.stringify(await t.execute(input, { signal: req.signal }));
+      } catch (err) {
+        return `DENIED:${(err as Error).message}`;
+      }
+    };
+
+    const cloudDriver = mkDriver('openai/gpt-4o', 'cloud', 'apikey', req => {
+      cloudCalls.push({ system: req.system, messages: req.messages });
+      return 'cloud reply';
+    });
+    const enterpriseDriver = mkDriver('azure/gpt-4o', 'cloud', 'azure', async req => {
+      enterpriseCalls.push({ system: req.system, messages: req.messages, enableWebSearch: req.enableWebSearch });
+      const readEnt = await callTool(req, 'workspace_read', { path: 'practice/library/ent.md' });
+      const readLocal = await callTool(req, 'workspace_read', { path: 'practice/library/nda.md' });
+      const webAfter = await callTool(req, 'web_search', { query: 'ENTCANARY' });
+      localOut['entRead'] = readEnt;
+      localOut['entReadLocal'] = readLocal;
+      localOut['entWebAfter'] = webAfter;
+      return req.system.includes('ENTCANARY') || readEnt.includes('ENTCANARY') ? 'Enterprise saw ENTCANARY.' : 'none';
+    });
+    const localDriver = mkDriver('ollama/legal', 'local', 'local', async req => {
+      const lastMsg = String((req.messages as Array<{ content: string }>).at(-1)?.content ?? '');
+      if (lastMsg.includes('USE_LIBRARY')) {
+        localOut['libRead'] = await callTool(req, 'workspace_read', { path: 'practice/library/nda.md' });
+        localOut['libList'] = await callTool(req, 'workspace_list', { dir: 'practice/library' });
+        localOut['libSearch'] = await callTool(req, 'workspace_search', { query: 'CANARYLIB' });
+        localOut['cloudAfterRead'] = await callTool(req, 'web_search', { query: 'CANARYLIB' });
+        localOut['ecfrAfterRead'] = await callTool(req, 'ecfr_lookup', { title: 17, part: 240, section: '10b-5' });
+        localOut['secretMatterAfterRead'] = await callTool(req, 'workspace_read', {
+          path: String(localOut['secretMatterPath']),
+        });
+        return 'Quoted: CANARYLIB twelve months.';
+      }
+      if (lastMsg.includes('SEARCH_ONLY')) {
+        localOut['searchOnly'] = await callTool(req, 'workspace_search', { query: 'CANARYLIB' });
+        localOut['cloudAfterSearch'] = await callTool(req, 'web_search', { query: 'CANARYLIB' });
+        return 'Search quoted: CANARYLIB.';
+      }
+      localOut['practiceRead'] = await callTool(req, 'workspace_read', { path: 'practice/practice.md' });
+      localOut['offeredCloudTools'] = JSON.stringify(
+        req.tools.map(t => t.name).filter(n => /web|ecfr|uscode|court|edgar/.test(n)),
+      );
+      return req.system.includes('CANARYPRAC') ? 'Quoted: CANARYPRAC twelve months.' : 'none';
+    });
+
+    const engine = new CounselEngine({
+      workspaceRoot: root,
+      drivers: [cloudDriver, enterpriseDriver, localDriver],
+      defaultProviderId: 'ollama/legal',
+    });
+
+    try {
+      const secretMatter = engine.createMatter({ title: 'Secret Local Matter', locality: 'local_only' });
+      const secretMatterPath = `matters/${secretMatter.id}/notes.md`;
+      localOut['secretMatterPath'] = secretMatterPath;
+      engine.workspace.writeText(secretMatterPath, 'MATTER_SECRET_999');
+
+      // ── G2 + G1 (library): Standard practice.md + Local Only library playbook in General Chat ──
+      engine.workspace.writeText('practice/practice.md', '# Your Practice\nStandard baseline.\n');
+      engine.workspace.writeText(
+        'practice/library/nda.md',
+        '---\nstays_local: true\nlocality: local_only\n---\n\n# NDA Playbook\nCANARYLIB twelve months.\n',
+      );
+      await engine.reindex();
+
+      const libThread = engine.createThread({ title: 'Library General Chat' });
+      const libEvs = [];
+      for await (const ev of engine.runTurn({
+        threadId: libThread.id,
+        message: 'USE_LIBRARY',
+        providerId: 'ollama/legal',
+      })) {
+        libEvs.push(ev);
+      }
+      expect(localOut['libRead']).toContain('CANARYLIB');
+      expect(localOut['libList']).toContain('practice/library/nda.md');
+      expect(localOut['libSearch']).toContain('CANARYLIB');
+      // Cloud tools dynamically blocked in the SAME turn after reading local_only library file!
+      expect(localOut['cloudAfterRead']).toMatch(/^DENIED:/);
+      expect(localOut['ecfrAfterRead']).toMatch(/^DENIED:/);
+      // Gate 4 C2 intact: reading a local_only library file in General Chat does NOT open local_only matters!
+      expect(localOut['secretMatterAfterRead']).toMatch(/^DENIED:/);
+      expect(libEvs.some(e => e.type === 'warning' && /locked to Local Only/i.test(e.message))).toBe(true);
+
+      // Next turn in SAME thread on cloud model -> REFUSED before dispatch!
+      const cloudBlockedAfterLib = [];
+      for await (const ev of engine.runTurn({
+        threadId: libThread.id,
+        message: 'Summarize that.',
+        providerId: 'openai/gpt-4o',
+      })) {
+        cloudBlockedAfterLib.push(ev);
+      }
+      expect(cloudCalls).toHaveLength(0);
+      expect(cloudBlockedAfterLib.some(e => e.type === 'error' && /start a new thread/i.test(e.message))).toBe(true);
+
+      // Search-only read of local_only library file also tightens turn & blocks subsequent cloud turns!
+      const searchThread = engine.createThread({ title: 'Search Only Thread' });
+      for await (const _ev of engine.runTurn({
+        threadId: searchThread.id,
+        message: 'SEARCH_ONLY',
+        providerId: 'ollama/legal',
+      })) {
+        /* drain */
+      }
+      expect(localOut['searchOnly']).toContain('CANARYLIB');
+      expect(localOut['cloudAfterSearch']).toMatch(/^DENIED:/);
+      const cloudAfterSearch = [];
+      for await (const ev of engine.runTurn({
+        threadId: searchThread.id,
+        message: 'Summarize',
+        providerId: 'openai/gpt-4o',
+      })) {
+        cloudAfterSearch.push(ev);
+      }
+      expect(cloudCalls).toHaveLength(0);
+      expect(cloudAfterSearch.some(e => e.type === 'error' && /Local Only/i.test(e.message))).toBe(true);
+
+      // ── G1 + G2 (enterprise_only): Enterprise model reads enterprise_only library, blocks standard cloud ──
+      engine.workspace.writeText(
+        'practice/library/ent.md',
+        '---\nlocality: enterprise_only\n---\n\n# Enterprise Playbook\nENTCANARY clause.\n',
+      );
+      await engine.reindex();
+      const entThread = engine.createThread({ title: 'Enterprise Thread' });
+      for await (const _ev of engine.runTurn({
+        threadId: entThread.id,
+        message: 'Review with enterprise playbook',
+        providerId: 'azure/gpt-4o',
+      })) {
+        /* drain */
+      }
+      expect(localOut['entRead']).toContain('ENTCANARY');
+      expect(localOut['entReadLocal']).toMatch(/^DENIED:/);
+      expect(localOut['entWebAfter']).toMatch(/^DENIED:/);
+      expect(enterpriseCalls[0]!.enableWebSearch).toBe(false);
+
+      // Standard cloud model refused on enterprise_only-tainted thread; enterprise model still allowed
+      const cloudOnEnt = [];
+      for await (const ev of engine.runTurn({
+        threadId: entThread.id,
+        message: 'Summarize',
+        providerId: 'openai/gpt-4o',
+      })) {
+        cloudOnEnt.push(ev);
+      }
+      expect(cloudCalls).toHaveLength(0);
+      expect(cloudOnEnt.some(e => e.type === 'error' && /Enterprise Cloud Only/i.test(e.message))).toBe(true);
+
+      // ── G1 (practice.md stays_local): general thread + standard matter thread + restart persistence ──
+      engine.workspace.writeText(
+        'practice/practice.md',
+        '---\nstays_local: true\nlocality: local_only\n---\n\n# Your Practice\nCANARYPRAC twelve months.\n',
+      );
+      await engine.reindex();
+
+      // Cloud-only thread where Practice is withheld does NOT get falsely locked out
+      const cloudOnlyThread = engine.createThread({ title: 'Cloud Only Thread' });
+      for await (const _ev of engine.runTurn({
+        threadId: cloudOnlyThread.id,
+        message: 'First cloud turn',
+        providerId: 'openai/gpt-4o',
+      })) {
+        /* drain */
+      }
+      for await (const _ev of engine.runTurn({
+        threadId: cloudOnlyThread.id,
+        message: 'Second cloud turn',
+        providerId: 'openai/gpt-4o',
+      })) {
+        /* drain */
+      }
+      expect(cloudCalls).toHaveLength(2);
+      expect(JSON.stringify(cloudCalls)).not.toContain('CANARYPRAC');
+
+      // Standard matter thread: local turn reads practice.md (prompt + workspace_read) -> cloud turn refused!
+      const stdMatter = engine.createMatter({ title: 'Standard Deal', locality: 'standard' });
+      const stdThread = engine.createThread({ title: 'Standard Matter Chat', matterId: stdMatter.id });
+      for await (const _ev of engine.runTurn({
+        threadId: stdThread.id,
+        message: 'Check cap standard',
+        providerId: 'ollama/legal',
+      })) {
+        /* drain */
+      }
+      expect(localOut['practiceRead']).toContain('CANARYPRAC');
+      expect(localOut['offeredCloudTools']).toBe('[]');
+
+      const cloudAfterStd = [];
+      for await (const ev of engine.runTurn({
+        threadId: stdThread.id,
+        message: 'Summarize for client',
+        providerId: 'openai/gpt-4o',
+      })) {
+        cloudAfterStd.push(ev);
+      }
+      expect(cloudCalls).toHaveLength(2); // unchanged — zero new cloud calls!
+      expect(cloudAfterStd.some(e => e.type === 'error' && /Local Only/i.test(e.message))).toBe(true);
+
+      // Restart durability: fresh CounselEngine on same workspace still refuses cloud on stdThread!
+      engine.close();
+      const restarted = new CounselEngine({
+        workspaceRoot: root,
+        drivers: [cloudDriver, localDriver],
+        defaultProviderId: 'ollama/legal',
+      });
+      try {
+        const afterRestart = [];
+        for await (const ev of restarted.runTurn({
+          threadId: stdThread.id,
+          message: 'Summarize after restart',
+          providerId: 'openai/gpt-4o',
+        })) {
+          afterRestart.push(ev);
+        }
+        expect(cloudCalls).toHaveLength(2);
+        expect(afterRestart.some(e => e.type === 'error' && /Local Only/i.test(e.message))).toBe(true);
+      } finally {
+        restarted.close();
+      }
+    } finally {
+      try {
+        engine.close();
+      } catch {
+        /* already closed in restart check */
+      }
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
 });

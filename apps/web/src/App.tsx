@@ -420,6 +420,7 @@ export function App({ client }: { client: CounselClient }) {
   } | null>(null);
 
   const [approvals, setApprovals] = useState<ApprovalRequest[]>([]);
+  const [approvalTargetTextByPath, setApprovalTargetTextByPath] = useState<Record<string, string>>({});
   const [decidingApprovalIds, setDecidingApprovalIds] = useState<Record<string, boolean>>({});
   const [approvalFeedback, setApprovalFeedback] = useState<Record<string, string>>({});
   const [connectors, setConnectors] = useState<ConnectorStatus[]>([]);
@@ -1527,6 +1528,13 @@ export function App({ client }: { client: CounselClient }) {
           } catch {
             /* non-fatal refresh */
           }
+        } else if (
+          decision === 'approve' &&
+          (approval.kind === 'practice_update' || approval.kind === 'counterparty_update') &&
+          approval.targetPath &&
+          approval.proposedContent !== undefined
+        ) {
+          setApprovalTargetTextByPath(prev => ({ ...prev, [approval.targetPath!]: approval.proposedContent! }));
         }
         if (autoContinue && decision === 'approve' && approval.kind === 'tool_call') {
           const tDetail = await client.call<{ thread: ThreadSummary }>('threads.get', { id: approval.threadId });
@@ -1670,6 +1678,63 @@ export function App({ client }: { client: CounselClient }) {
       setMcpMsg(err instanceof Error ? err.message : String(err));
     }
   }
+
+  async function handleStartNewThread() {
+    stopVoiceIfActive(true);
+    setDraft('');
+    setActionError(null);
+    try {
+      const created = await client.call<ThreadSummary>('threads.create', {
+        title: 'New conversation',
+        ...(surface === 'matter' && activeMatterId ? { matterId: activeMatterId } : {}),
+      });
+      setThreads(prev => [created, ...prev]);
+      activeThreadIdRef.current = created.id;
+      setActiveThreadId(created.id);
+      setChatItems([]);
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  // Load current on-disk content for non-practice.md Review Slips (e.g. practice/library/*.md) so the
+  // Review Slips queue and inline thread slips show accurate line diffs (G3).
+  useEffect(() => {
+    const paths = new Set<string>();
+    for (const a of approvals) {
+      if (
+        (a.kind === 'practice_update' || a.kind === 'counterparty_update') &&
+        a.targetPath &&
+        a.targetPath !== 'practice/practice.md' &&
+        a.proposedContent !== undefined &&
+        (a.status === 'pending' || a.status === 'conflict')
+      ) {
+        paths.add(a.targetPath);
+      }
+    }
+    if (paths.size === 0) return;
+    let cancelled = false;
+    void Promise.all(
+      [...paths].map(async p => {
+        try {
+          const blob = await client.downloadFile(p);
+          return [p, await blob.text()] as const;
+        } catch {
+          return [p, ''] as const;
+        }
+      }),
+    ).then(entries => {
+      if (cancelled) return;
+      setApprovalTargetTextByPath(prev => {
+        const next = { ...prev };
+        for (const [p, text] of entries) next[p] = text;
+        return next;
+      });
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [approvals, client, surface]);
 
   async function handleBatchTriageMatterFiles() {
     const targetMatterId = activeMatterIdRef.current;
@@ -2388,6 +2453,21 @@ export function App({ client }: { client: CounselClient }) {
                         </div>
                       );
                     }
+                    if (item.role === 'error') {
+                      const canStartNewThread = /start a new thread/i.test(item.text);
+                      return (
+                        <div key={item.id} className="msg msg-error">
+                          <div>{item.text}</div>
+                          {canStartNewThread && (
+                            <div style={{ marginTop: 8 }}>
+                              <Button size="sm" variant="secondary" onClick={() => void handleStartNewThread()}>
+                                <Plus size={12} /> Start a New Thread
+                              </Button>
+                            </div>
+                          )}
+                        </div>
+                      );
+                    }
                     return (
                       <div key={item.id} className={`msg msg-${item.role}`}>
                         {item.text}
@@ -2405,6 +2485,15 @@ export function App({ client }: { client: CounselClient }) {
                     const preview = formatApprovalPreview(approval);
                     const fb = approvalFeedback[approval.id];
                     const busy = Boolean(decidingApprovalIds[approval.id]);
+                    const showDiff =
+                      (approval.kind === 'practice_update' || approval.kind === 'counterparty_update') &&
+                      Boolean(approval.targetPath) &&
+                      approval.proposedContent !== undefined &&
+                      (approval.status === 'pending' || approval.status === 'conflict');
+                    const beforeText =
+                      approval.targetPath === 'practice/practice.md'
+                        ? practiceText
+                        : (approvalTargetTextByPath[approval.targetPath ?? ''] ?? '');
                     return (
                       <div key={approval.id} className="action-card">
                         <div className="action-card-header">
@@ -2416,7 +2505,11 @@ export function App({ client }: { client: CounselClient }) {
                         </div>
                         <div className="action-card-body">
                           <div style={{ fontSize: 13.5, lineHeight: 1.5 }}>{approval.rationale}</div>
-                          {preview && <pre className="slip-preview">{preview}</pre>}
+                          {showDiff && approval.proposedContent !== undefined ? (
+                            <LineDiffPreview beforeText={beforeText} afterText={approval.proposedContent} />
+                          ) : (
+                            preview && <pre className="slip-preview">{preview}</pre>
+                          )}
                           {fb && <div className="muted">{fb}</div>}
                           <div className="slip-actions">
                             {approval.kind === 'tool_call' ? (
@@ -3037,8 +3130,18 @@ export function App({ client }: { client: CounselClient }) {
                       </div>
                       <div className="action-card-body">
                         <div style={{ fontSize: 13.5 }}>{a.rationale}</div>
-                        {a.kind === 'practice_update' && a.targetPath === 'practice/practice.md' && a.proposedContent ? (
-                          <LineDiffPreview beforeText={practiceText} afterText={a.proposedContent} />
+                        {(a.kind === 'practice_update' || a.kind === 'counterparty_update') &&
+                        a.targetPath &&
+                        a.proposedContent !== undefined &&
+                        (a.status === 'pending' || a.status === 'conflict') ? (
+                          <LineDiffPreview
+                            beforeText={
+                              a.targetPath === 'practice/practice.md'
+                                ? practiceText
+                                : (approvalTargetTextByPath[a.targetPath] ?? '')
+                            }
+                            afterText={a.proposedContent}
+                          />
                         ) : (
                           preview && <pre className="slip-preview">{preview}</pre>
                         )}

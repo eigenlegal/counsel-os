@@ -925,6 +925,39 @@ describe('@counsel-os/daemon', () => {
       expect(cloudReqs.some(r => r.system.includes('CANARY_PRAC_ONLY') || r.system.includes('CANARY_LIB_ONLY'))).toBe(false);
       expect(cloudToolOut.some(t => t.includes('CANARY_PRAC_ONLY') || t.includes('CANARY_LIB_ONLY'))).toBe(false);
       expect(evs.some(e => e.type === 'warning' && /Local Only/i.test(e.message))).toBe(true);
+
+      // 3. G1 (daemon RPC runs.start): local turn loads Local Only Practice -> subsequent cloud runs.start fails synchronously!
+      const lockedThread = d.engine.createThread({ title: 'Local Then Cloud' });
+      const localDriverForTurn = {
+        id: 'ollama/chat-local',
+        vendor: 'ollama',
+        kind: 'direct' as const,
+        capabilities: {
+          tools: true, caching: false, thinking: false, vision: false, webSearch: false,
+          contextTokens: 32_000, auth: 'local' as const, locality: 'local' as const,
+        },
+        async *runTurn(req: { system: string }) {
+          const out = req.system.includes('CANARY_PRAC_ONLY') ? 'Quoted: CANARY_PRAC_ONLY' : 'none';
+          yield { type: 'text' as const, text: out };
+          yield { type: 'done' as const, output: out, usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } };
+        },
+      };
+      d.engine.router.register(localDriverForTurn);
+      for await (const _ev of d.engine.runTurn({
+        threadId: lockedThread.id,
+        message: 'Check practice',
+        providerId: 'ollama/chat-local',
+      })) {
+        /* drain */
+      }
+      const cloudCountBefore = cloudReqs.length;
+      const refusedStart = await rpc('runs.start', {
+        threadId: lockedThread.id,
+        message: 'Summarize on cloud',
+        providerId: 'openai/gpt-4o',
+      });
+      expect(refusedStart.ok).toBe(false);
+      expect(cloudReqs.length).toBe(cloudCountBefore);
     } finally {
       await d.stop();
       rmSync(wsRoot, { recursive: true, force: true });

@@ -688,6 +688,42 @@ export class StateDb {
     return rows.map(r => this.getRun(r.id)!);
   }
 
+  /**
+   * Monotonically tightens a run's persisted `policy_locality` (never weakens).
+   * Called synchronously before returning stricter Practice/library content to a model
+   * so thread history cannot later be replayed to a weaker provider (G1).
+   */
+  tightenRunLocality(runId: string, locality: MatterLocality): MatterLocality {
+    const cur = this.getRun(runId);
+    if (!cur) return locality;
+    const next = stricterLocality(cur.policyLocality, locality);
+    if (next !== cur.policyLocality) {
+      this.db.query(`UPDATE runs SET policy_locality = ? WHERE id = ?`).run(next, runId);
+    }
+    return next;
+  }
+
+  /**
+   * Returns the strictest `policy_locality` persisted across all runs in `threadId`
+   * (default `'standard'` when no runs exist). Fails closed to `'local_only'` on
+   * unrecognized values (G1).
+   */
+  strictestThreadLocality(threadId: string): MatterLocality {
+    const rows = this.db
+      .query(`SELECT DISTINCT policy_locality FROM runs WHERE thread_id = ?`)
+      .all(threadId) as Array<{ policy_locality: string }>;
+    let strictest: MatterLocality = 'standard';
+    for (const r of rows) {
+      const parsed = MatterLocality.safeParse(r.policy_locality);
+      if (parsed.success) {
+        strictest = stricterLocality(strictest, parsed.data);
+      } else {
+        return 'local_only';
+      }
+    }
+    return strictest;
+  }
+
   // ── Approvals (Atomic Claim Proposal Gate) ───────────────────────────────
 
   createApproval(input: {
