@@ -4,6 +4,7 @@ import type {
   LiveModelsResult,
   MatterLocality,
   ProviderCapabilityReport,
+  ReasoningEffort,
   VendorModel,
 } from '@counsel-os/contracts';
 import type { CounselClient } from '../client';
@@ -41,6 +42,57 @@ function isVendorPermittedForLocality(vendor: string, locality: MatterLocality, 
   return LOCAL_VENDORS.has(vendor) || ENTERPRISE_VENDORS.has(vendor);
 }
 
+export function resolveSourceProviderId(
+  vendor: string,
+  activeEntry: HeaderProviderInfo | null,
+  allowedProviders: readonly HeaderProviderInfo[],
+): string | undefined {
+  if (activeEntry && activeEntry.vendor === vendor) return activeEntry.id;
+  return allowedProviders.find(p => p.vendor === vendor)?.id;
+}
+
+export function buildHeaderListModelsParams(
+  vendor: string,
+  sourceProviderId: string | undefined,
+  fallbackBaseURL: string | undefined,
+): { vendor: string; fromProviderId?: string; baseURL?: string } {
+  if (sourceProviderId) {
+    return { vendor, fromProviderId: sourceProviderId };
+  }
+  return {
+    vendor,
+    ...(fallbackBaseURL ? { baseURL: fallbackBaseURL } : {}),
+  };
+}
+
+export function buildHeaderConfigureParams(
+  vendor: string,
+  modelId: string,
+  sourceProviderId: string | undefined,
+  fallbackBaseURL: string | undefined,
+): { id: string; fromProviderId?: string; baseURL?: string; makeDefault: true } {
+  const id = `${vendor}/${modelId}`;
+  if (sourceProviderId) {
+    return { id, fromProviderId: sourceProviderId, makeDefault: true };
+  }
+  return {
+    id,
+    ...(fallbackBaseURL ? { baseURL: fallbackBaseURL } : {}),
+    makeDefault: true,
+  };
+}
+
+export function buildHeaderReasoningParams(
+  reasoningEffort: ReasoningEffort,
+  activeThreadId: string | null,
+): { reasoningEffort: ReasoningEffort; threadId?: string; persistVaultDefault: boolean } {
+  return {
+    reasoningEffort,
+    ...(activeThreadId ? { threadId: activeThreadId } : {}),
+    persistVaultDefault: !activeThreadId,
+  };
+}
+
 export function HeaderModelPicker({
   client,
   selectedProvider,
@@ -71,7 +123,7 @@ export function HeaderModelPicker({
     const map = new Map<string, { vendor: string; label: string; baseURL?: string }>();
     for (const p of allowedProviders) {
       const report = probeReports.find(r => r.vendor === p.vendor);
-      if (!isVendorPermittedForLocality(p.vendor, effectiveLocality, report)) continue;
+      // allowedProviders is already filtered for the active matter's locality (including local loopback openai-compatible rows)
       if (!map.has(p.vendor)) {
         map.set(p.vendor, {
           vendor: p.vendor,
@@ -93,6 +145,13 @@ export function HeaderModelPicker({
     }
     return [...map.values()];
   }, [allowedProviders, probeReports, effectiveLocality]);
+
+  const activeSourceProviderId = useMemo(
+    () => (activeVendor ? resolveSourceProviderId(activeVendor, activeEntry, allowedProviders) : undefined),
+    [activeVendor, activeEntry, allowedProviders],
+  );
+
+  const activeCacheKey = activeVendor ? `${activeVendor}::${activeSourceProviderId ?? ''}` : '';
 
   useEffect(() => {
     if (!open) return;
@@ -122,30 +181,31 @@ export function HeaderModelPicker({
     }
   }, [open, activeEntry, connectedVendors]);
 
-  async function fetchLiveModels(vendor: string) {
+  async function fetchLiveModels(vendor: string, sourceProviderId?: string) {
     if (!vendor) return;
     const info = connectedVendors.find(v => v.vendor === vendor);
-    setLoadingVendor(vendor);
+    const cacheKey = `${vendor}::${sourceProviderId ?? ''}`;
+    setLoadingVendor(cacheKey);
     setErrorMsg('');
     try {
-      const res = await client.call<LiveModelsResult>('providers.listModels', {
-        vendor,
-        ...(info?.baseURL ? { baseURL: info.baseURL } : {}),
-      });
-      setLiveCache(prev => ({ ...prev, [vendor]: res }));
+      const res = await client.call<LiveModelsResult>(
+        'providers.listModels',
+        buildHeaderListModelsParams(vendor, sourceProviderId, info?.baseURL),
+      );
+      setLiveCache(prev => ({ ...prev, [cacheKey]: res }));
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : String(err));
     } finally {
-      setLoadingVendor(prev => (prev === vendor ? null : prev));
+      setLoadingVendor(prev => (prev === cacheKey ? null : prev));
     }
   }
 
   useEffect(() => {
-    if (!open || !activeVendor) return;
-    if (!liveCache[activeVendor] && loadingVendor !== activeVendor) {
-      void fetchLiveModels(activeVendor);
+    if (!open || !activeVendor || !activeCacheKey) return;
+    if (!liveCache[activeCacheKey] && loadingVendor !== activeCacheKey) {
+      void fetchLiveModels(activeVendor, activeSourceProviderId);
     }
-  }, [open, activeVendor]);
+  }, [open, activeVendor, activeSourceProviderId, activeCacheKey]);
 
   async function activateModel(vendor: string, modelId: string) {
     const trimmed = modelId.trim();
@@ -161,11 +221,11 @@ export function HeaderModelPicker({
     setErrorMsg('');
     try {
       const info = connectedVendors.find(v => v.vendor === vendor);
-      const res = await client.call<{ id: string; locality: string }>('providers.configure', {
-        id: fullId,
-        ...(info?.baseURL ? { baseURL: info.baseURL } : {}),
-        makeDefault: true,
-      });
+      const sourceProviderId = resolveSourceProviderId(vendor, activeEntry, allowedProviders);
+      const res = await client.call<{ id: string; locality: string }>(
+        'providers.configure',
+        buildHeaderConfigureParams(vendor, trimmed, sourceProviderId, info?.baseURL),
+      );
       await onProviderConfigured(res.id);
       setCustomModelId('');
       setOpen(false);
@@ -176,7 +236,7 @@ export function HeaderModelPicker({
     }
   }
 
-  const activeLive = activeVendor ? liveCache[activeVendor] : undefined;
+  const activeLive = activeCacheKey ? liveCache[activeCacheKey] : undefined;
   const filteredModels: VendorModel[] = useMemo(() => {
     const base = activeLive?.models ?? probeReports.find(r => r.vendor === activeVendor)?.models ?? [];
     const q = search.trim().toLowerCase();
@@ -246,12 +306,12 @@ export function HeaderModelPicker({
                 <Button
                   size="sm"
                   variant="ghost"
-                  disabled={!activeVendor || loadingVendor === activeVendor}
-                  onClick={() => void fetchLiveModels(activeVendor)}
+                  disabled={!activeVendor || loadingVendor === activeCacheKey}
+                  onClick={() => void fetchLiveModels(activeVendor, activeSourceProviderId)}
                   title="Refresh live models from provider"
                 >
-                  <RefreshCw size={12} className={loadingVendor === activeVendor ? 'spin' : undefined} />
-                  {loadingVendor === activeVendor ? 'Refreshing…' : 'Refresh'}
+                  <RefreshCw size={12} className={loadingVendor === activeCacheKey ? 'spin' : undefined} />
+                  {loadingVendor === activeCacheKey ? 'Refreshing…' : 'Refresh'}
                 </Button>
               </div>
 
@@ -289,7 +349,7 @@ export function HeaderModelPicker({
               <div className="model-picker-list model-picker-list-scroll">
                 {filteredModels.length === 0 ? (
                   <div className="muted" style={{ fontSize: 12, padding: '6px 8px' }}>
-                    {loadingVendor === activeVendor
+                    {loadingVendor === activeCacheKey
                       ? 'Loading models from provider…'
                       : 'No matching models. Enter a custom model ID below.'}
                   </div>

@@ -55,7 +55,7 @@ import { MarkdownContent, RedlinePreview } from './components/RichText';
 import { InlineLegalCard } from './components/InlineCards';
 import { ModelBenchmarks } from './components/ModelBenchmarks';
 import { OnboardingWizard } from './components/OnboardingWizard';
-import { HeaderModelPicker } from './components/HeaderModelPicker';
+import { buildHeaderReasoningParams, HeaderModelPicker } from './components/HeaderModelPicker';
 import { LineDiffPreview } from './components/DiffPreview';
 import { PlaybookImportFlow, type PlaybookProviderOption } from './components/PlaybookImportFlow';
 import { VaultSwitcher } from './components/VaultSwitcher';
@@ -1700,15 +1700,14 @@ export function App({ client }: { client: CounselClient }) {
   }
 
   async function handleHeaderReasoningChange(next: ReasoningEffort) {
+    const threadId = activeThreadIdRef.current;
     setSelectedReasoningEffort(next);
-    setVaultReasoningEffort(next);
-    vaultReasoningEffortRef.current = next;
+    if (!threadId) {
+      setVaultReasoningEffort(next);
+      vaultReasoningEffortRef.current = next;
+    }
     try {
-      await client.call('providers.setReasoningEffort', {
-        reasoningEffort: next,
-        ...(activeThreadIdRef.current ? { threadId: activeThreadIdRef.current } : {}),
-        persistVaultDefault: true,
-      });
+      await client.call('providers.setReasoningEffort', buildHeaderReasoningParams(next, threadId));
     } catch (err) {
       setActionError(err instanceof Error ? err.message : String(err));
     }

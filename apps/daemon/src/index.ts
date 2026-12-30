@@ -188,6 +188,77 @@ const PROVIDER_EXTRA_SECRET_FIELDS = [
   'credentials',
 ] as const;
 
+interface ResolvedProviderSource {
+  id: string;
+  vendor: string;
+  baseURL?: string;
+  extra?: Record<string, string>;
+  apiKey?: string;
+  extraSecrets: Record<string, string>;
+  sourceKeyId: string;
+}
+
+function effectivePersistedProviders(
+  vaultState: LoadedVaultManifest,
+  env: NodeJS.ProcessEnv,
+): Array<{ id: string; baseURL?: string; extra?: Record<string, string> }> {
+  const globalCfg = loadCounselConfig(env);
+  if (!vaultState.existsOnDisk) return globalCfg.providers;
+  if (vaultState.manifest.credentialScope === 'isolated') {
+    return vaultState.manifest.providers ?? [];
+  }
+  const merged = new Map(globalCfg.providers.map(p => [p.id, p]));
+  for (const vp of vaultState.manifest.providers ?? []) {
+    merged.set(vp.id, vp);
+  }
+  return [...merged.values()];
+}
+
+function resolveConfiguredProviderSource(
+  fromProviderId: string,
+  expectedVendor: string,
+  opts: {
+    secrets: SecretStore;
+    env: NodeJS.ProcessEnv;
+    vaultState: LoadedVaultManifest;
+    engine: CounselEngine;
+  },
+): ResolvedProviderSource {
+  const { prefix } = parseProviderId(fromProviderId);
+  if (prefix !== expectedVendor) {
+    throw new Error(
+      `Cannot derive configuration for vendor "${expectedVendor}" from "${fromProviderId}" (vendor mismatch).`,
+    );
+  }
+  const persisted = effectivePersistedProviders(opts.vaultState, opts.env).find(p => p.id === fromProviderId);
+  const liveDriver = opts.engine.router.get(fromProviderId);
+  if (!persisted && !liveDriver) {
+    throw new Error(`Unknown source provider: ${fromProviderId}`);
+  }
+  const liveBaseURL =
+    liveDriver && 'baseURL' in liveDriver && typeof (liveDriver as { baseURL?: unknown }).baseURL === 'string'
+      ? (liveDriver as { baseURL: string }).baseURL
+      : undefined;
+  const baseURL = persisted?.baseURL ?? liveBaseURL;
+  const extra = persisted?.extra ? { ...persisted.extra } : undefined;
+  const sourceKeyId = keyIdFor(fromProviderId, { baseURL });
+  const apiKey = readKey(opts.secrets, fromProviderId, { baseURL }) ?? undefined;
+  const extraSecrets: Record<string, string> = {};
+  for (const field of PROVIDER_EXTRA_SECRET_FIELDS) {
+    const val = opts.secrets.get(`${sourceKeyId}:${field}`);
+    if (val) extraSecrets[field] = val;
+  }
+  return {
+    id: fromProviderId,
+    vendor: prefix,
+    ...(baseURL ? { baseURL } : {}),
+    ...(extra ? { extra } : {}),
+    ...(apiKey ? { apiKey } : {}),
+    extraSecrets,
+    sourceKeyId,
+  };
+}
+
 /**
  * Strips shared shell API-key env vars when a vault runs with `credentialScope === 'isolated'`
  * so an isolated company/client vault never silently inherits personal shell credentials.
@@ -1527,13 +1598,28 @@ export async function dispatchRpc(
             vendor: z.string().trim().min(1),
             apiKey: z.string().optional(),
             baseURL: z.string().optional(),
+            fromProviderId: z.string().trim().min(1).optional(),
           })
           .parse(req.params);
+        const derivedSource = input.fromProviderId
+          ? resolveConfiguredProviderSource(input.fromProviderId, input.vendor, {
+              secrets,
+              env,
+              vaultState,
+              engine,
+            })
+          : null;
+        const effectiveBaseURL = input.baseURL ?? derivedSource?.baseURL;
+        const canInheritCreds =
+          derivedSource !== null &&
+          (input.baseURL === undefined ||
+            input.baseURL.trim().replace(/\/+$/, '') === (derivedSource.baseURL ?? '').trim().replace(/\/+$/, ''));
+        const effectiveApiKey = input.apiKey ?? (canInheritCreds ? derivedSource.apiKey : undefined);
         return ok(
           await discoverVendorModels({
             vendor: input.vendor,
-            apiKey: input.apiKey,
-            baseURL: input.baseURL,
+            apiKey: effectiveApiKey,
+            baseURL: effectiveBaseURL,
             secrets,
             env: effectiveEnv,
             isolated: vaultState.manifest.credentialScope === 'isolated',
@@ -1552,23 +1638,51 @@ export async function dispatchRpc(
             baseURL: z.string().optional(),
             extra: z.record(z.string(), z.string()).optional(),
             secrets: z.record(z.string(), z.string()).optional(),
+            fromProviderId: z.string().trim().min(1).optional(),
             makeDefault: z.boolean().optional(),
           })
           .parse(req.params);
 
+        const { prefix: targetVendor } = parseProviderId(input.id);
+        const derivedSource = input.fromProviderId
+          ? resolveConfiguredProviderSource(input.fromProviderId, targetVendor, {
+              secrets,
+              env,
+              vaultState,
+              engine,
+            })
+          : null;
+
+        const effectiveBaseURL = input.baseURL ?? derivedSource?.baseURL;
+        const effectiveExtra =
+          input.extra !== undefined
+            ? input.extra
+            : derivedSource?.extra
+              ? { ...derivedSource.extra }
+              : undefined;
+        const canInheritCreds =
+          derivedSource !== null &&
+          (input.baseURL === undefined ||
+            input.baseURL.trim().replace(/\/+$/, '') === (derivedSource.baseURL ?? '').trim().replace(/\/+$/, ''));
+
         // Use exact keyIdFor scoping & validate/build driver BEFORE persisting key or config (H4, H5, H9).
-        const baseKeyId = keyIdFor(input.id, { baseURL: input.baseURL });
-        const existingKey = readKey(secrets, input.id, { baseURL: input.baseURL }) ?? undefined;
-        const effectiveKey = input.apiKey ?? existingKey;
+        const baseKeyId = keyIdFor(input.id, { baseURL: effectiveBaseURL });
+        const existingKey = readKey(secrets, input.id, { baseURL: effectiveBaseURL }) ?? undefined;
+        const derivedApiKey = canInheritCreds ? derivedSource.apiKey : undefined;
+        const effectiveKey = input.apiKey ?? existingKey ?? derivedApiKey;
         const mergedSecrets: Record<string, string> = {};
         for (const field of PROVIDER_EXTRA_SECRET_FIELDS) {
-          const val = input.secrets?.[field] ?? secrets.get(`${baseKeyId}:${field}`) ?? undefined;
+          const val =
+            input.secrets?.[field] ??
+            secrets.get(`${baseKeyId}:${field}`) ??
+            (canInheritCreds ? derivedSource.extraSecrets[field] : undefined) ??
+            undefined;
           if (val) mergedSecrets[field] = val;
         }
         const driver = createDirectDriver(input.id, {
           apiKey: effectiveKey,
-          baseURL: input.baseURL,
-          extra: input.extra,
+          baseURL: effectiveBaseURL,
+          extra: effectiveExtra,
           ...(Object.keys(mergedSecrets).length > 0 ? { secrets: mergedSecrets } : {}),
           env: effectiveEnv,
           isolated: vaultState.manifest.credentialScope === 'isolated',
@@ -1576,10 +1690,18 @@ export async function dispatchRpc(
 
         if (input.apiKey) {
           secrets.set(baseKeyId, input.apiKey);
+        } else if (derivedApiKey && !existingKey && baseKeyId !== derivedSource?.sourceKeyId) {
+          secrets.set(baseKeyId, derivedApiKey);
         }
         if (input.secrets) {
           for (const [k, v] of Object.entries(input.secrets)) {
             if (v.trim()) secrets.set(`${baseKeyId}:${k}`, v.trim());
+          }
+        } else if (canInheritCreds && baseKeyId !== derivedSource?.sourceKeyId) {
+          for (const [k, v] of Object.entries(derivedSource.extraSecrets)) {
+            if (v.trim() && !secrets.get(`${baseKeyId}:${k}`)) {
+              secrets.set(`${baseKeyId}:${k}`, v.trim());
+            }
           }
         }
         engine.router.register(driver);
@@ -1587,8 +1709,8 @@ export async function dispatchRpc(
 
         const nextEntry = {
           id: input.id,
-          ...(input.baseURL ? { baseURL: input.baseURL } : {}),
-          ...(input.extra ? { extra: input.extra } : {}),
+          ...(effectiveBaseURL ? { baseURL: effectiveBaseURL } : {}),
+          ...(effectiveExtra && Object.keys(effectiveExtra).length > 0 ? { extra: effectiveExtra } : {}),
         };
         if (vaultState.existsOnDisk) {
           const existingProviders = vaultState.manifest.providers ?? [];

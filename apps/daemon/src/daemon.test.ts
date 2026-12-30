@@ -1309,4 +1309,198 @@ describe('@counsel-os/daemon', () => {
       rmSync(homeRoot, { recursive: true, force: true });
     }
   });
+
+  test('fromProviderId derives baseURL, extra, and credentials for Azure, OpenAI-compatible, Bedrock, Vertex, and private OpenAI gateways', async () => {
+    const wsRoot = mkdtempSync(join(tmpdir(), 'counsel-v2-daemon-from-provider-'));
+    const homeRoot = `${wsRoot}-home`;
+    const env = { ...process.env, COUNSEL_OS_HOME: homeRoot };
+    const store = memoryStore();
+
+    const gatewayHits: Array<{ path: string; auth: string | null }> = [];
+    const gatewayServer = Bun.serve({
+      port: 0,
+      hostname: '127.0.0.1',
+      fetch(req) {
+        const url = new URL(req.url);
+        gatewayHits.push({ path: url.pathname, auth: req.headers.get('authorization') });
+        if (url.pathname === '/compat/models') {
+          if (req.headers.get('authorization') !== 'Bearer sk-compat-row-key') {
+            return new Response('unauthorized', { status: 401 });
+          }
+          return Response.json({ data: [{ id: 'm1' }, { id: 'm2' }] });
+        }
+        if (url.pathname === '/gw/models') {
+          if (req.headers.get('authorization') !== 'Bearer sk-private-gw-key') {
+            return new Response('unauthorized', { status: 401 });
+          }
+          return Response.json({
+            data: [
+              { id: 'gpt-6.3-astra', created: 1780000000 },
+              { id: 'gpt-5.4', created: 1770000000 },
+            ],
+          });
+        }
+        return new Response('not found', { status: 404 });
+      },
+    });
+
+    createVault(
+      {
+        path: wsRoot,
+        id: 'from-provider-vault',
+        name: 'From Provider Vault',
+        kind: 'company',
+        defaultLocality: 'standard',
+        credentialScope: 'isolated',
+      },
+      env,
+    );
+
+    let daemon = await startDaemon({
+      workspaceRoot: wsRoot,
+      secrets: store,
+      env,
+    });
+
+    const makeRpc = (d: typeof daemon) => async <T = Record<string, unknown>>(method: string, params?: unknown) =>
+      (await (await fetch(`${d.url}/rpc`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${d.token}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ id: crypto.randomUUID(), method, params }),
+      })).json()) as { ok: boolean; result?: T; message?: string };
+
+    try {
+      const rpc = makeRpc(daemon);
+      const compatBase = `http://127.0.0.1:${gatewayServer.port}/compat`;
+      const privateOpenAiBase = `http://127.0.0.1:${gatewayServer.port}/gw`;
+
+      // 1. Azure: configure azure/dep-a with extra.resourceName + secrets.apiKey, then switch to azure/dep-b via fromProviderId
+      const azA = await rpc<{ id: string }>('providers.configure', {
+        id: 'azure/dep-a',
+        extra: { resourceName: 'acme-legal-azure', apiVersion: '2025-01-01-preview' },
+        secrets: { apiKey: 'az-secret-key-1' },
+      });
+      expect(azA.ok).toBe(true);
+      const azB = await rpc<{ id: string }>('providers.configure', {
+        id: 'azure/dep-b',
+        fromProviderId: 'azure/dep-a',
+        makeDefault: true,
+      });
+      expect(azB.ok).toBe(true);
+      expect(azB.result?.id).toBe('azure/dep-b');
+
+      // 2. OpenAI-compatible: listModels and configure derive baseURL + row-scoped key from openai-compatible/m1
+      const compatA = await rpc<{ id: string; locality: string }>('providers.configure', {
+        id: 'openai-compatible/m1',
+        baseURL: compatBase,
+        apiKey: 'sk-compat-row-key',
+      });
+      expect(compatA.ok).toBe(true);
+      expect(compatA.result?.locality).toBe('local');
+
+      const compatList = await rpc<{ source: string; models: Array<{ id: string }> }>('providers.listModels', {
+        vendor: 'openai-compatible',
+        fromProviderId: 'openai-compatible/m1',
+      });
+      expect(compatList.ok).toBe(true);
+      expect(compatList.result?.source).toBe('live');
+      expect(compatList.result?.models.map(m => m.id)).toEqual(['m1', 'm2']);
+
+      const compatB = await rpc<{ id: string; locality: string }>('providers.configure', {
+        id: 'openai-compatible/m2',
+        fromProviderId: 'openai-compatible/m1',
+        makeDefault: true,
+      });
+      expect(compatB.ok).toBe(true);
+      expect(compatB.result?.id).toBe('openai-compatible/m2');
+      expect(compatB.result?.locality).toBe('local');
+
+      // 3. Bedrock: derive region + AWS SigV4 credentials
+      const bedA = await rpc<{ id: string }>('providers.configure', {
+        id: 'bedrock/us.anthropic.claude-sonnet-4-5-v1:0',
+        extra: { region: 'us-east-1' },
+        secrets: { accessKeyId: 'AKIAEXAMPLE1', secretAccessKey: 'SECRETEXAMPLE1' },
+      });
+      expect(bedA.ok).toBe(true);
+      const bedB = await rpc<{ id: string }>('providers.configure', {
+        id: 'bedrock/us.anthropic.claude-fable-5-2-v1:0',
+        fromProviderId: 'bedrock/us.anthropic.claude-sonnet-4-5-v1:0',
+      });
+      expect(bedB.ok).toBe(true);
+
+      // 4. Vertex: derive project/location + vault Vertex API key
+      const vtxA = await rpc<{ id: string }>('providers.configure', {
+        id: 'vertex/gemini-2.5-pro',
+        extra: { project: 'acme-legal-gcp', location: 'us-central1' },
+        secrets: { apiKey: 'vtx-secret-key-1' },
+      });
+      expect(vtxA.ok).toBe(true);
+      const vtxB = await rpc<{ id: string }>('providers.configure', {
+        id: 'vertex/gemini-3.1-pro-preview',
+        fromProviderId: 'vertex/gemini-2.5-pro',
+      });
+      expect(vtxB.ok).toBe(true);
+
+      // 5. Privacy regression: private-gateway OpenAI row MUST keep its gateway baseURL & key even when a public OpenAI key exists
+      const pubOpenAi = await rpc<{ id: string }>('providers.configure', {
+        id: 'openai/gpt-5',
+        apiKey: 'sk-public-openai-key',
+      });
+      expect(pubOpenAi.ok).toBe(true);
+
+      const gwA = await rpc<{ id: string }>('providers.configure', {
+        id: 'openai/gw-model-1',
+        baseURL: privateOpenAiBase,
+        apiKey: 'sk-private-gw-key',
+      });
+      expect(gwA.ok).toBe(true);
+
+      const gwList = await rpc<{ source: string; models: Array<{ id: string }> }>('providers.listModels', {
+        vendor: 'openai',
+        fromProviderId: 'openai/gw-model-1',
+      });
+      expect(gwList.ok).toBe(true);
+      expect(gwList.result?.source).toBe('live');
+      expect(gwList.result?.models.map(m => m.id)).toEqual(['gpt-6.3-astra', 'gpt-5.4']);
+      expect(gatewayHits.some(h => h.path === '/gw/models' && h.auth === 'Bearer sk-private-gw-key')).toBe(true);
+
+      const gwB = await rpc<{ id: string }>('providers.configure', {
+        id: 'openai/gpt-6.3-astra',
+        fromProviderId: 'openai/gw-model-1',
+        makeDefault: true,
+      });
+      expect(gwB.ok).toBe(true);
+      const gwDriver = daemon.engine.router.get('openai/gpt-6.3-astra') as { baseURL?: string } | undefined;
+      expect(gwDriver?.baseURL).toBe(privateOpenAiBase);
+
+      // 6. Cross-vendor fromProviderId is rejected
+      const crossVendor = await rpc('providers.configure', {
+        id: 'openai/gpt-5.4',
+        fromProviderId: 'azure/dep-a',
+      });
+      expect(crossVendor.ok).toBe(false);
+      expect(crossVendor.message).toMatch(/vendor mismatch/i);
+
+      // 7. Restart daemon and confirm ALL derived rows reload cleanly with their persisted baseURL/extra/credentials
+      await daemon.stop();
+      daemon = await startDaemon({
+        workspaceRoot: wsRoot,
+        secrets: store,
+        env,
+      });
+      const reloadedIds = daemon.engine.router.list().map(d => d.id);
+      expect(reloadedIds).toContain('azure/dep-b');
+      expect(reloadedIds).toContain('openai-compatible/m2');
+      expect(reloadedIds).toContain('bedrock/us.anthropic.claude-fable-5-2-v1:0');
+      expect(reloadedIds).toContain('vertex/gemini-3.1-pro-preview');
+      expect(reloadedIds).toContain('openai/gpt-6.3-astra');
+      const reloadedGw = daemon.engine.router.get('openai/gpt-6.3-astra') as { baseURL?: string } | undefined;
+      expect(reloadedGw?.baseURL).toBe(privateOpenAiBase);
+    } finally {
+      await daemon.stop();
+      gatewayServer.stop(true);
+      rmSync(wsRoot, { recursive: true, force: true });
+      rmSync(homeRoot, { recursive: true, force: true });
+    }
+  });
 });

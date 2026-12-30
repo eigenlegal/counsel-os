@@ -45,7 +45,7 @@ interface OnboardingWizardProps {
   onSkip: () => void;
 }
 
-const SIMPLE_CLOUD_PROVIDERS = [
+export const SIMPLE_CLOUD_PROVIDERS = [
   {
     prefix: 'openai',
     name: 'OpenAI',
@@ -84,7 +84,19 @@ const SIMPLE_CLOUD_PROVIDERS = [
   },
 ] as const;
 
-const CUSTOM_MODEL_SENTINEL = '__custom__';
+export const CUSTOM_MODEL_SENTINEL = '__custom__';
+
+export function resolveOnboardingModelOptions(
+  live: LiveModelsResult | null | undefined,
+  report: ProviderCapabilityReport | null | undefined,
+): VendorModel[] {
+  if (live && live.models.length > 0) return live.models;
+  return report?.models ?? [];
+}
+
+export function resolveOnboardingCloudModel(selectValue: string, customModel: string): string {
+  return selectValue === CUSTOM_MODEL_SENTINEL ? customModel.trim() : selectValue.trim();
+}
 
 const ALLOWED_DROP_EXTS = new Set(['.docx', '.pdf', '.md', '.txt']);
 
@@ -172,13 +184,12 @@ export function OnboardingWizard({
     [probeReports, chosenCloud],
   );
   const activeCloudLive = liveModelsByVendor[chosenCloud] ?? null;
-  const cloudModelOptions: VendorModel[] = useMemo(() => {
-    if (activeCloudLive && activeCloudLive.models.length > 0) return activeCloudLive.models;
-    return activeCloudReport?.models ?? [];
-  }, [activeCloudLive, activeCloudReport]);
+  const cloudModelOptions: VendorModel[] = useMemo(
+    () => resolveOnboardingModelOptions(activeCloudLive, activeCloudReport),
+    [activeCloudLive, activeCloudReport],
+  );
 
-  const effectiveCloudModel =
-    cloudModelSelect === CUSTOM_MODEL_SENTINEL ? customCloudModel.trim() : cloudModelSelect.trim();
+  const effectiveCloudModel = resolveOnboardingCloudModel(cloudModelSelect, customCloudModel);
 
   // Keep selected model in sync with available models when switching vendors or after loading live models.
   useEffect(() => {
