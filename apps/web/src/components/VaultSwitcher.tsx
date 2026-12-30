@@ -1,0 +1,595 @@
+import React, { useEffect, useRef, useState } from 'react';
+import {
+  Briefcase,
+  Building2,
+  Check,
+  ChevronDown,
+  Download,
+  FolderOpen,
+  Lock,
+  Plus,
+  Settings2,
+  Shield,
+  User,
+} from 'lucide-react';
+import type {
+  AutonomyCeiling,
+  CredentialScope,
+  MatterLocality,
+  VaultKind,
+  VaultManifest,
+  VaultRegistry,
+} from '@counsel-os/contracts';
+import type { CounselClient } from '../client';
+import { Button, Separator } from './ui/primitives';
+
+export interface VaultSwitcherProps {
+  client: CounselClient;
+  vault: VaultManifest | null;
+  registry: VaultRegistry | null;
+  workspaceRoot: string;
+  onVaultUpdated: (manifest: VaultManifest) => void;
+  onRefreshRegistry: () => Promise<void>;
+}
+
+const KIND_META: Record<VaultKind, { label: string; className: string; Icon: typeof Building2 }> = {
+  company: { label: 'COMPANY', className: 'vault-kind-company', Icon: Building2 },
+  client: { label: 'CLIENT', className: 'vault-kind-client', Icon: Briefcase },
+  personal: { label: 'PERSONAL', className: 'vault-kind-personal', Icon: User },
+};
+
+const LOCALITY_LABEL: Record<MatterLocality, string> = {
+  local_only: 'Local Only',
+  enterprise_only: 'Enterprise Only',
+  standard: 'Standard',
+};
+
+export function VaultSwitcher({
+  client,
+  vault,
+  registry,
+  workspaceRoot,
+  onVaultUpdated,
+  onRefreshRegistry,
+}: VaultSwitcherProps) {
+  const [open, setOpen] = useState(false);
+  const [mode, setMode] = useState<'list' | 'settings' | 'create'>('list');
+  const [busy, setBusy] = useState(false);
+  const [notice, setNotice] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  // Settings form state
+  const [editName, setEditName] = useState('');
+  const [editKind, setEditKind] = useState<VaultKind>('personal');
+  const [editPrincipal, setEditPrincipal] = useState('');
+  const [editLocality, setEditLocality] = useState<MatterLocality>('standard');
+  const [editAutonomy, setEditAutonomy] = useState<AutonomyCeiling>('L2');
+  const [editScope, setEditScope] = useState<CredentialScope>('isolated');
+
+  // Create vault form state
+  const [newName, setNewName] = useState('');
+  const [newKind, setNewKind] = useState<VaultKind>('company');
+  const [newPrincipal, setNewPrincipal] = useState('');
+  const [newLocality, setNewLocality] = useState<MatterLocality>('local_only');
+  const [newScope, setNewScope] = useState<CredentialScope>('isolated');
+  const [newPath, setNewPath] = useState('');
+
+  const rootRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (!open) return;
+    const onPointerDown = (ev: MouseEvent) => {
+      if (rootRef.current && !rootRef.current.contains(ev.target as Node)) {
+        setOpen(false);
+      }
+    };
+    const onKeyDown = (ev: KeyboardEvent) => {
+      if (ev.key === 'Escape') setOpen(false);
+    };
+    document.addEventListener('mousedown', onPointerDown);
+    document.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', onPointerDown);
+      document.removeEventListener('keydown', onKeyDown);
+    };
+  }, [open]);
+
+  const activeKind: VaultKind = vault?.kind ?? 'personal';
+  const kindMeta = KIND_META[activeKind];
+  const KindIcon = kindMeta.Icon;
+  const activeName = vault?.name || workspaceRoot.split('/').pop() || 'Default Vault';
+  const activeLocality: MatterLocality = vault?.defaultLocality ?? 'standard';
+  const vaults = registry?.vaults ?? [];
+  const isDesktop = Boolean(window.counselDesktop?.switchVault);
+
+  function openSettingsView() {
+    setEditName(vault?.name ?? activeName);
+    setEditKind(vault?.kind ?? 'personal');
+    setEditPrincipal(vault?.principal ?? '');
+    setEditLocality(vault?.defaultLocality ?? 'standard');
+    setEditAutonomy(vault?.autonomyCeiling ?? 'L2');
+    setEditScope(vault?.credentialScope ?? 'isolated');
+    setError(null);
+    setNotice(null);
+    setMode('settings');
+  }
+
+  function openCreateView() {
+    setNewName('');
+    setNewKind('company');
+    setNewPrincipal('');
+    setNewLocality('local_only');
+    setNewScope('isolated');
+    setNewPath('');
+    setError(null);
+    setNotice(null);
+    setMode('create');
+  }
+
+  async function handleSwitchVault(vaultId: string) {
+    if (vault && vault.id === vaultId) {
+      setOpen(false);
+      return;
+    }
+    if (!window.counselDesktop?.switchVault) {
+      setError('Instant vault switching requires the Counsel OS desktop app or CLI (--vault).');
+      return;
+    }
+    setBusy(true);
+    setError(null);
+    try {
+      const res = await window.counselDesktop.switchVault(vaultId);
+      if (!res.ok) {
+        setError(res.error ?? 'Failed to switch vault.');
+      } else {
+        setOpen(false);
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleSaveSettings(ev: React.FormEvent) {
+    ev.preventDefault();
+    if (!editName.trim()) {
+      setError('Vault name is required.');
+      return;
+    }
+    setBusy(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const res = await client.call<{ manifest: VaultManifest }>('vault.update', {
+        name: editName.trim(),
+        kind: editKind,
+        principal: editPrincipal.trim() || null,
+        defaultLocality: editLocality,
+        autonomyCeiling: editAutonomy,
+        credentialScope: editScope,
+      });
+      onVaultUpdated(res.manifest);
+      await onRefreshRegistry();
+      setNotice('Vault settings saved to .counsel/vault.json.');
+      setMode('list');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleCreateVault(ev: React.FormEvent) {
+    ev.preventDefault();
+    if (!newName.trim()) {
+      setError('Vault name is required.');
+      return;
+    }
+    setBusy(true);
+    setError(null);
+    setNotice(null);
+    try {
+      if (window.counselDesktop?.createVault) {
+        const res = await window.counselDesktop.createVault({
+          name: newName.trim(),
+          kind: newKind,
+          ...(newPrincipal.trim() ? { principal: newPrincipal.trim() } : {}),
+          defaultLocality: newLocality,
+          credentialScope: newScope,
+          ...(newPath.trim() ? { path: newPath.trim() } : {}),
+          switchNow: true,
+        });
+        if (res.canceled) {
+          setBusy(false);
+          return;
+        }
+        if (!res.ok) {
+          setError(res.error ?? 'Could not create vault.');
+        } else {
+          setOpen(false);
+        }
+      } else {
+        if (!newPath.trim()) {
+          setError('Provide a folder path for the new vault.');
+          setBusy(false);
+          return;
+        }
+        await client.call('vault.create', {
+          name: newName.trim(),
+          kind: newKind,
+          path: newPath.trim(),
+          ...(newPrincipal.trim() ? { principal: newPrincipal.trim() } : {}),
+          defaultLocality: newLocality,
+          credentialScope: newScope,
+        });
+        await onRefreshRegistry();
+        setNotice(`Created ${newKind.toUpperCase()} vault "${newName.trim()}".`);
+        setMode('list');
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleExportVault() {
+    setBusy(true);
+    setError(null);
+    setNotice(null);
+    try {
+      if (window.counselDesktop?.exportVault) {
+        const res = await window.counselDesktop.exportVault();
+        if (res.canceled) {
+          setBusy(false);
+          return;
+        }
+        if (!res.ok) {
+          setError(res.error ?? 'Vault export failed.');
+        } else {
+          setNotice(
+            `Exported ${res.fileName ?? 'vault archive'} (${res.fileCount ?? 0} files, SHA-256 verified, zero secrets).`,
+          );
+        }
+      } else {
+        const { blob, fileName } = await client.exportVaultZip();
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = fileName;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        URL.revokeObjectURL(url);
+        setNotice(`Downloaded sanitized archive ${fileName} (zero secrets or state.db).`);
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <div className="vault-switcher" ref={rootRef}>
+      <button
+        type="button"
+        className="vault-pill"
+        aria-label={`Active vault: ${activeName} (${kindMeta.label}, ${LOCALITY_LABEL[activeLocality]})`}
+        aria-expanded={open}
+        title={[
+          `${kindMeta.label} Vault: ${activeName}`,
+          vault?.principal ? `Principal: ${vault.principal}` : null,
+          `Privacy floor: ${LOCALITY_LABEL[activeLocality]}`,
+          `Credentials: ${vault?.credentialScope === 'shared_local_only' ? 'Shared local keys' : 'Strictly isolated'}`,
+          workspaceRoot ? `Folder: ${workspaceRoot}` : null,
+        ]
+          .filter(Boolean)
+          .join('\n')}
+        onClick={() => {
+          const next = !open;
+          setOpen(next);
+          if (next) {
+            setMode('list');
+            setError(null);
+            setNotice(null);
+            void onRefreshRegistry();
+          }
+        }}
+      >
+        <span className={`vault-kind-badge ${kindMeta.className}`}>
+          <KindIcon size={11} strokeWidth={2.2} />
+          {kindMeta.label}
+        </span>
+        <span className="vault-pill-name">{activeName}</span>
+        {activeLocality === 'local_only' && (
+          <span className="vault-locality-lock vault-locality-local" title="Vault privacy floor: Local Only">
+            <Lock size={10.5} strokeWidth={2.2} />
+            LOCAL
+          </span>
+        )}
+        {activeLocality === 'enterprise_only' && (
+          <span className="vault-locality-lock vault-locality-enterprise" title="Vault privacy floor: Enterprise Only">
+            <Shield size={10.5} strokeWidth={2.2} />
+            ENTERPRISE
+          </span>
+        )}
+        <ChevronDown size={13} className="vault-pill-chevron" />
+      </button>
+
+      {open && (
+        <div className="vault-popover" role="dialog" aria-label="Sovereign Vault Switcher">
+          {mode === 'list' && (
+            <>
+              <div className="vault-popover-header">
+                <div style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0 }}>
+                  <span className={`vault-kind-badge ${kindMeta.className}`}>
+                    <KindIcon size={11} strokeWidth={2.2} />
+                    {kindMeta.label}
+                  </span>
+                  <strong className="vault-popover-title">{activeName}</strong>
+                </div>
+                <button
+                  type="button"
+                  className="ui-icon-btn"
+                  title="Vault settings"
+                  aria-label="Vault settings"
+                  onClick={openSettingsView}
+                >
+                  <Settings2 size={14} />
+                </button>
+              </div>
+
+              <div className="vault-meta-grid">
+                <div>
+                  <span className="vault-meta-label">Privacy floor</span>
+                  <span className="vault-meta-val">{LOCALITY_LABEL[activeLocality]}</span>
+                </div>
+                <div>
+                  <span className="vault-meta-label">Autonomy</span>
+                  <span className="vault-meta-val">{vault?.autonomyCeiling ?? 'L2'}</span>
+                </div>
+                <div>
+                  <span className="vault-meta-label">Credentials</span>
+                  <span className="vault-meta-val">
+                    {vault?.credentialScope === 'shared_local_only' ? 'Shared Local' : 'Isolated'}
+                  </span>
+                </div>
+              </div>
+              {vault?.principal && (
+                <div className="muted" style={{ fontSize: 12 }}>
+                  Principal: <strong>{vault.principal}</strong>
+                </div>
+              )}
+
+              {error && <div className="vault-alert vault-alert-error">{error}</div>}
+              {notice && <div className="vault-alert vault-alert-ok">{notice}</div>}
+
+              {vaults.length > 0 && (
+                <>
+                  <Separator />
+                  <div className="vault-list-label">Sovereign Vaults</div>
+                  <div className="vault-list">
+                    {vaults.map(v => {
+                      const km = KIND_META[v.kind];
+                      const Icon = km.Icon;
+                      const isActive = vault?.id === v.id;
+                      return (
+                        <button
+                          key={v.id}
+                          type="button"
+                          disabled={busy || (!isDesktop && !isActive)}
+                          className={`vault-list-item ${isActive ? 'active' : ''}`}
+                          title={v.path}
+                          onClick={() => void handleSwitchVault(v.id)}
+                        >
+                          <span className={`vault-kind-badge ${km.className}`}>
+                            <Icon size={10} strokeWidth={2.2} />
+                            {km.label}
+                          </span>
+                          <span className="vault-list-item-name">{v.name}</span>
+                          {v.defaultLocality === 'local_only' && (
+                            <Lock size={11} className="vault-list-lock" aria-label="Local Only" />
+                          )}
+                          {v.defaultLocality === 'enterprise_only' && (
+                            <Shield size={11} className="vault-list-lock" aria-label="Enterprise Only" />
+                          )}
+                          {isActive && <Check size={13} style={{ color: 'var(--forest)', flexShrink: 0 }} />}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </>
+              )}
+
+              <Separator />
+              <div className="vault-actions">
+                <Button size="sm" variant="secondary" disabled={busy} onClick={openCreateView}>
+                  <Plus size={12} />
+                  New Vault
+                </Button>
+                <Button size="sm" variant="secondary" disabled={busy} onClick={() => void handleExportVault()}>
+                  <Download size={12} />
+                  Export Clean ZIP
+                </Button>
+                {window.counselDesktop?.switchWorkspace && (
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    disabled={busy}
+                    onClick={() => {
+                      setOpen(false);
+                      void window.counselDesktop?.switchWorkspace();
+                    }}
+                  >
+                    <FolderOpen size={12} />
+                    Open Folder…
+                  </Button>
+                )}
+              </div>
+            </>
+          )}
+
+          {mode === 'settings' && (
+            <form className="vault-form" onSubmit={ev => void handleSaveSettings(ev)}>
+              <div className="vault-popover-header">
+                <strong className="vault-popover-title">Vault Settings</strong>
+                <Button size="sm" variant="ghost" type="button" onClick={() => setMode('list')}>
+                  Back
+                </Button>
+              </div>
+              {error && <div className="vault-alert vault-alert-error">{error}</div>}
+              <label className="ui-field">
+                <span className="vault-meta-label">Vault Name</span>
+                <input
+                  className="ui-input"
+                  value={editName}
+                  onChange={e => setEditName(e.target.value)}
+                  placeholder="e.g. Acme Legal Vault"
+                />
+              </label>
+              <label className="ui-field">
+                <span className="vault-meta-label">Vault Kind</span>
+                <select className="ui-input" value={editKind} onChange={e => setEditKind(e.target.value as VaultKind)}>
+                  <option value="company">COMPANY (Organization / In-House)</option>
+                  <option value="client">CLIENT (Outside Client Matter Vault)</option>
+                  <option value="personal">PERSONAL (Individual / Family)</option>
+                </select>
+              </label>
+              <label className="ui-field">
+                <span className="vault-meta-label">Legal Principal (optional)</span>
+                <input
+                  className="ui-input"
+                  value={editPrincipal}
+                  onChange={e => setEditPrincipal(e.target.value)}
+                  placeholder="e.g. Acme Corp."
+                />
+              </label>
+              <label className="ui-field">
+                <span className="vault-meta-label">Privacy Floor (defaultLocality)</span>
+                <select
+                  className="ui-input"
+                  value={editLocality}
+                  onChange={e => setEditLocality(e.target.value as MatterLocality)}
+                >
+                  <option value="local_only">Local Only (zero cloud egress)</option>
+                  <option value="enterprise_only">Enterprise Only (local + enterprise clouds)</option>
+                  <option value="standard">Standard (all configured providers)</option>
+                </select>
+              </label>
+              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8 }}>
+                <label className="ui-field">
+                  <span className="vault-meta-label">Autonomy Ceiling</span>
+                  <select
+                    className="ui-input"
+                    value={editAutonomy}
+                    onChange={e => setEditAutonomy(e.target.value as AutonomyCeiling)}
+                  >
+                    <option value="L1">L1 — Assisted</option>
+                    <option value="L2">L2 — Supervised</option>
+                    <option value="L3">L3 — Bounded</option>
+                  </select>
+                </label>
+                <label className="ui-field">
+                  <span className="vault-meta-label">Credentials</span>
+                  <select
+                    className="ui-input"
+                    value={editScope}
+                    onChange={e => setEditScope(e.target.value as CredentialScope)}
+                  >
+                    <option value="isolated">Strictly Isolated</option>
+                    <option value="shared_local_only">Shared Local Keys</option>
+                  </select>
+                </label>
+              </div>
+              <div className="muted" style={{ fontSize: 11.5 }}>
+                OAuth tokens (Drive / M365) and external MCP credentials are always strictly isolated per vault.
+              </div>
+              <Button variant="primary" size="sm" type="submit" disabled={busy}>
+                Save Vault Policy
+              </Button>
+            </form>
+          )}
+
+          {mode === 'create' && (
+            <form className="vault-form" onSubmit={ev => void handleCreateVault(ev)}>
+              <div className="vault-popover-header">
+                <strong className="vault-popover-title">New Sovereign Vault</strong>
+                <Button size="sm" variant="ghost" type="button" onClick={() => setMode('list')}>
+                  Back
+                </Button>
+              </div>
+              {error && <div className="vault-alert vault-alert-error">{error}</div>}
+              <label className="ui-field">
+                <span className="vault-meta-label">Vault Name</span>
+                <input
+                  className="ui-input"
+                  value={newName}
+                  onChange={e => setNewName(e.target.value)}
+                  placeholder="e.g. Northstar Client Vault"
+                />
+              </label>
+              <label className="ui-field">
+                <span className="vault-meta-label">Vault Kind</span>
+                <select className="ui-input" value={newKind} onChange={e => setNewKind(e.target.value as VaultKind)}>
+                  <option value="company">COMPANY</option>
+                  <option value="client">CLIENT</option>
+                  <option value="personal">PERSONAL</option>
+                </select>
+              </label>
+              <label className="ui-field">
+                <span className="vault-meta-label">Principal (optional)</span>
+                <input
+                  className="ui-input"
+                  value={newPrincipal}
+                  onChange={e => setNewPrincipal(e.target.value)}
+                  placeholder="Entity or person represented"
+                />
+              </label>
+              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8 }}>
+                <label className="ui-field">
+                  <span className="vault-meta-label">Privacy Floor</span>
+                  <select
+                    className="ui-input"
+                    value={newLocality}
+                    onChange={e => setNewLocality(e.target.value as MatterLocality)}
+                  >
+                    <option value="local_only">Local Only</option>
+                    <option value="enterprise_only">Enterprise Only</option>
+                    <option value="standard">Standard</option>
+                  </select>
+                </label>
+                <label className="ui-field">
+                  <span className="vault-meta-label">Credentials</span>
+                  <select
+                    className="ui-input"
+                    value={newScope}
+                    onChange={e => setNewScope(e.target.value as CredentialScope)}
+                  >
+                    <option value="isolated">Strictly Isolated</option>
+                    <option value="shared_local_only">Shared Local Keys</option>
+                  </select>
+                </label>
+              </div>
+              {!isDesktop && (
+                <label className="ui-field">
+                  <span className="vault-meta-label">Folder Path</span>
+                  <input
+                    className="ui-input"
+                    value={newPath}
+                    onChange={e => setNewPath(e.target.value)}
+                    placeholder="/path/to/vault-folder"
+                  />
+                </label>
+              )}
+              <Button variant="primary" size="sm" type="submit" disabled={busy}>
+                {isDesktop ? 'Choose Folder & Create Vault' : 'Create Vault'}
+              </Button>
+            </form>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}

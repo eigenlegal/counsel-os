@@ -157,11 +157,12 @@ export function resolveMatterPolicyLive(
       const parsedLoc = MatterLocality.safeParse(frontmatter['locality']);
       const staysLocal =
         frontmatter['stays_local'] === true || String(frontmatter['stays_local']).toLowerCase() === 'true';
-      const diskLoc: MatterLocality = staysLocal
+      const rawDiskLoc: MatterLocality = staysLocal
         ? 'local_only'
         : parsedLoc.success
           ? parsedLoc.data
           : workspaceDefault;
+      const diskLoc = stricterLocality(rawDiskLoc, workspaceDefault);
       locality = locality === null ? diskLoc : stricterLocality(locality, diskLoc);
       const modeRaw = String(frontmatter['interaction_mode'] ?? frontmatter['interactionMode'] ?? '');
       if (modeRaw === 'advisory') interactionMode = 'advisory';

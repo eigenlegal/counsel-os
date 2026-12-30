@@ -29,6 +29,8 @@ import type {
   InteractionMode,
   MatterLocality,
   ProviderCapabilityReport,
+  VaultManifest,
+  VaultRegistry,
 } from '@counsel-os/contracts';
 import { CounselClient, type ConnectionStatus } from './client';
 import {
@@ -49,6 +51,7 @@ import { MarkdownContent, RedlinePreview } from './components/RichText';
 import { InlineLegalCard } from './components/InlineCards';
 import { ModelBenchmarks } from './components/ModelBenchmarks';
 import { OnboardingWizard } from './components/OnboardingWizard';
+import { VaultSwitcher } from './components/VaultSwitcher';
 import { buildPracticeMarkdown, PRACTICE_TEMPLATES, type PracticeTemplate } from './components/practiceTemplates';
 import {
   adjustVoiceSessionForManualEdit,
@@ -380,6 +383,8 @@ export function App({ client }: { client: CounselClient }) {
   const onboardingCheckedRef = useRef(false);
 
   const [workspaceRoot, setWorkspaceRoot] = useState<string>(client.conn.workspaceRoot ?? '');
+  const [vaultManifest, setVaultManifest] = useState<VaultManifest | null>(null);
+  const [vaultRegistry, setVaultRegistry] = useState<VaultRegistry | null>(null);
   const [secretStorage, setSecretStorage] = useState<'keychain' | 'libsecret' | 'file'>('keychain');
   const [surface, setSurface] = useState<ActiveSurface>('matter');
   const [studioOpen, setStudioOpen] = useState(false);
@@ -539,8 +544,14 @@ export function App({ client }: { client: CounselClient }) {
 
   const hasLocalModel = useMemo(() => providers.some(p => p.locality === 'local'), [providers]);
 
-  const effectiveMatterLocality: MatterLocality =
-    surface === 'matter' && activeMatter ? activeMatter.locality : 'standard';
+  const vaultFloorLocality: MatterLocality = vaultManifest?.defaultLocality ?? 'standard';
+  const effectiveMatterLocality: MatterLocality = useMemo(() => {
+    const rank: Record<MatterLocality, number> = { standard: 0, enterprise_only: 1, local_only: 2 };
+    if (surface === 'matter' && activeMatter) {
+      return rank[activeMatter.locality] >= rank[vaultFloorLocality] ? activeMatter.locality : vaultFloorLocality;
+    }
+    return vaultFloorLocality;
+  }, [surface, activeMatter, vaultFloorLocality]);
 
   // Filter selectable models to those permitted by the active matter's privacy policy (H5 / Fable #1).
   const allowedProvidersForMatter = useMemo(
@@ -624,12 +635,24 @@ export function App({ client }: { client: CounselClient }) {
     setPendingPolicyConfirm(null);
   }
 
+  async function refreshVaultRegistry() {
+    try {
+      const reg = window.counselDesktop?.listVaults
+        ? await window.counselDesktop.listVaults()
+        : await client.call<VaultRegistry>('vault.list');
+      setVaultRegistry(reg);
+    } catch {
+      /* non-fatal */
+    }
+  }
+
   async function refreshAll() {
     const [info, mList, aList, cList, probe] = await Promise.all([
       client.call<{
         workspaceRoot?: string;
         secretStorage?: 'keychain' | 'libsecret' | 'file';
         defaultProviderId?: string | null;
+        vault?: VaultManifest;
         providers: ProviderInfo[];
       }>('workspace.info'),
       client.call<MatterSummary[]>('matters.list'),
@@ -638,7 +661,9 @@ export function App({ client }: { client: CounselClient }) {
       client.call<ProviderCapabilityReport[]>('providers.probe').catch(() => [] as ProviderCapabilityReport[]),
     ]);
     if (info.workspaceRoot) setWorkspaceRoot(info.workspaceRoot);
+    if (info.vault) setVaultManifest(info.vault);
     if (info.secretStorage) setSecretStorage(info.secretStorage);
+    void refreshVaultRegistry();
     setProviders(info.providers);
     setDefaultProviderId(info.defaultProviderId ?? info.providers[0]?.id ?? null);
     setProbeReports(probe);
@@ -918,6 +943,12 @@ export function App({ client }: { client: CounselClient }) {
         if (pu?.defaultProviderId) {
           setDefaultProviderId(pu.defaultProviderId);
           setSelectedProvider(pu.defaultProviderId);
+        }
+      } else if (notif.event === 'vault.updated') {
+        const vu = notif.payload as { manifest?: VaultManifest };
+        if (vu?.manifest) {
+          setVaultManifest(vu.manifest);
+          void refreshVaultRegistry();
         }
       } else if (notif.event === 'matter.wordEdited') {
         const we = notif.payload as { matterId?: string; path?: string };
@@ -1791,6 +1822,17 @@ export function App({ client }: { client: CounselClient }) {
             <Scale size={14} strokeWidth={1.85} />
           </span>
           <span>Counsel OS</span>
+          <VaultSwitcher
+            client={client}
+            vault={vaultManifest}
+            registry={vaultRegistry}
+            workspaceRoot={workspaceRoot}
+            onVaultUpdated={next => {
+              setVaultManifest(next);
+              void refreshAll();
+            }}
+            onRefreshRegistry={refreshVaultRegistry}
+          />
           {/* Only show engine connection badge when connecting/reconnecting/offline so it never reads as a privacy badge next to cloud models */}
           {showStatusBadge && (
             <Badge tone={connStatus === 'reconnecting' ? 'warning' : 'neutral'} dot>
