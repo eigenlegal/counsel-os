@@ -34,6 +34,18 @@ export const VendorModel = z.object({
 });
 export type VendorModel = z.infer<typeof VendorModel>;
 
+export const ReasoningEffort = z.enum(['default', 'low', 'medium', 'high']);
+export type ReasoningEffort = z.infer<typeof ReasoningEffort>;
+
+export const LiveModelsResult = z.object({
+  vendor: z.string(),
+  models: z.array(VendorModel),
+  source: z.enum(['live', 'curated']),
+  warning: z.string().optional(),
+  authError: z.boolean().optional(),
+});
+export type LiveModelsResult = z.infer<typeof LiveModelsResult>;
+
 export const ProviderCapabilities = z.object({
   tools: z.boolean(),
   caching: z.boolean(),

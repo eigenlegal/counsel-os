@@ -1147,4 +1147,166 @@ describe('@counsel-os/daemon', () => {
     expect(s2b.after).toBe(0);
     expect(s2b.abortedInFlight).toBe(true);
   });
+
+  test('providers.listModels live discovery, custom model configuration, and persisted vault + per-chat reasoning effort', async () => {
+    const wsRoot = mkdtempSync(join(tmpdir(), 'counsel-v2-daemon-models-'));
+    const homeRoot = `${wsRoot}-home`;
+    const env = { ...process.env, COUNSEL_OS_HOME: homeRoot };
+    const store = memoryStore();
+
+    // Local mock OpenAI-compatible /models server to verify real daemon HTTP discovery end-to-end
+    const mockServer = Bun.serve({
+      port: 0,
+      hostname: '127.0.0.1',
+      fetch(req) {
+        const url = new URL(req.url);
+        if (url.pathname === '/v1/models') {
+          if (req.headers.get('authorization') !== 'Bearer sk-vault-live-key') {
+            return new Response('unauthorized', { status: 401 });
+          }
+          return Response.json({
+            data: [
+              { id: 'gpt-5.4-preview', created: 1775000000 },
+              { id: 'o4-mini', created: 1765000000 },
+              { id: 'text-embedding-3-small', created: 1760000000 },
+              { id: 'whisper-1', created: 1750000000 },
+              { id: 'dall-e-3', created: 1740000000 },
+            ],
+          });
+        }
+        return new Response('not found', { status: 404 });
+      },
+    });
+
+    createVault(
+      {
+        path: wsRoot,
+        id: 'models-test-vault',
+        name: 'Models Test Vault',
+        kind: 'company',
+        defaultLocality: 'standard',
+        credentialScope: 'isolated',
+      },
+      env,
+    );
+
+    const fakeDriver = new FakeDriver([{ text: 'Turn 1' }, { text: 'Turn 2' }, { text: 'Turn 3' }], {
+      id: 'fake/default',
+    });
+
+    let d1 = await startDaemon({
+      workspaceRoot: wsRoot,
+      drivers: [fakeDriver],
+      defaultProviderId: fakeDriver.id,
+      secrets: store,
+      env,
+    });
+
+    const makeRpc = (daemon: typeof d1) => async <T = Record<string, unknown>>(method: string, params?: unknown) =>
+      (await (await fetch(`${daemon.url}/rpc`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${daemon.token}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ id: crypto.randomUUID(), method, params }),
+      })).json()) as { ok: boolean; result?: T; message?: string };
+
+    try {
+      const rpc = makeRpc(d1);
+      const mockBase = `http://127.0.0.1:${mockServer.port}/v1`;
+
+      // 1. Live model discovery with explicit unsaved API key filters out embeddings/audio/image
+      const liveRes = await rpc<{
+        vendor: string;
+        source: string;
+        models: Array<{ id: string }>;
+      }>('providers.listModels', {
+        vendor: 'openai',
+        apiKey: 'sk-vault-live-key',
+        baseURL: mockBase,
+      });
+      expect(liveRes.ok).toBe(true);
+      expect(liveRes.result?.source).toBe('live');
+      expect(liveRes.result?.models.map(m => m.id)).toEqual(['gpt-5.4-preview', 'o4-mini']);
+
+      // 2. Custom model ID can be configured directly via providers.configure
+      const cfgCustom = await rpc<{ id: string }>('providers.configure', {
+        id: 'openai/my-custom-legal-model-v2',
+        apiKey: 'sk-vault-live-key',
+        baseURL: mockBase,
+        makeDefault: false,
+      });
+      expect(cfgCustom.ok).toBe(true);
+      expect(cfgCustom.result?.id).toBe('openai/my-custom-legal-model-v2');
+
+      // 3. Vault default reasoning effort + per-thread reasoning effort persistence & dispatch
+      const infoBefore = await rpc<{ reasoningEffort: string }>('workspace.info');
+      expect(infoBefore.result?.reasoningEffort).toBe('default');
+
+      const setVaultHigh = await rpc<{ reasoningEffort: string; vaultReasoningEffort: string }>(
+        'providers.setReasoningEffort',
+        { reasoningEffort: 'high' },
+      );
+      expect(setVaultHigh.ok).toBe(true);
+      expect(setVaultHigh.result?.vaultReasoningEffort).toBe('high');
+
+      // Thread A inherits vault default 'high'
+      const thA = await rpc<{ id: string }>('threads.create', { title: 'Thread A' });
+      const runA = await rpc<{ runId: string }>('runs.start', {
+        threadId: thA.result!.id,
+        message: 'Analyze indemnity cap',
+        providerId: fakeDriver.id,
+      });
+      expect(runA.ok).toBe(true);
+      for (let i = 0; i < 60 && fakeDriver.recordedRequests.length < 1; i++) {
+        await new Promise(r => setTimeout(r, 15));
+      }
+      expect(fakeDriver.recordedRequests[0]?.reasoningEffort).toBe('high');
+
+      // Thread B sets per-chat 'low' without changing vault default
+      const thB = await rpc<{ id: string }>('threads.create', { title: 'Thread B' });
+      const setThreadLow = await rpc<{ reasoningEffort: string; vaultReasoningEffort: string }>(
+        'providers.setReasoningEffort',
+        { reasoningEffort: 'low', threadId: thB.result!.id, persistVaultDefault: false },
+      );
+      expect(setThreadLow.ok).toBe(true);
+      expect(setThreadLow.result?.vaultReasoningEffort).toBe('high');
+
+      const gotB = await rpc<{ thread: { reasoningEffort: string | null } }>('threads.get', {
+        id: thB.result!.id,
+      });
+      expect(gotB.result?.thread.reasoningEffort).toBe('low');
+
+      const runB = await rpc<{ runId: string }>('runs.start', {
+        threadId: thB.result!.id,
+        message: 'Quick summary',
+        providerId: fakeDriver.id,
+      });
+      expect(runB.ok).toBe(true);
+      for (let i = 0; i < 60 && fakeDriver.recordedRequests.length < 2; i++) {
+        await new Promise(r => setTimeout(r, 15));
+      }
+      expect(fakeDriver.recordedRequests[1]?.reasoningEffort).toBe('low');
+
+      // 4. Restart daemon and confirm vault default ('high') and thread override ('low') both persist!
+      await d1.stop();
+      d1 = await startDaemon({
+        workspaceRoot: wsRoot,
+        secrets: store,
+        env,
+      });
+      const rpc2 = makeRpc(d1);
+      const infoAfterRestart = await rpc2<{ reasoningEffort: string; providers: Array<{ id: string }> }>('workspace.info');
+      expect(infoAfterRestart.result?.reasoningEffort).toBe('high');
+      expect(infoAfterRestart.result?.providers.some(p => p.id === 'openai/my-custom-legal-model-v2')).toBe(true);
+
+      const gotBAfterRestart = await rpc2<{ thread: { reasoningEffort: string | null } }>('threads.get', {
+        id: thB.result!.id,
+      });
+      expect(gotBAfterRestart.result?.thread.reasoningEffort).toBe('low');
+    } finally {
+      await d1.stop();
+      mockServer.stop(true);
+      rmSync(wsRoot, { recursive: true, force: true });
+      rmSync(homeRoot, { recursive: true, force: true });
+    }
+  });
 });

@@ -5,6 +5,7 @@ import { dirname, extname, join } from 'node:path';
 import {
   InteractionMode,
   MatterLocality,
+  ReasoningEffort,
   type ApprovalKind,
   type ApprovalRequest,
   type ApprovalStatus,
@@ -32,6 +33,7 @@ export interface ThreadRecord {
   matterId: string | null;
   title: string;
   task: TaskId | null;
+  reasoningEffort?: ReasoningEffort | null;
   createdAt: string;
   updatedAt: string;
 }
@@ -141,6 +143,7 @@ CREATE TABLE IF NOT EXISTS threads (
   title TEXT NOT NULL DEFAULT 'New conversation',
   task TEXT,
   min_locality TEXT NOT NULL DEFAULT 'standard',
+  reasoning_effort TEXT,
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL
 );
@@ -301,6 +304,9 @@ export class StateDb {
     const threadCols = this.db.query(`PRAGMA table_info(threads)`).all() as Array<{ name: string }>;
     if (!threadCols.some(c => c.name === 'min_locality')) {
       this.db.exec(`ALTER TABLE threads ADD COLUMN min_locality TEXT NOT NULL DEFAULT 'standard'`);
+    }
+    if (!threadCols.some(c => c.name === 'reasoning_effort')) {
+      this.db.exec(`ALTER TABLE threads ADD COLUMN reasoning_effort TEXT`);
     }
     const eventCols = this.db.query(`PRAGMA table_info(thread_events)`).all() as Array<{ name: string }>;
     if (!eventCols.some(c => c.name === 'policy_locality')) {
@@ -537,23 +543,28 @@ export class StateDb {
 
   // ── Threads & Events ─────────────────────────────────────────────────────
 
-  createThread(input: { title?: string; matterId?: string; task?: TaskId } = {}): ThreadRecord {
+  createThread(input: { title?: string; matterId?: string; task?: TaskId; reasoningEffort?: ReasoningEffort } = {}): ThreadRecord {
     const id = randomUUID();
     const now = nowIso();
+    const effort = input.reasoningEffort ? ReasoningEffort.parse(input.reasoningEffort) : null;
     this.db
-      .query(`INSERT INTO threads (id, matter_id, title, task, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)`)
-      .run(id, input.matterId ?? null, input.title?.trim() || 'New conversation', input.task ?? null, now, now);
+      .query(
+        `INSERT INTO threads (id, matter_id, title, task, reasoning_effort, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(id, input.matterId ?? null, input.title?.trim() || 'New conversation', input.task ?? null, effort, now, now);
     return this.getThread(id)!;
   }
 
   getThread(id: string): ThreadRecord | null {
     const row = this.db.query(`SELECT * FROM threads WHERE id = ?`).get(id) as Record<string, unknown> | null;
     if (!row) return null;
+    const parsedEffort = ReasoningEffort.safeParse(row.reasoning_effort);
     return {
       id: String(row.id),
       matterId: (row.matter_id as string | null) ?? null,
       title: String(row.title),
       task: (row.task as TaskId | null) ?? null,
+      reasoningEffort: parsedEffort.success ? parsedEffort.data : null,
       createdAt: String(row.created_at),
       updatedAt: String(row.updated_at),
     };
@@ -563,14 +574,27 @@ export class StateDb {
     const rows = (matterId
       ? this.db.query(`SELECT * FROM threads WHERE matter_id = ? ORDER BY updated_at DESC`).all(matterId)
       : this.db.query(`SELECT * FROM threads ORDER BY updated_at DESC`).all()) as Array<Record<string, unknown>>;
-    return rows.map(row => ({
-      id: String(row.id),
-      matterId: (row.matter_id as string | null) ?? null,
-      title: String(row.title),
-      task: (row.task as TaskId | null) ?? null,
-      createdAt: String(row.created_at),
-      updatedAt: String(row.updated_at),
-    }));
+    return rows.map(row => {
+      const parsedEffort = ReasoningEffort.safeParse(row.reasoning_effort);
+      return {
+        id: String(row.id),
+        matterId: (row.matter_id as string | null) ?? null,
+        title: String(row.title),
+        task: (row.task as TaskId | null) ?? null,
+        reasoningEffort: parsedEffort.success ? parsedEffort.data : null,
+        createdAt: String(row.created_at),
+        updatedAt: String(row.updated_at),
+      };
+    });
+  }
+
+  setThreadReasoningEffort(threadId: string, effort: ReasoningEffort | null): ThreadRecord {
+    const parsed = effort === null ? null : ReasoningEffort.parse(effort);
+    const now = nowIso();
+    this.db.query(`UPDATE threads SET reasoning_effort = ?, updated_at = ? WHERE id = ?`).run(parsed, now, threadId);
+    const updated = this.getThread(threadId);
+    if (!updated) throw new Error(`unknown thread: ${threadId}`);
+    return updated;
   }
 
   appendEvent(

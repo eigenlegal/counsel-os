@@ -4,6 +4,7 @@ import { z } from 'zod';
 import {
   ConfiguredProviderEntry,
   ExternalMcpServerEntry,
+  ReasoningEffort,
   type ConfiguredProvider,
   type ExternalMcpServerConfig,
 } from '@counsel-os/contracts';
@@ -16,6 +17,7 @@ export type { ConfiguredProvider, ExternalMcpServerConfig };
 export const CounselConfigSchema = z.object({
   version: z.literal(2).default(2),
   defaultProvider: z.string().optional(),
+  reasoningEffort: ReasoningEffort.optional(),
   providers: z.array(ConfiguredProviderEntry).default([]),
   connectors: z.record(z.string(), z.boolean()).default({}),
   mcpServers: z.array(ExternalMcpServerEntry).default([]),
@@ -87,10 +89,12 @@ export function loadCounselConfig(env: NodeJS.ProcessEnv = process.env): Counsel
     typeof obj['defaultProvider'] === 'string' && obj['defaultProvider'].trim()
       ? obj['defaultProvider'].trim()
       : undefined;
+  const parsedEffort = ReasoningEffort.safeParse(obj['reasoningEffort']);
 
   return {
     version: 2,
     ...(defaultProvider ? { defaultProvider } : {}),
+    ...(parsedEffort.success ? { reasoningEffort: parsedEffort.data } : {}),
     providers,
     connectors,
     mcpServers,

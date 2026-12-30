@@ -1,5 +1,5 @@
 import type { ZodType } from 'zod';
-import type { ProviderCapabilities, RunEvent } from '@counsel-os/contracts';
+import type { ProviderCapabilities, ReasoningEffort, RunEvent } from '@counsel-os/contracts';
 
 export interface ToolDef<I = unknown, O = unknown> {
   name: string;
@@ -35,6 +35,7 @@ export interface TurnRequest {
   maxTokens?: number;
   maxToolSteps?: number;
   enableWebSearch?: boolean;
+  reasoningEffort?: ReasoningEffort;
   signal: AbortSignal;
 }
 

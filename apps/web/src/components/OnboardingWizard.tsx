@@ -9,11 +9,12 @@ import {
   FileText,
   Laptop,
   Lock,
+  RefreshCw,
   ShieldCheck,
   Sparkles,
   Upload,
 } from 'lucide-react';
-import type { MatterLocality, ProviderCapabilityReport } from '@counsel-os/contracts';
+import type { LiveModelsResult, MatterLocality, ProviderCapabilityReport, VendorModel } from '@counsel-os/contracts';
 import type { CounselClient } from '../client';
 import { PlaybookImportFlow, type PlaybookProviderOption } from './PlaybookImportFlow';
 import {
@@ -48,10 +49,7 @@ const SIMPLE_CLOUD_PROVIDERS = [
   {
     prefix: 'openai',
     name: 'OpenAI',
-    recommended: true,
-    model: 'gpt-5',
-    modelLabel: 'GPT-5',
-    tagline: 'Fast, reliable all-around contract review and redlining.',
+    tagline: 'General-purpose contract review, analysis, and redlining.',
     keyUrl: 'https://platform.openai.com/api-keys',
     keyPlaceholder: 'sk-...',
     steps: [
@@ -63,9 +61,6 @@ const SIMPLE_CLOUD_PROVIDERS = [
   {
     prefix: 'anthropic',
     name: 'Anthropic',
-    recommended: false,
-    model: 'claude-sonnet-4-5',
-    modelLabel: 'Claude Sonnet 4.5',
     tagline: 'Nuanced legal reasoning, prose drafting, and surgical markups.',
     keyUrl: 'https://console.anthropic.com/settings/keys',
     keyPlaceholder: 'sk-ant-...',
@@ -78,10 +73,7 @@ const SIMPLE_CLOUD_PROVIDERS = [
   {
     prefix: 'google',
     name: 'Google Gemini',
-    recommended: false,
-    model: 'gemini-2.5-pro',
-    modelLabel: 'Gemini 2.5 Pro',
-    tagline: '1M-token context window for massive closing sets and data rooms.',
+    tagline: 'Large context windows for extensive closing sets and data rooms.',
     keyUrl: 'https://aistudio.google.com/apikey',
     keyPlaceholder: 'AIza...',
     steps: [
@@ -91,6 +83,8 @@ const SIMPLE_CLOUD_PROVIDERS = [
     ],
   },
 ] as const;
+
+const CUSTOM_MODEL_SENTINEL = '__custom__';
 
 const ALLOWED_DROP_EXTS = new Set(['.docx', '.pdf', '.md', '.txt']);
 
@@ -126,6 +120,11 @@ export function OnboardingWizard({
   // Step 1: Cloud & Enterprise state (errors scoped to their own panel!)
   const [chosenCloud, setChosenCloud] = useState<'openai' | 'anthropic' | 'google'>('openai');
   const [apiKey, setApiKey] = useState('');
+  const [cloudModelSelect, setCloudModelSelect] = useState<string>('');
+  const [customCloudModel, setCustomCloudModel] = useState<string>('');
+  const [liveModelsByVendor, setLiveModelsByVendor] = useState<Record<string, LiveModelsResult>>({});
+  const [loadingCloudModels, setLoadingCloudModels] = useState(false);
+  const [verifiedKeySignature, setVerifiedKeySignature] = useState<string>('');
   const [connecting, setConnecting] = useState(false);
   const [localError, setLocalError] = useState('');
   const [cloudError, setCloudError] = useState('');
@@ -135,7 +134,7 @@ export function OnboardingWizard({
 
   // Enterprise / Advanced inside Disclosure
   const [entVendor, setEntVendor] = useState<'azure' | 'bedrock' | 'vertex' | 'openai-compatible'>('azure');
-  const [entModel, setEntModel] = useState('gpt-5');
+  const [entModel, setEntModel] = useState('');
   const [entKey, setEntKey] = useState('');
   const [entBaseUrl, setEntBaseUrl] = useState('');
   const [entResource, setEntResource] = useState('');
@@ -168,6 +167,30 @@ export function OnboardingWizard({
   }, [step]);
 
   const activeCloud = SIMPLE_CLOUD_PROVIDERS.find(p => p.prefix === chosenCloud)!;
+  const activeCloudReport = useMemo(
+    () => probeReports.find(r => r.vendor === chosenCloud) ?? null,
+    [probeReports, chosenCloud],
+  );
+  const activeCloudLive = liveModelsByVendor[chosenCloud] ?? null;
+  const cloudModelOptions: VendorModel[] = useMemo(() => {
+    if (activeCloudLive && activeCloudLive.models.length > 0) return activeCloudLive.models;
+    return activeCloudReport?.models ?? [];
+  }, [activeCloudLive, activeCloudReport]);
+
+  const effectiveCloudModel =
+    cloudModelSelect === CUSTOM_MODEL_SENTINEL ? customCloudModel.trim() : cloudModelSelect.trim();
+
+  // Keep selected model in sync with available models when switching vendors or after loading live models.
+  useEffect(() => {
+    if (cloudModelSelect === CUSTOM_MODEL_SENTINEL) return;
+    if (cloudModelSelect && cloudModelOptions.some(m => m.id === cloudModelSelect)) return;
+    if (cloudModelOptions[0]) {
+      setCloudModelSelect(cloudModelOptions[0].id);
+    } else {
+      setCloudModelSelect(CUSTOM_MODEL_SENTINEL);
+    }
+  }, [chosenCloud, cloudModelOptions, cloudModelSelect]);
+
   const activeTemplate = PRACTICE_TEMPLATES.find(t => t.id === selectedTemplateId) ?? PRACTICE_TEMPLATES[0]!;
 
   const storageDescription =
@@ -207,24 +230,69 @@ export function OnboardingWizard({
     }
   }
 
+  async function handleLoadCloudModels() {
+    const trimmedKey = apiKey.trim();
+    if (!trimmedKey && !activeCloudReport?.configured) {
+      setCloudError(`Paste your ${activeCloud.name} API key first to load live models.`);
+      return;
+    }
+    setLoadingCloudModels(true);
+    setCloudError('');
+    try {
+      const res = await client.call<LiveModelsResult>('providers.listModels', {
+        vendor: activeCloud.prefix,
+        ...(trimmedKey ? { apiKey: trimmedKey } : {}),
+      });
+      setLiveModelsByVendor(prev => ({ ...prev, [activeCloud.prefix]: res }));
+      if (res.authError) {
+        setCloudError(res.warning ?? `${activeCloud.name} rejected this API key.`);
+        return;
+      }
+      if (res.source === 'live') {
+        setVerifiedKeySignature(`${activeCloud.prefix}:${trimmedKey}`);
+      }
+      if (res.models.length > 0 && cloudModelSelect !== CUSTOM_MODEL_SENTINEL) {
+        if (!res.models.some(m => m.id === cloudModelSelect)) {
+          setCloudModelSelect(res.models[0]!.id);
+        }
+      }
+    } catch (err) {
+      setCloudError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setLoadingCloudModels(false);
+    }
+  }
+
   async function handleConnectCloud(e: React.FormEvent) {
     e.preventDefault();
-    if (!apiKey.trim()) {
+    const trimmedKey = apiKey.trim();
+    if (!trimmedKey && !activeCloudReport?.configured) {
       setCloudError(`Paste your ${activeCloud.name} API key to continue.`);
+      return;
+    }
+    if (!effectiveCloudModel) {
+      setCloudError('Choose a model or enter a custom model ID to continue.');
       return;
     }
     setConnecting(true);
     setCloudError('');
-    const fullId = `${activeCloud.prefix}/${activeCloud.model}`;
+    const fullId = `${activeCloud.prefix}/${effectiveCloudModel}`;
+    const sig = `${activeCloud.prefix}:${trimmedKey}`;
     try {
-      await client.call('providers.test', { id: fullId, apiKey: apiKey.trim() });
+      if (verifiedKeySignature !== sig) {
+        await client.call('providers.test', {
+          id: fullId,
+          ...(trimmedKey ? { apiKey: trimmedKey } : {}),
+        });
+      }
       const res = await client.call<{ id: string }>('providers.configure', {
         id: fullId,
-        apiKey: apiKey.trim(),
+        ...(trimmedKey ? { apiKey: trimmedKey } : {}),
         makeDefault: true,
       });
       setApiKey('');
-      setConnectedSummary(`${activeCloud.name} · ${activeCloud.modelLabel}`);
+      setVerifiedKeySignature('');
+      setConnectedSummary(`${activeCloud.name} · ${effectiveCloudModel}`);
       await onProviderConnected(res.id, false);
       setStep(2);
     } catch (err) {
@@ -391,6 +459,8 @@ export function OnboardingWizard({
         value={chosenCloud}
         onValueChange={v => {
           setChosenCloud(v as 'openai' | 'anthropic' | 'google');
+          setCloudModelSelect('');
+          setCustomCloudModel('');
           setCloudError('');
         }}
         aria-label="Choose a cloud AI provider"
@@ -400,11 +470,6 @@ export function OnboardingWizard({
           <RadioCard key={p.prefix} value={p.prefix} className="onboard-provider-card">
             <div className="onboard-card-title-row">
               <strong>{p.name}</strong>
-              {p.recommended ? (
-                <Badge tone="local">Recommended</Badge>
-              ) : (
-                <Badge tone="neutral">{p.modelLabel}</Badge>
-              )}
             </div>
             <p className="muted" style={{ margin: '6px 0 0', lineHeight: 1.45 }}>
               {p.tagline}
@@ -417,9 +482,7 @@ export function OnboardingWizard({
         <form onSubmit={handleConnectCloud} style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
           <div className="onboard-key-header">
             <div>
-              <strong>
-                Connect {activeCloud.name} ({activeCloud.modelLabel})
-              </strong>
+              <strong>Connect {activeCloud.name}</strong>
               <div className="muted" style={{ marginTop: 3 }}>
                 API keys are separate from a ChatGPT Plus or Claude Pro subscription and bill only for what you use.{' '}
                 {storageDescription}
@@ -440,21 +503,92 @@ export function OnboardingWizard({
             <label htmlFor="onboard-cloud-key" className="ui-label">
               {activeCloud.name} API Key
             </label>
-            <div style={{ display: 'flex', gap: 10 }}>
+            <div style={{ display: 'flex', gap: 8 }}>
               <input
                 id="onboard-cloud-key"
                 className="ui-input"
                 style={{ flex: 1 }}
                 type="password"
-                placeholder={`Paste your ${activeCloud.name} API key (${activeCloud.keyPlaceholder})`}
+                placeholder={
+                  activeCloudReport?.configured
+                    ? `Saved key detected (or paste a new ${activeCloud.name} key)`
+                    : `Paste your ${activeCloud.name} API key (${activeCloud.keyPlaceholder})`
+                }
                 value={apiKey}
                 onChange={e => setApiKey(e.target.value)}
               />
-              <Button variant="primary" size="lg" type="submit" disabled={connecting || !apiKey.trim()}>
-                {connecting ? 'Verifying…' : 'Verify & Connect'}
+              <Button
+                variant="secondary"
+                disabled={loadingCloudModels || (!apiKey.trim() && !activeCloudReport?.configured)}
+                onClick={() => void handleLoadCloudModels()}
+              >
+                <RefreshCw size={13} className={loadingCloudModels ? 'spin' : undefined} />
+                {loadingCloudModels ? 'Loading…' : 'Load Models'}
+              </Button>
+            </div>
+          </div>
+
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+              <label className="ui-label">Model</label>
+              {activeCloudLive ? (
+                <Badge tone={activeCloudLive.source === 'live' ? 'local' : 'neutral'}>
+                  {activeCloudLive.source === 'live'
+                    ? `Live · ${activeCloudLive.models.length} models`
+                    : 'Fallback list'}
+                </Badge>
+              ) : (
+                <span className="muted" style={{ fontSize: 11.5 }}>
+                  Click &ldquo;Load Models&rdquo; after pasting your key, or enter any model ID
+                </span>
+              )}
+            </div>
+
+            <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+              <SelectField
+                aria-label="Choose model"
+                value={cloudModelSelect}
+                onValueChange={v => {
+                  setCloudModelSelect(v);
+                  setCloudError('');
+                }}
+                options={[
+                  ...cloudModelOptions.map(m => ({ value: m.id, label: m.id })),
+                  { value: CUSTOM_MODEL_SENTINEL, label: 'Custom model ID…' },
+                ]}
+              />
+
+              {cloudModelSelect === CUSTOM_MODEL_SENTINEL && (
+                <input
+                  aria-label="Custom model ID"
+                  className="ui-input"
+                  style={{ flex: 1, minWidth: 180 }}
+                  placeholder="Enter exact model ID"
+                  value={customCloudModel}
+                  onChange={e => setCustomCloudModel(e.target.value)}
+                />
+              )}
+
+              <Button
+                variant="primary"
+                size="lg"
+                type="submit"
+                disabled={
+                  connecting ||
+                  !effectiveCloudModel ||
+                  (!apiKey.trim() && !activeCloudReport?.configured)
+                }
+              >
+                {connecting ? 'Connecting…' : 'Verify & Connect'}
                 <ArrowRight size={15} />
               </Button>
             </div>
+
+            {activeCloudLive?.warning && !activeCloudLive.authError && (
+              <div className="muted" style={{ fontSize: 12 }}>
+                {activeCloudLive.warning}
+              </div>
+            )}
           </div>
 
           {cloudError && (
@@ -572,7 +706,7 @@ export function OnboardingWizard({
             {detectedLocal ? (
               <Disclosure
                 title="Or connect a cloud model (OpenAI, Anthropic, Google)"
-                subtitle="Use GPT-5, Claude Sonnet 4.5, or Gemini 2.5 Pro for standard matters"
+                subtitle="Connect a cloud provider and choose any available model for standard matters"
               >
                 {cloudSetupBody}
               </Disclosure>
@@ -590,15 +724,8 @@ export function OnboardingWizard({
                     aria-label="Enterprise provider"
                     value={entVendor}
                     onValueChange={v => {
-                      const next = v as typeof entVendor;
-                      setEntVendor(next);
-                      setEntModel(
-                        next === 'bedrock'
-                          ? 'us.anthropic.claude-sonnet-4-5-v1:0'
-                          : next === 'vertex'
-                            ? 'gemini-2.5-pro'
-                            : 'gpt-5',
-                      );
+                      setEntVendor(v as typeof entVendor);
+                      setEntModel('');
                       setEntError('');
                     }}
                     options={[
@@ -612,7 +739,7 @@ export function OnboardingWizard({
                     aria-label="Deployment or model ID"
                     className="ui-input"
                     style={{ flex: 1 }}
-                    placeholder="Deployment / model ID"
+                    placeholder="Enter deployment or model ID"
                     value={entModel}
                     onChange={e => setEntModel(e.target.value)}
                   />

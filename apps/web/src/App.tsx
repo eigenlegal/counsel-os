@@ -16,6 +16,7 @@ import {
   Paperclip,
   Plug,
   Plus,
+  RefreshCw,
   Scale,
   Send,
   Settings2,
@@ -28,8 +29,10 @@ import type {
   ConnectorStatus,
   InlineCardKind,
   InteractionMode,
+  LiveModelsResult,
   MatterLocality,
   ProviderCapabilityReport,
+  ReasoningEffort,
   VaultManifest,
   VaultRegistry,
 } from '@counsel-os/contracts';
@@ -52,6 +55,7 @@ import { MarkdownContent, RedlinePreview } from './components/RichText';
 import { InlineLegalCard } from './components/InlineCards';
 import { ModelBenchmarks } from './components/ModelBenchmarks';
 import { OnboardingWizard } from './components/OnboardingWizard';
+import { HeaderModelPicker } from './components/HeaderModelPicker';
 import { LineDiffPreview } from './components/DiffPreview';
 import { PlaybookImportFlow, type PlaybookProviderOption } from './components/PlaybookImportFlow';
 import { VaultSwitcher } from './components/VaultSwitcher';
@@ -78,6 +82,7 @@ interface ThreadSummary {
   id: string;
   matterId: string | null;
   title: string;
+  reasoningEffort?: ReasoningEffort | null;
 }
 
 interface WorkspaceFile {
@@ -192,22 +197,21 @@ const VENDOR_PRESETS: Array<{
   prefix: string;
   label: string;
   group: 'hosted' | 'local' | 'enterprise';
-  defaultModel: string;
 }> = [
-  { prefix: 'openai', label: 'OpenAI', group: 'hosted', defaultModel: 'gpt-5' },
-  { prefix: 'anthropic', label: 'Anthropic', group: 'hosted', defaultModel: 'claude-sonnet-4-5' },
-  { prefix: 'google', label: 'Google Gemini', group: 'hosted', defaultModel: 'gemini-2.5-pro' },
-  { prefix: 'ollama', label: 'Ollama (Local)', group: 'local', defaultModel: 'qwen3:14b' },
-  { prefix: 'lmstudio', label: 'LM Studio (Local)', group: 'local', defaultModel: 'llama-3.3' },
-  { prefix: 'azure', label: 'Azure OpenAI (Enterprise)', group: 'enterprise', defaultModel: 'gpt-5' },
-  { prefix: 'bedrock', label: 'Amazon Bedrock (Enterprise)', group: 'enterprise', defaultModel: 'us.anthropic.claude-sonnet-4-5-v1:0' },
-  { prefix: 'vertex', label: 'Google Vertex AI (Enterprise)', group: 'enterprise', defaultModel: 'gemini-2.5-pro' },
-  { prefix: 'openrouter', label: 'OpenRouter', group: 'hosted', defaultModel: 'openai/gpt-5' },
-  { prefix: 'mistral', label: 'Mistral', group: 'hosted', defaultModel: 'mistral-large-latest' },
-  { prefix: 'groq', label: 'Groq', group: 'hosted', defaultModel: 'llama-3.3-70b-versatile' },
-  { prefix: 'xai', label: 'xAI', group: 'hosted', defaultModel: 'grok-4' },
-  { prefix: 'deepseek', label: 'DeepSeek', group: 'hosted', defaultModel: 'deepseek-chat' },
-  { prefix: 'openai-compatible', label: 'OpenAI-Compatible Server', group: 'hosted', defaultModel: 'custom-model' },
+  { prefix: 'openai', label: 'OpenAI', group: 'hosted' },
+  { prefix: 'anthropic', label: 'Anthropic', group: 'hosted' },
+  { prefix: 'google', label: 'Google Gemini', group: 'hosted' },
+  { prefix: 'ollama', label: 'Ollama (Local)', group: 'local' },
+  { prefix: 'lmstudio', label: 'LM Studio (Local)', group: 'local' },
+  { prefix: 'azure', label: 'Azure OpenAI (Enterprise)', group: 'enterprise' },
+  { prefix: 'bedrock', label: 'Amazon Bedrock (Enterprise)', group: 'enterprise' },
+  { prefix: 'vertex', label: 'Google Vertex AI (Enterprise)', group: 'enterprise' },
+  { prefix: 'openrouter', label: 'OpenRouter', group: 'hosted' },
+  { prefix: 'mistral', label: 'Mistral', group: 'hosted' },
+  { prefix: 'groq', label: 'Groq', group: 'hosted' },
+  { prefix: 'xai', label: 'xAI', group: 'hosted' },
+  { prefix: 'deepseek', label: 'DeepSeek', group: 'hosted' },
+  { prefix: 'openai-compatible', label: 'OpenAI-Compatible Server', group: 'hosted' },
 ];
 
 const PRIMARY_CONNECTOR_IDS = new Set(['ecfr', 'uscode', 'courtlistener', 'edgar', 'google_drive', 'microsoft_365']);
@@ -253,18 +257,17 @@ function friendlyToolName(raw: string): string {
   return TOOL_FRIENDLY_LABELS[raw] ?? raw.replace(/^mcp_[^_]+_/, '').replace(/_/g, ' ');
 }
 
+const REASONING_EFFORT_OPTIONS: Array<{ value: ReasoningEffort; label: string; shortLabel: string }> = [
+  { value: 'default', label: 'Default (Model decides)', shortLabel: 'Effort: Default' },
+  { value: 'low', label: 'Low (Faster, lighter reasoning)', shortLabel: 'Effort: Low' },
+  { value: 'medium', label: 'Medium (Balanced)', shortLabel: 'Effort: Medium' },
+  { value: 'high', label: 'High (Deep legal analysis)', shortLabel: 'Effort: High' },
+];
+
 function friendlyProviderLabel(p: { id: string; locality: string; capabilities?: { auth?: string } }): string {
   const modelPart = p.id.includes('/') ? p.id.slice(p.id.indexOf('/') + 1) : p.id;
   const loc = p.locality === 'local' ? 'Local' : ENTERPRISE_AUTHS.has(p.capabilities?.auth ?? '') ? 'Enterprise' : 'Cloud';
-  const map: Record<string, string> = {
-    'gpt-5': 'GPT-5',
-    'gpt-5-mini': 'GPT-5 mini',
-    'claude-sonnet-4-5': 'Claude Sonnet 4.5',
-    'claude-opus-4-5': 'Claude Opus 4.5',
-    'gemini-2.5-pro': 'Gemini 2.5 Pro',
-    'gemini-2.5-flash': 'Gemini 2.5 Flash',
-  };
-  return `${map[modelPart] ?? modelPart} · ${loc}`;
+  return `${modelPart} · ${loc}`;
 }
 
 function isProviderPermittedForMatter(p: ProviderInfo, locality: MatterLocality): boolean {
@@ -434,8 +437,13 @@ export function App({ client }: { client: CounselClient }) {
   const [providers, setProviders] = useState<ProviderInfo[]>([]);
   const [defaultProviderId, setDefaultProviderId] = useState<string | null>(null);
   const [selectedProvider, setSelectedProvider] = useState<string>('');
+  const [vaultReasoningEffort, setVaultReasoningEffort] = useState<ReasoningEffort>('default');
+  const [selectedReasoningEffort, setSelectedReasoningEffort] = useState<ReasoningEffort>('default');
+  const [effortSaveMsg, setEffortSaveMsg] = useState<string>('');
   const [modelsTab, setModelsTab] = useState<'setup' | 'benchmarks'>('setup');
   const [probeReports, setProbeReports] = useState<ProviderCapabilityReport[]>([]);
+  const [liveModelsByVendor, setLiveModelsByVendor] = useState<Record<string, LiveModelsResult>>({});
+  const [refreshingLiveModels, setRefreshingLiveModels] = useState(false);
   const [scoreboard, setScoreboard] = useState<ScoreboardRow[]>([]);
   const [mcpServers, setMcpServers] = useState<ExternalMcpServerItem[]>([]);
   const [mcpId, setMcpId] = useState('');
@@ -481,7 +489,7 @@ export function App({ client }: { client: CounselClient }) {
 
   // Structured Provider setup form (Models & Keys view)
   const [cfgVendor, setCfgVendor] = useState('openai');
-  const [cfgModel, setCfgModel] = useState('gpt-5');
+  const [cfgModel, setCfgModel] = useState('');
   const [cfgApiKey, setCfgApiKey] = useState('');
   const [cfgBaseUrl, setCfgBaseUrl] = useState('');
   const [cfgAzureResource, setCfgAzureResource] = useState('');
@@ -516,11 +524,13 @@ export function App({ client }: { client: CounselClient }) {
   // Refs for Practice dirty/loaded state so WS reconnect never overwrites an unsaved draft (H1)!
   const practiceLoadedRef = useRef(false);
   const practiceDirtyRef = useRef(false);
+  const vaultReasoningEffortRef = useRef<ReasoningEffort>('default');
   const touchIdPreviouslySupportedRef = useRef(false);
 
   const practiceDirty = practiceLoaded && practiceText !== savedPracticeText;
   practiceLoadedRef.current = practiceLoaded;
   practiceDirtyRef.current = practiceDirty;
+  vaultReasoningEffortRef.current = vaultReasoningEffort;
   activeMatterIdRef.current = activeMatterId;
   activeThreadIdRef.current = activeThreadId;
   surfaceRef.current = surface;
@@ -583,6 +593,11 @@ export function App({ client }: { client: CounselClient }) {
     () => probeReports.find(r => r.vendor === cfgVendor),
     [probeReports, cfgVendor],
   );
+  const currentVendorLive = liveModelsByVendor[cfgVendor] ?? null;
+  const currentVendorModels = useMemo(() => {
+    if (currentVendorLive && currentVendorLive.models.length > 0) return currentVendorLive.models;
+    return currentVendorReport?.models ?? [];
+  }, [currentVendorLive, currentVendorReport]);
 
   const detectedLocalProvider = useMemo(
     () => probeReports.find(r => r.locality === 'local' && r.configured && r.models.length > 0) ?? null,
@@ -661,6 +676,7 @@ export function App({ client }: { client: CounselClient }) {
         workspaceRoot?: string;
         secretStorage?: 'keychain' | 'libsecret' | 'file';
         defaultProviderId?: string | null;
+        reasoningEffort?: ReasoningEffort;
         vault?: VaultManifest;
         providers: ProviderInfo[];
       }>('workspace.info'),
@@ -675,6 +691,13 @@ export function App({ client }: { client: CounselClient }) {
     void refreshVaultRegistry();
     setProviders(info.providers);
     setDefaultProviderId(info.defaultProviderId ?? info.providers[0]?.id ?? null);
+    if (info.reasoningEffort) {
+      setVaultReasoningEffort(info.reasoningEffort);
+      vaultReasoningEffortRef.current = info.reasoningEffort;
+      if (!activeThreadIdRef.current) {
+        setSelectedReasoningEffort(info.reasoningEffort);
+      }
+    }
     setProbeReports(probe);
     setSelectedProvider(prev => {
       if (prev && info.providers.some(p => p.id === prev)) return prev;
@@ -735,9 +758,11 @@ export function App({ client }: { client: CounselClient }) {
   async function loadThreadEvents(threadId: string) {
     const seq = ++threadLoadSeqRef.current;
     const res = await client.call<{
+      thread?: ThreadSummary;
       events: Array<{ seq: number; type: string; payload: Record<string, unknown> }>;
     }>('threads.get', { id: threadId });
     if (seq !== threadLoadSeqRef.current || activeThreadIdRef.current !== threadId) return;
+    setSelectedReasoningEffort(res.thread?.reasoningEffort ?? vaultReasoningEffortRef.current);
     const persisted = eventsToChatItems(res.events);
     const liveStream = activeStreamsRef.current.get(threadId);
     if (!liveStream) {
@@ -781,7 +806,10 @@ export function App({ client }: { client: CounselClient }) {
     activeThreadIdRef.current = nextThread;
     setActiveThreadId(nextThread);
     if (nextThread) await loadThreadEvents(nextThread);
-    else setChatItems([]);
+    else {
+      setChatItems([]);
+      setSelectedReasoningEffort(vaultReasoningEffortRef.current);
+    }
   }
 
   async function loadGeneralThreads() {
@@ -794,7 +822,10 @@ export function App({ client }: { client: CounselClient }) {
     activeThreadIdRef.current = nextThread;
     setActiveThreadId(nextThread);
     if (nextThread) await loadThreadEvents(nextThread);
-    else setChatItems([]);
+    else {
+      setChatItems([]);
+      setSelectedReasoningEffort(vaultReasoningEffortRef.current);
+    }
   }
 
   useEffect(() => {
@@ -951,10 +982,22 @@ export function App({ client }: { client: CounselClient }) {
       } else if (notif.event === 'connector.updated') {
         setConnectors(notif.payload as ConnectorStatus[]);
       } else if (notif.event === 'providers.updated') {
-        const pu = notif.payload as { defaultProviderId?: string };
+        const pu = notif.payload as {
+          defaultProviderId?: string;
+          reasoningEffort?: ReasoningEffort;
+          threadId?: string;
+          threadReasoningEffort?: ReasoningEffort;
+        };
         if (pu?.defaultProviderId) {
           setDefaultProviderId(pu.defaultProviderId);
           setSelectedProvider(pu.defaultProviderId);
+        }
+        if (pu?.reasoningEffort) {
+          setVaultReasoningEffort(pu.reasoningEffort);
+          vaultReasoningEffortRef.current = pu.reasoningEffort;
+          if (!activeThreadIdRef.current || pu.threadId === activeThreadIdRef.current) {
+            setSelectedReasoningEffort(pu.threadReasoningEffort ?? pu.reasoningEffort);
+          }
         }
       } else if (notif.event === 'vault.updated') {
         const vu = notif.payload as { manifest?: VaultManifest };
@@ -1165,7 +1208,16 @@ export function App({ client }: { client: CounselClient }) {
         })
         .catch(err => setDocketError(err instanceof Error ? err.message : 'Could not load executed contracts portfolio.'));
     } else if (surface === 'models') {
-      void client.call<ProviderCapabilityReport[]>('providers.probe').then(setProbeReports).catch(() => {});
+      void client
+        .call<ProviderCapabilityReport[]>('providers.probe')
+        .then(reports => {
+          setProbeReports(reports);
+          const cur = reports.find(r => r.vendor === cfgVendor);
+          if (cur?.configured && !liveModelsByVendor[cfgVendor]) {
+            void handleRefreshVendorModels(cfgVendor, { baseURL: cur.baseURL });
+          }
+        })
+        .catch(() => {});
       void client
         .call<{ rows: ScoreboardRow[] }>('evals.scoreboard')
         .then(r => setScoreboard(r.rows))
@@ -1240,6 +1292,7 @@ export function App({ client }: { client: CounselClient }) {
         threadId,
         message,
         expectedMatterId,
+        reasoningEffort: selectedReasoningEffort,
         ...(chosenProvider ? { providerId: chosenProvider } : {}),
       });
       if (runId) {
@@ -1620,6 +1673,65 @@ export function App({ client }: { client: CounselClient }) {
     }
   }
 
+  async function handleRefreshVendorModels(vendor = cfgVendor, opts: { apiKey?: string; baseURL?: string } = {}) {
+    setRefreshingLiveModels(true);
+    try {
+      const res = await client.call<LiveModelsResult>('providers.listModels', {
+        vendor,
+        ...(opts.apiKey?.trim() ? { apiKey: opts.apiKey.trim() } : {}),
+        ...(opts.baseURL?.trim() ? { baseURL: opts.baseURL.trim() } : {}),
+      });
+      setLiveModelsByVendor(prev => ({ ...prev, [vendor]: res }));
+      if (res.authError && vendor === cfgVendor) {
+        setCfgError(true);
+        setCfgMessage(res.warning ?? 'Provider rejected API key.');
+      }
+      if (vendor === cfgVendor && res.models.length > 0 && !cfgModel.trim()) {
+        setCfgModel(res.models[0]!.id);
+      }
+    } catch (err) {
+      if (vendor === cfgVendor) {
+        setCfgError(true);
+        setCfgMessage(err instanceof Error ? err.message : String(err));
+      }
+    } finally {
+      setRefreshingLiveModels(false);
+    }
+  }
+
+  async function handleHeaderReasoningChange(next: ReasoningEffort) {
+    setSelectedReasoningEffort(next);
+    setVaultReasoningEffort(next);
+    vaultReasoningEffortRef.current = next;
+    try {
+      await client.call('providers.setReasoningEffort', {
+        reasoningEffort: next,
+        ...(activeThreadIdRef.current ? { threadId: activeThreadIdRef.current } : {}),
+        persistVaultDefault: true,
+      });
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  async function handleVaultReasoningChange(next: ReasoningEffort) {
+    setVaultReasoningEffort(next);
+    vaultReasoningEffortRef.current = next;
+    if (!activeThreadIdRef.current) {
+      setSelectedReasoningEffort(next);
+    }
+    setEffortSaveMsg('');
+    try {
+      await client.call('providers.setReasoningEffort', {
+        reasoningEffort: next,
+        persistVaultDefault: true,
+      });
+      setEffortSaveMsg(`Saved default reasoning effort: ${next}.`);
+    } catch (err) {
+      setEffortSaveMsg(err instanceof Error ? err.message : String(err));
+    }
+  }
+
   async function handleSaveProvider(e: React.FormEvent) {
     e.preventDefault();
     setCfgMessage('');
@@ -1672,6 +1784,7 @@ export function App({ client }: { client: CounselClient }) {
       );
       await refreshAll();
       setSelectedProvider(res.id);
+      void handleRefreshVendorModels(cfgVendor, { baseURL: cfgBaseUrl.trim() || undefined });
     } catch (err) {
       setCfgError(true);
       setCfgMessage(err instanceof Error ? err.message : String(err));
@@ -1836,6 +1949,7 @@ export function App({ client }: { client: CounselClient }) {
       const started = await client.call<{ batchId: string; total: number }>('runs.batch', {
         parentThreadId: threadId,
         expectedMatterId: targetMatterId,
+        reasoningEffort: selectedReasoningEffort,
         ...(chosenProvider ? { providerId: chosenProvider } : {}),
         items: slice.map(f => ({
           label: f.path.split('/').pop() ?? f.path,
@@ -1958,19 +2072,34 @@ export function App({ client }: { client: CounselClient }) {
           {!onboardingOpen && (
             <>
               {allowedProvidersForMatter.length > 0 ? (
-                <SelectField
-                  aria-label="Active AI model"
-                  value={
-                    allowedProvidersForMatter.some(p => p.id === selectedProvider)
-                      ? selectedProvider
-                      : allowedProvidersForMatter[0]!.id
-                  }
-                  onValueChange={setSelectedProvider}
-                  options={allowedProvidersForMatter.map(p => ({
-                    value: p.id,
-                    label: friendlyProviderLabel(p),
-                  }))}
-                />
+                <>
+                  <HeaderModelPicker
+                    client={client}
+                    selectedProvider={
+                      allowedProvidersForMatter.some(p => p.id === selectedProvider)
+                        ? selectedProvider
+                        : allowedProvidersForMatter[0]!.id
+                    }
+                    allowedProviders={allowedProvidersForMatter}
+                    probeReports={probeReports}
+                    effectiveLocality={effectiveMatterLocality}
+                    friendlyLabel={friendlyProviderLabel}
+                    onSelectProvider={setSelectedProvider}
+                    onProviderConfigured={async nextId => {
+                      await refreshAll();
+                      setSelectedProvider(nextId);
+                    }}
+                  />
+                  <SelectField
+                    aria-label="Reasoning effort"
+                    value={selectedReasoningEffort}
+                    onValueChange={v => void handleHeaderReasoningChange(v as ReasoningEffort)}
+                    options={REASONING_EFFORT_OPTIONS.map(o => ({
+                      value: o.value,
+                      label: o.shortLabel,
+                    }))}
+                  />
+                </>
               ) : (
                 <Button size="sm" variant="secondary" onClick={() => setOnboardingOpen(true)}>
                   {providers.length === 0 ? 'Connect AI Model' : 'Add Local Model'}
@@ -3723,40 +3852,74 @@ export function App({ client }: { client: CounselClient }) {
 
                 <Card>
                   <form style={{ display: 'flex', flexDirection: 'column', gap: 11 }} onSubmit={handleSaveProvider}>
-                    <strong>Add or Update a Model</strong>
+                    <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                        <strong>Add or Update a Model</strong>
+                        {currentVendorLive && (
+                          <Badge tone={currentVendorLive.source === 'live' ? 'local' : 'neutral'}>
+                            {currentVendorLive.source === 'live'
+                              ? `Live · ${currentVendorLive.models.length} models`
+                              : 'Fallback list'}
+                          </Badge>
+                        )}
+                      </div>
+                      <Button
+                        size="sm"
+                        variant="secondary"
+                        disabled={refreshingLiveModels}
+                        onClick={() =>
+                          void handleRefreshVendorModels(cfgVendor, {
+                            apiKey: cfgApiKey.trim() || undefined,
+                            baseURL: cfgBaseUrl.trim() || undefined,
+                          })
+                        }
+                      >
+                        <RefreshCw size={12} className={refreshingLiveModels ? 'spin' : undefined} />
+                        {refreshingLiveModels ? 'Refreshing…' : 'Refresh Models'}
+                      </Button>
+                    </div>
                     <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
                       <SelectField
                         aria-label="Provider Vendor"
                         value={cfgVendor}
                         onValueChange={nextVendor => {
                           setCfgVendor(nextVendor);
+                          const live = liveModelsByVendor[nextVendor];
                           const report = probeReports.find(r => r.vendor === nextVendor);
-                          const preset = VENDOR_PRESETS.find(v => v.prefix === nextVendor);
-                          setCfgModel(report?.models[0]?.id ?? preset?.defaultModel ?? '');
+                          setCfgModel(live?.models[0]?.id ?? report?.models[0]?.id ?? '');
                           setCfgBaseUrl(report?.baseURL ?? '');
                           setCfgMessage('');
+                          if (report?.configured && !live) {
+                            void handleRefreshVendorModels(nextVendor, { baseURL: report.baseURL });
+                          }
                         }}
                         options={VENDOR_PRESETS.map(v => ({ value: v.prefix, label: v.label }))}
                       />
 
-                      {currentVendorReport && currentVendorReport.models.length > 0 && (
+                      {currentVendorModels.length > 0 && (
                         <SelectField
-                          aria-label="Suggested Models"
-                          value={currentVendorReport.models.some(m => m.id === cfgModel) ? cfgModel : currentVendorReport.models[0]!.id}
+                          aria-label="Available Models"
+                          placeholder="Pick a model…"
+                          value={currentVendorModels.some(m => m.id === cfgModel) ? cfgModel : ''}
                           onValueChange={setCfgModel}
-                          options={currentVendorReport.models.map(m => ({ value: m.id, label: m.label ?? m.id }))}
+                          options={currentVendorModels.map(m => ({ value: m.id, label: m.id }))}
                         />
                       )}
 
                       <input
                         aria-label="Model ID"
                         className="ui-input"
-                        style={{ flex: 1 }}
-                        placeholder="Model ID"
+                        style={{ flex: 1, minWidth: 180 }}
+                        placeholder="Custom or selected model ID"
                         value={cfgModel}
                         onChange={e => setCfgModel(e.target.value)}
                       />
                     </div>
+                    {currentVendorLive?.warning && !currentVendorLive.authError && (
+                      <div className="muted" style={{ fontSize: 12 }}>
+                        {currentVendorLive.warning}
+                      </div>
+                    )}
 
                     {cfgVendor === 'azure' && (
                       <div style={{ display: 'flex', gap: 8 }}>
@@ -3865,6 +4028,28 @@ export function App({ client }: { client: CounselClient }) {
                       )}
                     </div>
                   </form>
+                </Card>
+
+                <Card style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12, flexWrap: 'wrap' }}>
+                    <div>
+                      <strong>Reasoning Effort</strong>
+                      <div className="muted" style={{ marginTop: 3 }}>
+                        Vault default reasoning depth for reasoning-capable models (OpenAI, Anthropic, Gemini, Bedrock, xAI, DeepSeek, Groq, OpenRouter). Safely ignored on models without reasoning controls.
+                      </div>
+                    </div>
+                    <SelectField
+                      aria-label="Vault default reasoning effort"
+                      value={vaultReasoningEffort}
+                      onValueChange={v => void handleVaultReasoningChange(v as ReasoningEffort)}
+                      options={REASONING_EFFORT_OPTIONS.map(o => ({ value: o.value, label: o.label }))}
+                    />
+                  </div>
+                  {effortSaveMsg && (
+                    <div className="muted" style={{ fontSize: 12, color: 'var(--forest)' }}>
+                      {effortSaveMsg}
+                    </div>
+                  )}
                 </Card>
 
                 {scoreboard.length > 0 && (

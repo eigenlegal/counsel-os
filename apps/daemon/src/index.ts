@@ -13,6 +13,7 @@ import {
   PlaybookImportConfig,
   PlaybookLocalityResolution,
   PrivacyViolationError,
+  ReasoningEffort,
   RpcRequest,
   TaskId,
   VaultActorIdentity,
@@ -113,6 +114,7 @@ import {
 import {
   createDirectDriver,
   createLoopbackNoProxyFetch,
+  discoverVendorModels,
   normalizeOllamaBaseURL,
   parseProviderId,
   probeProviders,
@@ -211,6 +213,7 @@ export function loadPersistedRuntimeConfig(
 ): {
   drivers: ProviderDriver[];
   defaultProviderId?: string;
+  reasoningEffort: ReasoningEffort;
   connectors: ConnectorRegistry;
   mcpManager: ExternalMcpManager;
 } {
@@ -219,6 +222,7 @@ export function loadPersistedRuntimeConfig(
 
   let providerEntries = globalCfg.providers;
   let defaultProviderCandidate = globalCfg.defaultProvider;
+  let reasoningEffort: ReasoningEffort = globalCfg.reasoningEffort ?? 'default';
   let connectorToggles = globalCfg.connectors;
   let mcpServers = globalCfg.mcpServers;
 
@@ -228,6 +232,7 @@ export function loadPersistedRuntimeConfig(
     if (vault.manifest.credentialScope === 'isolated') {
       providerEntries = vault.manifest.providers ?? [];
       defaultProviderCandidate = vault.manifest.defaultProvider;
+      reasoningEffort = vault.manifest.reasoningEffort ?? 'default';
     } else {
       const merged = new Map(globalCfg.providers.map(p => [p.id, p]));
       for (const vp of vault.manifest.providers ?? []) {
@@ -235,6 +240,7 @@ export function loadPersistedRuntimeConfig(
       }
       providerEntries = [...merged.values()];
       defaultProviderCandidate = vault.manifest.defaultProvider ?? globalCfg.defaultProvider;
+      reasoningEffort = vault.manifest.reasoningEffort ?? globalCfg.reasoningEffort ?? 'default';
     }
   }
 
@@ -284,6 +290,7 @@ export function loadPersistedRuntimeConfig(
     ...(defaultProviderCandidate && drivers.some(d => d.id === defaultProviderCandidate)
       ? { defaultProviderId: defaultProviderCandidate }
       : {}),
+    reasoningEffort,
     connectors,
     mcpManager,
   };
@@ -503,6 +510,7 @@ export async function dispatchRpc(
           mattersCount: engine.db.listMatters().length,
           pendingApprovals: engine.listApprovals('pending').length,
           defaultProviderId: engine.router.getDefaultId(),
+          reasoningEffort: engine.getReasoningEffort(),
           providers: engine.router.list().map(d => ({
             id: d.id,
             vendor: d.vendor,
@@ -565,6 +573,7 @@ export async function dispatchRpc(
             defaultActor: VaultActorIdentity.nullable().optional(),
             credentialScope: CredentialScope.optional(),
             defaultProvider: z.string().trim().min(1).nullable().optional(),
+            reasoningEffort: ReasoningEffort.optional(),
           })
           .parse(req.params);
 
@@ -596,6 +605,7 @@ export async function dispatchRpc(
             : patch.defaultProvider !== undefined
               ? { defaultProvider: patch.defaultProvider }
               : {}),
+          ...(patch.reasoningEffort !== undefined ? { reasoningEffort: patch.reasoningEffort } : {}),
           // When upgrading a legacy workspace directly to `isolated`, never copy global
           // providers or global MCP servers into the newly isolated vault manifest.
           ...(isolatingLegacy ? { providers: [], defaultProvider: undefined } : {}),
@@ -609,6 +619,9 @@ export async function dispatchRpc(
         vaultState.existsOnDisk = true;
         vaultState.corrupt = false;
         engine.setWorkspaceLocality(saved.defaultLocality);
+        if (patch.reasoningEffort !== undefined) {
+          engine.setReasoningEffort(saved.reasoningEffort ?? 'default');
+        }
 
         // Abort in-flight playbook imports whenever vault defaultLocality tightens
         // (playbook extraction invokes drivers directly outside engine.activeRuns).
@@ -641,6 +654,7 @@ export async function dispatchRpc(
           const nextEffectiveEnv = envForVault(env, vaultState);
           const rebuilt = loadPersistedRuntimeConfig(secrets, env, vaultState);
           engine.router.replaceAll(rebuilt.drivers, rebuilt.defaultProviderId ?? null);
+          engine.setReasoningEffort(rebuilt.reasoningEffort);
           connectors.reconfigure({
             env: nextEffectiveEnv,
             initialEnabled: saved.connectors,
@@ -944,7 +958,12 @@ export async function dispatchRpc(
 
       case 'threads.create': {
         const input = z
-          .object({ title: z.string().optional(), matterId: z.string().optional(), task: TaskId.optional() })
+          .object({
+            title: z.string().optional(),
+            matterId: z.string().optional(),
+            task: TaskId.optional(),
+            reasoningEffort: ReasoningEffort.optional(),
+          })
           .parse(req.params ?? {});
         return ok(engine.createThread(input));
       }
@@ -955,6 +974,7 @@ export async function dispatchRpc(
             threadId: z.string(),
             message: z.string().min(1),
             providerId: z.string().optional(),
+            reasoningEffort: ReasoningEffort.optional(),
             task: TaskId.optional(),
             expectedMatterId: z.string().nullable().optional(),
           })
@@ -1034,6 +1054,7 @@ export async function dispatchRpc(
               .min(1)
               .max(50),
             providerId: z.string().optional(),
+            reasoningEffort: ReasoningEffort.optional(),
             concurrency: z.number().int().min(1).max(8).optional(),
           })
           .parse(req.params);
@@ -1063,6 +1084,7 @@ export async function dispatchRpc(
               parentThreadId: input.parentThreadId,
               items: input.items,
               providerId: input.providerId,
+              reasoningEffort: input.reasoningEffort,
               concurrency: input.concurrency,
               signal: ac.signal,
               onItemComplete(item, completed, total) {
@@ -1457,6 +1479,66 @@ export async function dispatchRpc(
         engine.router.setDefault(id);
         broadcast({ event: 'providers.updated', payload: { defaultProviderId: id } });
         return ok({ defaultProviderId: id });
+      }
+
+      case 'providers.setReasoningEffort': {
+        const input = z
+          .object({
+            reasoningEffort: ReasoningEffort,
+            threadId: z.string().optional(),
+            persistVaultDefault: z.boolean().optional(),
+          })
+          .parse(req.params);
+        if (input.threadId) {
+          const thread = engine.db.getThread(input.threadId);
+          if (!thread) return fail('not_found', `unknown thread: ${input.threadId}`);
+          engine.db.setThreadReasoningEffort(input.threadId, input.reasoningEffort);
+        }
+        const shouldPersistVault = input.persistVaultDefault ?? !input.threadId;
+        if (shouldPersistVault) {
+          if (vaultState.existsOnDisk) {
+            vaultState.manifest = saveVaultManifest(engine.workspace.root, {
+              ...vaultState.manifest,
+              reasoningEffort: input.reasoningEffort,
+            });
+          } else {
+            const cfg = loadCounselConfig(env);
+            saveCounselConfig({ ...cfg, reasoningEffort: input.reasoningEffort }, env);
+          }
+          engine.setReasoningEffort(input.reasoningEffort);
+        }
+        broadcast({
+          event: 'providers.updated',
+          payload: {
+            reasoningEffort: engine.getReasoningEffort(),
+            ...(input.threadId ? { threadId: input.threadId, threadReasoningEffort: input.reasoningEffort } : {}),
+          },
+        });
+        return ok({
+          reasoningEffort: input.reasoningEffort,
+          vaultReasoningEffort: engine.getReasoningEffort(),
+          ...(input.threadId ? { threadId: input.threadId } : {}),
+        });
+      }
+
+      case 'providers.listModels': {
+        const input = z
+          .object({
+            vendor: z.string().trim().min(1),
+            apiKey: z.string().optional(),
+            baseURL: z.string().optional(),
+          })
+          .parse(req.params);
+        return ok(
+          await discoverVendorModels({
+            vendor: input.vendor,
+            apiKey: input.apiKey,
+            baseURL: input.baseURL,
+            secrets,
+            env: effectiveEnv,
+            isolated: vaultState.manifest.credentialScope === 'isolated',
+          }),
+        );
       }
 
       case 'providers.probe':
@@ -2562,6 +2644,7 @@ export async function startDaemon(opts: DaemonOptions): Promise<RunningDaemon> {
     workspaceRoot: opts.workspaceRoot,
     drivers: resolvedDrivers,
     defaultProviderId: resolvedDefaultProviderId,
+    defaultReasoningEffort: persisted.reasoningEffort,
     connectors,
     workspaceLocality: vaultState.manifest.defaultLocality,
     skipReconcileOnStart: true,
