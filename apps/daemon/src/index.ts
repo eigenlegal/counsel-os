@@ -87,6 +87,7 @@ import {
   sanitizeVaultManifest,
   saveCounselConfig,
   saveVaultManifest,
+  stripIsolatedVaultEnv,
   VaultAlreadyExistsError,
   writeFileAtomic,
   type LoadedVaultManifest,
@@ -157,43 +158,15 @@ interface WsData {
   authTimer?: ReturnType<typeof setTimeout>;
 }
 
-const ISOLATED_ENV_CREDENTIAL_KEYS: ReadonlySet<string> = new Set([
-  // Derive every hosted/enterprise provider key directly from VENDOR_CATALOG so names can never drift.
-  ...VENDOR_CATALOG.map(v => v.keyEnv).filter((k): k is string => Boolean(k)),
-  // Common provider/SDK aliases
-  'GEMINI_API_KEY',
-  'GOOGLE_API_KEY',
-  'AZURE_API_KEY',
-  // AWS Bedrock / SigV4 credentials and profile/region selectors
-  'AWS_ACCESS_KEY_ID',
-  'AWS_SECRET_ACCESS_KEY',
-  'AWS_SESSION_TOKEN',
-  'AWS_PROFILE',
-  'AWS_DEFAULT_PROFILE',
-  'AWS_SHARED_CREDENTIALS_FILE',
-  'AWS_CONFIG_FILE',
-  'AWS_WEB_IDENTITY_TOKEN_FILE',
-  'AWS_BEARER_TOKEN_BEDROCK',
-  'AWS_REGION',
-  'AWS_DEFAULT_REGION',
-  // Google Cloud / Vertex AI credentials and project selectors
-  'GOOGLE_APPLICATION_CREDENTIALS',
-  'GOOGLE_CLOUD_PROJECT',
-  'GCLOUD_PROJECT',
-  'CLOUDSDK_CORE_PROJECT',
-  'GOOGLE_VERTEX_API_KEY',
-  // Primary-law & web-search connector credentials
-  'COURTLISTENER_API_TOKEN',
-  'COURTLISTENER_TOKEN',
-  'BRAVE_API_KEY',
-  'TAVILY_API_KEY',
-  'EXA_API_KEY',
-  // Cloud OAuth client credentials (isolated vaults must configure their own vault-scoped OAuth apps)
-  'GOOGLE_OAUTH_CLIENT_ID',
-  'GOOGLE_OAUTH_CLIENT_SECRET',
-  'MICROSOFT_OAUTH_CLIENT_ID',
-  'MICROSOFT_OAUTH_CLIENT_SECRET',
-]);
+const CATALOG_KEY_ENVS: readonly string[] = VENDOR_CATALOG.map(v => v.keyEnv).filter((k): k is string => Boolean(k));
+const PROVIDER_EXTRA_SECRET_FIELDS = [
+  'apiKey',
+  'accessKeyId',
+  'secretAccessKey',
+  'sessionToken',
+  'credentialsJson',
+  'credentials',
+] as const;
 
 /**
  * Strips shared shell API-key env vars when a vault runs with `credentialScope === 'isolated'`
@@ -201,11 +174,7 @@ const ISOLATED_ENV_CREDENTIAL_KEYS: ReadonlySet<string> = new Set([
  */
 export function envForVault(env: NodeJS.ProcessEnv, vault?: LoadedVaultManifest): NodeJS.ProcessEnv {
   if (!vault || vault.manifest.credentialScope !== 'isolated') return env;
-  const filtered: NodeJS.ProcessEnv = {};
-  for (const [k, v] of Object.entries(env)) {
-    if (!ISOLATED_ENV_CREDENTIAL_KEYS.has(k)) filtered[k] = v;
-  }
-  return filtered;
+  return stripIsolatedVaultEnv(env, CATALOG_KEY_ENVS);
 }
 
 /**
@@ -252,12 +221,13 @@ export function loadPersistedRuntimeConfig(
   }
 
   const drivers: ProviderDriver[] = [];
+  const isolated = vault?.manifest.credentialScope === 'isolated';
   for (const entry of providerEntries) {
     try {
       const apiKey = readKey(secrets, entry.id, { baseURL: entry.baseURL }) ?? undefined;
       const baseKeyId = keyIdFor(entry.id, { baseURL: entry.baseURL });
       const extraSecrets: Record<string, string> = {};
-      for (const field of ['apiKey', 'accessKeyId', 'secretAccessKey', 'sessionToken']) {
+      for (const field of PROVIDER_EXTRA_SECRET_FIELDS) {
         const val = secrets.get(`${baseKeyId}:${field}`);
         if (val) extraSecrets[field] = val;
       }
@@ -268,6 +238,7 @@ export function loadPersistedRuntimeConfig(
           extra: entry.extra,
           ...(Object.keys(extraSecrets).length > 0 ? { secrets: extraSecrets } : {}),
           env: effectiveEnv,
+          isolated,
         }),
       );
     } catch {
@@ -1312,15 +1283,22 @@ export async function dispatchRpc(
             secrets: z.record(z.string(), z.string()).optional(),
           })
           .parse(req.params);
+        const baseKeyId = keyIdFor(input.id, { baseURL: input.baseURL });
         const existingKey = readKey(secrets, input.id, { baseURL: input.baseURL }) ?? undefined;
         const effectiveKey = input.apiKey ?? existingKey;
+        const mergedTestSecrets: Record<string, string> = {};
+        for (const field of PROVIDER_EXTRA_SECRET_FIELDS) {
+          const val = input.secrets?.[field] ?? secrets.get(`${baseKeyId}:${field}`) ?? undefined;
+          if (val) mergedTestSecrets[field] = val;
+        }
         // Validate credentials & URL rules first.
         const driver = createDirectDriver(input.id, {
           apiKey: effectiveKey,
           baseURL: input.baseURL,
           extra: input.extra,
-          secrets: input.secrets,
+          ...(Object.keys(mergedTestSecrets).length > 0 ? { secrets: mergedTestSecrets } : {}),
           env: effectiveEnv,
+          isolated: vaultState.manifest.credentialScope === 'isolated',
         });
         const { prefix, model } = parseProviderId(input.id);
         const signal = AbortSignal.timeout(6_000);
@@ -1430,7 +1408,7 @@ export async function dispatchRpc(
         const existingKey = readKey(secrets, input.id, { baseURL: input.baseURL }) ?? undefined;
         const effectiveKey = input.apiKey ?? existingKey;
         const mergedSecrets: Record<string, string> = {};
-        for (const field of ['apiKey', 'accessKeyId', 'secretAccessKey', 'sessionToken']) {
+        for (const field of PROVIDER_EXTRA_SECRET_FIELDS) {
           const val = input.secrets?.[field] ?? secrets.get(`${baseKeyId}:${field}`) ?? undefined;
           if (val) mergedSecrets[field] = val;
         }
@@ -1440,6 +1418,7 @@ export async function dispatchRpc(
           extra: input.extra,
           ...(Object.keys(mergedSecrets).length > 0 ? { secrets: mergedSecrets } : {}),
           env: effectiveEnv,
+          isolated: vaultState.manifest.credentialScope === 'isolated',
         });
 
         if (input.apiKey) {

@@ -279,7 +279,7 @@ describe('vault registry and manifest persistence', () => {
     expect(la.manifest.credentialScope).toBe('shared_local_only');
   });
 
-  test('B3: sanitizeVaultManifest strips secret-like keys, MCP args, and URL userinfo/query/fragment', () => {
+  test('B3 & M3: sanitizeVaultManifest strips secret-like keys, MCP args, MCP URL path secrets, and URL userinfo/query/fragment', () => {
     const dir = join(tmp, 'san-vault');
     const { manifest } = createVault({ path: dir, name: 'Clean Vault', kind: 'client' }, env);
     const dirty = {
@@ -312,7 +312,7 @@ describe('vault registry and manifest persistence', () => {
           id: 'http-tool',
           name: 'Remote HTTP Tool',
           transport: 'http' as const,
-          url: 'https://mcpuser:mcppass@mcp.example.com/v1/sse?token=HTTP_SECRET_Z#secretfrag',
+          url: 'https://mcpuser:mcppass@mcp.example.com:8443/s/PATH_SECRET_TOKEN/mcp?token=HTTP_SECRET_Z#secretfrag',
           enabled: true,
           locality: 'cloud' as const,
           enterpriseApproved: false,
@@ -327,7 +327,7 @@ describe('vault registry and manifest persistence', () => {
       endpoint: 'https://custom.example.com/api',
     });
     expect(clean.mcpServers[0]?.args).toBeUndefined();
-    expect(clean.mcpServers[1]?.url).toBe('https://mcp.example.com/v1/sse');
+    expect(clean.mcpServers[1]?.url).toBe('https://mcp.example.com:8443');
 
     const serialized = JSON.stringify(clean);
     for (const secret of [
@@ -339,11 +339,15 @@ describe('vault registry and manifest persistence', () => {
       'STDIO_SECRET_X',
       'STDIO_INLINE_Y',
       'mcppass',
+      'PATH_SECRET_TOKEN',
       'HTTP_SECRET_Z',
       'secretfrag',
     ]) {
       expect(serialized).not.toContain(secret);
     }
     expect(sanitizeUrlForExport('https://a:b@host.example.com/path?k=v#h')).toBe('https://host.example.com/path');
+    expect(sanitizeUrlForExport('https://a:b@host.example.com:8443/s/SECRET/mcp?k=v#h', { originOnly: true })).toBe(
+      'https://host.example.com:8443',
+    );
   });
 });

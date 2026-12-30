@@ -85,7 +85,7 @@ describe('sanitized vault export (.zip)', () => {
           id: 'http-mcp',
           name: 'HTTP MCP',
           transport: 'http',
-          url: 'https://user:pass@dms.example.com/mcp?token=EXPORT_MCP_URL_SECRET#frag',
+          url: 'https://user:pass@dms.example.com/s/EXPORT_MCP_PATH_SECRET/mcp?token=EXPORT_MCP_URL_SECRET#frag',
           enabled: true,
           locality: 'cloud',
           enterpriseApproved: false,
@@ -125,9 +125,15 @@ describe('sanitized vault export (.zip)', () => {
       expect(text).not.toContain('DO-NOT-EXPORT-SYMLINK');
       expect(text).not.toContain('EXPORT_PROV_SECRET');
       expect(text).not.toContain('EXPORT_MCP_ARG_SECRET');
+      expect(text).not.toContain('EXPORT_MCP_PATH_SECRET');
       expect(text).not.toContain('EXPORT_MCP_URL_SECRET');
       expect(text).not.toContain('user:pass');
     }
+    const exportedVault = JSON.parse(decoder.decode(unzipped['vault.json']!)) as {
+      mcpServers: Array<{ id: string; url?: string; args?: string[] }>;
+    };
+    expect(exportedVault.mcpServers.find(s => s.id === 'http-mcp')?.url).toBe('https://dms.example.com');
+    expect(exportedVault.mcpServers.find(s => s.id === 'stdio-mcp')?.args).toBeUndefined();
 
     // Verify EXPORT_MANIFEST.json schema and exact SHA-256 inventory for every exported file
     const parsedManifest = VaultExportManifest.parse(JSON.parse(decoder.decode(unzipped['EXPORT_MANIFEST.json']!)));

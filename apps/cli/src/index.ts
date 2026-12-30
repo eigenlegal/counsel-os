@@ -566,6 +566,7 @@ export async function runCli(argv: string[]): Promise<number> {
         createDirectDriver(values.provider, {
           apiKey: readKey(vaultSecrets, values.provider) ?? undefined,
           env: effectiveEnv,
+          isolated: vaultState.manifest.credentialScope === 'isolated',
         }),
       );
     }

@@ -101,19 +101,101 @@ export function generateUniqueVaultId(
 }
 
 /**
+ * Shared shell environment variables stripped whenever a vault operates with
+ * `credentialScope === 'isolated'` so company/client vaults never silently
+ * inherit personal shell API keys, cloud profiles, or OAuth apps.
+ */
+export const ISOLATED_ENV_CREDENTIAL_KEYS: readonly string[] = [
+  // Hosted provider API keys & base URL overrides
+  'OPENAI_API_KEY',
+  'OPENAI_BASE_URL',
+  'ANTHROPIC_API_KEY',
+  'ANTHROPIC_BASE_URL',
+  'GOOGLE_GENERATIVE_AI_API_KEY',
+  'GEMINI_API_KEY',
+  'GOOGLE_API_KEY',
+  'OPENROUTER_API_KEY',
+  'MISTRAL_API_KEY',
+  'GROQ_API_KEY',
+  'XAI_API_KEY',
+  'DEEPSEEK_API_KEY',
+  'AZURE_OPENAI_API_KEY',
+  'AZURE_API_KEY',
+  'AZURE_RESOURCE_NAME',
+  // AWS Bedrock / SigV4 credentials, bearer token, and profile/region selectors
+  'AWS_ACCESS_KEY_ID',
+  'AWS_SECRET_ACCESS_KEY',
+  'AWS_SESSION_TOKEN',
+  'AWS_PROFILE',
+  'AWS_DEFAULT_PROFILE',
+  'AWS_SHARED_CREDENTIALS_FILE',
+  'AWS_CONFIG_FILE',
+  'AWS_WEB_IDENTITY_TOKEN_FILE',
+  'AWS_BEARER_TOKEN_BEDROCK',
+  'AWS_REGION',
+  'AWS_DEFAULT_REGION',
+  // Google Cloud / Vertex AI credentials, express API key, and project/location selectors
+  'GOOGLE_APPLICATION_CREDENTIALS',
+  'GOOGLE_CLOUD_PROJECT',
+  'GOOGLE_CLOUD_QUOTA_PROJECT',
+  'GCLOUD_PROJECT',
+  'CLOUDSDK_CORE_PROJECT',
+  'CLOUDSDK_CONFIG',
+  'GOOGLE_VERTEX_API_KEY',
+  'GOOGLE_VERTEX_PROJECT',
+  'GOOGLE_VERTEX_LOCATION',
+  // Primary-law & web-search connector credentials
+  'COURTLISTENER_API_TOKEN',
+  'COURTLISTENER_TOKEN',
+  'BRAVE_API_KEY',
+  'TAVILY_API_KEY',
+  'EXA_API_KEY',
+  // Cloud OAuth client credentials
+  'GOOGLE_OAUTH_CLIENT_ID',
+  'GOOGLE_OAUTH_CLIENT_SECRET',
+  'MICROSOFT_OAUTH_CLIENT_ID',
+  'MICROSOFT_OAUTH_CLIENT_SECRET',
+];
+
+/**
+ * Returns a copy of `env` with all shared shell credential variables removed.
+ * Accepts optional `extraKeys` so callers (e.g. daemon with `VENDOR_CATALOG`)
+ * can add dynamically derived keys.
+ */
+export function stripIsolatedVaultEnv(
+  env: NodeJS.ProcessEnv,
+  extraKeys: Iterable<string> = [],
+): NodeJS.ProcessEnv {
+  const blocked = new Set<string>(ISOLATED_ENV_CREDENTIAL_KEYS);
+  for (const k of extraKeys) {
+    if (k) blocked.add(k);
+  }
+  const filtered: NodeJS.ProcessEnv = {};
+  for (const [k, v] of Object.entries(env)) {
+    if (!blocked.has(k)) filtered[k] = v;
+  }
+  return filtered;
+}
+
+/**
  * Strips URL userinfo (`user:pass@`), query string (`?token=...`), and fragment
  * (`#...`) so exported/API manifests never leak inline credentials.
+ * When `originOnly` is true (used for MCP server URLs), strips the path as well
+ * so hosted MCP endpoints with path-embedded secrets export only `scheme://host[:port]`.
  */
-export function sanitizeUrlForExport(raw: string): string {
+export function sanitizeUrlForExport(raw: string, opts: { originOnly?: boolean } = {}): string {
   try {
     const u = new URL(raw);
+    if (opts.originOnly) {
+      return u.origin;
+    }
     u.username = '';
     u.password = '';
     u.search = '';
     u.hash = '';
     return u.toString();
   } catch {
-    return raw.replace(/[?#].*$/, '');
+    return opts.originOnly ? '' : raw.replace(/[?#].*$/, '');
   }
 }
 
@@ -306,9 +388,10 @@ export function sanitizeVaultManifest(manifest: VaultManifest): VaultManifest {
 
   const cleanMcpServers = parsed.mcpServers.map(s => {
     const { args: _droppedArgs, url, ...rest } = s;
+    const originUrl = url ? sanitizeUrlForExport(url, { originOnly: true }) : '';
     return {
       ...rest,
-      ...(url ? { url: sanitizeUrlForExport(url) } : {}),
+      ...(originUrl ? { url: originUrl } : {}),
     };
   });
 

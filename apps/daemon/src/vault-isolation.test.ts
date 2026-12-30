@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
+import { generateKeyPairSync } from 'node:crypto';
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -757,6 +758,292 @@ describe('K1 Sovereign Multi-Vault Isolation (daemon)', () => {
       expect(briefReceipt?.receipt.matterLocality).toBe('local_only');
     } finally {
       await d.stop();
+    }
+  });
+
+  test('B1b: Bedrock & Vertex SDKs in isolated vaults ignore real process.env tokens, GOOGLE_APPLICATION_CREDENTIALS, and gcloud ADC', async () => {
+    // Generate synthetic throwaway RSA keys for shell SA vs vault SA (zero real credentials).
+    const shellKey = generateKeyPairSync('rsa', {
+      modulusLength: 2048,
+      privateKeyEncoding: { type: 'pkcs8', format: 'pem' },
+      publicKeyEncoding: { type: 'spki', format: 'pem' },
+    }).privateKey;
+    const vaultKey = generateKeyPairSync('rsa', {
+      modulusLength: 2048,
+      privateKeyEncoding: { type: 'pkcs8', format: 'pem' },
+      publicKeyEncoding: { type: 'spki', format: 'pem' },
+    }).privateKey;
+
+    const fakeHome = join(tmp, 'fake-home');
+    const gcloudDir = join(fakeHome, '.config', 'gcloud');
+    mkdirSync(gcloudDir, { recursive: true });
+    writeFileSync(
+      join(gcloudDir, 'application_default_credentials.json'),
+      JSON.stringify({
+        type: 'authorized_user',
+        client_id: 'shell-gcloud-client-id',
+        client_secret: 'shell-gcloud-client-secret',
+        refresh_token: 'shell-gcloud-refresh-token',
+      }),
+      'utf8',
+    );
+    const shellSaFile = join(tmp, 'shell-sa.json');
+    writeFileSync(
+      shellSaFile,
+      JSON.stringify({
+        type: 'service_account',
+        project_id: 'shell-gcp-project',
+        client_email: 'shell-sa@shell-gcp-project.iam.gserviceaccount.com',
+        private_key: shellKey,
+      }),
+      'utf8',
+    );
+
+    const savedEnv: Record<string, string | undefined> = {};
+    const envOverrides: Record<string, string> = {
+      HOME: fakeHome,
+      AWS_BEARER_TOKEN_BEDROCK: 'shell-bedrock-bearer-must-not-leak',
+      AWS_ACCESS_KEY_ID: 'AKIASHELLLEAK1234567',
+      AWS_SECRET_ACCESS_KEY: 'shell-aws-secret-must-not-leak',
+      AWS_REGION: 'us-west-2',
+      GOOGLE_VERTEX_API_KEY: 'shell-vertex-apikey-must-not-leak',
+      GOOGLE_APPLICATION_CREDENTIALS: shellSaFile,
+      GOOGLE_CLOUD_PROJECT: 'shell-gcp-project',
+      GOOGLE_VERTEX_PROJECT: 'shell-gcp-project',
+    };
+    for (const [k, v] of Object.entries(envOverrides)) {
+      savedEnv[k] = process.env[k];
+      process.env[k] = v;
+    }
+
+    const originalFetch = globalThis.fetch;
+    const capturedRequests: Array<{ url: string; headers: Record<string, string>; body?: string }> = [];
+
+    const stubFetch = (async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+      // Let local daemon RPC calls pass straight through to the real fetch
+      if (url.startsWith('http://127.0.0.1:')) {
+        return originalFetch(input, init);
+      }
+      const headers: Record<string, string> = {};
+      const src = new Headers(init?.headers ?? (input instanceof Request ? input.headers : undefined));
+      src.forEach((v, k) => {
+        headers[k.toLowerCase()] = v;
+      });
+      const rawBody = init?.body;
+      const body =
+        typeof rawBody === 'string'
+          ? rawBody
+          : rawBody instanceof URLSearchParams
+            ? rawBody.toString()
+            : rawBody instanceof Uint8Array
+              ? new TextDecoder().decode(rawBody)
+              : rawBody instanceof ArrayBuffer
+                ? new TextDecoder().decode(new Uint8Array(rawBody))
+                : rawBody != null
+                  ? String(rawBody)
+                  : undefined;
+      capturedRequests.push({ url, headers, body });
+
+      if (url.includes('oauth2.googleapis.com/token')) {
+        return Response.json({
+          access_token: 'vault-scoped-vertex-oauth-token',
+          expires_in: 3600,
+          token_type: 'Bearer',
+        });
+      }
+      // Return deterministic error JSON so runTurn finishes immediately after sending auth headers
+      return new Response(JSON.stringify({ error: { message: 'stubbed-provider-response' } }), {
+        status: 400,
+        headers: { 'content-type': 'application/json' },
+      });
+    }) as typeof fetch;
+
+    globalThis.fetch = stubFetch;
+
+    const testHomeEnv: NodeJS.ProcessEnv = { ...process.env, COUNSEL_OS_HOME: join(tmp, 'home') };
+
+    try {
+      const isoDir = join(tmp, 'b1b-isolated');
+      createVault(
+        {
+          path: isoDir,
+          id: 'b1b-iso',
+          name: 'B1b Isolated Vault',
+          kind: 'company',
+          defaultLocality: 'standard',
+          credentialScope: 'isolated',
+        },
+        testHomeEnv,
+      );
+
+      const dIso = await startDaemon({
+        workspaceRoot: isoDir,
+        secrets: memoryStore(),
+        env: testHomeEnv,
+      });
+      try {
+        // 1. Bedrock with vault's OWN SigV4 keys + shell process.env.AWS_BEARER_TOKEN_BEDROCK:
+        //    must sign with vault's SigV4 key, NEVER send shell Bearer token.
+        const cfgBedrock = await callRpc(dIso.url, dIso.token, 'providers.configure', {
+          id: 'bedrock/us.anthropic.claude-sonnet-4-5-v1:0',
+          extra: { region: 'us-east-1' },
+          secrets: {
+            accessKeyId: 'AKIAVAULTONLY1234567',
+            secretAccessKey: 'vault-only-aws-secret-key',
+          },
+        });
+        expect(cfgBedrock.ok).toBe(true);
+
+        const bedrockThread = await callRpc<{ id: string }>(dIso.url, dIso.token, 'threads.create', {});
+        capturedRequests.length = 0;
+        for await (const _ev of dIso.engine.runTurn({
+          threadId: bedrockThread.result!.id,
+          message: 'ping bedrock',
+          providerId: 'bedrock/us.anthropic.claude-sonnet-4-5-v1:0',
+        })) {
+          /* drain */
+        }
+        const bedrockReq = capturedRequests.find(r => r.url.includes('bedrock-runtime.us-east-1.amazonaws.com'));
+        expect(bedrockReq).toBeDefined();
+        expect(bedrockReq!.headers['authorization']).toMatch(/^AWS4-HMAC-SHA256 Credential=AKIAVAULTONLY1234567\//);
+        expect(bedrockReq!.headers['authorization']).not.toContain('shell-bedrock-bearer-must-not-leak');
+        expect(bedrockReq!.headers['authorization']).not.toContain('AKIASHELLLEAK1234567');
+
+        // 2. Vertex with extra.project ONLY (no vault credentials) MUST be refused even with
+        //    process.env.GOOGLE_VERTEX_API_KEY, GOOGLE_APPLICATION_CREDENTIALS, AND gcloud ADC present.
+        const vertexRefusedWithEnv = await callRpc(dIso.url, dIso.token, 'providers.configure', {
+          id: 'vertex/gemini-2.5-pro',
+          extra: { project: 'vault-gcp-project' },
+        });
+        expect(vertexRefusedWithEnv.ok).toBe(false);
+        expect(vertexRefusedWithEnv.message).toMatch(/vault-scoped credentials/i);
+
+        // 3. Vertex with NO shell vars, ONLY ~/.config/gcloud/application_default_credentials.json, MUST still be refused.
+        delete process.env['GOOGLE_VERTEX_API_KEY'];
+        delete process.env['GOOGLE_APPLICATION_CREDENTIALS'];
+        const vertexRefusedGcloudOnly = await callRpc(dIso.url, dIso.token, 'providers.configure', {
+          id: 'vertex/gemini-2.5-pro',
+          extra: { project: 'vault-gcp-project' },
+        });
+        expect(vertexRefusedGcloudOnly.ok).toBe(false);
+        expect(vertexRefusedGcloudOnly.message).toMatch(/vault-scoped credentials/i);
+
+        // Restore shell Google env vars before testing explicit vault-scoped Vertex credentials
+        process.env['GOOGLE_VERTEX_API_KEY'] = 'shell-vertex-apikey-must-not-leak';
+        process.env['GOOGLE_APPLICATION_CREDENTIALS'] = shellSaFile;
+
+        // 4. Vertex with vault's OWN secrets.credentialsJson succeeds and authenticates strictly
+        //    with the vault service account (ignoring shell GOOGLE_VERTEX_API_KEY, GOOGLE_APPLICATION_CREDENTIALS, and gcloud ADC).
+        const cfgVertexVault = await callRpc(dIso.url, dIso.token, 'providers.configure', {
+          id: 'vertex/gemini-2.5-pro',
+          extra: { project: 'vault-gcp-project', location: 'us-central1' },
+          secrets: {
+            credentialsJson: JSON.stringify({
+              type: 'service_account',
+              project_id: 'vault-gcp-project',
+              client_email: 'vault-sa@vault-gcp-project.iam.gserviceaccount.com',
+              private_key: vaultKey,
+            }),
+          },
+        });
+        expect(cfgVertexVault.ok).toBe(true);
+
+        const vertexThread = await callRpc<{ id: string }>(dIso.url, dIso.token, 'threads.create', {});
+        capturedRequests.length = 0;
+        for await (const _ev of dIso.engine.runTurn({
+          threadId: vertexThread.result!.id,
+          message: 'ping vertex',
+          providerId: 'vertex/gemini-2.5-pro',
+        })) {
+          /* drain */
+        }
+        const tokenReq = capturedRequests.find(r => r.url.includes('oauth2.googleapis.com/token'));
+        expect(tokenReq).toBeDefined();
+        // Decode the signed JWT assertion payload to prove it was signed by vault-sa, NOT shell-sa
+        const assertion = new URLSearchParams(tokenReq!.body ?? '').get('assertion');
+        expect(assertion).toBeTruthy();
+        const payloadB64 = assertion!.split('.')[1]!;
+        const jwtPayload = JSON.parse(Buffer.from(payloadB64, 'base64url').toString('utf8')) as { iss?: string };
+        expect(jwtPayload.iss).toBe('vault-sa@vault-gcp-project.iam.gserviceaccount.com');
+
+        const vertexReq = capturedRequests.find(r => r.url.includes('aiplatform.googleapis.com'));
+        expect(vertexReq).toBeDefined();
+        expect(vertexReq!.headers['authorization']).toBe('Bearer vault-scoped-vertex-oauth-token');
+        expect(vertexReq!.headers['x-goog-api-key']).toBeUndefined();
+      } finally {
+        await dIso.stop();
+      }
+
+      // 5. shared_local_only vault control: resolves Bedrock & Vertex env credentials from effectiveEnv (not raw process.env).
+      const sharedDir = join(tmp, 'b1b-shared');
+      createVault(
+        {
+          path: sharedDir,
+          id: 'b1b-shared',
+          name: 'B1b Shared Vault',
+          kind: 'personal',
+          defaultLocality: 'standard',
+          credentialScope: 'shared_local_only',
+        },
+        testHomeEnv,
+      );
+      const sharedEffectiveEnv: NodeJS.ProcessEnv = {
+        ...process.env,
+        COUNSEL_OS_HOME: join(tmp, 'home'),
+        AWS_BEARER_TOKEN_BEDROCK: 'effective-env-bedrock-bearer',
+        GOOGLE_VERTEX_API_KEY: 'effective-env-vertex-key',
+      };
+      const dShared = await startDaemon({
+        workspaceRoot: sharedDir,
+        secrets: memoryStore(),
+        env: sharedEffectiveEnv,
+      });
+      try {
+        const cfgBedrockShared = await callRpc(dShared.url, dShared.token, 'providers.configure', {
+          id: 'bedrock/us.anthropic.claude-sonnet-4-5-v1:0',
+          extra: { region: 'us-east-1' },
+        });
+        expect(cfgBedrockShared.ok).toBe(true);
+
+        const cfgVertexShared = await callRpc(dShared.url, dShared.token, 'providers.configure', {
+          id: 'vertex/gemini-2.5-pro',
+          extra: { project: 'shared-gcp-project' },
+        });
+        expect(cfgVertexShared.ok).toBe(true);
+
+        const t1 = await callRpc<{ id: string }>(dShared.url, dShared.token, 'threads.create', {});
+        capturedRequests.length = 0;
+        for await (const _ev of dShared.engine.runTurn({
+          threadId: t1.result!.id,
+          message: 'ping shared bedrock',
+          providerId: 'bedrock/us.anthropic.claude-sonnet-4-5-v1:0',
+        })) {
+          /* drain */
+        }
+        const sharedBedrockReq = capturedRequests.find(r => r.url.includes('bedrock-runtime'));
+        expect(sharedBedrockReq?.headers['authorization']).toBe('Bearer effective-env-bedrock-bearer');
+
+        const t2 = await callRpc<{ id: string }>(dShared.url, dShared.token, 'threads.create', {});
+        capturedRequests.length = 0;
+        for await (const _ev of dShared.engine.runTurn({
+          threadId: t2.result!.id,
+          message: 'ping shared vertex',
+          providerId: 'vertex/gemini-2.5-pro',
+        })) {
+          /* drain */
+        }
+        const sharedVertexReq = capturedRequests.find(r => r.url.includes('aiplatform.googleapis.com'));
+        expect(sharedVertexReq?.headers['x-goog-api-key']).toBe('effective-env-vertex-key');
+      } finally {
+        await dShared.stop();
+      }
+    } finally {
+      globalThis.fetch = originalFetch;
+      for (const [k, v] of Object.entries(savedEnv)) {
+        if (v === undefined) delete process.env[k];
+        else process.env[k] = v;
+      }
     }
   });
 });

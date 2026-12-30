@@ -33,6 +33,7 @@ import {
   registerVault,
   resolveVaultRef,
   sanitizeVaultManifest,
+  stripIsolatedVaultEnv,
   VaultAlreadyExistsError,
   writeFileAtomic,
 } from '@counsel-os/platform';
@@ -216,10 +217,14 @@ async function spawnAndVerifyDaemon(workspaceRoot: string): Promise<{ proc: Chil
   ];
 
   // Pass token exclusively over stdin (never argv or env) and keep stdin open so OS EOF kills daemon on crash (H4, L6).
+  // Strip shared shell credential env vars before spawning the daemon when the target vault is isolated.
+  const loadedVault = loadVaultManifest(workspaceRoot);
+  const childBaseEnv =
+    loadedVault.manifest.credentialScope === 'isolated' ? stripIsolatedVaultEnv(process.env) : { ...process.env };
   const proc = spawn(cmd, args, {
     stdio: ['pipe', 'pipe', 'pipe'],
     env: {
-      ...process.env,
+      ...childBaseEnv,
       COUNSEL_OS_WEB_DIST: webDistDir,
     },
   });
