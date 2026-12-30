@@ -157,11 +157,12 @@ export function resolveMatterPolicyLive(
       const parsedLoc = MatterLocality.safeParse(frontmatter['locality']);
       const staysLocal =
         frontmatter['stays_local'] === true || String(frontmatter['stays_local']).toLowerCase() === 'true';
-      const diskLoc: MatterLocality = staysLocal
+      const rawDiskLoc: MatterLocality = staysLocal
         ? 'local_only'
         : parsedLoc.success
           ? parsedLoc.data
           : workspaceDefault;
+      const diskLoc = stricterLocality(rawDiskLoc, workspaceDefault);
       locality = locality === null ? diskLoc : stricterLocality(locality, diskLoc);
       const modeRaw = String(frontmatter['interaction_mode'] ?? frontmatter['interactionMode'] ?? '');
       if (modeRaw === 'advisory') interactionMode = 'advisory';
@@ -1809,6 +1810,7 @@ export function buildEngineTools(ctx: ToolAssemblyContext): ToolDef[] {
       execute: async (input: z.infer<typeof CourtListenerQuery>, execCtx) => {
         const res = await searchCourtListener(input, execCtx.signal, {
           apiToken: ctx.connectors?.getCourtListenerToken(),
+          env: ctx.connectors?.getEnv(),
         });
         for (const hit of res.hits.slice(0, 3)) {
           ctx.onCitation?.({ sourceId: `courtlistener:${hit.url}`, title: hit.caseName, url: hit.url, sourceKind: 'courtlistener' });
@@ -1868,7 +1870,7 @@ export function buildEngineTools(ctx: ToolAssemblyContext): ToolDef[] {
       description: 'Search the public web for current regulatory guidance or legal developments.',
       inputSchema: WebSearchQuery,
       execute: async (input: z.infer<typeof WebSearchQuery>, execCtx) =>
-        runWebSearch(input, execCtx.signal, ctx.connectors?.getWebSearchConfig()),
+        runWebSearch(input, execCtx.signal, ctx.connectors?.getWebSearchConfig(), ctx.connectors?.getEnv()),
     },
     ...(ctx.extraTools ?? []),
   ];

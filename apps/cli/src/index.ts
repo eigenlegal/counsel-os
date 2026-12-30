@@ -1,9 +1,16 @@
 #!/usr/bin/env bun
-import { existsSync, realpathSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, realpathSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
-import { DAEMON_VERSION, loadPersistedRuntimeConfig, startDaemon } from '@counsel-os/daemon';
+import {
+  AutonomyCeiling,
+  CredentialScope,
+  MatterLocality,
+  VaultId,
+  VaultKind,
+} from '@counsel-os/contracts';
+import { DAEMON_VERSION, exportVaultZip, loadWorkspaceRuntime, startDaemon, WorkspaceStore } from '@counsel-os/daemon';
 import {
   applyRedlines,
   checkDocx,
@@ -20,23 +27,40 @@ import {
 } from '@counsel-os/documents';
 import { CounselEngine, generateEvalSuite, loadEvalSuite, runEvalSuite } from '@counsel-os/engine';
 import { runMcpStdio } from '@counsel-os/mcp-server';
-import { openSecretStore, readKey } from '@counsel-os/platform';
+import {
+  createVault,
+  loadVaultManifest,
+  loadVaultRegistry,
+  readKey,
+  resolveVaultRef,
+  sanitizeVaultManifest,
+  VaultAlreadyExistsError,
+} from '@counsel-os/platform';
 import { createDirectDriver, FakeDriver, probeProviders } from '@counsel-os/providers';
 
 function defaultWorkspaceDir(): string {
-  return process.env['COUNSEL_OS_WORKSPACE'] ?? join(homedir(), 'Documents', 'Counsel OS');
+  if (process.env['COUNSEL_OS_WORKSPACE']) return process.env['COUNSEL_OS_WORKSPACE'];
+  const reg = loadVaultRegistry();
+  if (reg.activeVaultId) {
+    const active = reg.vaults.find(v => v.id === reg.activeVaultId);
+    if (active && existsSync(active.path)) return active.path;
+  }
+  return join(homedir(), 'Documents', 'Counsel OS');
 }
 
 const HELP_TEXT = `counsel-os ${DAEMON_VERSION}
 
 Usage:
-  counsel-os serve [--workspace <dir>] [--port <n>] [--fake]
-  counsel-os mcp [--workspace <dir>] [--allow-local-matters] [--read-only]
-  counsel-os ask [--workspace <dir>] [--matter <id>] [--provider <vendor/model>] "<prompt>"
-  counsel-os docket [--workspace <dir>] [--days <n>] [--json]
-  counsel-os eval generate [--workspace <dir>] [--use-model] [--json]
-  counsel-os eval run [--workspace <dir>] [--providers <id1,id2>] [--fake] [--json]
-  counsel-os providers [--json]
+  counsel-os serve [--vault <id|name> | --workspace <dir>] [--port <n>] [--fake]
+  counsel-os mcp [--vault <id|name> | --workspace <dir>] [--allow-local-matters] [--read-only]
+  counsel-os ask [--vault <id|name> | --workspace <dir>] [--matter <id>] [--provider <vendor/model>] "<prompt>"
+  counsel-os docket [--vault <id|name> | --workspace <dir>] [--days <n>] [--json]
+  counsel-os eval generate [--vault <id|name> | --workspace <dir>] [--use-model] [--json]
+  counsel-os eval run [--vault <id|name> | --workspace <dir>] [--providers <id1,id2>] [--fake] [--json]
+  counsel-os vault list [--json]
+  counsel-os vault create <name> --path <dir> [--kind company|client|personal] [--principal <text>] [--locality standard|enterprise_only|local_only] [--autonomy L1|L2|L3] [--credential-scope isolated|shared_local_only] [--json]
+  counsel-os vault export [--vault <id|name> | --workspace <dir>] [--out <file.zip>] [--json]
+  counsel-os providers [--vault <id|name> | --workspace <dir>] [--json]
   counsel-os docx read|extract|check|apply|compare|rounds ...
   counsel-os version`;
 
@@ -123,6 +147,16 @@ export async function runCli(argv: string[]): Promise<number> {
       options: {
         help: { type: 'boolean', short: 'h' },
         workspace: { type: 'string' },
+        vault: { type: 'string' },
+        path: { type: 'string' },
+        id: { type: 'string' },
+        kind: { type: 'string' },
+        principal: { type: 'string' },
+        locality: { type: 'string' },
+        autonomy: { type: 'string' },
+        'credential-scope': { type: 'string' },
+        'actor-name': { type: 'string' },
+        'actor-role': { type: 'string' },
         port: { type: 'string' },
         provider: { type: 'string' },
         providers: { type: 'string' },
@@ -156,15 +190,155 @@ export async function runCli(argv: string[]): Promise<number> {
     return 0;
   }
 
-  const workspaceRoot = resolve(values.workspace ?? defaultWorkspaceDir());
+  if (values.workspace && values.vault) {
+    console.error('Specify either --workspace <dir> or --vault <id|name>, not both.');
+    return 2;
+  }
+
+  const resolveSelectedWorkspace = (): { ok: true; root: string } | { ok: false; code: number } => {
+    if (values.vault) {
+      const entry = resolveVaultRef(values.vault);
+      if (!entry) {
+        const reg = loadVaultRegistry();
+        const available = reg.vaults.map(v => `${v.id} (${v.name})`).join(', ');
+        console.error(
+          `Unknown vault: "${values.vault}".${available ? ` Registered vaults: ${available}` : ' No vaults registered yet.'}`,
+        );
+        return { ok: false, code: 1 };
+      }
+      return { ok: true, root: resolve(entry.path) };
+    }
+    return { ok: true, root: resolve(values.workspace ?? defaultWorkspaceDir()) };
+  };
 
   if (cmd === 'version') {
     console.log(`counsel-os ${DAEMON_VERSION}`);
     return 0;
   }
 
+  if (cmd === 'vault') {
+    const sub = rest[0] ?? 'list';
+    if (sub === 'list') {
+      const reg = loadVaultRegistry();
+      if (values.json) {
+        console.log(JSON.stringify(reg, null, 2));
+      } else if (reg.vaults.length === 0) {
+        console.log('No vaults registered. Create one with: counsel-os vault create "<name>" --path <dir> --kind company|client|personal');
+      } else {
+        for (const v of reg.vaults) {
+          const mark = reg.activeVaultId === v.id ? '*' : ' ';
+          console.log(
+            `${mark} ${v.id.padEnd(20)} [${v.kind.toUpperCase().padEnd(8)}] [${v.defaultLocality.padEnd(15)}] [${v.autonomyCeiling}] ${v.name} — ${v.path}`,
+          );
+        }
+      }
+      return 0;
+    }
+
+    if (sub === 'create') {
+      const name = rest.slice(1).join(' ').trim();
+      const targetPath = values.path ?? values.workspace;
+      if (!name) {
+        console.error('vault create requires a vault name: counsel-os vault create "<name>" --path <dir>');
+        return 2;
+      }
+      if (!targetPath) {
+        console.error('vault create requires --path <dir> (or --workspace <dir>).');
+        return 2;
+      }
+      const kind = values.kind ? VaultKind.parse(values.kind) : 'personal';
+      const defaultLocality = values.locality ? MatterLocality.parse(values.locality) : 'standard';
+      const autonomyCeiling = values.autonomy ? AutonomyCeiling.parse(values.autonomy) : 'L2';
+      const credentialScope = values['credential-scope']
+        ? CredentialScope.parse(values['credential-scope'])
+        : 'isolated';
+      const id = values.id ? VaultId.parse(values.id) : undefined;
+      const defaultActor = values['actor-name']
+        ? {
+            name: values['actor-name'].trim(),
+            ...(values['actor-role'] ? { role: values['actor-role'].trim() } : {}),
+          }
+        : undefined;
+
+      try {
+        const created = createVault({
+          path: targetPath,
+          name,
+          kind,
+          ...(id ? { id } : {}),
+          ...(values.principal ? { principal: values.principal } : {}),
+          defaultLocality,
+          autonomyCeiling,
+          credentialScope,
+          ...(defaultActor ? { defaultActor } : {}),
+        });
+        if (values.json) {
+          console.log(JSON.stringify({ manifest: sanitizeVaultManifest(created.manifest), path: created.path }, null, 2));
+        } else {
+          console.log(
+            `Created ${created.manifest.kind.toUpperCase()} vault "${created.manifest.name}" (${created.manifest.id}) at ${created.path}`,
+          );
+          console.log(
+            `  Locality floor: ${created.manifest.defaultLocality} · Autonomy: ${created.manifest.autonomyCeiling} · Credentials: ${created.manifest.credentialScope}`,
+          );
+        }
+        return 0;
+      } catch (err) {
+        if (err instanceof VaultAlreadyExistsError) {
+          console.error(err.message);
+          return 1;
+        }
+        throw err;
+      }
+    }
+
+    if (sub === 'export') {
+      const sel = resolveSelectedWorkspace();
+      if (!sel.ok) return sel.code;
+      if (!existsSync(sel.root)) {
+        console.error(`Workspace not found: ${sel.root}`);
+        return 1;
+      }
+      const workspace = new WorkspaceStore(sel.root);
+      const { manifest } = loadVaultManifest(workspace.root);
+      const exported = exportVaultZip(workspace, manifest);
+      const outPath = resolve(values.out ?? nextFreeOutputPath(n => join(process.cwd(), n === 1 ? exported.fileName : exported.fileName.replace(/\.zip$/i, `-${n}.zip`))));
+      mkdirSync(dirname(outPath), { recursive: true, mode: 0o700 });
+      writeFileSync(outPath, exported.zipBytes, { flag: 'wx', mode: 0o600 });
+      if (values.json) {
+        console.log(
+          JSON.stringify(
+            {
+              output: outPath,
+              fileName: exported.fileName,
+              bytes: exported.zipBytes.byteLength,
+              manifest: exported.manifest,
+            },
+            null,
+            2,
+          ),
+        );
+      } else {
+        console.log(`Exported sanitized vault "${exported.manifest.vaultName}" (${exported.manifest.kind}) -> ${outPath}`);
+        console.log(`  Files: ${exported.manifest.fileCount} (${exported.zipBytes.byteLength} bytes) · SHA-256 inventory in EXPORT_MANIFEST.json`);
+      }
+      return 0;
+    }
+
+    console.error(`Unknown vault subcommand: ${sub}. Use "list", "create", or "export".`);
+    return 2;
+  }
+
+  const selected = resolveSelectedWorkspace();
+  if (!selected.ok) return selected.code;
+  const workspaceRoot = selected.root;
+
   if (cmd === 'providers') {
-    const reports = await probeProviders({ secrets: openSecretStore() });
+    const runtime = loadWorkspaceRuntime(workspaceRoot);
+    const reports = await probeProviders({
+      secrets: runtime.vaultSecrets,
+      env: runtime.effectiveEnv,
+    });
     if (values.json) {
       console.log(JSON.stringify(reports, null, 2));
     } else {
@@ -177,13 +351,12 @@ export async function runCli(argv: string[]): Promise<number> {
   }
 
   if (cmd === 'eval') {
-    if (values.workspace && !existsSync(workspaceRoot)) {
+    if ((values.workspace || values.vault) && !existsSync(workspaceRoot)) {
       console.error(`Workspace not found: ${workspaceRoot}`);
       return 1;
     }
     const sub = rest[0] ?? 'run';
-    const secrets = openSecretStore();
-    const persisted = loadPersistedRuntimeConfig(secrets);
+    const { vaultState, persisted } = loadWorkspaceRuntime(workspaceRoot);
     // H1: --fake runs ONLY the fake driver and NEVER touches real configured providers!
     const fakeDriver = new FakeDriver(
       Array.from({ length: 16 }, () => ({
@@ -203,6 +376,7 @@ export async function runCli(argv: string[]): Promise<number> {
       drivers,
       defaultProviderId: values.fake ? 'fake/default' : persisted.defaultProviderId,
       connectors: persisted.connectors,
+      workspaceLocality: vaultState.manifest.defaultLocality,
     });
     try {
       if (sub === 'generate') {
@@ -291,12 +465,13 @@ export async function runCli(argv: string[]): Promise<number> {
   }
 
   if (cmd === 'docket') {
-    if (values.workspace && !existsSync(workspaceRoot)) {
+    if ((values.workspace || values.vault) && !existsSync(workspaceRoot)) {
       console.error(`Workspace not found: ${workspaceRoot}`);
       return 1;
     }
     const days = values.days ? parsePositiveInt(values.days, 'days') : 60;
-    const engine = new CounselEngine({ workspaceRoot });
+    const { manifest } = loadVaultManifest(workspaceRoot);
+    const engine = new CounselEngine({ workspaceRoot, workspaceLocality: manifest.defaultLocality });
     try {
       const report = engine.docket(days);
       if (values.json) {
@@ -321,13 +496,13 @@ export async function runCli(argv: string[]): Promise<number> {
   }
 
   if (cmd === 'mcp') {
-    const secrets = openSecretStore();
-    const persisted = loadPersistedRuntimeConfig(secrets);
+    const { vaultState, persisted } = loadWorkspaceRuntime(workspaceRoot);
     const engine = new CounselEngine({
       workspaceRoot,
       drivers: persisted.drivers,
       defaultProviderId: persisted.defaultProviderId,
       connectors: persisted.connectors,
+      workspaceLocality: vaultState.manifest.defaultLocality,
     });
     await runMcpStdio(engine, {
       allowLocalMatters: values['allow-local-matters'] === true,
@@ -355,7 +530,7 @@ export async function runCli(argv: string[]): Promise<number> {
     });
     console.log(`COUNSEL_DAEMON_READY ${JSON.stringify({ port: daemon.port, url: daemon.url, wsUrl: daemon.wsUrl })}`);
     console.log(`Counsel OS daemon ${DAEMON_VERSION} listening on ${daemon.url}`);
-    console.log(`Workspace: ${daemon.engine.workspace.root}`);
+    console.log(`Workspace: ${daemon.engine.workspace.root} [vault: ${daemon.vault.id} (${daemon.vault.kind}, ${daemon.vault.defaultLocality})]`);
     await new Promise<void>(resolveStop => {
       let stopping = false;
       const shutdown = async () => {
@@ -382,15 +557,16 @@ export async function runCli(argv: string[]): Promise<number> {
       console.error('ask requires a prompt.');
       return 2;
     }
-    const secrets = openSecretStore();
-    const persisted = loadPersistedRuntimeConfig(secrets);
+    const { vaultState, vaultSecrets, effectiveEnv, persisted } = loadWorkspaceRuntime(workspaceRoot);
     const drivers = [...persisted.drivers];
     if (values.fake) {
       drivers.unshift(new FakeDriver([{ text: 'Fake CLI answer.' }]));
     } else if (values.provider && !drivers.some(d => d.id === values.provider)) {
       drivers.push(
         createDirectDriver(values.provider, {
-          apiKey: readKey(secrets, values.provider) ?? undefined,
+          apiKey: readKey(vaultSecrets, values.provider) ?? undefined,
+          env: effectiveEnv,
+          isolated: vaultState.manifest.credentialScope === 'isolated',
         }),
       );
     }
@@ -399,6 +575,7 @@ export async function runCli(argv: string[]): Promise<number> {
       drivers,
       defaultProviderId: values.fake ? 'fake/default' : values.provider ?? persisted.defaultProviderId,
       connectors: persisted.connectors,
+      workspaceLocality: vaultState.manifest.defaultLocality,
     });
     try {
       const thread = engine.createThread({

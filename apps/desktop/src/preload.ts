@@ -8,6 +8,19 @@ contextBridge.exposeInMainWorld('counselDesktop', {
   copyRichText: (payload: { text: string; html?: string }) => ipcRenderer.invoke('counsel:copyRichText', payload),
   chooseWorkspace: () => ipcRenderer.invoke('counsel:chooseWorkspace'),
   switchWorkspace: () => ipcRenderer.invoke('counsel:switchWorkspace'),
+  listVaults: () => ipcRenderer.invoke('counsel:listVaults'),
+  switchVault: (vaultId: string) => ipcRenderer.invoke('counsel:switchVault', vaultId),
+  createVault: (input: {
+    name: string;
+    kind: 'company' | 'client' | 'personal';
+    principal?: string;
+    defaultLocality?: 'local_only' | 'enterprise_only' | 'standard';
+    autonomyCeiling?: 'L1' | 'L2' | 'L3';
+    credentialScope?: 'isolated' | 'shared_local_only';
+    path?: string;
+    switchNow?: boolean;
+  }) => ipcRenderer.invoke('counsel:createVault', input),
+  exportVault: () => ipcRenderer.invoke('counsel:exportVault'),
   consumePendingExternalFiles: () => ipcRenderer.invoke('counsel:consumePendingExternalFiles'),
   onOpenExternalFile: (callback: (payload: { name: string; base64: string }) => void) => {
     const listener = (_event: unknown, payload: { name: string; base64: string }) => callback(payload);
