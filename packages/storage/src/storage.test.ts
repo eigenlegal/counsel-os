@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
-import { mkdtempSync, rmSync, symlinkSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { buildDocx } from '@counsel-os/documents/testing';
@@ -164,5 +164,43 @@ describe('@counsel-os/storage', () => {
     expect(report.dueSoon).toHaveLength(1);
     expect(report.upcoming).toHaveLength(1);
     expect(report.malformed).toHaveLength(1);
+  });
+
+  test('list() and walkFiles() invoke onSkipped for non-junk unsafe filenames, symlinks, and unreadable dirs while ignoring OS junk', () => {
+    workspace.writeText('matters/m-skip/agreement.md', '# Clean Agreement\n');
+    writeFileSync(join(root, 'matters/m-skip/.DS_Store'), 'junk');
+    writeFileSync(join(root, 'matters/m-skip/._agreement.md'), 'appledouble');
+    writeFileSync(join(root, 'matters/m-skip/Amendment 1:2.md'), 'colon in name');
+    writeFileSync(join(root, 'external.md'), 'outside target');
+    symlinkSync(join(root, 'external.md'), join(root, 'matters/m-skip/linked.md'));
+    mkdirSync(join(root, 'matters/m-skip/node_modules'), { recursive: true });
+    writeFileSync(join(root, 'matters/m-skip/node_modules/side-letter.md'), 'reserved dir');
+    const lockedDir = join(root, 'matters/m-skip/unreadable');
+    mkdirSync(lockedDir);
+    writeFileSync(join(lockedDir, 'hidden.md'), 'cannot read');
+    chmodSync(lockedDir, 0);
+
+    try {
+      const skipped: Array<{ path: string; reason: string }> = [];
+      const files = workspace.walkFiles('matters/m-skip', (badPath, reason) => {
+        skipped.push({ path: badPath, reason });
+      });
+
+      expect(files.map(f => f.path)).toEqual(['matters/m-skip/agreement.md']);
+      const skippedPaths = skipped.map(s => s.path);
+      expect(skippedPaths).toContain('matters/m-skip/Amendment 1:2.md');
+      expect(skippedPaths).toContain('matters/m-skip/linked.md');
+      expect(skippedPaths).toContain('matters/m-skip/unreadable');
+      expect(skippedPaths).toContain('matters/m-skip/node_modules');
+      expect(skippedPaths.some(p => p.includes('.DS_Store') || p.includes('._agreement'))).toBe(false);
+    } finally {
+      chmodSync(lockedDir, 0o755);
+    }
+
+    // Root `.counsel` stays silently skipped during root list(), while resolveCanonicalMatterId resolves real folder names
+    const rootSkipped: string[] = [];
+    workspace.list('.', badPath => rootSkipped.push(badPath));
+    expect(rootSkipped).not.toContain('.counsel');
+    expect(workspace.resolveCanonicalMatterId('m-skip')).toBe('m-skip');
   });
 });

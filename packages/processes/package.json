@@ -1,0 +1,23 @@
+{
+  "name": "@counsel-os/processes",
+  "version": "2.0.0-alpha.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit -p tsconfig.json",
+    "test": "bun test src"
+  },
+  "dependencies": {
+    "@counsel-os/connectors": "workspace:*",
+    "@counsel-os/contracts": "workspace:*",
+    "@counsel-os/documents": "workspace:*",
+    "@counsel-os/kernel": "workspace:*",
+    "@counsel-os/platform": "workspace:*",
+    "@counsel-os/providers": "workspace:*",
+    "@counsel-os/storage": "workspace:*",
+    "zod": "^4.4.3"
+  }
+}

@@ -23,6 +23,7 @@
         "@counsel-os/kernel": "workspace:*",
         "@counsel-os/mcp-server": "workspace:*",
         "@counsel-os/platform": "workspace:*",
+        "@counsel-os/processes": "workspace:*",
         "@counsel-os/providers": "workspace:*",
         "@modelcontextprotocol/sdk": "^1.30.0",
       },
@@ -38,6 +39,7 @@
         "@counsel-os/kernel": "workspace:*",
         "@counsel-os/mcp-server": "workspace:*",
         "@counsel-os/platform": "workspace:*",
+        "@counsel-os/processes": "workspace:*",
         "@counsel-os/providers": "workspace:*",
         "@counsel-os/storage": "workspace:*",
         "zod": "^4.4.3",
@@ -166,6 +168,20 @@
         "zod": "^4.4.3",
       },
     },
+    "packages/processes": {
+      "name": "@counsel-os/processes",
+      "version": "2.0.0-alpha.0",
+      "dependencies": {
+        "@counsel-os/connectors": "workspace:*",
+        "@counsel-os/contracts": "workspace:*",
+        "@counsel-os/documents": "workspace:*",
+        "@counsel-os/kernel": "workspace:*",
+        "@counsel-os/platform": "workspace:*",
+        "@counsel-os/providers": "workspace:*",
+        "@counsel-os/storage": "workspace:*",
+        "zod": "^4.4.3",
+      },
+    },
     "packages/providers": {
       "name": "@counsel-os/providers",
       "version": "2.0.0-alpha.0",
@@ -291,6 +307,8 @@
     "@counsel-os/methodology": ["@counsel-os/methodology@workspace:packages/methodology"],
 
     "@counsel-os/platform": ["@counsel-os/platform@workspace:packages/platform"],
+
+    "@counsel-os/processes": ["@counsel-os/processes@workspace:packages/processes"],
 
     "@counsel-os/providers": ["@counsel-os/providers@workspace:packages/providers"],
 

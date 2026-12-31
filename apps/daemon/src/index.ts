@@ -135,6 +135,16 @@ import {
   type SecretStore,
 } from '@counsel-os/platform';
 import {
+  createProcessRegistries,
+  ProcessRunner,
+  ProcessRunStatus,
+  ProcessStage,
+  SYNTHETIC_REFERENCE_LAWPACK,
+  syntheticLocalPartnerPlugin,
+  type LawPack,
+  type PartnerConnectorPlugin,
+} from '@counsel-os/processes';
+import {
   createDirectDriver,
   createLoopbackNoProxyFetch,
   discoverVendorModels,
@@ -150,6 +160,7 @@ import {
   ObligationCategory,
   ObligationOwner,
   ObligationStatus,
+  StateDb,
   WorkspaceConflictError,
   WorkspaceStore,
   exportVaultZip,
@@ -165,7 +176,7 @@ import {
 } from '@counsel-os/storage';
 
 export const DAEMON_VERSION = '2.0.0-alpha.0';
-export { exportVaultZip, WorkspaceStore };
+export { exportVaultZip, StateDb, WorkspaceStore };
 const MAX_UPLOAD_BYTES = 25_000_000;
 
 export interface DaemonOptions {
@@ -176,6 +187,8 @@ export interface DaemonOptions {
   defaultProviderId?: string;
   secrets?: SecretStore;
   connectors?: ConnectorRegistry;
+  lawPacks?: readonly LawPack[];
+  partnerConnectors?: readonly PartnerConnectorPlugin[];
   webDistDir?: string;
   writeStateFile?: boolean;
   registerInRegistry?: boolean;
@@ -190,6 +203,7 @@ export interface RunningDaemon {
   token: string;
   engine: CounselEngine;
   kernel: KernelStore;
+  processRunner: ProcessRunner;
   connectors: ConnectorRegistry;
   mcpManager: ExternalMcpManager;
   vault: VaultManifest;
@@ -560,6 +574,7 @@ export async function dispatchRpc(
   ctx: {
     engine: CounselEngine;
     kernel?: KernelStore;
+    processRunner?: ProcessRunner;
     connectors: ConnectorRegistry;
     mcpManager: ExternalMcpManager;
     oauthStates: OAuthStateStore;
@@ -590,6 +605,26 @@ export async function dispatchRpc(
   } = ctx;
   const ephemeralKernel = ctx.kernel ? null : KernelStore.forWorkspace(engine.workspace.root);
   const kernel = ctx.kernel ?? ephemeralKernel!;
+  const processRunner =
+    ctx.processRunner ??
+    (() => {
+      const registries = createProcessRegistries({
+        lawPacks: [SYNTHETIC_REFERENCE_LAWPACK],
+        partnerConnectors: [syntheticLocalPartnerPlugin],
+      });
+      return new ProcessRunner({
+        workspace: engine.workspace,
+        kernel,
+        lawPacks: registries.lawPacks,
+        partnerConnectors: registries.partnerConnectors,
+        vaultManifest: () => vaultState.manifest,
+        vaultSecrets: secrets,
+        db: engine.db,
+        onEvent: (event, run) => {
+          broadcast({ event: 'process.event', payload: { event, run } });
+        },
+      });
+    })();
   const activePlaybookImports = ctx.activePlaybookImports ?? new Map<string, AbortController>();
   const effectiveEnv = envForVault(env, vaultState);
   const ok = (result: unknown): RpcResponse => ({ id: req.id, ok: true, result });
@@ -3235,6 +3270,111 @@ export async function dispatchRpc(
         });
       }
 
+      case 'process.list': {
+        const input = z
+          .object({
+            matterId: z.string().min(1).optional(),
+            processId: z.string().min(1).optional(),
+            status: ProcessRunStatus.optional(),
+          })
+          .parse(req.params ?? {});
+        return ok({
+          lawPacks: processRunner.lawPacks.listLawPacks(),
+          processes: processRunner.lawPacks.listProcesses(),
+          partnerConnectors: processRunner.partnerConnectors.listManifests(),
+          runs: processRunner.listRuns({
+            matterId: input.matterId,
+            processId: input.processId,
+            status: input.status,
+          }),
+        });
+      }
+
+      case 'process.run': {
+        const input = z
+          .object({
+            processId: z.string().min(1),
+            matterId: z.string().min(1),
+            runId: z.string().min(1).optional(),
+            forceGate: z.boolean().optional(),
+            stopAfterStage: ProcessStage.optional(),
+            inputs: z.record(z.string(), z.unknown()).optional(),
+          })
+          .parse(req.params ?? {});
+        const view = await processRunner.run({
+          processId: input.processId,
+          matterId: input.matterId,
+          runId: input.runId,
+          forceGate: input.forceGate,
+          stopAfterStage: input.stopAfterStage,
+          inputs: input.inputs,
+        });
+        broadcast({ event: 'process.updated', payload: { run: view.run } });
+        return ok(view);
+      }
+
+      case 'process.status': {
+        const input = z
+          .object({
+            runId: z.string().min(1).optional(),
+            matterId: z.string().min(1).optional(),
+            processId: z.string().min(1).optional(),
+            status: ProcessRunStatus.optional(),
+          })
+          .parse(req.params ?? {});
+        if (input.runId) {
+          const view = processRunner.getRunStatus(input.runId, input.matterId);
+          if (!view) return fail('not_found', `Process run not found: ${input.runId}`);
+          return ok(view);
+        }
+        return ok({
+          runs: processRunner.listRuns({
+            matterId: input.matterId,
+            processId: input.processId,
+            status: input.status,
+          }),
+        });
+      }
+
+      case 'process.approve': {
+        const input = z
+          .object({
+            runId: z.string().min(1),
+            matterId: z.string().min(1).optional(),
+            decision: z.enum(['approve', 'edit', 'reject']),
+            actId: z.string().min(1).optional(),
+            editedContent: z.string().optional(),
+            disengagementCategory: DisengagementCategory.optional(),
+            rationale: z.string().max(4000).optional(),
+            diffSummary: z.string().max(4000).optional(),
+            acknowledgeDrift: z.boolean().optional(),
+            actor: z
+              .object({
+                id: z.string().min(1).optional(),
+                name: z.string().trim().min(1).max(200),
+                kind: ActorKind.optional(),
+                capacity: z.string().trim().max(160).optional(),
+                jurisdiction: z.string().trim().max(120).optional(),
+              })
+              .optional(),
+          })
+          .parse(req.params ?? {});
+        const result = processRunner.approveGate({
+          runId: input.runId,
+          matterId: input.matterId,
+          decision: input.decision,
+          actId: input.actId,
+          editedContent: input.editedContent,
+          disengagementCategory: input.disengagementCategory,
+          rationale: input.rationale,
+          diffSummary: input.diffSummary,
+          acknowledgeDrift: input.acknowledgeDrift,
+          actor: input.actor,
+        });
+        broadcast({ event: 'process.updated', payload: { run: result.run } });
+        return ok(result);
+      }
+
       default:
         return fail('not_implemented', `RPC method not implemented: ${req.method}`);
     }
@@ -3334,6 +3474,23 @@ export async function startDaemon(opts: DaemonOptions): Promise<RunningDaemon> {
     }
   };
   const unsubscribe = engine.subscribe(broadcast);
+
+  const processRegistries = createProcessRegistries({
+    lawPacks: [SYNTHETIC_REFERENCE_LAWPACK, ...(opts.lawPacks ?? [])],
+    partnerConnectors: [syntheticLocalPartnerPlugin, ...(opts.partnerConnectors ?? [])],
+  });
+  const processRunner = new ProcessRunner({
+    workspace: engine.workspace,
+    kernel,
+    lawPacks: processRegistries.lawPacks,
+    partnerConnectors: processRegistries.partnerConnectors,
+    vaultManifest: () => vaultState.manifest,
+    vaultSecrets: secrets,
+    db: engine.db,
+    onEvent: (event, run) => {
+      broadcast({ event: 'process.event', payload: { event, run } });
+    },
+  });
 
   const authOk = (req: Request): boolean => {
     const header = req.headers.get('authorization');
@@ -3442,6 +3599,7 @@ export async function startDaemon(opts: DaemonOptions): Promise<RunningDaemon> {
           const resp = await dispatchRpc(body.data, {
             engine,
             kernel,
+            processRunner,
             connectors,
             mcpManager,
             oauthStates,
@@ -3708,6 +3866,7 @@ export async function startDaemon(opts: DaemonOptions): Promise<RunningDaemon> {
           const resp = await dispatchRpc(req.data, {
             engine,
             kernel,
+            processRunner,
             connectors,
             mcpManager,
             oauthStates,
@@ -3790,6 +3949,7 @@ export async function startDaemon(opts: DaemonOptions): Promise<RunningDaemon> {
     token,
     engine,
     kernel,
+    processRunner,
     connectors,
     mcpManager,
     get vault() {

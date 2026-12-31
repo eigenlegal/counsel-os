@@ -441,13 +441,15 @@ async function extractDocTextAndBrackets(input: DealSetDocumentInput): Promise<{
       const body = res.body ?? '';
       const brackets = scanTextBrackets(body, name);
       if (res.textStatus !== 'ready' || body.replace(/\s+/g, '').length < 20) {
+        const specificPartialNote = res.extraction.notes.slice(1).join(' ').trim();
         return {
           text: body,
           bracketsCount: brackets.count,
           status: res.textStatus === 'partial' ? 'partial' : 'unavailable',
           note:
             res.textStatus === 'partial'
-              ? 'PDF text was only partially extracted (possible scanned pages).'
+              ? specificPartialNote ||
+                'PDF text was only partially extracted (some pages, form fields, signatures, or annotations may not be included).'
               : 'PDF contains no extractable text (blank or scanned image PDF).',
         };
       }

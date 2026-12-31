@@ -44,9 +44,9 @@ import {
 } from './primitives';
 
 const KERNEL_SCHEMA_SQL = `
+PRAGMA busy_timeout = 5000;
 PRAGMA journal_mode = WAL;
 PRAGMA foreign_keys = ON;
-PRAGMA busy_timeout = 5000;
 
 CREATE TABLE IF NOT EXISTS kernel_meta (
   key TEXT PRIMARY KEY,
@@ -318,6 +318,7 @@ export interface UpsertClockInput {
   status?: ClockStatus;
   description?: string;
   sourceRef?: SourceRef;
+  metadata?: Record<string, unknown>;
 }
 
 export interface UpsertActInput {
@@ -498,111 +499,111 @@ export class KernelStore {
   // ── Full Index Rebuild from Vault Files ──────────────────────────────────
 
   syncFromWorkspace(): SyncReport {
-    this.malformedFilesByPath.clear();
-    const malformedFiles: Array<{ path: string; error: string }> = [];
-    const actors: Array<{ item: Actor; sourcePath: string }> = [];
-    const facts: Array<{ item: Fact; sourcePath: string }> = [];
-    const norms: Array<{ item: Norm; sourcePath: string }> = [];
-    const positions: Array<{ item: Position; sourcePath: string }> = [];
-    const clocks: Array<{ item: Clock; sourcePath: string }> = [];
-    const acts: Array<{ item: Act; sourcePath: string }> = [];
-    const judgments: Array<{ item: JudgmentRecord; sourcePath: string }> = [];
+    const runSync = this.db.transaction((): SyncReport => {
+      this.malformedFilesByPath.clear();
+      const malformedFiles: Array<{ path: string; error: string }> = [];
+      const actors: Array<{ item: Actor; sourcePath: string }> = [];
+      const facts: Array<{ item: Fact; sourcePath: string }> = [];
+      const norms: Array<{ item: Norm; sourcePath: string }> = [];
+      const positions: Array<{ item: Position; sourcePath: string }> = [];
+      const clocks: Array<{ item: Clock; sourcePath: string }> = [];
+      const acts: Array<{ item: Act; sourcePath: string }> = [];
+      const judgments: Array<{ item: JudgmentRecord; sourcePath: string }> = [];
 
-    const candidatePaths: string[] = [];
-    if (this.workspace.exists('kernel')) {
-      for (const file of this.workspace.walkFiles('kernel')) {
-        if (/^kernel\/(actors|norms|positions|clocks|acts|judgments)\.json$/.test(file.path)) {
-          candidatePaths.push(file.path);
-        }
-      }
-    }
-    if (this.workspace.exists('matters')) {
-      for (const file of this.workspace.walkFiles('matters')) {
-        if (/^matters\/[^/]+\/kernel\/(facts|norms|positions|clocks|acts|judgments)\.json$/.test(file.path)) {
-          candidatePaths.push(file.path);
-        }
-      }
-    }
-
-    for (const relPath of candidatePaths) {
-      const base = relPath.split('/').pop()!;
-      const matterMatch = /^matters\/([^/]+)\/kernel\//.exec(relPath);
-      const pathMatterId = matterMatch?.[1];
-
-      if (base === 'actors.json') {
-        const { items, parseError } = this.readCollection(relPath, ActorsFile);
-        if (parseError) malformedFiles.push({ path: relPath, error: parseError });
-        else for (const item of items) actors.push({ item, sourcePath: relPath });
-      } else if (base === 'facts.json') {
-        const { items, parseError } = this.readCollection(relPath, FactsFile);
-        if (parseError) malformedFiles.push({ path: relPath, error: parseError });
-        else {
-          for (const item of items) {
-            facts.push({
-              item: pathMatterId ? { ...item, matterId: pathMatterId } : item,
-              sourcePath: relPath,
-            });
-          }
-        }
-      } else if (base === 'norms.json') {
-        const { items, parseError } = this.readCollection(relPath, NormsFile);
-        if (parseError) malformedFiles.push({ path: relPath, error: parseError });
-        else {
-          for (const item of items) {
-            norms.push({
-              item: pathMatterId ? { ...item, matterId: pathMatterId } : item,
-              sourcePath: relPath,
-            });
-          }
-        }
-      } else if (base === 'positions.json') {
-        const { items, parseError } = this.readCollection(relPath, PositionsFile);
-        if (parseError) malformedFiles.push({ path: relPath, error: parseError });
-        else {
-          for (const item of items) {
-            positions.push({
-              item: pathMatterId ? { ...item, matterId: pathMatterId } : item,
-              sourcePath: relPath,
-            });
-          }
-        }
-      } else if (base === 'clocks.json') {
-        const { items, parseError } = this.readCollection(relPath, ClocksFile);
-        if (parseError) malformedFiles.push({ path: relPath, error: parseError });
-        else {
-          for (const item of items) {
-            clocks.push({
-              item: pathMatterId ? { ...item, matterId: pathMatterId } : item,
-              sourcePath: relPath,
-            });
-          }
-        }
-      } else if (base === 'acts.json') {
-        const { items, parseError } = this.readCollection(relPath, ActsFile);
-        if (parseError) malformedFiles.push({ path: relPath, error: parseError });
-        else {
-          for (const item of items) {
-            acts.push({
-              item: pathMatterId ? { ...item, matterId: pathMatterId } : item,
-              sourcePath: relPath,
-            });
-          }
-        }
-      } else if (base === 'judgments.json') {
-        const { items, parseError } = this.readCollection(relPath, JudgmentsFile);
-        if (parseError) malformedFiles.push({ path: relPath, error: parseError });
-        else {
-          for (const item of items) {
-            judgments.push({
-              item: pathMatterId ? { ...item, matterId: pathMatterId } : item,
-              sourcePath: relPath,
-            });
+      const candidatePaths: string[] = [];
+      if (this.workspace.exists('kernel')) {
+        for (const file of this.workspace.walkFiles('kernel')) {
+          if (/^kernel\/(actors|norms|positions|clocks|acts|judgments)\.json$/.test(file.path)) {
+            candidatePaths.push(file.path);
           }
         }
       }
-    }
+      if (this.workspace.exists('matters')) {
+        for (const file of this.workspace.walkFiles('matters')) {
+          if (/^matters\/[^/]+\/kernel\/(facts|norms|positions|clocks|acts|judgments)\.json$/.test(file.path)) {
+            candidatePaths.push(file.path);
+          }
+        }
+      }
 
-    this.db.transaction(() => {
+      for (const relPath of candidatePaths) {
+        const base = relPath.split('/').pop()!;
+        const matterMatch = /^matters\/([^/]+)\/kernel\//.exec(relPath);
+        const pathMatterId = matterMatch?.[1];
+
+        if (base === 'actors.json') {
+          const { items, parseError } = this.readCollection(relPath, ActorsFile);
+          if (parseError) malformedFiles.push({ path: relPath, error: parseError });
+          else for (const item of items) actors.push({ item, sourcePath: relPath });
+        } else if (base === 'facts.json') {
+          const { items, parseError } = this.readCollection(relPath, FactsFile);
+          if (parseError) malformedFiles.push({ path: relPath, error: parseError });
+          else {
+            for (const item of items) {
+              facts.push({
+                item: pathMatterId ? { ...item, matterId: pathMatterId } : item,
+                sourcePath: relPath,
+              });
+            }
+          }
+        } else if (base === 'norms.json') {
+          const { items, parseError } = this.readCollection(relPath, NormsFile);
+          if (parseError) malformedFiles.push({ path: relPath, error: parseError });
+          else {
+            for (const item of items) {
+              norms.push({
+                item: pathMatterId ? { ...item, matterId: pathMatterId } : item,
+                sourcePath: relPath,
+              });
+            }
+          }
+        } else if (base === 'positions.json') {
+          const { items, parseError } = this.readCollection(relPath, PositionsFile);
+          if (parseError) malformedFiles.push({ path: relPath, error: parseError });
+          else {
+            for (const item of items) {
+              positions.push({
+                item: pathMatterId ? { ...item, matterId: pathMatterId } : item,
+                sourcePath: relPath,
+              });
+            }
+          }
+        } else if (base === 'clocks.json') {
+          const { items, parseError } = this.readCollection(relPath, ClocksFile);
+          if (parseError) malformedFiles.push({ path: relPath, error: parseError });
+          else {
+            for (const item of items) {
+              clocks.push({
+                item: pathMatterId ? { ...item, matterId: pathMatterId } : item,
+                sourcePath: relPath,
+              });
+            }
+          }
+        } else if (base === 'acts.json') {
+          const { items, parseError } = this.readCollection(relPath, ActsFile);
+          if (parseError) malformedFiles.push({ path: relPath, error: parseError });
+          else {
+            for (const item of items) {
+              acts.push({
+                item: pathMatterId ? { ...item, matterId: pathMatterId } : item,
+                sourcePath: relPath,
+              });
+            }
+          }
+        } else if (base === 'judgments.json') {
+          const { items, parseError } = this.readCollection(relPath, JudgmentsFile);
+          if (parseError) malformedFiles.push({ path: relPath, error: parseError });
+          else {
+            for (const item of items) {
+              judgments.push({
+                item: pathMatterId ? { ...item, matterId: pathMatterId } : item,
+                sourcePath: relPath,
+              });
+            }
+          }
+        }
+      }
+
       this.db.exec(`
         DELETE FROM kernel_actors;
         DELETE FROM kernel_facts;
@@ -620,18 +621,20 @@ export class KernelStore {
       for (const { item, sourcePath } of clocks) this.indexClockRow(item, sourcePath);
       for (const { item, sourcePath } of acts) this.indexActRow(item, sourcePath);
       for (const { item, sourcePath } of judgments) this.indexJudgmentRow(item, sourcePath);
-    })();
 
-    return {
-      actors: actors.length,
-      facts: facts.length,
-      norms: norms.length,
-      positions: positions.length,
-      clocks: clocks.length,
-      acts: acts.length,
-      judgments: judgments.length,
-      malformedFiles,
-    };
+      return {
+        actors: actors.length,
+        facts: facts.length,
+        norms: norms.length,
+        positions: positions.length,
+        clocks: clocks.length,
+        acts: acts.length,
+        judgments: judgments.length,
+        malformedFiles,
+      };
+    });
+
+    return runSync.immediate();
   }
 
   // ── Index Row Writers ────────────────────────────────────────────────────
@@ -1125,6 +1128,11 @@ export class KernelStore {
       status: input.status ?? existing?.status ?? 'open',
       ...(input.description ? { description: input.description } : {}),
       ...(input.sourceRef ? { sourceRef: input.sourceRef } : {}),
+      ...(input.metadata !== undefined
+        ? { metadata: input.metadata }
+        : existing?.metadata !== undefined
+          ? { metadata: existing.metadata }
+          : {}),
       createdAt: existing?.createdAt ?? now,
       updatedAt: now,
     });

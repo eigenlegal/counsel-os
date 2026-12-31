@@ -98,10 +98,16 @@ export function isKernelPath(path: string): boolean {
   return parts[0] === 'matters' && parts.length >= 3 && parts[2] === 'kernel';
 }
 
+/** True for OS metadata junk filenames that are always ignored silently. */
+export function isJunkName(name: string): boolean {
+  const folded = foldSegment(name);
+  return JUNK_NAMES.has(folded) || name.startsWith('._');
+}
+
 /** True for filenames skipped during workspace walks and listings. */
 export function isSkippedName(name: string): boolean {
   const folded = foldSegment(name);
-  return JUNK_NAMES.has(folded) || RESERVED_SEGMENTS.has(folded) || name.startsWith('._');
+  return isJunkName(name) || RESERVED_SEGMENTS.has(folded);
 }
 
 export function parseFrontmatter(text: string): { frontmatter: Record<string, unknown>; body: string } {
@@ -253,27 +259,48 @@ export class WorkspaceStore {
     return sha256Bytes(bytes);
   }
 
-  list(relDir = '.'): WorkspaceEntry[] {
-    const { abs } = this.resolveSafe(relDir);
+  list(relDir = '.', onSkipped?: (badPath: string, reason: string) => void): WorkspaceEntry[] {
+    const { normalized, abs } = this.resolveSafe(relDir);
     if (!existsSync(abs)) return [];
     const entries: WorkspaceEntry[] = [];
+    const toBadRel = (name: string): string => (normalized === '.' ? name : `${normalized}/${name}`);
     for (const name of readdirSync(abs)) {
-      if (isSkippedName(name)) continue;
-      if (name.includes('\\') || name.includes(':')) continue;
+      if (isJunkName(name)) continue;
+      if (isReservedSegment(name)) {
+        // Silently skip the product's own workspace-root `.counsel` internal directory;
+        // report reserved names everywhere else (e.g. `node_modules`, `.obsidian`, `.git`,
+        // or nested `.counsel` inside a matter) via `onSkipped` so callers never drop them silently.
+        if (!(normalized === '.' && foldSegment(name) === '.counsel')) {
+          onSkipped?.(toBadRel(name), `reserved path segment: ${name}`);
+        }
+        continue;
+      }
+      if (name.includes('\\') || name.includes(':')) {
+        onSkipped?.(toBadRel(name), `unsafe filename segment: ${name}`);
+        continue;
+      }
       try {
         assertSafeSegment(name);
-      } catch {
+      } catch (err) {
+        onSkipped?.(toBadRel(name), err instanceof Error ? err.message : String(err));
         continue;
       }
       const full = join(abs, name);
       let st;
       try {
         st = lstatSync(full);
-      } catch {
+      } catch (err) {
+        onSkipped?.(toBadRel(name), err instanceof Error ? err.message : String(err));
         continue;
       }
-      if (st.isSymbolicLink()) continue;
-      if (!st.isFile() && !st.isDirectory()) continue;
+      if (st.isSymbolicLink()) {
+        onSkipped?.(toBadRel(name), 'symlinks are not allowed inside workspace');
+        continue;
+      }
+      if (!st.isFile() && !st.isDirectory()) {
+        onSkipped?.(toBadRel(name), 'unsupported filesystem entry (not a regular file or directory)');
+        continue;
+      }
       const rel = relative(this.root, full).split(sep).join('/');
       entries.push({
         path: rel,
@@ -291,7 +318,7 @@ export class WorkspaceStore {
     const visit = (dir: string) => {
       let entries: WorkspaceEntry[];
       try {
-        entries = this.list(dir);
+        entries = this.list(dir, onSkipped);
       } catch (err) {
         onSkipped?.(dir, err instanceof Error ? err.message : String(err));
         return;
@@ -303,6 +330,44 @@ export class WorkspaceStore {
     };
     visit(relDir);
     return out;
+  }
+
+  /**
+   * Resolves a matter identifier to its canonical on-disk folder name under `matters/`.
+   * On case-insensitive filesystems (macOS APFS / Windows NTFS), passing `"M-A"` when
+   * `matters/m-a` exists returns `"m-a"` so matter IDs stay consistent across runs and gates.
+   */
+  resolveCanonicalMatterId(matterId: string): string {
+    const trimmed = matterId.trim();
+    if (!trimmed || trimmed === '.' || trimmed === '..' || /[/\\\0]/.test(trimmed)) {
+      return trimmed;
+    }
+    const probe = join(this.root, 'matters', trimmed);
+    if (existsSync(probe)) {
+      try {
+        const native = realpathSync.native(probe);
+        const relNative = relative(join(this.root, 'matters'), native);
+        if (relNative && !relNative.startsWith('..') && !relNative.includes(sep)) {
+          return relNative;
+        }
+      } catch {
+        /* keep trimmed */
+      }
+      return trimmed;
+    }
+    const fileProbe = join(this.root, 'matters', `${trimmed}.md`);
+    if (existsSync(fileProbe)) {
+      try {
+        const native = realpathSync.native(fileProbe);
+        const relNative = relative(join(this.root, 'matters'), native);
+        if (relNative && !relNative.startsWith('..') && !relNative.includes(sep)) {
+          return relNative.replace(/\.md$/i, '');
+        }
+      } catch {
+        /* keep trimmed */
+      }
+    }
+    return trimmed;
   }
 
   /** Classifies a workspace path by top-level bucket, canonicalizing matterId via on-disk realpath + NFKC folding so case-insensitive filesystems (APFS/NTFS) cannot bypass matter isolation. */
