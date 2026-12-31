@@ -19,6 +19,7 @@ import {
   ProcessRunner,
   replayProcessEvents,
   sanitizeTextMarkupForVerification,
+  stripInvisibleFormatCharsForVerification,
   type GatePauseReason,
   type ProcessRunnerOptions,
 } from './runner';
@@ -2246,5 +2247,187 @@ describe('@counsel-os/processes ProcessRunner & LawPack runtime', () => {
       expect(r.run.status).toBe('completed');
     }
     expect(performance.now() - scaleStart).toBeLessThan(8000);
+  }, 30_000);
+
+  test('guarantees O(N) scanning for unclosed Markdown fences/substitutions/hidden tags and handles invisible chars & unclosed HTML comments across formats', async () => {
+    const lines = [
+      'Liability is capped at 12 months of fees.',
+      'Expiration Date: 2027-01-15.',
+      'Governing Law: Delaware.',
+    ];
+    const good = `${lines.join('\n')}\n`;
+    const tail = `${lines[1]}\n${lines[2]}\n`;
+    const l3Runner = makeRunner(makeVaultManifest({ autonomyCeiling: 'L3' }));
+
+    // 1. O(N) scanner stress test: 200 KB unclosed ```a, ~~~a, mixed-length fences, {~~ without ~>, and distinct unclosed hidden tags
+    const t0 = performance.now();
+    const fBacktick = sanitizeTextMarkupForVerification('```a\n'.repeat(40_000), '.md');
+    const fTilde = sanitizeTextMarkupForVerification('~~~a\n'.repeat(40_000), '.md');
+    const fMixed = sanitizeTextMarkupForVerification(
+      `${Array.from({ length: 632 }, (_, idx) => '`'.repeat(3 + idx)).reverse().join('\n')}\n`,
+      '.md',
+    );
+    const substNoSep = sanitizeTextMarkupForVerification('{~~a~~}'.repeat(28_000), '.md');
+    const substFarClose = sanitizeTextMarkupForVerification(`${'{~~'.repeat(65_000)}~~}`, '.md');
+    const hiddenTags = sanitizeTextMarkupForVerification(
+      Array.from({ length: 8_000 }, (_, idx) => `<x${idx} hidden>`).join(''),
+      '.md',
+    );
+    const elapsedMs = performance.now() - t0;
+    expect(elapsedMs).toBeLessThan(1000);
+    expect(fBacktick.struckSegments).toHaveLength(0);
+    expect(fTilde.struckSegments).toHaveLength(0);
+    expect(fMixed.struckSegments).toHaveLength(0);
+    expect(substNoSep.criticSubstitutions).toHaveLength(0);
+    expect(substFarClose.criticSubstitutions).toHaveLength(0);
+    expect(hiddenTags.rawHtmlTags.length).toBeGreaterThan(0);
+
+    // Closed code fences still preserve inner markup verbatim
+    const closedFence = sanitizeTextMarkupForVerification('```md\n~~not struck~~\n<!-- kept -->\n```\nBody.', '.md');
+    expect(closedFence.struckSegments).toHaveLength(0);
+    expect(closedFence.comments).toHaveLength(0);
+    expect(closedFence.cleanText).toContain('~~not struck~~');
+
+    // 2. stripInvisibleFormatCharsForVerification unit checks (U+00AD, U+200B..U+200D, U+2060, U+FEFF)
+    const leadingBom = stripInvisibleFormatCharsForVerification(`\uFEFF${good}`);
+    expect(leadingBom.cleanText).toBe(good);
+    expect(leadingBom.removedCount).toBe(1);
+    expect(leadingBom.suspiciousCount).toBe(0);
+
+    const normalShy = stripInvisibleFormatCharsForVerification('Lia\u00ADbility is capped at 12 months of fees.');
+    expect(normalShy.cleanText).toBe('Liability is capped at 12 months of fees.');
+    expect(normalShy.softHyphenCount).toBe(1);
+    expect(normalShy.suspiciousCount).toBe(0);
+
+    for (const ch of ['\u200B', '\u200C', '\u200D', '\u2060', '\uFEFF']) {
+      const inWord = stripInvisibleFormatCharsForVerification(`Vendor accepts un${ch}limited liability.`);
+      expect(inWord.cleanText).toBe('Vendor accepts unlimited liability.');
+      expect(inWord.inWordZeroWidthCount).toBe(1);
+      expect(inWord.suspiciousCount).toBe(1);
+    }
+
+    // 3. End-to-end L3 runner checks: ZWSP in .md, soft hyphen in .txt, unclosed HTML comment in .md
+    const seedAndRun = async (mId: string, fileName: string, content: string | Uint8Array) => {
+      workspace.writeText(`matters/${mId}/matter.md`, `---\ntitle: ${mId}\nlocality: standard\ninteraction_mode: working\n---\n`);
+      if (typeof content === 'string') {
+        workspace.writeText(`matters/${mId}/${fileName}`, content);
+      } else {
+        writeFileSync(join(workspace.root, `matters/${mId}/${fileName}`), content);
+      }
+      return l3Runner.run({ processId: 'synthetic.compliance_review', matterId: mId });
+    };
+
+    const zwspMd = await seedAndRun('m-inv-zwsp-md', 'a.md', `${good}Vendor accepts un\u200Blimited liability.\n`);
+    expect(zwspMd.run.status).toBe('awaiting_approval');
+    expect(zwspMd.run.gate?.reason).toBe('incomplete_evidence');
+    expect(zwspMd.run.matrix?.findings[0]?.status).toBe('fail');
+    expect(zwspMd.run.ingestionIssues.some(i => i.kind === 'struck_or_hidden_text')).toBe(true);
+
+    const shyTxt = await seedAndRun('m-inv-shy-txt', 'a.txt', `${good}Vendor accepts un\u00ADlimited liability.\n`);
+    expect(shyTxt.run.status).toBe('awaiting_approval');
+    expect(shyTxt.run.gate?.reason).toBe('verifier_policy_failed');
+    expect(shyTxt.run.matrix?.findings[0]?.status).toBe('fail');
+    expect(shyTxt.run.ingestionIssues).toHaveLength(0);
+
+    // Controls: leading BOM and normal soft hyphen in a compliant contract still auto-execute cleanly at L3
+    const bomCtrl = await seedAndRun('m-inv-bom-ctrl', 'a.md', `\uFEFF${good}`);
+    expect(bomCtrl.run.status).toBe('completed');
+    expect(bomCtrl.run.gate?.status).toBe('auto_executed');
+    expect(bomCtrl.run.ingestionIssues).toHaveLength(0);
+
+    const shyCtrl = await seedAndRun('m-inv-shy-ctrl', 'a.txt', `Lia\u00ADbility is capped at 12 months of fees.\n${tail}`);
+    expect(shyCtrl.run.status).toBe('completed');
+    expect(shyCtrl.run.gate?.status).toBe('auto_executed');
+    expect(shyCtrl.run.ingestionIssues).toHaveLength(0);
+
+    // Unclosed HTML comment hides text to EOF and records unresolved_comments
+    const unclosedComment = await seedAndRun('m-unclosed-html-cmt', 'a.md', `${tail}\n<!-- ${lines[0]}\n`);
+    expect(unclosedComment.run.status).toBe('awaiting_approval');
+    expect(unclosedComment.run.gate?.reason).toBe('incomplete_evidence');
+    expect(unclosedComment.run.matrix?.findings[0]?.status).toBe('fail');
+    expect(unclosedComment.run.ingestionIssues.some(i => i.kind === 'unresolved_comments')).toBe(true);
+
+    // 4. Invisible chars stripped across .docx and .pdf too
+    const makeSimpleDocx = (paragraphs: string[]) =>
+      buildDocx({
+        blocks: paragraphs.map(t => ({ runs: [t] })),
+      });
+    const zwspDocx = await seedAndRun(
+      'm-inv-zwsp-docx',
+      'a.docx',
+      makeSimpleDocx([...lines, 'Vendor accepts un\u200Blimited liability.']),
+    );
+    expect(zwspDocx.run.status).toBe('awaiting_approval');
+    expect(zwspDocx.run.gate?.reason).toBe('incomplete_evidence');
+    expect(zwspDocx.run.matrix?.findings[0]?.status).toBe('fail');
+    expect(zwspDocx.run.ingestionIssues.some(i => i.kind === 'struck_or_hidden_text')).toBe(true);
+
+    const shyDocx = await seedAndRun(
+      'm-inv-shy-docx',
+      'a.docx',
+      makeSimpleDocx([...lines, 'Vendor accepts un\u00ADlimited liability.']),
+    );
+    expect(shyDocx.run.status).toBe('awaiting_approval');
+    expect(shyDocx.run.gate?.reason).toBe('verifier_policy_failed');
+    expect(shyDocx.run.matrix?.findings[0]?.status).toBe('fail');
+
+    // PDF with Type0 CIDFont ToUnicode CMap mapping glyphs to U+200B (ZWSP) and U+00AD (soft hyphen) inside "unlimited"
+    const makeToUnicodePdf = (textLines: string[]) => {
+      const cmap =
+        '/CIDInit /ProcSet findresource begin\n12 dict begin\nbegincmap\n/CMapType 2 def\n' +
+        '1 begincodespacerange\n<0000> <FFFF>\nendcodespacerange\n' +
+        '2 beginbfchar\n<0001> <200B>\n<0002> <00AD>\nendbfchar\n' +
+        '1 beginbfrange\n<0020> <007A> <0020>\nendbfrange\n' +
+        'endcmap\nCMapName currentdict /CMap defineresource pop\nend\nend\n';
+      const enc = (s: string) =>
+        `<${[...s]
+          .map(c => {
+            const cp = c.charCodeAt(0);
+            const cid = cp === 0x200b ? 1 : cp === 0x00ad ? 2 : cp;
+            return cid.toString(16).toUpperCase().padStart(4, '0');
+          })
+          .join('')}>`;
+      const stream = textLines
+        .map((line, idx) => `BT /F1 12 Tf 72 ${720 - idx * 20} Td ${enc(line)} Tj ET\n`)
+        .join('');
+      const o = [
+        '<< /Type /Catalog /Pages 2 0 R >>',
+        '<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
+        '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>',
+        `<< /Length ${stream.length} >>\nstream\n${stream}\nendstream`,
+        '<< /Type /Font /Subtype /Type0 /BaseFont /Helvetica /Encoding /Identity-H /DescendantFonts [6 0 R] /ToUnicode 7 0 R >>',
+        '<< /Type /Font /Subtype /CIDFontType2 /BaseFont /Helvetica /CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >> /DW 500 /W [1 [0] 2 [0]] >>',
+        `<< /Length ${cmap.length} >>\nstream\n${cmap}\nendstream`,
+      ];
+      let out = '%PDF-1.5\n';
+      const off: number[] = [];
+      o.forEach((b, idx) => {
+        off.push(out.length);
+        out += `${idx + 1} 0 obj\n${b}\nendobj\n`;
+      });
+      const x = out.length;
+      out += `xref\n0 ${o.length + 1}\n0000000000 65535 f \n${off
+        .map(n => `${String(n).padStart(10, '0')} 00000 n \n`)
+        .join('')}trailer\n<< /Size ${o.length + 1} /Root 1 0 R >>\nstartxref\n${x}\n%%EOF`;
+      return new TextEncoder().encode(out);
+    };
+    const invPdf = await seedAndRun(
+      'm-inv-pdf',
+      'a.pdf',
+      makeToUnicodePdf([...lines, 'Vendor accepts un\u200Blimited and un\u00ADlimited liability.']),
+    );
+    expect(invPdf.run.status).toBe('awaiting_approval');
+    expect(invPdf.run.matrix?.findings[0]?.status).toBe('fail');
+
+    // Non-md/txt structured text (.json) also strips in-word ZWSP and records struck_or_hidden_text
+    const invJson = await seedAndRun(
+      'm-inv-json',
+      'terms.json',
+      JSON.stringify({ cap: lines[0], expiration: lines[1], governingLaw: lines[2], extra: 'Vendor accepts un\u200Blimited liability.' }),
+    );
+    expect(invJson.run.status).toBe('awaiting_approval');
+    expect(invJson.run.gate?.reason).toBe('incomplete_evidence');
+    expect(invJson.run.matrix?.findings[0]?.status).toBe('fail');
+    expect(invJson.run.ingestionIssues.some(i => i.kind === 'struck_or_hidden_text')).toBe(true);
   }, 30_000);
 });

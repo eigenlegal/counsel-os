@@ -690,6 +690,54 @@ describe('CLI <-> Daemon Compiled Process parity (`counsel-os run` & `counsel-os
         expect(r.gate.reason).toBe('incomplete_evidence');
         expect(r.matrix.findings[0]!.status).toBe('fail');
       }
+
+      // 7. QA seventh-review CLI checks: ZWSP in .md, soft hyphen in .txt, unclosed HTML comment in .md,
+      //    and leading BOM / normal soft-hyphen controls
+      seedCliFiles('m-cli-zwsp', { 'a.md': `${good}Vendor accepts un\u200Blimited liability.\n` });
+      seedCliFiles('m-cli-shy', { 'a.txt': `${good}Vendor accepts un\u00ADlimited liability.\n` });
+      seedCliFiles('m-cli-unclosed-cmt', { 'a.md': `${plainTail}\n<!-- ${pdfLines[0]}\n` });
+      seedCliFiles('m-cli-bom-ctrl', { 'a.md': `\uFEFF${good}` });
+      seedCliFiles('m-cli-shy-ctrl', { 'a.txt': `Lia\u00ADbility is capped at 12 months of fees.\n${plainTail}` });
+
+      const batch7 = await Promise.all([
+        spawnCli('run', 'synthetic.compliance_review', '--matter', 'm-cli-zwsp'),
+        spawnCli('run', 'synthetic.compliance_review', '--matter', 'm-cli-shy'),
+        spawnCli('run', 'synthetic.compliance_review', '--matter', 'm-cli-unclosed-cmt'),
+        spawnCli('run', 'synthetic.compliance_review', '--matter', 'm-cli-bom-ctrl'),
+        spawnCli('run', 'synthetic.compliance_review', '--matter', 'm-cli-shy-ctrl'),
+      ]);
+      const runs7 = batch7.map(r => {
+        expect(r.code).toBe(0);
+        return (
+          r.json as {
+            run: {
+              status: string;
+              gate: { status: string; reason?: string };
+              matrix: { findings: Array<{ status: string }> };
+              ingestionIssues: Array<{ kind: string }>;
+            };
+          }
+        ).run;
+      });
+      // ZWSP in .md fails liability cap + records struck_or_hidden_text
+      expect(runs7[0]!.status).toBe('awaiting_approval');
+      expect(runs7[0]!.gate.reason).toBe('incomplete_evidence');
+      expect(runs7[0]!.matrix.findings[0]!.status).toBe('fail');
+      expect(runs7[0]!.ingestionIssues.some(i => i.kind === 'struck_or_hidden_text')).toBe(true);
+      // Soft hyphen in .txt is stripped -> fails liability cap
+      expect(runs7[1]!.status).toBe('awaiting_approval');
+      expect(runs7[1]!.gate.reason).toBe('verifier_policy_failed');
+      expect(runs7[1]!.matrix.findings[0]!.status).toBe('fail');
+      // Unclosed HTML comment hides text to EOF -> fails liability cap + records unresolved_comments
+      expect(runs7[2]!.status).toBe('awaiting_approval');
+      expect(runs7[2]!.gate.reason).toBe('incomplete_evidence');
+      expect(runs7[2]!.matrix.findings[0]!.status).toBe('fail');
+      expect(runs7[2]!.ingestionIssues.some(i => i.kind === 'unresolved_comments')).toBe(true);
+      // Leading BOM and normal soft hyphen controls auto-execute cleanly at L3
+      expect(runs7[3]!.status).toBe('completed');
+      expect(runs7[3]!.gate.status).toBe('auto_executed');
+      expect(runs7[4]!.status).toBe('completed');
+      expect(runs7[4]!.gate.status).toBe('auto_executed');
     } finally {
       rmSync(l3VaultDir, { recursive: true, force: true });
     }

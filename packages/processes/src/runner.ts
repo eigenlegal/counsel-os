@@ -833,6 +833,16 @@ function isValidProductKernelJson(workspace: WorkspaceStore, relPath: string): b
   }
 }
 
+export interface InvisibleCharSanitization {
+  cleanText: string;
+  removedCount: number;
+  /** Count of suspicious invisible characters that require an L2 issue (bidi overrides/isolates, Unicode Tags, and zero-width/BOM chars inside a word). */
+  suspiciousCount: number;
+  inWordZeroWidthCount: number;
+  bidiOrTagCount: number;
+  softHyphenCount: number;
+}
+
 interface TextMarkupVerificationSanitization {
   cleanText: string;
   criticDeletions: string[];
@@ -850,6 +860,8 @@ const HTML_NONCONTENT_TAGS = new Set(['style', 'script', 'template']);
 const AUTOLINK_EMAIL_RE = /^[^<>\s@]+@[^<>\s@]+\.[^<>\s@]+$/;
 const HIDDEN_ATTR_RE =
   /(?:^|[\s;])hidden(?=$|[\s=/>])|display\s*:\s*none|visibility\s*:\s*hidden|opacity\s*:\s*0(?:\.0+)?(?=$|[\s;"])|font-size\s*:\s*0(?:\.0+)?(?:px|pt|em|rem|%)?(?=$|[\s;"])|text-decoration[^;"]*line-through/i;
+const UNICODE_WORD_CP_RE = /[\p{L}\p{N}]/u;
+const UNICODE_WS_CHAR_RE = /^\s$/;
 
 function isAsciiLetter(code: number): boolean {
   return (code >= 65 && code <= 90) || (code >= 97 && code <= 122);
@@ -863,37 +875,186 @@ function isWhitespaceCode(code: number): boolean {
   return code === 32 || code === 9 || code === 10 || code === 13 || code === 12 || code === 11 || code === 160;
 }
 
+function isWhitespaceAt(s: string, idx: number): boolean {
+  const code = s.charCodeAt(idx);
+  if (isWhitespaceCode(code)) return true;
+  if (code < 0x80) return false;
+  return UNICODE_WS_CHAR_RE.test(s[idx]!);
+}
+
+function isWordCodePoint(cp: number): boolean {
+  if ((cp >= 0x30 && cp <= 0x39) || (cp >= 0x41 && cp <= 0x5a) || (cp >= 0x61 && cp <= 0x7a)) {
+    return true;
+  }
+  if (cp < 0x80) return false;
+  return UNICODE_WORD_CP_RE.test(String.fromCodePoint(cp));
+}
+
+function classifyInvisibleAt(s: string, idx: number): { kind: 'none' | 'zw' | 'shy' | 'bidi_tag'; step: number } {
+  const ch = s.charCodeAt(idx);
+  if (ch === 0x00ad) return { kind: 'shy', step: 1 };
+  if ((ch >= 0x200b && ch <= 0x200d) || ch === 0x2060 || ch === 0xfeff) {
+    return { kind: 'zw', step: 1 };
+  }
+  if ((ch >= 0x202a && ch <= 0x202e) || (ch >= 0x2066 && ch <= 0x2069)) {
+    return { kind: 'bidi_tag', step: 1 };
+  }
+  if (ch === 0xdb40 && idx + 1 < s.length) {
+    const lo = s.charCodeAt(idx + 1);
+    if (lo >= 0xdc00 && lo <= 0xdc7f) return { kind: 'bidi_tag', step: 2 };
+  }
+  return { kind: 'none', step: 0 };
+}
+
 /**
- * Linear-time O(N) fenced code block masking for Markdown (no backtracking regexes).
+ * Strictly O(N) linear-time invisible character normalizer applied to verification text of EVERY format
+ * (`.md`, `.txt`, `.docx`, `.pdf`, `.json`, `.yaml`, `.yml`, `.csv`):
+ * - Always strips `U+00AD` (soft hyphen), `U+200B..U+200D` (ZWSP/ZWNJ/ZWJ), `U+2060` (word joiner),
+ *   `U+FEFF` (BOM/ZWNBSP), bidi override/isolate controls (`U+202A..U+202E`, `U+2066..U+2069`),
+ *   and Unicode Tag characters (`U+E0000..U+E007F`).
+ * - Counts suspicious invisible characters (`suspiciousCount`) for L2 issue reporting ONLY for
+ *   bidi/tag characters (anywhere) and zero-width/BOM characters embedded inside a word (between
+ *   two Unicode letters/digits), so leading UTF-8 BOMs and normal soft hyphens do not false-positive.
+ */
+export function stripInvisibleFormatCharsForVerification(raw: string): InvisibleCharSanitization {
+  const len = raw.length;
+  let removedCount = 0;
+  let inWordZeroWidthCount = 0;
+  let bidiOrTagCount = 0;
+  let softHyphenCount = 0;
+  let out: string[] | null = null;
+  let segStart = 0;
+  let lastVisibleCp = -1;
+
+  let i = 0;
+  while (i < len) {
+    const first = classifyInvisibleAt(raw, i);
+    if (first.kind === 'none') {
+      const cp = raw.codePointAt(i)!;
+      lastVisibleCp = cp;
+      i += cp > 0xffff ? 2 : 1;
+      continue;
+    }
+
+    if (!out) out = [];
+    if (i > segStart) out.push(raw.slice(segStart, i));
+
+    let j = i;
+    let runZw = 0;
+    let runShy = 0;
+    let runBidiTag = 0;
+    while (j < len) {
+      const cls = classifyInvisibleAt(raw, j);
+      if (cls.kind === 'none') break;
+      if (cls.kind === 'zw') runZw += 1;
+      else if (cls.kind === 'shy') runShy += 1;
+      else runBidiTag += 1;
+      j += cls.step;
+    }
+
+    const nextVisibleCp = j < len ? raw.codePointAt(j)! : -1;
+    const insideWord =
+      lastVisibleCp !== -1 &&
+      nextVisibleCp !== -1 &&
+      isWordCodePoint(lastVisibleCp) &&
+      isWordCodePoint(nextVisibleCp);
+
+    removedCount += runZw + runShy + runBidiTag;
+    softHyphenCount += runShy;
+    bidiOrTagCount += runBidiTag;
+    if (insideWord) inWordZeroWidthCount += runZw;
+
+    i = j;
+    segStart = j;
+  }
+
+  if (!out) {
+    return {
+      cleanText: raw,
+      removedCount: 0,
+      suspiciousCount: 0,
+      inWordZeroWidthCount: 0,
+      bidiOrTagCount: 0,
+      softHyphenCount: 0,
+    };
+  }
+  if (segStart < len) out.push(raw.slice(segStart));
+  return {
+    cleanText: out.join(''),
+    removedCount,
+    suspiciousCount: bidiOrTagCount + inWordZeroWidthCount,
+    inWordZeroWidthCount,
+    bidiOrTagCount,
+    softHyphenCount,
+  };
+}
+
+/**
+ * Strictly O(N) linear-time fenced code block masking for Markdown (no backtracking regexes,
+ * no quadratic rescans on unclosed or mixed-length fences).
+ * Precomputes each line's closing-fence run length and suffix maximums in two linear passes
+ * so any opener without a valid later closing fence is rejected in O(1).
  */
 function maskMarkdownFencesLinear(raw: string): { masked: string; fences: string[] } {
-  const fences: string[] = [];
-  const out: string[] = [];
   const lines = raw.split(/\r?\n/);
-  let i = 0;
-  while (i < lines.length) {
-    const line = lines[i]!;
+  const lineCount = lines.length;
+  const openChar = new Uint8Array(lineCount); // 0 = none, 96 = '`', 126 = '~'
+  const openRun = new Int32Array(lineCount);
+  const backtickCloseRun = new Int32Array(lineCount);
+  const tildeCloseRun = new Int32Array(lineCount);
+
+  for (let idx = 0; idx < lineCount; idx++) {
+    const line = lines[idx]!;
     let indent = 0;
     while (indent < line.length && (line[indent] === ' ' || line[indent] === '\t')) indent++;
-    const fenceChar = line[indent];
-    if (indent <= 3 && (fenceChar === '`' || fenceChar === '~')) {
-      let run = 0;
-      while (indent + run < line.length && line[indent + run] === fenceChar) run++;
-      // Backtick info strings cannot contain backticks in CommonMark
-      const rest = line.slice(indent + run);
-      if (run >= 3 && (fenceChar === '~' || !rest.includes('`'))) {
+    if (indent > 3 || indent >= line.length) continue;
+    const ch = line.charCodeAt(indent);
+    if (ch !== 96 /* '`' */ && ch !== 126 /* '~' */) continue;
+    let run = 0;
+    while (indent + run < line.length && line.charCodeAt(indent + run) === ch) run++;
+    if (run < 3) continue;
+
+    let restOnlyWs = true;
+    let restHasBacktick = false;
+    for (let k = indent + run; k < line.length; k++) {
+      const kc = line.charCodeAt(k);
+      if (kc === 96) restHasBacktick = true;
+      if (!isWhitespaceAt(line, k)) restOnlyWs = false;
+    }
+
+    if (restOnlyWs) {
+      if (ch === 96) backtickCloseRun[idx] = run;
+      else tildeCloseRun[idx] = run;
+    }
+    // Backtick info strings cannot contain backticks in CommonMark
+    if (ch === 126 || !restHasBacktick) {
+      openChar[idx] = ch;
+      openRun[idx] = run;
+    }
+  }
+
+  const maxBacktickCloseAfter = new Int32Array(lineCount);
+  const maxTildeCloseAfter = new Int32Array(lineCount);
+  for (let idx = lineCount - 2; idx >= 0; idx--) {
+    maxBacktickCloseAfter[idx] = Math.max(backtickCloseRun[idx + 1]!, maxBacktickCloseAfter[idx + 1]!);
+    maxTildeCloseAfter[idx] = Math.max(tildeCloseRun[idx + 1]!, maxTildeCloseAfter[idx + 1]!);
+  }
+
+  const fences: string[] = [];
+  const out: string[] = [];
+  let i = 0;
+  while (i < lineCount) {
+    const ch = openChar[i]!;
+    const run = openRun[i]!;
+    if (ch !== 0) {
+      const maxAfter = ch === 96 ? maxBacktickCloseAfter[i]! : maxTildeCloseAfter[i]!;
+      if (maxAfter >= run) {
+        const closeRuns = ch === 96 ? backtickCloseRun : tildeCloseRun;
         let closeIdx = -1;
-        for (let j = i + 1; j < lines.length; j++) {
-          const cl = lines[j]!;
-          let cIndent = 0;
-          while (cIndent < cl.length && (cl[cIndent] === ' ' || cl[cIndent] === '\t')) cIndent++;
-          if (cIndent <= 3 && cl[cIndent] === fenceChar) {
-            let cRun = 0;
-            while (cIndent + cRun < cl.length && cl[cIndent + cRun] === fenceChar) cRun++;
-            if (cRun >= run && cl.slice(cIndent + cRun).trim().length === 0) {
-              closeIdx = j;
-              break;
-            }
+        for (let j = i + 1; j < lineCount; j++) {
+          if (closeRuns[j]! >= run) {
+            closeIdx = j;
+            break;
           }
         }
         if (closeIdx !== -1) {
@@ -905,21 +1066,22 @@ function maskMarkdownFencesLinear(raw: string): { masked: string; fences: string
         }
       }
     }
-    out.push(line);
+    out.push(lines[i]!);
     i++;
   }
   return { masked: out.join('\n'), fences };
 }
 
 /**
- * Guaranteed O(N) linear-time markup & hidden-text sanitizer for `.md` and `.txt` files.
+ * Strictly O(N) linear-time markup & hidden-text sanitizer for `.md` and `.txt` files.
  * Strips and records:
+ * - Invisible Unicode characters (`U+00AD`, `U+200B..U+200D`, `U+2060`, `U+FEFF`, bidi overrides/isolates,
+ *   and Unicode Tag characters), flagging bidi/tag chars and in-word zero-width/BOM chars,
  * - CriticMarkup deletions (`{--...--}`), comments (`{>>...<<}`), substitutions (`{~~old~>new~~}`), insertions (`{++...++}`),
- * - HTML comments (`<!-- ... -->`),
+ * - HTML comments (`<!-- ... -->`, including unclosed `<!--` to EOF),
  * - HTML strikethrough/deletion tags (`<del>`, `<s>`, `<strike>`), non-content tags (`<style>`, `<script>`, `<template>`),
  *   hidden-styled HTML elements, and any other raw HTML tags (allow-list: benign `<br>`, `<hr>`, and autolinks only),
- * - GFM strikethrough (`~~...~~` and single-tilde `~...~`) using CommonMark/GFM flanking rules with monotonic fail-fast cursors,
- * - Invisible Unicode bidi-override and tag characters.
+ * - GFM strikethrough (`~~...~~` and single-tilde `~...~`) using CommonMark/GFM flanking rules with monotonic fail-fast cursors.
  */
 export function sanitizeTextMarkupForVerification(
   raw: string,
@@ -931,10 +1093,12 @@ export function sanitizeTextMarkupForVerification(
   const comments: string[] = [];
   const struckSegments: string[] = [];
   const rawHtmlTags: string[] = [];
-  let invisibleUnicodeCount = 0;
+
+  const inv = stripInvisibleFormatCharsForVerification(raw);
+  const invisibleUnicodeCount = inv.suspiciousCount;
 
   const { masked: s, fences } =
-    ext === '.md' ? maskMarkdownFencesLinear(raw) : { masked: raw, fences: [] as string[] };
+    ext === '.md' ? maskMarkdownFencesLinear(inv.cleanText) : { masked: inv.cleanText, fences: [] as string[] };
   const lower = s.toLowerCase();
   const len = s.length;
   const out: string[] = [];
@@ -944,49 +1108,74 @@ export function sanitizeTextMarkupForVerification(
     if (end > segStart) out.push(s.slice(segStart, end));
   };
 
-  let noMoreSubstClose = false;
+  let nextSubstClose = -1;
+  let nextSubstSep = -1;
   let noMoreDelClose = false;
   let noMoreCommentClose = false;
   let noMoreInsClose = false;
-  let noMoreHtmlCommentClose = false;
-  const noMoreCloseHtmlTag = new Set<string>();
+  let closingTagIndex: Map<string, number[]> | null = null;
+  let closingTagCursor: Map<string, number> | null = null;
   let noDoubleTildeCloseUntil = -1;
   let noSingleTildeCloseUntil = -1;
+
+  // Lazily indexes all `</tagName>` positions once in O(N) so arbitrary unclosed hidden-styled tags
+  // never trigger quadratic rescans regardless of distinct tag name count.
+  const findNextClosingHtmlTag = (tagName: string, fromIdx: number): number => {
+    if (!closingTagIndex) {
+      closingTagIndex = new Map<string, number[]>();
+      closingTagCursor = new Map<string, number>();
+      let p = lower.indexOf('</');
+      while (p !== -1) {
+        const startName = p + 2;
+        if (startName < len && isAsciiLetter(lower.charCodeAt(startName))) {
+          let endName = startName + 1;
+          while (endName < len && isTagNameChar(lower.charCodeAt(endName))) endName++;
+          if (endName < len && lower.charCodeAt(endName) === 62 /* '>' */) {
+            const name = lower.slice(startName, endName);
+            let list = closingTagIndex.get(name);
+            if (!list) {
+              list = [];
+              closingTagIndex.set(name, list);
+            }
+            list.push(p);
+          }
+        }
+        p = lower.indexOf('</', p + 2);
+      }
+    }
+    const list = closingTagIndex.get(tagName);
+    if (!list) return -1;
+    let cursor = closingTagCursor!.get(tagName) ?? 0;
+    while (cursor < list.length && list[cursor]! < fromIdx) cursor++;
+    closingTagCursor!.set(tagName, cursor);
+    return cursor < list.length ? list[cursor]! : -1;
+  };
 
   let i = 0;
   while (i < len) {
     const ch = s.charCodeAt(i);
 
-    // 1. Invisible Unicode bidi overrides/isolates and Unicode Tag block (U+E0000-U+E007F)
-    if (
-      (ch >= 0x202a && ch <= 0x202e) ||
-      (ch >= 0x2066 && ch <= 0x2069) ||
-      (ch === 0xdb40 && i + 1 < len && s.charCodeAt(i + 1) >= 0xdc00 && s.charCodeAt(i + 1) <= 0xdc7f)
-    ) {
-      flushTo(i);
-      invisibleUnicodeCount += 1;
-      i += ch === 0xdb40 ? 2 : 1;
-      segStart = i;
-      continue;
-    }
-
-    // 2. CriticMarkup: {~~old~>new~~}, {--del--}, {>>comment<<}, {++ins++}
+    // 1. CriticMarkup: {~~old~>new~~}, {--del--}, {>>comment<<}, {++ins++}
     if (ch === 123 /* '{' */ && i + 2 < len) {
       const c1 = s.charCodeAt(i + 1);
       const c2 = s.charCodeAt(i + 2);
-      if (c1 === 126 && c2 === 126 && !noMoreSubstClose) {
-        const close = s.indexOf('~~}', i + 3);
-        if (close === -1) {
-          noMoreSubstClose = true;
-        } else {
-          const sep = s.indexOf('~>', i + 3);
-          if (sep !== -1 && sep < close) {
+      if (c1 === 126 && c2 === 126 && nextSubstClose < len && nextSubstSep < len) {
+        if (nextSubstClose < i + 3) {
+          const found = s.indexOf('~~}', i + 3);
+          nextSubstClose = found === -1 ? len : found;
+        }
+        if (nextSubstClose < len) {
+          if (nextSubstSep < i + 3) {
+            const found = s.indexOf('~>', i + 3);
+            nextSubstSep = found === -1 ? len : found;
+          }
+          if (nextSubstSep < nextSubstClose) {
             flushTo(i);
-            const del = s.slice(i + 3, sep);
-            const ins = s.slice(sep + 2, close);
+            const del = s.slice(i + 3, nextSubstSep);
+            const ins = s.slice(nextSubstSep + 2, nextSubstClose);
             criticSubstitutions.push({ deleted: del.trim().slice(0, 400), inserted: ins.trim().slice(0, 400) });
             out.push(ins);
-            i = close + 3;
+            i = nextSubstClose + 3;
             segStart = i;
             continue;
           }
@@ -1033,30 +1222,32 @@ export function sanitizeTextMarkupForVerification(
       continue;
     }
 
-    // 3. HTML comments (<!-- ... -->) and HTML tags (<del>, <s>, <strike>, raw HTML allow-list)
+    // 2. HTML comments (<!-- ... -->, or unclosed <!-- to EOF) and HTML tags (<del>, <s>, <strike>, raw HTML allow-list)
     if (ch === 60 /* '<' */ && i + 1 < len) {
-      // 3a. HTML comment: <!-- ... -->
+      // 2a. HTML comment: <!-- ... --> (unclosed <!-- hides all remaining text to EOF in Markdown/HTML viewers)
       if (
-        !noMoreHtmlCommentClose &&
         i + 3 < len &&
         s.charCodeAt(i + 1) === 33 &&
         s.charCodeAt(i + 2) === 45 &&
         s.charCodeAt(i + 3) === 45
       ) {
         const close = s.indexOf('-->', i + 4);
+        flushTo(i);
         if (close === -1) {
-          noMoreHtmlCommentClose = true;
-        } else {
-          flushTo(i);
-          const cmt = s.slice(i + 4, close).trim();
-          comments.push((cmt || '(empty HTML comment)').slice(0, 400));
-          i = close + 3;
-          segStart = i;
-          continue;
+          const cmt = s.slice(i + 4).trim();
+          comments.push((cmt || '(unclosed HTML comment)').slice(0, 400));
+          i = len;
+          segStart = len;
+          break;
         }
+        const cmt = s.slice(i + 4, close).trim();
+        comments.push((cmt || '(empty HTML comment)').slice(0, 400));
+        i = close + 3;
+        segStart = i;
+        continue;
       }
 
-      // 3b. Autolink check: <https://...>, <http://...>, <mailto:...>, <user@domain.tld>
+      // 2b. Autolink check: <https://...>, <http://...>, <mailto:...>, <user@domain.tld>
       const maxTagScan = Math.min(len, i + 512);
       let tagEnd = -1;
       for (let k = i + 1; k < maxTagScan; k++) {
@@ -1104,39 +1295,29 @@ export function sanitizeTextMarkupForVerification(
             const selfClosing = inside.trimEnd().endsWith('/');
 
             if (!isClosing && !selfClosing && (HTML_STRIKE_TAGS.has(tagName) || HTML_NONCONTENT_TAGS.has(tagName))) {
-              if (!noMoreCloseHtmlTag.has(tagName)) {
-                const closeNeedle = `</${tagName}>`;
-                const closeIdx = lower.indexOf(closeNeedle, tagEnd + 1);
-                if (closeIdx === -1) {
-                  noMoreCloseHtmlTag.add(tagName);
-                } else {
-                  flushTo(i);
-                  const inner = s.slice(tagEnd + 1, closeIdx).trim();
-                  if (inner.length > 0) struckSegments.push(inner.slice(0, 400));
-                  if (HTML_NONCONTENT_TAGS.has(tagName)) rawHtmlTags.push(tagName);
-                  i = closeIdx + closeNeedle.length;
-                  segStart = i;
-                  continue;
-                }
+              const closeIdx = findNextClosingHtmlTag(tagName, tagEnd + 1);
+              if (closeIdx !== -1) {
+                flushTo(i);
+                const inner = s.slice(tagEnd + 1, closeIdx).trim();
+                if (inner.length > 0) struckSegments.push(inner.slice(0, 400));
+                if (HTML_NONCONTENT_TAGS.has(tagName)) rawHtmlTags.push(tagName);
+                i = closeIdx + tagName.length + 3;
+                segStart = i;
+                continue;
               }
             }
 
             // Hidden-styled raw HTML tag (e.g., <span style="display:none">...</span> or <div hidden>...</div>)
             if (!isClosing && !selfClosing && HIDDEN_ATTR_RE.test(attrs)) {
-              if (!noMoreCloseHtmlTag.has(tagName)) {
-                const closeNeedle = `</${tagName}>`;
-                const closeIdx = lower.indexOf(closeNeedle, tagEnd + 1);
-                if (closeIdx === -1) {
-                  noMoreCloseHtmlTag.add(tagName);
-                } else {
-                  flushTo(i);
-                  const inner = s.slice(tagEnd + 1, closeIdx).trim();
-                  if (inner.length > 0) struckSegments.push(inner.slice(0, 400));
-                  rawHtmlTags.push(tagName);
-                  i = closeIdx + closeNeedle.length;
-                  segStart = i;
-                  continue;
-                }
+              const closeIdx = findNextClosingHtmlTag(tagName, tagEnd + 1);
+              if (closeIdx !== -1) {
+                flushTo(i);
+                const inner = s.slice(tagEnd + 1, closeIdx).trim();
+                if (inner.length > 0) struckSegments.push(inner.slice(0, 400));
+                rawHtmlTags.push(tagName);
+                i = closeIdx + tagName.length + 3;
+                segStart = i;
+                continue;
               }
             }
 
@@ -1153,7 +1334,7 @@ export function sanitizeTextMarkupForVerification(
       continue;
     }
 
-    // 4. GFM strikethrough: ~~...~~ and single-tilde ~...~ (strict O(N) with per-paragraph fail-fast cursors)
+    // 3. GFM strikethrough: ~~...~~ and single-tilde ~...~ (strict O(N) with per-paragraph fail-fast cursors)
     if (ch === 126 /* '~' */) {
       let runLen = 1;
       while (i + runLen < len && s.charCodeAt(i + runLen) === 126) runLen++;
@@ -1162,7 +1343,7 @@ export function sanitizeTextMarkupForVerification(
         continue;
       }
       const nextIdx = i + runLen;
-      const leftFlanking = nextIdx < len && !isWhitespaceCode(s.charCodeAt(nextIdx));
+      const leftFlanking = nextIdx < len && !isWhitespaceAt(s, nextIdx);
       const noCloseUntil = runLen === 2 ? noDoubleTildeCloseUntil : noSingleTildeCloseUntil;
       if (leftFlanking && i >= noCloseUntil) {
         let j = nextIdx;
@@ -1178,7 +1359,7 @@ export function sanitizeTextMarkupForVerification(
           } else if (jc === 126 /* '~' */) {
             let cRun = 1;
             while (j + cRun < len && s.charCodeAt(j + cRun) === 126) cRun++;
-            if (cRun === runLen && j > nextIdx && !isWhitespaceCode(s.charCodeAt(j - 1))) {
+            if (cRun === runLen && j > nextIdx && !isWhitespaceAt(s, j - 1)) {
               matchedClose = j;
               break;
             }
@@ -2013,7 +2194,26 @@ export class ProcessRunner {
               ...(sanitized.rawHtmlTags.length > 0 ? { rawHtmlTags: sanitized.rawHtmlTags.slice(0, 50) } : {}),
               ...(sanitized.invisibleUnicodeCount > 0 ? { invisibleUnicodeCount: sanitized.invisibleUnicodeCount } : {}),
             };
-            text = sanitized.cleanText.trim();
+          }
+          // Always use sanitized.cleanText so stripped soft hyphens (U+00AD) and leading BOMs (U+FEFF)
+          // are removed from verification text even when no L2 issue is raised.
+          text = sanitized.cleanText.trim();
+        } else if (text) {
+          const inv = stripInvisibleFormatCharsForVerification(text);
+          text = inv.cleanText.trim();
+          if (inv.suspiciousCount > 0) {
+            issues.push(
+              IngestionIssue.parse({
+                path: f.path,
+                kind: 'struck_or_hidden_text',
+                message: `Text file contains ${inv.suspiciousCount} suspicious invisible Unicode character(s) (in-word zero-width/BOM or bidi/tag control); characters were stripped from the clean verification view and require Actor review at L2 gate.`,
+                extension: ext,
+                byteLength: rawByteLength,
+              }),
+            );
+            extraFactData = {
+              invisibleUnicodeCount: inv.suspiciousCount,
+            };
           }
         }
         if (!text) {
@@ -2032,7 +2232,8 @@ export class ProcessRunner {
         try {
           const verified = await extractDocxForVerification(rawBytes.slice(), f.path);
           const extracted = verified.document;
-          text = (verified.cleanText ?? '').trim();
+          const inv = stripInvisibleFormatCharsForVerification(verified.cleanText ?? '');
+          text = inv.cleanText.trim();
 
           if (verified.hasUnresolvedChanges) {
             issues.push(
@@ -2046,12 +2247,12 @@ export class ProcessRunner {
             );
           }
 
-          if (verified.struckRunCount > 0 || verified.hiddenRunCount > 0) {
+          if (verified.struckRunCount > 0 || verified.hiddenRunCount > 0 || inv.suspiciousCount > 0) {
             issues.push(
               IngestionIssue.parse({
                 path: f.path,
                 kind: 'struck_or_hidden_text',
-                message: `Word document contains ${verified.struckRunCount} manually struck run(s) (w:strike/w:dstrike) and ${verified.hiddenRunCount} hidden run(s) (w:vanish/w:webHidden/w:specVanish/white/micro text); struck and hidden text was excluded from the clean verification view and requires Actor review at L2 gate.`,
+                message: `Word document contains ${verified.struckRunCount} manually struck run(s) (w:strike/w:dstrike), ${verified.hiddenRunCount} hidden run(s) (w:vanish/w:webHidden/w:specVanish/white/micro text), and ${inv.suspiciousCount} suspicious invisible Unicode character(s); struck/hidden text was excluded from the clean verification view and requires Actor review at L2 gate.`,
                 extension: ext,
                 byteLength: rawByteLength,
               }),
@@ -2107,6 +2308,7 @@ export class ProcessRunner {
             commentCount: verified.commentCount,
             struckRunCount: verified.struckRunCount,
             hiddenRunCount: verified.hiddenRunCount,
+            ...(inv.suspiciousCount > 0 ? { invisibleUnicodeCount: inv.suspiciousCount } : {}),
             ...(verified.redlines.changes.length > 0
               ? {
                   docxTrackedChanges: verified.redlines.changes.slice(0, 50).map(c => ({
@@ -2156,15 +2358,21 @@ export class ProcessRunner {
         try {
           const verified = await extractPdfForVerification(rawBytes.slice());
           const extracted = verified.document;
-          text = (verified.cleanText ?? '').trim();
+          const inv = stripInvisibleFormatCharsForVerification(verified.cleanText ?? '');
+          text = inv.cleanText.trim();
 
-          if (verified.struckOrRedactedItems.length > 0) {
-            const kinds = [...new Set(verified.struckOrRedactedItems.map(item => item.subtype))].join(', ');
+          if (verified.struckOrRedactedItems.length > 0 || inv.suspiciousCount > 0) {
+            const kinds = [
+              ...new Set([
+                ...verified.struckOrRedactedItems.map(item => item.subtype),
+                ...(inv.suspiciousCount > 0 ? ['InvisibleUnicode'] : []),
+              ]),
+            ].join(', ');
             issues.push(
               IngestionIssue.parse({
                 path: f.path,
                 kind: 'struck_or_hidden_text',
-                message: `PDF contains ${verified.struckOrRedactedItems.length} struck, redacted, or hidden text segment(s) (${kinds}); affected text was excluded from the clean verification view and requires Actor review at L2 gate.`,
+                message: `PDF contains ${verified.struckOrRedactedItems.length} struck/redacted/hidden segment(s) and ${inv.suspiciousCount} suspicious invisible Unicode character(s) (${kinds}); affected text was excluded or normalized in the clean verification view and requires Actor review at L2 gate.`,
                 extension: ext,
                 byteLength: rawByteLength,
               }),
@@ -2204,11 +2412,16 @@ export class ProcessRunner {
             continue;
           }
 
-          if (verified.struckOrRedactedItems.length > 0 || verified.annotationSubtypes.length > 0) {
+          if (
+            verified.struckOrRedactedItems.length > 0 ||
+            verified.annotationSubtypes.length > 0 ||
+            inv.suspiciousCount > 0
+          ) {
             extraFactData = {
               pdfView: 'clean_no_strikeout_or_redact',
               ...(verified.annotationSubtypes.length > 0 ? { pdfAnnotationSubtypes: verified.annotationSubtypes } : {}),
               ...(verified.hasSignatureFields ? { pdfHasSignatureFields: true } : {}),
+              ...(inv.suspiciousCount > 0 ? { invisibleUnicodeCount: inv.suspiciousCount } : {}),
               ...(verified.struckOrRedactedItems.length > 0
                 ? { pdfStruckOrRedactedItems: verified.struckOrRedactedItems.slice(0, 50) }
                 : {}),
