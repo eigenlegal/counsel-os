@@ -191,6 +191,7 @@ export const ProcessRunRecord = z.object({
   factIds: z.array(KernelEntityId).default([]),
   sourceFileDigests: z.record(z.string(), z.string()).default({}),
   factDigests: z.record(z.string(), z.string()).default({}),
+  normDigests: z.record(z.string(), z.string()).default({}),
   ingestionIssues: z.array(IngestionIssue).default([]),
   clockIds: z.array(KernelEntityId).default([]),
   normIds: z.array(KernelEntityId).default([]),
@@ -328,6 +329,44 @@ export function scopeNormIdForMatter(rawNormId: string, matterId: string): strin
   const digest = createHash('sha256').update(safeRaw, 'utf8').digest('hex').slice(0, 16);
   const maxBody = Math.max(1, 160 - prefix.length - 17);
   return `${prefix}${body.slice(0, maxBody)}:${digest}`;
+}
+
+const SHA256_HEX_RE = /^[0-9a-f]{64}$/;
+
+function computeNormSha256(norm: Norm): string {
+  return createHash('sha256')
+    .update(
+      canonicalJson({
+        id: norm.id,
+        matterId: norm.matterId ?? null,
+        title: norm.title ?? null,
+        jurisdiction: norm.jurisdiction,
+        hierarchy: norm.hierarchy,
+        citation: norm.citation,
+        summary: norm.summary ?? null,
+        effectiveFrom: norm.effectiveFrom ?? null,
+        effectiveTo: norm.effectiveTo ?? null,
+        verificationStatus: norm.verificationStatus,
+        sourceRef: {
+          kind: norm.sourceRef.kind,
+          uri: norm.sourceRef.uri,
+          label: norm.sourceRef.label ?? null,
+          excerpt: norm.sourceRef.excerpt ?? null,
+        },
+      }),
+      'utf8',
+    )
+    .digest('hex');
+}
+
+function isDecisionCompatibleWithOutcome(
+  decision: ApproveGateInput['decision'],
+  hasEditedContent: boolean,
+  existingOutcome: JudgmentOutcome,
+): boolean {
+  if (existingOutcome === 'rejected') return decision === 'reject';
+  if (existingOutcome === 'accepted_as_is') return decision === 'approve' && !hasEditedContent;
+  return decision === 'edit' || (decision === 'approve' && hasEditedContent);
 }
 
 function canonicalJson(value: unknown): string {
@@ -682,15 +721,20 @@ export function replayProcessEvents(events: readonly ProcessEvent[]): {
 }
 
 function isSkippableMatterIngestPath(relPath: string, matterId: string): boolean {
-  const prefix = `matters/${matterId}/`;
+  const matterRoot = `matters/${matterId}`.toLowerCase();
   const lower = relPath.toLowerCase();
-  if (!lower.startsWith(prefix.toLowerCase())) return true;
+  if (lower === matterRoot) return false;
+  const prefix = `${matterRoot}/`;
+  if (!lower.startsWith(prefix)) return true;
   const sub = lower.slice(prefix.length);
   if (
     sub === 'provenance.json' ||
     sub === 'obligations.json' ||
+    sub === 'kernel' ||
     sub.startsWith('kernel/') ||
+    sub === 'processes' ||
     sub.startsWith('processes/') ||
+    sub === 'authorities' ||
     sub.startsWith('authorities/')
   ) {
     return true;
@@ -771,7 +815,11 @@ export class ProcessRunner {
     events.push(ev);
     run.updatedAt = now;
     this.persistRunFile(run, events);
-    this.onEvent?.(ev, run);
+    try {
+      this.onEvent?.(ev, run);
+    } catch {
+      /* Observer listener errors must never corrupt or fail a persisted process run. */
+    }
     return ev;
   }
 
@@ -914,23 +962,48 @@ export class ProcessRunner {
     }
   }
 
+  private findJudgmentByProposalId(proposalId: string, matterId: string): JudgmentRecord | null {
+    return this.kernel.listJudgments({ matterId }).find(j => j.proposalId === proposalId) ?? null;
+  }
+
   private detectEvidenceDrift(run: ProcessRunRecord): string[] {
     const drifted: string[] = [];
     const expectedFiles = run.sourceFileDigests ?? {};
+    const recordedIssuePaths = new Set((run.ingestionIssues ?? []).map(i => i.path));
     const currentFiles = new Map<string, string>();
     const matterDir = `matters/${run.matterId}`;
     if (this.workspace.exists(matterDir)) {
-      for (const f of this.workspace.walkFiles(matterDir)) {
+      const walked = this.workspace.walkFiles(matterDir, (badPath) => {
+        if (isSkippableMatterIngestPath(badPath, run.matterId)) return;
+        if (!recordedIssuePaths.has(badPath)) {
+          drifted.push(`entry_skipped:${badPath}`);
+        }
+      });
+      for (const f of walked) {
         if (isSkippableMatterIngestPath(f.path, run.matterId)) continue;
         if (basename(f.path).startsWith('.')) continue;
-        const hash = this.workspace.version(f.path);
-        if (hash) currentFiles.set(f.path, hash);
+        try {
+          const hash = this.workspace.version(f.path);
+          if (hash) currentFiles.set(f.path, hash);
+          else drifted.push(`file_unreadable:${f.path}`);
+        } catch {
+          drifted.push(`file_unreadable:${f.path}`);
+        }
       }
     }
 
     for (const [path, expectedHash] of Object.entries(expectedFiles)) {
-      const actualHash = this.workspace.exists(path) ? (this.workspace.version(path) ?? 'MISSING') : 'MISSING';
-      if (actualHash !== expectedHash) {
+      if (!SHA256_HEX_RE.test(expectedHash)) {
+        drifted.push(`file:${path}`);
+        continue;
+      }
+      let actualHash: string | null = null;
+      try {
+        actualHash = this.workspace.exists(path) ? this.workspace.version(path) : null;
+      } catch {
+        actualHash = null;
+      }
+      if (!actualHash || actualHash !== expectedHash) {
         drifted.push(`file:${path}`);
       }
     }
@@ -943,12 +1016,20 @@ export class ProcessRunner {
     const expectedFacts = run.factDigests ?? {};
     for (const [factId, expectedSha] of Object.entries(expectedFacts)) {
       const currentFact = this.kernel.getFact(factId);
-      if (!currentFact || currentFact.sha256 !== expectedSha) {
+      if (!currentFact || currentFact.epistemicStatus === 'superseded' || currentFact.sha256 !== expectedSha) {
         drifted.push(`fact:${factId}`);
       }
     }
 
-    return drifted.sort();
+    const expectedNorms = run.normDigests ?? {};
+    for (const [normId, expectedSha] of Object.entries(expectedNorms)) {
+      const currentNorm = this.kernel.getNorm(normId);
+      if (!currentNorm || computeNormSha256(currentNorm) !== expectedSha) {
+        drifted.push(`norm:${normId}`);
+      }
+    }
+
+    return [...new Set(drifted)].sort();
   }
 
   private verifyDraftArtifactIntegrity(run: ProcessRunRecord, targetActs: readonly Act[]): string[] {
@@ -1055,7 +1136,19 @@ export class ProcessRunner {
     if (!this.workspace.exists(matterDir)) {
       return { facts, sourceFileDigests, issues, ingestedFilePrefixes };
     }
-    const files = this.workspace.walkFiles(matterDir);
+    const files = this.workspace.walkFiles(matterDir, (badPath, reason) => {
+      if (isSkippableMatterIngestPath(badPath, matterId)) return;
+      const badExt = extname(badPath).toLowerCase();
+      const kind = /EACCES|EPERM|permission denied/i.test(reason) ? 'unreadable_file' : 'skipped_entry';
+      issues.push(
+        IngestionIssue.parse({
+          path: badPath,
+          kind,
+          message: `Skipped workspace entry during ingestion: ${reason}`,
+          ...(badExt ? { extension: badExt } : {}),
+        }),
+      );
+    });
     const now = this.nowIso();
     const utf8Decoder = new TextDecoder('utf-8', { fatal: true });
 
@@ -1268,6 +1361,11 @@ export class ProcessRunner {
               `Process run "${runId}" belongs to process "${existing.run.processId}", not "${processDef.id}".`,
             );
           }
+          if (existing.run.lawPackId !== pack.id || existing.run.lawPackVersion !== pack.version) {
+            throw new Error(
+              `Cannot resume process run "${runId}": run was created with LawPack "${existing.run.lawPackId}@${existing.run.lawPackVersion}", but active LawPack is "${pack.id}@${pack.version}". Start a new run under the updated LawPack.`,
+            );
+          }
           run = existing.run;
           events = existing.events;
           const replayed = replayProcessEvents(events);
@@ -1392,29 +1490,60 @@ export class ProcessRunner {
   ): Promise<void> {
     const existingFacts = this.kernel.listFacts({ matterId: run.matterId });
     const discovered = await this.defaultIngestWorkspaceFacts(run.matterId, matterPolicy);
+    const freshDocFactIds = new Set(discovered.facts.map(f => f.id));
+    const retiredFactIds: string[] = [];
+    const activeExistingFacts: Fact[] = [];
+    const factMap = new Map<string, Fact>();
+
+    for (const f of existingFacts) {
+      if (f.epistemicStatus === 'superseded') continue;
+
+      if (f.id.startsWith('fact:doc:')) {
+        if (!freshDocFactIds.has(f.id)) {
+          // Source file was deleted, renamed, skipped, or re-chunked; retire stale doc fact in kernel.
+          this.kernel.upsertFact({
+            ...f,
+            epistemicStatus: 'superseded',
+          });
+          retiredFactIds.push(f.id);
+        }
+        continue;
+      }
+
+      if (f.sourceRef.kind === 'workspace_file') {
+        let sourceAvailable = false;
+        try {
+          sourceAvailable = this.workspace.exists(f.sourceRef.uri) && this.workspace.version(f.sourceRef.uri) !== null;
+        } catch {
+          sourceAvailable = false;
+        }
+        if (!sourceAvailable) {
+          this.kernel.upsertFact({
+            ...f,
+            epistemicStatus: 'superseded',
+          });
+          retiredFactIds.push(f.id);
+          continue;
+        }
+      }
+
+      activeExistingFacts.push(f);
+      factMap.set(f.id, f);
+    }
+
     const custom = processDef.ingestFacts
       ? await processDef.ingestFacts({
           runId: run.runId,
           matterId: run.matterId,
           workspace: this.workspace,
           matterPolicy,
-          existingFacts,
+          existingFacts: activeExistingFacts,
           inputs: run.inputs,
           now: this.clockNow(),
         })
       : [];
 
     const ingestionIssues: IngestionIssue[] = [...discovered.issues];
-    const factMap = new Map<string, Fact>();
-    for (const f of existingFacts) {
-      // Drop stale auto-ingested doc chunks for files freshly re-ingested in this run
-      const isReplacedDocChunk = discovered.ingestedFilePrefixes.some(
-        prefix => f.id === prefix || f.id.startsWith(`${prefix}:`),
-      );
-      if (!isReplacedDocChunk) {
-        factMap.set(f.id, f);
-      }
-    }
     for (const item of [...discovered.facts, ...custom]) {
       const upserted = this.kernel.upsertFact({
         ...item,
@@ -1474,19 +1603,36 @@ export class ProcessRunner {
     }
 
     // Preserve exact-byte digests captured during defaultIngestWorkspaceFacts (no TOCTOU overwrite).
+    // Never store a sentinel like 'MISSING' as an expected digest; missing files must be an IngestionIssue.
     const sourceFileDigests: Record<string, string> = { ...discovered.sourceFileDigests };
     const factDigests: Record<string, string> = {};
     for (const fact of facts) {
       factDigests[fact.id] = fact.sha256;
       if (fact.sourceRef.kind === 'workspace_file' && !(fact.sourceRef.uri in sourceFileDigests)) {
         const uri = fact.sourceRef.uri;
+        let isMatterFile = false;
+        let digest: string | null = null;
         try {
           const info = this.workspace.classifyPath(uri);
-          if (info.kind === 'matter' && info.matterId === run.matterId.normalize('NFKC').toLowerCase()) {
-            sourceFileDigests[uri] = this.workspace.version(uri) ?? 'MISSING';
+          isMatterFile = info.kind === 'matter' && info.matterId === run.matterId.normalize('NFKC').toLowerCase();
+          if (isMatterFile && this.workspace.exists(uri)) {
+            digest = this.workspace.version(uri);
           }
         } catch {
-          /* ignore non-workspace refs */
+          digest = null;
+        }
+        if (isMatterFile) {
+          if (digest && SHA256_HEX_RE.test(digest)) {
+            sourceFileDigests[uri] = digest;
+          } else if (!ingestionIssues.some(i => i.path === uri)) {
+            ingestionIssues.push(
+              IngestionIssue.parse({
+                path: uri,
+                kind: 'missing_file',
+                message: `Fact "${fact.id}" references missing or unreadable matter file "${uri}".`,
+              }),
+            );
+          }
         }
       }
     }
@@ -1500,6 +1646,7 @@ export class ProcessRunner {
     this.appendEvent(run, events, 'stage.completed', 'ingest_facts', {
       factCount: run.factIds.length,
       factIds: run.factIds,
+      ...(retiredFactIds.length > 0 ? { retiredFactIds } : {}),
       clockCount: run.clockIds.length,
       clockIds: run.clockIds,
       skippedFileCount: ingestionIssues.length,
@@ -1603,6 +1750,14 @@ export class ProcessRunner {
     }
 
     run.normIds = [...boundNormIds].sort();
+    const normDigests: Record<string, string> = {};
+    for (const normId of run.normIds) {
+      const norm = this.kernel.getNorm(normId);
+      if (norm) {
+        normDigests[normId] = computeNormSha256(norm);
+      }
+    }
+    run.normDigests = normDigests;
     run.normIdAliases = normIdAliases;
     run.partnerReceiptHashes = [...partnerReceiptHashes].sort();
     run.completedStages.push('bind_norms');
@@ -1725,7 +1880,7 @@ export class ProcessRunner {
       if (o.blocking && o.status === 'fail') {
         verifierPolicyPassed = false;
       }
-      if (policy.requireAllVerifiersPassForAutoExecute && o.status === 'fail') {
+      if (policy.requireAllVerifiersPassForAutoExecute && (o.status !== 'pass' || !o.passed)) {
         verifierPolicyPassed = false;
       }
       if (
@@ -1854,6 +2009,9 @@ export class ProcessRunner {
 
     const allRawFindings = [...rawFindings, ...ingestionFindings];
 
+    const matrixReadyToSign =
+      run.verifierPolicyPassed === true && (run.ingestionIssues?.length ?? 0) === 0;
+
     const mdContent = renderProofGapMatrixMarkdown({
       runId: run.runId,
       processId: processDef.id,
@@ -1877,7 +2035,7 @@ export class ProcessRunner {
       matterLocality: matterPolicy.locality,
       gates: {
         qaErrors: allRawFindings.filter(o => o.status === 'fail').length,
-        readyToSign: run.verifierPolicyPassed === true && (run.ingestionIssues?.length ?? 0) === 0,
+        readyToSign: matrixReadyToSign,
       },
     });
 
@@ -1965,7 +2123,7 @@ export class ProcessRunner {
       matterLocality: matterPolicy.locality,
       gates: {
         qaErrors: matrix.summary.failed,
-        readyToSign: run.verifierPolicyPassed === true,
+        readyToSign: matrixReadyToSign,
       },
     });
 
@@ -2233,8 +2391,25 @@ export class ProcessRunner {
     const judgmentIds: string[] = [];
 
     if (targets.length === 0) {
+      const completionActId = `act:${run.runId}:auto_complete`;
+      const proposalId = `${run.runId}:${completionActId}`;
+      const existingJudgment = this.findJudgmentByProposalId(proposalId, run.matterId);
+      const judgment =
+        existingJudgment ??
+        this.kernel.recordJudgment({
+          proposalId,
+          matterId: run.matterId,
+          taskClass: processDef.taskClass,
+          verifierResults,
+          decidedByActorId: actor.id,
+          autonomyLevel: 'L3',
+          outcome: 'accepted_as_is',
+          diffSummary: 'Auto-executed under L3 vault policy with passing deterministic verifiers.',
+          artifactPath: run.matrix?.matrixArtifactPath,
+          receiptHash: run.matrix?.matrixReceiptHash,
+        });
       const completionAct = this.kernel.upsertAct({
-        id: `act:${run.runId}:auto_complete`,
+        id: completionActId,
         matterId: run.matterId,
         kind: 'process_clearance',
         title: `${processDef.name} — L3 Automated Clearance`,
@@ -2250,49 +2425,43 @@ export class ProcessRunner {
         receiptHash: run.matrix?.matrixReceiptHash,
         status: 'executed',
         executedByActorId: actor.id,
-        executedAt: now,
-      });
-      run.remediationActIds.push(completionAct.id);
-      const judgment = this.kernel.recordJudgment({
-        proposalId: `${run.runId}:${completionAct.id}`,
-        matterId: run.matterId,
-        taskClass: processDef.taskClass,
-        verifierResults,
-        decidedByActorId: actor.id,
-        autonomyLevel: 'L3',
-        outcome: 'accepted_as_is',
-        diffSummary: 'Auto-executed under L3 vault policy with passing deterministic verifiers.',
-        artifactPath: run.matrix?.matrixArtifactPath,
-        receiptHash: run.matrix?.matrixReceiptHash,
-      });
-      this.kernel.upsertAct({
-        ...completionAct,
         disengagementRef: judgment.id,
+        executedAt: existingJudgment?.createdAt ?? now,
       });
-      executedActs.push(this.kernel.getAct(completionAct.id)!);
+      if (!run.remediationActIds.includes(completionAct.id)) {
+        run.remediationActIds.push(completionAct.id);
+      }
+      executedActs.push(completionAct);
       judgmentIds.push(judgment.id);
     } else {
       for (const act of targets) {
-        const judgment = this.kernel.recordJudgment({
-          proposalId: `${run.runId}:${act.id}`,
-          matterId: run.matterId,
-          taskClass: processDef.taskClass,
-          verifierResults,
-          decidedByActorId: actor.id,
-          autonomyLevel: 'L3',
-          outcome: 'accepted_as_is',
-          diffSummary: `Auto-executed ${act.kind} under L3 vault policy.`,
-          artifactPath: act.artifactPaths[0],
-          receiptHash: act.receiptHash,
-        });
-        const updated = this.kernel.upsertAct({
-          ...act,
-          status: 'executed',
-          executedByActorId: actor.id,
-          disengagementRef: judgment.id,
-          executedAt: now,
-          preconditions: act.preconditions.map(p => ({ ...p, satisfied: true, verifiedBy: actor.id })),
-        });
+        const proposalId = `${run.runId}:${act.id}`;
+        const existingJudgment = this.findJudgmentByProposalId(proposalId, run.matterId);
+        const judgment =
+          existingJudgment ??
+          this.kernel.recordJudgment({
+            proposalId,
+            matterId: run.matterId,
+            taskClass: processDef.taskClass,
+            verifierResults,
+            decidedByActorId: actor.id,
+            autonomyLevel: 'L3',
+            outcome: 'accepted_as_is',
+            diffSummary: `Auto-executed ${act.kind} under L3 vault policy.`,
+            artifactPath: act.artifactPaths[0],
+            receiptHash: act.receiptHash,
+          });
+        const updated =
+          act.status === 'executed' && act.disengagementRef === judgment.id
+            ? act
+            : this.kernel.upsertAct({
+                ...act,
+                status: 'executed',
+                executedByActorId: actor.id,
+                disengagementRef: judgment.id,
+                executedAt: existingJudgment?.createdAt ?? now,
+                preconditions: act.preconditions.map(p => ({ ...p, satisfied: true, verifiedBy: actor.id })),
+              });
         executedActs.push(updated);
         judgmentIds.push(judgment.id);
       }
@@ -2398,6 +2567,7 @@ export class ProcessRunner {
       }
 
       const targetActs: Act[] = [];
+      const existingJudgmentsByActId = new Map<string, JudgmentRecord>();
       for (const id of targetIds) {
         const act = this.kernel.getAct(id);
         if (!act) {
@@ -2408,10 +2578,23 @@ export class ProcessRunner {
             `Act "${id}" belongs to matter "${act.matterId}", not process run matter "${run.matterId}".`,
           );
         }
+        const existingJudgment = this.findJudgmentByProposalId(`${run.runId}:${act.id}`, run.matterId);
+        if (existingJudgment) {
+          existingJudgmentsByActId.set(act.id, existingJudgment);
+        }
         if (act.status !== 'pending_approval') {
-          throw new Error(
-            `Act "${id}" is in status "${act.status}" and is no longer pending approval.`,
-          );
+          const isRecoverableInterruptedDecision =
+            existingJudgment !== null && (act.status === 'executed' || act.status === 'rejected');
+          if (!isRecoverableInterruptedDecision) {
+            throw new Error(
+              `Act "${id}" is in status "${act.status}" and is no longer pending approval.`,
+            );
+          }
+          if (!isDecisionCompatibleWithOutcome(input.decision, hasEditedParam, existingJudgment.outcome)) {
+            throw new Error(
+              `Act "${id}" was already committed with outcome "${existingJudgment.outcome}" during an interrupted gate decision and cannot be decided as "${input.decision}". Retry with the matching decision to finalize run state.`,
+            );
+          }
         }
         targetActs.push(act);
       }
@@ -2515,43 +2698,97 @@ export class ProcessRunner {
 
       if (targetActs.length === 0) {
         // No drafted remediation acts (e.g., review-only clearance gate paused in L2 vault)
-        const clearanceAct = this.kernel.upsertAct({
-          id: `act:${run.runId}:gate_decision`,
-          matterId: run.matterId,
-          kind: 'process_gate_decision',
-          title: `${run.processId} — Actor Gate Decision (${outcome})`,
-          artifactPaths: run.matrix ? [run.matrix.matrixArtifactPath, run.matrix.matrixMarkdownPath] : [],
-          receiptHash: run.matrix?.matrixReceiptHash,
-          status: outcome === 'rejected' ? 'rejected' : 'executed',
-          executedByActorId: actor.id,
-          ...(outcome !== 'rejected' ? { executedAt: now } : {}),
-        });
+        const clearanceActId = `act:${run.runId}:gate_decision`;
+        const proposalId = `${run.runId}:${clearanceActId}`;
+        const existingJudgment = this.findJudgmentByProposalId(proposalId, run.matterId);
+        if (
+          existingJudgment &&
+          !isDecisionCompatibleWithOutcome(input.decision, hasEditedModification, existingJudgment.outcome)
+        ) {
+          throw new Error(
+            `Gate clearance "${clearanceActId}" was already committed with outcome "${existingJudgment.outcome}" during an interrupted decision and cannot be changed to "${input.decision}".`,
+          );
+        }
+        const effectiveOutcome = existingJudgment?.outcome ?? outcome;
         const baseDiff =
           input.diffSummary ?? input.rationale ?? `Actor ${actor.name} decided "${input.decision}" at L2 gate.`;
-        const judgment = this.kernel.recordJudgment({
-          proposalId: `${run.runId}:${clearanceAct.id}`,
-          matterId: run.matterId,
-          taskClass: run.taskClass,
-          verifierResults,
-          decidedByActorId: actor.id,
-          autonomyLevel: 'L2',
-          outcome,
-          ...(disengagementCategory ? { disengagementCategory } : {}),
-          diffSummary: `${baseDiff}${driftNote}`,
-          artifactPath: run.matrix?.matrixArtifactPath,
-          receiptHash: run.matrix?.matrixReceiptHash,
-        });
+        const judgment =
+          existingJudgment ??
+          this.kernel.recordJudgment({
+            proposalId,
+            matterId: run.matterId,
+            taskClass: run.taskClass,
+            verifierResults,
+            decidedByActorId: actor.id,
+            autonomyLevel: 'L2',
+            outcome: effectiveOutcome,
+            ...(disengagementCategory ? { disengagementCategory } : {}),
+            diffSummary: `${baseDiff}${driftNote}`,
+            artifactPath: run.matrix?.matrixArtifactPath,
+            receiptHash: run.matrix?.matrixReceiptHash,
+          });
         const finalizedAct = this.kernel.upsertAct({
-          ...clearanceAct,
+          id: clearanceActId,
+          matterId: run.matterId,
+          kind: 'process_gate_decision',
+          title: `${run.processId} — Actor Gate Decision (${effectiveOutcome})`,
+          artifactPaths: run.matrix ? [run.matrix.matrixArtifactPath, run.matrix.matrixMarkdownPath] : [],
+          receiptHash: run.matrix?.matrixReceiptHash,
+          status: effectiveOutcome === 'rejected' ? 'rejected' : 'executed',
+          executedByActorId: existingJudgment?.decidedByActorId ?? actor.id,
           disengagementRef: judgment.id,
+          ...(effectiveOutcome !== 'rejected' ? { executedAt: existingJudgment?.createdAt ?? now } : {}),
         });
         run.remediationActIds = [...new Set([...run.remediationActIds, finalizedAct.id])];
         judgments.push(judgment);
-        if (outcome === 'rejected') rejectedActs.push(finalizedAct);
+        if (effectiveOutcome === 'rejected') rejectedActs.push(finalizedAct);
         else executedActs.push(finalizedAct);
       } else {
         for (let i = 0; i < targetActs.length; i++) {
           const act = targetActs[i]!;
+          const proposalId = `${run.runId}:${act.id}`;
+          const existingJudgment =
+            existingJudgmentsByActId.get(act.id) ??
+            this.findJudgmentByProposalId(proposalId, run.matterId);
+
+          if (existingJudgment) {
+            if (!isDecisionCompatibleWithOutcome(input.decision, hasEditedModification, existingJudgment.outcome)) {
+              throw new Error(
+                `Act "${act.id}" was already committed with outcome "${existingJudgment.outcome}" during an interrupted gate decision and cannot be decided as "${input.decision}".`,
+              );
+            }
+            judgments.push(existingJudgment);
+            const expectedStatus = existingJudgment.outcome === 'rejected' ? 'rejected' : 'executed';
+            const mergedArtifactPaths =
+              existingJudgment.artifactPath && !act.artifactPaths.includes(existingJudgment.artifactPath)
+                ? [...act.artifactPaths, existingJudgment.artifactPath]
+                : act.artifactPaths;
+            const reconciledAct =
+              act.status === expectedStatus && act.disengagementRef === existingJudgment.id
+                ? act
+                : this.kernel.upsertAct({
+                    ...act,
+                    artifactPaths: mergedArtifactPaths,
+                    ...(existingJudgment.receiptHash ? { receiptHash: existingJudgment.receiptHash } : {}),
+                    status: expectedStatus,
+                    executedByActorId: existingJudgment.decidedByActorId,
+                    disengagementRef: existingJudgment.id,
+                    ...(expectedStatus === 'executed'
+                      ? {
+                          executedAt: act.executedAt ?? existingJudgment.createdAt,
+                          preconditions: act.preconditions.map(p => ({
+                            ...p,
+                            satisfied: true,
+                            verifiedBy: existingJudgment.decidedByActorId,
+                          })),
+                        }
+                      : {}),
+                  });
+            if (expectedStatus === 'rejected') rejectedActs.push(reconciledAct);
+            else executedActs.push(reconciledAct);
+            continue;
+          }
+
           let finalArtifactPath = act.artifactPaths[0];
           let finalReceiptHash = act.receiptHash;
           let finalArtifactPaths = [...act.artifactPaths];
@@ -2590,7 +2827,7 @@ export class ProcessRunner {
             `Actor ${actor.name} ${outcome === 'accepted_as_is' ? 'approved as-is' : outcome} remediation act ${act.id}.`;
 
           const judgment = this.kernel.recordJudgment({
-            proposalId: `${run.runId}:${act.id}`,
+            proposalId,
             matterId: run.matterId,
             taskClass: run.taskClass,
             verifierResults,

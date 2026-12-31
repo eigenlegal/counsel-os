@@ -253,27 +253,39 @@ export class WorkspaceStore {
     return sha256Bytes(bytes);
   }
 
-  list(relDir = '.'): WorkspaceEntry[] {
-    const { abs } = this.resolveSafe(relDir);
+  list(relDir = '.', onSkipped?: (badPath: string, reason: string) => void): WorkspaceEntry[] {
+    const { normalized, abs } = this.resolveSafe(relDir);
     if (!existsSync(abs)) return [];
     const entries: WorkspaceEntry[] = [];
+    const toBadRel = (name: string): string => (normalized === '.' ? name : `${normalized}/${name}`);
     for (const name of readdirSync(abs)) {
       if (isSkippedName(name)) continue;
-      if (name.includes('\\') || name.includes(':')) continue;
+      if (name.includes('\\') || name.includes(':')) {
+        onSkipped?.(toBadRel(name), `unsafe filename segment: ${name}`);
+        continue;
+      }
       try {
         assertSafeSegment(name);
-      } catch {
+      } catch (err) {
+        onSkipped?.(toBadRel(name), err instanceof Error ? err.message : String(err));
         continue;
       }
       const full = join(abs, name);
       let st;
       try {
         st = lstatSync(full);
-      } catch {
+      } catch (err) {
+        onSkipped?.(toBadRel(name), err instanceof Error ? err.message : String(err));
         continue;
       }
-      if (st.isSymbolicLink()) continue;
-      if (!st.isFile() && !st.isDirectory()) continue;
+      if (st.isSymbolicLink()) {
+        onSkipped?.(toBadRel(name), 'symlinks are not allowed inside workspace');
+        continue;
+      }
+      if (!st.isFile() && !st.isDirectory()) {
+        onSkipped?.(toBadRel(name), 'unsupported filesystem entry (not a regular file or directory)');
+        continue;
+      }
       const rel = relative(this.root, full).split(sep).join('/');
       entries.push({
         path: rel,
@@ -291,7 +303,7 @@ export class WorkspaceStore {
     const visit = (dir: string) => {
       let entries: WorkspaceEntry[];
       try {
-        entries = this.list(dir);
+        entries = this.list(dir, onSkipped);
       } catch (err) {
         onSkipped?.(dir, err instanceof Error ? err.message : String(err));
         return;

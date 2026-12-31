@@ -206,7 +206,7 @@ export interface ArtifactGenerator extends ArtifactGeneratorManifest {
 export const ProcessExecutionPolicy = z.object({
   /** Minimum vault autonomy ceiling required to auto-execute without an L2 actor gate. */
   minimumAutonomyForAutoExecute: z.literal('L3').default('L3'),
-  /** When true, every verifier must pass (`status !== 'fail'`) before L3 auto-execution. */
+  /** When true, every applicable verifier must pass (`status === 'pass' && passed === true`) before L3 auto-execution; warnings and failures pause at the L2 gate. */
   requireAllVerifiersPassForAutoExecute: z.boolean().default(true),
   /** When true, any failed or warned critical/high finding forces an L2 actor gate even in an L3 vault. */
   requireNoCriticalOrHighFindingsForAutoExecute: z.boolean().default(true),

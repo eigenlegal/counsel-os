@@ -125,9 +125,9 @@ export function stricterMode(a: InteractionMode, b: InteractionMode): Interactio
 }
 
 const SCHEMA_SQL = `
+PRAGMA busy_timeout = 5000;
 PRAGMA journal_mode = WAL;
 PRAGMA foreign_keys = ON;
-PRAGMA busy_timeout = 5000;
 
 CREATE TABLE IF NOT EXISTS meta (
   key TEXT PRIMARY KEY,

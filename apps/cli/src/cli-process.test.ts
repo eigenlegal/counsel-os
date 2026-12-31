@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { startDaemon, WorkspaceStore } from '@counsel-os/daemon';
@@ -413,6 +413,67 @@ describe('CLI <-> Daemon Compiled Process parity (`counsel-os run` & `counsel-os
           expect(checkKernel.listJudgments({ matterId: mId })).toHaveLength(1);
         } finally {
           checkKernel.close();
+        }
+      }
+
+      // 3. Deleted/replaced sources, skipped walk entries (colon name, unreadable dir), and parallel CLI runs across matters
+      ws.writeText('matters/m-cli-del/matter.md', '---\ntitle: Del\nlocality: standard\ninteraction_mode: working\n---\n');
+      ws.writeText('matters/m-cli-del/agreement.md', good);
+      const del1 = await spawnCli('run', 'synthetic.compliance_review', '--matter', 'm-cli-del');
+      expect(del1.code).toBe(0);
+      expect((del1.json as { run: { gate: { status: string } } }).run.gate.status).toBe('auto_executed');
+
+      unlinkSync(join(l3VaultDir, 'matters/m-cli-del/agreement.md'));
+      const del2 = await spawnCli('run', 'synthetic.compliance_review', '--matter', 'm-cli-del');
+      expect(del2.code).toBe(0);
+      expect((del2.json as { run: { status: string; gate: { reason: string } } }).run.status).toBe('awaiting_approval');
+      expect((del2.json as { run: { gate: { reason: string } } }).run.gate.reason).toBe('verifier_policy_failed');
+
+      ws.writeText('matters/m-cli-colon/matter.md', '---\ntitle: Colon\nlocality: standard\ninteraction_mode: working\n---\n');
+      ws.writeText('matters/m-cli-colon/agreement.md', good);
+      writeFileSync(join(l3VaultDir, 'matters/m-cli-colon/Amendment 1:2.md'), 'Vendor accepts unlimited liability.');
+      const colonRes = await spawnCli('run', 'synthetic.compliance_review', '--matter', 'm-cli-colon');
+      expect(colonRes.code).toBe(0);
+      expect((colonRes.json as { run: { status: string; gate: { reason: string }; ingestionIssues: unknown[] } }).run.status).toBe('awaiting_approval');
+      expect((colonRes.json as { run: { gate: { reason: string } } }).run.gate.reason).toBe('incomplete_evidence');
+      expect((colonRes.json as { run: { ingestionIssues: unknown[] } }).run.ingestionIssues).toHaveLength(1);
+
+      ws.writeText('matters/m-cli-udir/matter.md', '---\ntitle: Unreadable Dir\nlocality: standard\ninteraction_mode: working\n---\n');
+      ws.writeText('matters/m-cli-udir/agreement.md', good);
+      const udir = join(l3VaultDir, 'matters/m-cli-udir/amendments');
+      mkdirSync(udir);
+      writeFileSync(join(udir, 'a1.md'), 'Vendor accepts unlimited liability.');
+      chmodSync(udir, 0);
+      try {
+        const udirRes = await spawnCli('run', 'synthetic.compliance_review', '--matter', 'm-cli-udir');
+        expect(udirRes.code).toBe(0);
+        expect((udirRes.json as { run: { status: string; gate: { reason: string }; ingestionIssues: unknown[] } }).run.status).toBe('awaiting_approval');
+        expect((udirRes.json as { run: { gate: { reason: string } } }).run.gate.reason).toBe('incomplete_evidence');
+        expect((udirRes.json as { run: { ingestionIssues: unknown[] } }).run.ingestionIssues).toHaveLength(1);
+      } finally {
+        chmodSync(udir, 0o755);
+      }
+
+      // Parallel CLI runs across 12 different matters (6 good + 6 bad) -> 0 SQLite lock errors & exact expected outcomes
+      const parallelIds = Array.from({ length: 12 }, (_, idx) => `m-cli-par-${idx}`);
+      for (let idx = 0; idx < parallelIds.length; idx++) {
+        const id = parallelIds[idx]!;
+        ws.writeText(`matters/${id}/matter.md`, `---\ntitle: Par ${idx}\nlocality: standard\ninteraction_mode: working\n---\n`);
+        ws.writeText(`matters/${id}/agreement.md`, idx % 2 === 0 ? good : bad);
+      }
+      const parResults = await Promise.all(
+        parallelIds.map(id => spawnCli('run', 'synthetic.compliance_review', '--matter', id)),
+      );
+      for (let idx = 0; idx < parResults.length; idx++) {
+        const res = parResults[idx]!;
+        expect(res.code).toBe(0);
+        const run = (res.json as { run: { status: string; gate: { status: string; reason?: string } } }).run;
+        if (idx % 2 === 0) {
+          expect(run.status).toBe('completed');
+          expect(run.gate.status).toBe('auto_executed');
+        } else {
+          expect(run.status).toBe('awaiting_approval');
+          expect(run.gate.reason).toBe('verifier_policy_failed');
         }
       }
     } finally {
