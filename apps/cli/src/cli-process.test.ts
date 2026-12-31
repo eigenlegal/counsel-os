@@ -544,6 +544,90 @@ describe('CLI <-> Daemon Compiled Process parity (`counsel-os run` & `counsel-os
       expect(parsedRuns[6]!.status).toBe('awaiting_approval');
       expect(parsedRuns[7]!.status).toBe('awaiting_approval');
       expect(parsedRuns[7]!.ingestionIssues.some(i => i.kind === 'skipped_entry')).toBe(true);
+
+      // 5. CLI L3 gate checks: PDF StrikeOut/Redact/Line/Highlight/Link, DOCX strike/vanish/cellDel/oMath, MD strikethrough
+      const pdfLines = ['Liability is capped at 12 months of fees.', 'Expiration Date: 2027-01-15.', 'Governing Law: Delaware.'];
+      const pdfTxt = `BT /F1 12 Tf 72 720 Td ${pdfLines.map(x => `(${x}) Tj 0 -20 Td`).join(' ')} ET`;
+      const makeCliPdf = (annot: string) => {
+        const objs = [
+          '<< /Type /Catalog /Pages 2 0 R >>',
+          '<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
+          '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> /Annots [6 0 R] >>',
+          `<< /Length ${pdfTxt.length} >>\nstream\n${pdfTxt}\nendstream`,
+          '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>',
+          annot,
+        ];
+        let out = '%PDF-1.4\n';
+        const off: number[] = [];
+        objs.forEach((b, i) => {
+          off.push(out.length);
+          out += `${i + 1} 0 obj\n${b}\nendobj\n`;
+        });
+        const xref = out.length;
+        out += `xref\n0 ${objs.length + 1}\n0000000000 65535 f \n${off
+          .map(n => `${String(n).padStart(10, '0')} 00000 n \n`)
+          .join('')}trailer\n<< /Size ${objs.length + 1} /Root 1 0 R >>\nstartxref\n${xref}\n%%EOF`;
+        return new Uint8Array(Buffer.from(out, 'latin1'));
+      };
+      const docxRaw = (body: string) =>
+        buildDocx({
+          blocks: [],
+          rawParts: {
+            'word/document.xml': `<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math"><w:body>${body}</w:body></w:document>`,
+          },
+        });
+      const wp = (t: string, rpr = '') => `<w:p><w:r>${rpr ? `<w:rPr>${rpr}</w:rPr>` : ''}<w:t>${t}</w:t></w:r></w:p>`;
+      const docxTail = wp(pdfLines[1]!) + wp(pdfLines[2]!);
+
+      seedCliFiles('m-cli-pdf-link', {
+        'a.pdf': makeCliPdf('<< /Type /Annot /Subtype /Link /Rect [72 660 200 676] /A << /S /URI /URI (https://example.invalid) >> >>'),
+      });
+      seedCliFiles('m-cli-pdf-strike', {
+        'a.pdf': makeCliPdf('<< /Type /Annot /Subtype /StrikeOut /Rect [72 716 320 734] /QuadPoints [72 734 320 734 72 716 320 716] /C [1 0 0] >>'),
+      });
+      seedCliFiles('m-cli-pdf-hl', {
+        'a.pdf': makeCliPdf('<< /Type /Annot /Subtype /Highlight /Rect [72 716 320 734] /QuadPoints [72 734 320 734 72 716 320 716] /C [1 1 0] >>'),
+      });
+      seedCliFiles('m-cli-docx-strike', { 'a.docx': docxRaw(wp(pdfLines[0]!, '<w:strike/>') + docxTail) });
+      seedCliFiles('m-cli-docx-vanish', { 'a.docx': docxRaw(wp(pdfLines[0]!, '<w:vanish/>') + docxTail) });
+      seedCliFiles('m-cli-docx-celldel', {
+        'a.docx': docxRaw(`<w:tbl><w:tr><w:tc><w:tcPr><w:cellDel w:id="1" w:author="Counsel"/></w:tcPr>${wp(pdfLines[0]!)}</w:tc></w:tr></w:tbl>${docxTail}`),
+      });
+      seedCliFiles('m-cli-docx-omath', {
+        'a.docx': docxRaw(`${wp(pdfLines[0]!)}${docxTail}<w:p><m:oMath><m:r><m:t>Vendor accepts unlimited liability.</m:t></m:r></m:oMath></w:p>`),
+      });
+      seedCliFiles('m-cli-md-strike', {
+        'a.md': `~~${pdfLines[0]}~~\n${pdfLines[1]}\n${pdfLines[2]}\n`,
+      });
+
+      const batch5 = await Promise.all([
+        spawnCli('run', 'synthetic.compliance_review', '--matter', 'm-cli-pdf-link'),
+        spawnCli('run', 'synthetic.compliance_review', '--matter', 'm-cli-pdf-strike'),
+        spawnCli('run', 'synthetic.compliance_review', '--matter', 'm-cli-pdf-hl'),
+        spawnCli('run', 'synthetic.compliance_review', '--matter', 'm-cli-docx-strike'),
+        spawnCli('run', 'synthetic.compliance_review', '--matter', 'm-cli-docx-vanish'),
+        spawnCli('run', 'synthetic.compliance_review', '--matter', 'm-cli-docx-celldel'),
+        spawnCli('run', 'synthetic.compliance_review', '--matter', 'm-cli-docx-omath'),
+        spawnCli('run', 'synthetic.compliance_review', '--matter', 'm-cli-md-strike'),
+      ]);
+      const runs5 = batch5.map(r => {
+        expect(r.code).toBe(0);
+        return (r.json as { run: { status: string; gate: { status: string; reason?: string }; matrix: { findings: Array<{ status: string }> } } }).run;
+      });
+      // Link-only PDF auto-executes cleanly
+      expect(runs5[0]!.status).toBe('completed');
+      expect(runs5[0]!.gate.status).toBe('auto_executed');
+      // All struck/hidden/markup/cellDel/oMath cases pause at L2
+      for (const r of runs5.slice(1)) {
+        expect(r.status).toBe('awaiting_approval');
+        expect(r.gate.reason).toBe('incomplete_evidence');
+      }
+      // Struck PDF, struck/hidden/cellDel DOCX, and struck MD all fail verify-liability-cap
+      expect(runs5[1]!.matrix.findings[0]!.status).toBe('fail');
+      expect(runs5[3]!.matrix.findings[0]!.status).toBe('fail');
+      expect(runs5[4]!.matrix.findings[0]!.status).toBe('fail');
+      expect(runs5[5]!.matrix.findings[0]!.status).toBe('fail');
+      expect(runs5[7]!.matrix.findings[0]!.status).toBe('fail');
     } finally {
       rmSync(l3VaultDir, { recursive: true, force: true });
     }

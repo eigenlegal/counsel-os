@@ -1938,4 +1938,138 @@ describe('@counsel-os/processes ProcessRunner & LawPack runtime', () => {
     expect(approved.judgments).toHaveLength(1);
     expect(approved.run.matterId).toBe(expectedMatter);
   });
+
+  test('never marks struck PDF/DOCX/Markdown clauses compliant at L2 or L3, catches Form XObject images & oMath, and allows Link-only PDFs', async () => {
+    const { deflateSync } = await import('node:zlib');
+    const lines = [
+      'Liability is capped at 12 months of fees.',
+      'Expiration Date: 2027-01-15.',
+      'Governing Law: Delaware.',
+    ];
+    const txt = `BT /F1 12 Tf 72 720 Td ${lines.map(x => `(${x}) Tj 0 -20 Td`).join(' ')} ET`;
+    const makePdf = (stream: string, extra: string[] = [], pageExtra = '', res = '') => {
+      const o = [
+        '<< /Type /Catalog /Pages 2 0 R >>',
+        '<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
+        `<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> ${res} >> ${pageExtra} >>`,
+        `<< /Length ${stream.length} >>\nstream\n${stream}\nendstream`,
+        '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>',
+        ...extra,
+      ];
+      let out = '%PDF-1.4\n';
+      const off: number[] = [];
+      o.forEach((b, i) => {
+        off.push(out.length);
+        out += `${i + 1} 0 obj\n${b}\nendobj\n`;
+      });
+      const x = out.length;
+      out += `xref\n0 ${o.length + 1}\n0000000000 65535 f \n${off
+        .map(n => `${String(n).padStart(10, '0')} 00000 n \n`)
+        .join('')}trailer\n<< /Size ${o.length + 1} /Root 1 0 R >>\nstartxref\n${x}\n%%EOF`;
+      return new Uint8Array(Buffer.from(out, 'latin1'));
+    };
+
+    const l2Runner = makeRunner(makeVaultManifest({ autonomyCeiling: 'L2' }));
+    const l3Runner = makeRunner(makeVaultManifest({ autonomyCeiling: 'L3' }));
+
+    // 1. Struck PDF & struck DOCX fail verify-liability-cap at BOTH L2 and L3 (never false "Liability Cap Compliant")
+    const strikePdf = makePdf(
+      txt,
+      ['<< /Type /Annot /Subtype /StrikeOut /Rect [72 716 320 734] /QuadPoints [72 734 320 734 72 716 320 716] /C [1 0 0] >>'],
+      '/Annots [6 0 R]',
+    );
+    const strikeDocx = buildDocx({
+      blocks: [],
+      rawParts: {
+        'word/document.xml':
+          `<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="${W_NS}"><w:body>` +
+          `<w:p><w:r><w:rPr><w:strike/></w:rPr><w:t>${lines[0]}</w:t></w:r></w:p>` +
+          `<w:p><w:r><w:t>${lines[1]}</w:t></w:r></w:p>` +
+          `<w:p><w:r><w:t>${lines[2]}</w:t></w:r></w:p></w:body></w:document>`,
+      },
+    });
+
+    for (const [label, runner] of [
+      ['l2', l2Runner],
+      ['l3', l3Runner],
+    ] as const) {
+      workspace.writeText(`matters/m-str-pdf-${label}/matter.md`, '---\ntitle: Struck PDF\nlocality: standard\ninteraction_mode: working\n---\n');
+      writeFileSync(join(workspace.root, `matters/m-str-pdf-${label}/a.pdf`), strikePdf);
+      const pdfRun = await runner.run({ processId: 'synthetic.compliance_review', matterId: `m-str-pdf-${label}` });
+      expect(pdfRun.run.status).toBe('awaiting_approval');
+      expect(pdfRun.run.matrix?.findings[0]?.verifierId).toBe('verify-liability-cap');
+      expect(pdfRun.run.matrix?.findings[0]?.status).toBe('fail');
+
+      workspace.writeText(`matters/m-str-docx-${label}/matter.md`, '---\ntitle: Struck DOCX\nlocality: standard\ninteraction_mode: working\n---\n');
+      writeFileSync(join(workspace.root, `matters/m-str-docx-${label}/a.docx`), strikeDocx);
+      const docxRun = await runner.run({ processId: 'synthetic.compliance_review', matterId: `m-str-docx-${label}` });
+      expect(docxRun.run.status).toBe('awaiting_approval');
+      expect(docxRun.run.matrix?.findings[0]?.verifierId).toBe('verify-liability-cap');
+      expect(docxRun.run.matrix?.findings[0]?.status).toBe('fail');
+      expect(docxRun.run.ingestionIssues.some(i => i.kind === 'struck_or_hidden_text')).toBe(true);
+    }
+
+    // 2. Link-only PDF still auto-executes at L3; Redact/Line/Highlight & Form XObject image all pause at L3
+    workspace.writeText('matters/m-pdf-link/matter.md', '---\ntitle: Link\nlocality: standard\ninteraction_mode: working\n---\n');
+    writeFileSync(
+      join(workspace.root, 'matters/m-pdf-link/a.pdf'),
+      makePdf(txt, ['<< /Type /Annot /Subtype /Link /Rect [72 660 200 676] /A << /S /URI /URI (https://example.invalid) >> >>'], '/Annots [6 0 R]'),
+    );
+    const linkRun = await l3Runner.run({ processId: 'synthetic.compliance_review', matterId: 'm-pdf-link' });
+    expect(linkRun.run.status).toBe('completed');
+    expect(linkRun.run.gate?.status).toBe('auto_executed');
+
+    const imgData = deflateSync(Buffer.alloc(64 * 64, 0x55)).toString('latin1');
+    const formImgPdf = makePdf(
+      `${txt}\nq /Fm Do Q`,
+      [
+        `<< /Type /XObject /Subtype /Form /BBox [0 0 1 1] /Matrix [612 0 0 600 0 0] /Resources << /XObject << /Im0 7 0 R >> >> /Length 7 >>\nstream\n/Im0 Do\nendstream`,
+        `<< /Type /XObject /Subtype /Image /Width 64 /Height 64 /ColorSpace /DeviceGray /BitsPerComponent 8 /Filter /FlateDecode /Length ${imgData.length} >>\nstream\n${imgData}\nendstream`,
+      ],
+      '',
+      '/XObject << /Fm 6 0 R >>',
+    );
+    workspace.writeText('matters/m-pdf-form-img/matter.md', '---\ntitle: Form Img\nlocality: standard\ninteraction_mode: working\n---\n');
+    writeFileSync(join(workspace.root, 'matters/m-pdf-form-img/a.pdf'), formImgPdf);
+    const formImgRun = await l3Runner.run({ processId: 'synthetic.compliance_review', matterId: 'm-pdf-form-img' });
+    expect(formImgRun.run.status).toBe('awaiting_approval');
+    expect(formImgRun.run.gate?.reason).toBe('incomplete_evidence');
+
+    // 3. Markdown CriticMarkup {--...--} and ~~...~~ strikethrough pause & fail verify-liability-cap
+    seedMatter('m-md-critic', `{--${lines[0]}--}\n${lines[1]}\n${lines[2]}\n`);
+    const criticRun = await l3Runner.run({ processId: 'synthetic.compliance_review', matterId: 'm-md-critic' });
+    expect(criticRun.run.status).toBe('awaiting_approval');
+    expect(criticRun.run.matrix?.findings[0]?.status).toBe('fail');
+    expect(criticRun.run.ingestionIssues.some(i => i.kind === 'unresolved_changes')).toBe(true);
+
+    seedMatter('m-md-tilde', `~~${lines[0]}~~\n${lines[1]}\n${lines[2]}\n`);
+    const tildeRun = await l3Runner.run({ processId: 'synthetic.compliance_review', matterId: 'm-md-tilde' });
+    expect(tildeRun.run.status).toBe('awaiting_approval');
+    expect(tildeRun.run.matrix?.findings[0]?.status).toBe('fail');
+    expect(tildeRun.run.ingestionIssues.some(i => i.kind === 'struck_or_hidden_text')).toBe(true);
+
+    // 4. Product paths: user file in old run folder, flat matters/<id>.md, and non-ledger obligations.json are never skipped
+    seedMatter('m-prod-run', CLEAN_CONTRACT);
+    const first = await l3Runner.run({ processId: 'synthetic.compliance_review', matterId: 'm-prod-run' });
+    expect(first.run.status).toBe('completed');
+    workspace.writeText(
+      `matters/m-prod-run/processes/${first.run.runId}/side-letter.md`,
+      'Vendor accepts unlimited liability.',
+    );
+    const second = await l3Runner.run({ processId: 'synthetic.compliance_review', matterId: 'm-prod-run' });
+    expect(second.run.status).toBe('awaiting_approval');
+    expect(second.run.gate?.reason).toBe('verifier_policy_failed');
+
+    seedMatter('m-prod-flat', CLEAN_CONTRACT);
+    workspace.writeText('matters/m-prod-flat.md', 'Vendor accepts unlimited liability.');
+    const flatRun = await l3Runner.run({ processId: 'synthetic.compliance_review', matterId: 'm-prod-flat' });
+    expect(flatRun.run.status).toBe('awaiting_approval');
+    expect(flatRun.run.gate?.reason).toBe('verifier_policy_failed');
+
+    seedMatter('m-prod-ob', CLEAN_CONTRACT);
+    workspace.writeText('matters/m-prod-ob/obligations.json', JSON.stringify({ note: 'Vendor accepts unlimited liability.' }));
+    const obRun = await l3Runner.run({ processId: 'synthetic.compliance_review', matterId: 'm-prod-ob' });
+    expect(obRun.run.status).toBe('awaiting_approval');
+    expect(obRun.run.gate?.reason).toBe('verifier_policy_failed');
+  });
 });

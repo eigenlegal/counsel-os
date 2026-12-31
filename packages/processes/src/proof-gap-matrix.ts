@@ -103,6 +103,7 @@ export const IngestionIssueKind = z.enum([
   'partial_extraction',
   'unresolved_changes',
   'unresolved_comments',
+  'struck_or_hidden_text',
   'truncated_file',
   'unsupported_file',
   'skipped_entry',

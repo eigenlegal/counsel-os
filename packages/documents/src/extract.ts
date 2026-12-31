@@ -5,7 +5,7 @@ import { DocumentError, type ExtractedDocument } from '@counsel-os/contracts';
 import { openDocx } from './docx/package';
 import { docxToMarkdown, type ChangesMode } from './docx/markdown';
 import { extractRedlines, type ExtractResult } from './docx/extract';
-import { descendants, W_NS } from './docx/model';
+import { descendants, modelOf, W_NS } from './docx/model';
 import { readPdfResource } from './pdf-resources';
 
 export class ImportFailure extends DocumentError {}
@@ -36,18 +36,56 @@ export interface ExtractDocumentOptions {
   docxComments?: boolean;
 }
 
+export interface DocxStyledRunNote {
+  location: string;
+  text: string;
+  kind: 'strike' | 'dstrike' | 'vanish' | 'webHidden';
+}
+
+export interface DocxCellChangeNote {
+  location: string;
+  kind: 'cellIns' | 'cellDel' | 'cellMerge';
+  text: string;
+}
+
 export interface DocxVerificationExtraction {
   document: ExtractedDocument;
-  /** Clean accept-all body text with comments excluded (safe for contract-text verifiers). */
+  /** Clean accept-all body text with comments, struck runs, hidden runs, and deleted cells excluded (safe for contract-text verifiers). */
   cleanText: string | null;
   /** Structured tracked changes and comments kept separate from body text. */
   redlines: ExtractResult;
-  /** True when the `.docx` contains any unresolved w:ins / w:del / w:moveFrom / w:moveTo markup (body or non-body). */
+  /** True when the `.docx` contains any unresolved tracked change markup (w:ins / w:del / w:moveFrom / w:moveTo / w:cellIns / w:cellDel / w:cellMerge). */
   hasUnresolvedChanges: boolean;
-  /** Count of unresolved tracked change wrapper elements across document parts. */
+  /** Count of unresolved tracked change elements across document parts. */
   unresolvedChangeElementCount: number;
   /** Count of comments present in the `.docx`. */
   commentCount: number;
+  /** Non-empty runs carrying manual strikethrough (`w:strike` / `w:dstrike`, direct or style-inherited). */
+  struckRuns: DocxStyledRunNote[];
+  /** Non-empty runs carrying hidden text (`w:vanish` / `w:webHidden`, direct or style-inherited). */
+  hiddenRuns: DocxStyledRunNote[];
+  /** Table-cell tracked changes (`w:cellIns` / `w:cellDel` / `w:cellMerge`). */
+  cellChanges: DocxCellChangeNote[];
+  struckRunCount: number;
+  hiddenRunCount: number;
+}
+
+export interface PdfStruckOrRedactedItem {
+  page: number;
+  subtype: string;
+  text: string;
+}
+
+export interface PdfVerificationExtraction {
+  document: ExtractedDocument;
+  /** Extracted PDF text with text spatially covered by StrikeOut or Redact annotations excluded. */
+  cleanText: string | null;
+  /** Text items removed from `cleanText` because a StrikeOut or Redact annotation overlapped them. */
+  struckOrRedactedItems: PdfStruckOrRedactedItem[];
+  /** Distinct non-Link/Popup annotation subtypes observed in the PDF. */
+  annotationSubtypes: string[];
+  /** True when digital signature (`/Sig`) fields were detected. */
+  hasSignatureFields: boolean;
 }
 
 function validateAndOpenDocx(bytes: Uint8Array) {
@@ -73,7 +111,15 @@ function validateAndOpenDocx(bytes: Uint8Array) {
   return openDocx(bytes);
 }
 
-const TRACKED_CHANGE_WRAPPER_TAGS = new Set(['ins', 'del', 'moveFrom', 'moveTo']);
+const TRACKED_CHANGE_WRAPPER_TAGS = new Set([
+  'ins',
+  'del',
+  'moveFrom',
+  'moveTo',
+  'cellIns',
+  'cellDel',
+  'cellMerge',
+]);
 const DOC_PART_RE = /^word\/(document|header\d*|footer\d*|footnotes|endnotes)\.xml$/;
 
 function countTrackedChangeElements(pkg: ReturnType<typeof openDocx>): number {
@@ -97,9 +143,13 @@ function countTrackedChangeElements(pkg: ReturnType<typeof openDocx>): number {
 
 function buildDocxExtractedDocument(
   pkg: ReturnType<typeof openDocx>,
-  opts: { changes: ChangesMode; comments: boolean },
+  opts: { changes: ChangesMode; comments: boolean; excludeStruckAndHidden?: boolean },
 ): ExtractedDocument {
-  const result = docxToMarkdown(pkg, { changes: opts.changes, comments: opts.comments });
+  const result = docxToMarkdown(pkg, {
+    changes: opts.changes,
+    comments: opts.comments,
+    excludeStruckAndHidden: opts.excludeStruckAndHidden,
+  });
   const omissions = [...new Set(result.warnings)];
   if (
     pkg
@@ -148,11 +198,44 @@ export async function extractDocxForVerification(
     throw new ImportFailure('Choose a nonempty document of 25 MB or less.');
   try {
     const pkg = validateAndOpenDocx(bytes);
-    const document = buildDocxExtractedDocument(pkg, { changes: 'accept', comments: false });
+    const document = buildDocxExtractedDocument(pkg, {
+      changes: 'accept',
+      comments: false,
+      excludeStruckAndHidden: true,
+    });
     const redlines = extractRedlines(pkg, fileLabel);
+    const model = modelOf(pkg);
+    const struckRuns: DocxStyledRunNote[] = [];
+    const hiddenRuns: DocxStyledRunNote[] = [];
+    const cellChanges: DocxCellChangeNote[] = [];
+
+    for (const p of model.paragraphs) {
+      if (p.cellChange !== null) {
+        const cellText = p.runs.map(r => r.text).join('').trim();
+        if (cellText.length > 0) {
+          cellChanges.push({
+            location: p.location,
+            kind: p.cellChange === 'del' ? 'cellDel' : p.cellChange === 'ins' ? 'cellIns' : 'cellMerge',
+            text: cellText.slice(0, 400),
+          });
+        }
+      }
+      for (const r of p.runs) {
+        if (r.change?.kind === 'del') continue;
+        if (r.text.trim().length === 0) continue;
+        if (r.struck && r.strikeKind) {
+          struckRuns.push({ location: p.location, text: r.text.trim().slice(0, 400), kind: r.strikeKind });
+        }
+        if (r.hidden && r.hiddenKind) {
+          hiddenRuns.push({ location: p.location, text: r.text.trim().slice(0, 400), kind: r.hiddenKind });
+        }
+      }
+    }
+
     const unresolvedChangeElementCount = countTrackedChangeElements(pkg);
     const hasUnresolvedChanges =
       unresolvedChangeElementCount > 0 ||
+      cellChanges.length > 0 ||
       redlines.changes.length > 0 ||
       redlines.summary.non_body_insertions > 0 ||
       redlines.summary.non_body_deletions > 0;
@@ -163,6 +246,11 @@ export async function extractDocxForVerification(
       hasUnresolvedChanges,
       unresolvedChangeElementCount,
       commentCount: redlines.summary.comments,
+      struckRuns,
+      hiddenRuns,
+      cellChanges,
+      struckRunCount: struckRuns.length,
+      hiddenRunCount: hiddenRuns.length,
     };
   } catch (e) {
     if (e instanceof ImportFailure) throw e;
@@ -183,9 +271,22 @@ function multiplyPdfMatrix(m1: readonly number[], m2: readonly number[]): number
   ];
 }
 
-function hasPdfAnnotationContent(annot: Record<string, unknown>): boolean {
+interface PdfBox {
+  x0: number;
+  y0: number;
+  x1: number;
+  y1: number;
+  subtype: string;
+}
+
+/**
+ * Reversed fail-closed PDF annotation rule: EVERY annotation makes the PDF `'partial'`
+ * except `Link` and `Popup` (and even `Link`/`Popup` triggers `'partial'` if it carries
+ * substantive text contents or rich text).
+ */
+function isPartialPdfAnnotation(annot: Record<string, unknown>): boolean {
   const subtype = typeof annot['subtype'] === 'string' ? annot['subtype'] : '';
-  if (subtype === 'Widget') {
+  if (subtype !== 'Link' && subtype !== 'Popup') {
     return true;
   }
   const contentsObj = annot['contentsObj'] as { str?: unknown } | undefined;
@@ -194,45 +295,82 @@ function hasPdfAnnotationContent(annot: Record<string, unknown>): boolean {
     (typeof annot['contents'] === 'string' ? annot['contents'] : '');
   if (contentsStr.trim().length > 0) return true;
   if (annot['richText']) return true;
-  const fieldValue = annot['fieldValue'];
-  if (typeof fieldValue === 'string' && fieldValue.trim().length > 0) return true;
-  if (Array.isArray(fieldValue) && fieldValue.length > 0) return true;
-  if (
-    subtype === 'Text' ||
-    subtype === 'FreeText' ||
-    subtype === 'Stamp' ||
-    subtype === 'Ink' ||
-    subtype === 'FileAttachment' ||
-    subtype === 'Sound'
-  ) {
-    return true;
-  }
   return false;
 }
 
-export async function extractDocument(
-  bytes: Uint8Array,
-  extension: string,
-  options: ExtractDocumentOptions = {},
-): Promise<ExtractedDocument> {
-  if (!bytes.length || bytes.length > 25_000_000)
-    throw new ImportFailure('Choose a nonempty document of 25 MB or less.');
-  if (extension === 'docx') {
-    try {
-      const pkg = validateAndOpenDocx(bytes);
-      return buildDocxExtractedDocument(pkg, {
-        changes: options.docxChanges ?? 'all',
-        comments: options.docxComments ?? true,
+function extractStrikeOrRedactBoxes(annot: Record<string, unknown>): PdfBox[] {
+  const subtype = typeof annot['subtype'] === 'string' ? annot['subtype'] : '';
+  if (subtype !== 'StrikeOut' && subtype !== 'Redact') return [];
+  const boxes: PdfBox[] = [];
+
+  const quadRaw = annot['quadPoints'];
+  if (quadRaw && typeof (quadRaw as ArrayLike<number>).length === 'number') {
+    const qp = Array.from(quadRaw as ArrayLike<number>).filter(n => typeof n === 'number' && Number.isFinite(n));
+    for (let i = 0; i + 7 < qp.length; i += 8) {
+      const xs = [qp[i]!, qp[i + 2]!, qp[i + 4]!, qp[i + 6]!];
+      const ys = [qp[i + 1]!, qp[i + 3]!, qp[i + 5]!, qp[i + 7]!];
+      boxes.push({
+        x0: Math.min(...xs),
+        y0: Math.min(...ys),
+        x1: Math.max(...xs),
+        y1: Math.max(...ys),
+        subtype,
       });
-    } catch (e) {
-      if (e instanceof ImportFailure) throw e;
-      throw new ImportFailure(
-        'This Word file could not be safely read. It may be damaged, encrypted, or not a .docx. Save a new .docx copy.',
-      );
     }
   }
-  if (extension !== 'pdf' || !new TextDecoder().decode(bytes.slice(0, 1024)).includes('%PDF-'))
+  if (boxes.length > 0) return boxes;
+
+  const rectRaw = annot['rect'];
+  if (rectRaw && typeof (rectRaw as ArrayLike<number>).length === 'number' && (rectRaw as ArrayLike<number>).length >= 4) {
+    const r = Array.from(rectRaw as ArrayLike<number>);
+    if (r.slice(0, 4).every(n => typeof n === 'number' && Number.isFinite(n))) {
+      boxes.push({
+        x0: Math.min(r[0]!, r[2]!),
+        y0: Math.min(r[1]!, r[3]!),
+        x1: Math.max(r[0]!, r[2]!),
+        y1: Math.max(r[1]!, r[3]!),
+        subtype,
+      });
+    }
+  }
+  return boxes;
+}
+
+function findOverlappingStrikeOrRedact(
+  item: { str: string; transform?: unknown; width?: unknown; height?: unknown },
+  boxes: readonly PdfBox[],
+): PdfBox | null {
+  if (boxes.length === 0 || !item.str.trim()) return null;
+  const t = Array.isArray(item.transform) ? (item.transform as number[]) : null;
+  if (!t || t.length < 6) return null;
+  const tx = t[4]!;
+  const ty = t[5]!;
+  const rawH = typeof item.height === 'number' && item.height > 0 ? item.height : Math.hypot(t[2]!, t[3]!) || 10;
+  const rawW =
+    typeof item.width === 'number' && item.width > 0 ? item.width : Math.max(1, item.str.length * rawH * 0.5);
+  const ix0 = tx;
+  const ix1 = tx + rawW;
+  const iy0 = ty - rawH * 0.2;
+  const iy1 = ty + rawH;
+  const midY = ty + rawH * 0.35;
+
+  for (const b of boxes) {
+    const overlapX = Math.min(ix1, b.x1) - Math.max(ix0, b.x0);
+    const overlapY = Math.min(iy1, b.y1) - Math.max(iy0, b.y0);
+    if (overlapX <= 0 || overlapY <= 0) continue;
+    const verticalMatch = overlapY >= rawH * 0.25 || (midY >= b.y0 && midY <= b.y1);
+    const horizontalMatch = overlapX >= Math.min(rawW * 0.2, 4);
+    if (verticalMatch && horizontalMatch) return b;
+  }
+  return null;
+}
+
+async function extractPdfInternal(bytes: Uint8Array): Promise<PdfVerificationExtraction> {
+  if (!bytes.length || bytes.length > 25_000_000)
+    throw new ImportFailure('Choose a nonempty document of 25 MB or less.');
+  if (!new TextDecoder().decode(bytes.slice(0, 1024)).includes('%PDF-'))
     throw new ImportFailure('This file is not a readable PDF.');
+
   const { getDocument, OPS, version } = await import('pdfjs-dist/legacy/build/pdf.mjs');
   // Explicitly bundle the PDF.js worker implementation. Its default dynamic
   // sibling-file import otherwise depends on node_modules after compilation.
@@ -244,7 +382,7 @@ export async function extractDocument(
     }
   }
   const task = getDocument({
-    data: bytes,
+    data: bytes.slice(),
     stopAtErrors: true,
     useWorkerFetch: false,
     useSystemFonts: false,
@@ -263,21 +401,43 @@ export async function extractDocument(
         'PDFs up to 300 pages are supported. Split this document into smaller files.',
       );
     let body = '',
-      hasText = false;
+      cleanBody = '',
+      hasText = false,
+      hasCleanText = false;
     const sections: ExtractedDocument['extraction']['sections'] = [],
       missing: number[] = [],
       annotatedPages: number[] = [],
+      signaturePages: number[] = [],
       imageHeavyPages: number[] = [],
-      pdfOmissions: string[] = [];
+      pdfOmissions: string[] = [],
+      struckOrRedactedItems: PdfStruckOrRedactedItem[] = [],
+      annotationSubtypes = new Set<string>();
 
     let hasAcroFormFields = false;
+    let hasSignatureFields = false;
     try {
       const fields = await pdf.getFieldObjects();
       if (fields && Object.keys(fields).length > 0) {
-        hasAcroFormFields = true;
+        for (const entries of Object.values(fields)) {
+          if (!Array.isArray(entries)) {
+            hasAcroFormFields = true;
+            continue;
+          }
+          for (const entry of entries) {
+            const rec = entry as Record<string, unknown> | null;
+            const fieldType = typeof rec?.['type'] === 'string' ? rec['type'].toLowerCase() : '';
+            if (fieldType === 'signature') {
+              hasSignatureFields = true;
+            } else {
+              hasAcroFormFields = true;
+            }
+          }
+        }
       }
     } catch {
-      /* ignore if PDF has no field objects */
+      pdfOmissions.push(
+        'Could not inspect PDF form fields; interactive form values or signatures may be omitted from text extraction.',
+      );
     }
 
     const imageOps = new Set<number>(
@@ -286,33 +446,73 @@ export async function extractDocument(
         OPS?.paintInlineImageXObject,
         OPS?.paintImageXObjectRepeat,
         OPS?.paintImageMaskXObject,
+        OPS?.paintImageMaskXObjectGroup,
+        OPS?.paintInlineImageXObjectGroup,
+        OPS?.paintImageMaskXObjectRepeat,
+        OPS?.paintSolidColorImageMask,
       ].filter((op): op is number => typeof op === 'number'),
     );
 
     for (let n = 1; n <= pdf.numPages; n++) {
       const page = await pdf.getPage(n);
-      const content = await page.getTextContent();
-      const text = content.items
-        .map((item) => ('str' in item ? item.str + (item.hasEOL ? '\n' : ' ') : ''))
-        .join('')
-        .trim();
-      if (text) hasText = true;
-      else missing.push(n);
 
-      // Inspect annotations and interactive form widgets on the page
+      // Inspect annotations and interactive form widgets on the page first (also captures StrikeOut/Redact geometry)
+      const strikeOrRedactBoxes: PdfBox[] = [];
       try {
         const annots = await page.getAnnotations({ intent: 'display' });
-        if (
-          Array.isArray(annots) &&
-          annots.some((a) => a && typeof a === 'object' && hasPdfAnnotationContent(a as Record<string, unknown>))
-        ) {
-          annotatedPages.push(n);
+        if (Array.isArray(annots)) {
+          let pageHasNonSigAnnotation = false;
+          let pageHasSignature = false;
+          for (const rawAnnot of annots) {
+            if (!rawAnnot || typeof rawAnnot !== 'object') continue;
+            const annot = rawAnnot as Record<string, unknown>;
+            if (!isPartialPdfAnnotation(annot)) continue;
+            const subtype = typeof annot['subtype'] === 'string' && annot['subtype'] ? annot['subtype'] : 'Unknown';
+            annotationSubtypes.add(subtype);
+            const fieldType = typeof annot['fieldType'] === 'string' ? annot['fieldType'] : '';
+            if (subtype === 'Widget' && fieldType === 'Sig') {
+              hasSignatureFields = true;
+              pageHasSignature = true;
+            } else {
+              pageHasNonSigAnnotation = true;
+            }
+            strikeOrRedactBoxes.push(...extractStrikeOrRedactBoxes(annot));
+          }
+          if (pageHasNonSigAnnotation) annotatedPages.push(n);
+          if (pageHasSignature) signaturePages.push(n);
         }
       } catch {
-        /* ignore annotation read failure on non-annotated pages */
+        pdfOmissions.push(
+          `Could not inspect annotations on page ${n}; markup, comments, or form values may be omitted from text extraction.`,
+        );
       }
 
-      // Detect pages with large embedded images (e.g. scanned page with stamped page number)
+      const content = await page.getTextContent();
+      const rawParts: string[] = [];
+      const cleanParts: string[] = [];
+      for (const item of content.items) {
+        if (!('str' in item)) continue;
+        const piece = item.str + (item.hasEOL ? '\n' : ' ');
+        rawParts.push(piece);
+        const overlap = findOverlappingStrikeOrRedact(item, strikeOrRedactBoxes);
+        if (overlap) {
+          struckOrRedactedItems.push({
+            page: n,
+            subtype: overlap.subtype,
+            text: item.str.trim().slice(0, 400),
+          });
+        } else {
+          cleanParts.push(piece);
+        }
+      }
+
+      const text = rawParts.join('').trim();
+      const cleanPageText = cleanParts.join('').trim();
+      if (text) hasText = true;
+      else missing.push(n);
+      if (cleanPageText) hasCleanText = true;
+
+      // Detect pages with large embedded images (including images drawn inside Form XObjects)
       if (text && imageOps.size > 0 && typeof OPS?.save === 'number') {
         try {
           const viewport = page.getViewport({ scale: 1 });
@@ -324,6 +524,14 @@ export async function extractDocument(
           let totalImageCoverage = 0;
           let imageCount = 0;
 
+          const toMatrix6 = (raw: unknown): number[] | null => {
+            if (!raw || typeof raw !== 'object') return null;
+            const len = (raw as ArrayLike<number>).length;
+            if (typeof len !== 'number' || len < 6) return null;
+            const arr = Array.from(raw as ArrayLike<number>).slice(0, 6);
+            return arr.every(v => typeof v === 'number' && Number.isFinite(v)) ? arr : null;
+          };
+
           for (let i = 0; i < opList.fnArray.length; i++) {
             const fn = opList.fnArray[i]!;
             const args = opList.argsArray[i];
@@ -331,8 +539,17 @@ export async function extractDocument(
               stack.push([...ctm]);
             } else if (fn === OPS.restore) {
               ctm = stack.pop() ?? [1, 0, 0, 1, 0, 0];
-            } else if (fn === OPS.transform && Array.isArray(args) && args.length >= 6) {
-              ctm = multiplyPdfMatrix(ctm, args as number[]);
+            } else if (fn === OPS.transform) {
+              const mat = toMatrix6(args);
+              if (mat) ctm = multiplyPdfMatrix(ctm, mat);
+            } else if (fn === OPS.paintFormXObjectBegin) {
+              stack.push([...ctm]);
+              const formMatrix = Array.isArray(args) ? toMatrix6(args[0]) : null;
+              if (formMatrix) {
+                ctm = multiplyPdfMatrix(ctm, formMatrix);
+              }
+            } else if (fn === OPS.paintFormXObjectEnd) {
+              ctm = stack.pop() ?? [1, 0, 0, 1, 0, 0];
             } else if (imageOps.has(fn)) {
               imageCount += 1;
               const imgW = Math.hypot(ctm[0]!, ctm[1]!);
@@ -350,12 +567,17 @@ export async function extractDocument(
             imageHeavyPages.push(n);
           }
         } catch {
-          /* ignore operator list errors */
+          pdfOmissions.push(
+            `Could not inspect embedded graphics/images on page ${n}; scanned or image content may be omitted from text extraction.`,
+          );
         }
       }
 
       const start = body.length;
       body += `Page ${n}\n${text}\n\n`;
+      if (cleanPageText) {
+        cleanBody += `Page ${n}\n${cleanPageText}\n\n`;
+      }
       sections.push({ label: `Page ${n}`, start, end: body.length });
       if (body.length > 1_000_000)
         throw new ImportFailure(
@@ -366,8 +588,16 @@ export async function extractDocument(
 
     if (hasAcroFormFields || annotatedPages.length > 0) {
       const pageDesc = annotatedPages.length > 0 ? ` on pages ${annotatedPages.join(', ')}` : '';
+      const subtypesList = [...annotationSubtypes].filter(s => s !== 'Widget').sort();
+      const subtypeDesc = subtypesList.length > 0 ? ` (${subtypesList.join(', ')})` : '';
       pdfOmissions.push(
-        `PDF contains interactive form fields or annotations with content${pageDesc} that are not included in plain text extraction.`,
+        `PDF contains interactive form fields or markup annotations${subtypeDesc}${pageDesc} that are not included in plain text extraction.`,
+      );
+    }
+    if (hasSignatureFields) {
+      const pageDesc = signaturePages.length > 0 ? ` on pages ${signaturePages.join(', ')}` : '';
+      pdfOmissions.push(
+        `PDF contains digital signature fields${pageDesc} that are not verified by plain text extraction.`,
       );
     }
     if (imageHeavyPages.length > 0) {
@@ -376,7 +606,7 @@ export async function extractDocument(
       );
     }
 
-    return {
+    const document: ExtractedDocument = {
       body: hasText ? body : null,
       textStatus: !hasText
         ? 'unavailable'
@@ -403,6 +633,14 @@ export async function extractDocument(
         ],
       },
     };
+
+    return {
+      document,
+      cleanText: hasCleanText ? cleanBody : null,
+      struckOrRedactedItems,
+      annotationSubtypes: [...annotationSubtypes].sort(),
+      hasSignatureFields,
+    };
   } catch (e) {
     if (e instanceof ImportFailure) throw e;
     if (e instanceof Error && e.name === 'PasswordException')
@@ -415,6 +653,43 @@ export async function extractDocument(
   } finally {
     await task.destroy();
   }
+}
+
+/**
+ * Extracts a `.pdf` specifically for deterministic verification pipelines:
+ * returns full PDF metadata plus a `cleanText` view that excludes text items
+ * spatially covered by `StrikeOut` or `Redact` annotations so struck clauses
+ * never satisfy contract-text verifiers.
+ */
+export async function extractPdfForVerification(bytes: Uint8Array): Promise<PdfVerificationExtraction> {
+  return extractPdfInternal(bytes);
+}
+
+export async function extractDocument(
+  bytes: Uint8Array,
+  extension: string,
+  options: ExtractDocumentOptions = {},
+): Promise<ExtractedDocument> {
+  if (!bytes.length || bytes.length > 25_000_000)
+    throw new ImportFailure('Choose a nonempty document of 25 MB or less.');
+  if (extension === 'docx') {
+    try {
+      const pkg = validateAndOpenDocx(bytes);
+      return buildDocxExtractedDocument(pkg, {
+        changes: options.docxChanges ?? 'all',
+        comments: options.docxComments ?? true,
+      });
+    } catch (e) {
+      if (e instanceof ImportFailure) throw e;
+      throw new ImportFailure(
+        'This Word file could not be safely read. It may be damaged, encrypted, or not a .docx. Save a new .docx copy.',
+      );
+    }
+  }
+  if (extension !== 'pdf')
+    throw new ImportFailure('This file is not a readable PDF.');
+  const extracted = await extractPdfInternal(bytes);
+  return extracted.document;
 }
 
 export async function runFileWorker(extension: string): Promise<void> {

@@ -187,6 +187,7 @@ export async function evaluateClientIntake(params: {
   let openBracketsCount = 0;
   let extractionStatus: 'ready' | 'partial' | 'unavailable' = 'ready';
 
+  let partialExtractionDetail: string | null = null;
   if (!SUPPORTED_INTAKE_EXTS.has(ext)) {
     extractionStatus = 'unavailable';
     assessmentLimitations.push(
@@ -204,7 +205,10 @@ export async function evaluateClientIntake(params: {
         extractionStatus = extRes.textStatus;
         openBracketsCount = scanTextBrackets(text, name).count;
         if (extRes.textStatus === 'partial') {
-          assessmentLimitations.push('PDF text extraction was partial (some pages may be scanned images).');
+          partialExtractionDetail =
+            extRes.extraction.notes.slice(1).join(' ').trim() ||
+            'PDF text extraction was partial (some pages, form fields, signatures, or annotations were not fully extracted as plain text).';
+          assessmentLimitations.push(partialExtractionDetail);
         } else if (extRes.textStatus === 'unavailable') {
           assessmentLimitations.push('PDF contains no extractable text (blank or scanned image PDF).');
         }
@@ -470,7 +474,9 @@ export async function evaluateClientIntake(params: {
       id: 'partial-extraction',
       severity: 'YELLOW',
       rule: 'Partial PDF Text Extraction',
-      plainEnglishExplanation: 'Some pages could not be fully read as text, so automated screening may have missed scanned clauses.',
+      plainEnglishExplanation:
+        partialExtractionDetail ??
+        'Parts of this PDF (such as scanned images, annotations, form fields, or digital signatures) could not be fully read as plain text.',
       recommendedAction: 'Have counsel inspect the original PDF directly.',
     });
   }

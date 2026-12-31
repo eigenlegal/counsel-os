@@ -122,4 +122,37 @@ describe('Governed Client Intake Triage (Milestone D + Opus 5.6 C1/C2/H1/H2 regr
     expect(cleanDoc.verdict).toBe('YELLOW');
     expect(cleanDoc.selfServiceAllowed).toBe(false);
   });
+
+  test('reports accurate digital-signature partial extraction wording instead of claiming scanned clauses', async () => {
+    const stream =
+      'BT /F1 12 Tf 72 720 Td (MUTUAL NONDISCLOSURE AGREEMENT between Alpha Inc. and Beta Inc. Governing law: Delaware. Term: 2 years.) Tj ET';
+    const objs = [
+      '<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [6 0 R] /SigFlags 3 >> >>',
+      '<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
+      '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> /Annots [6 0 R] >>',
+      `<< /Length ${stream.length} >>\nstream\n${stream}\nendstream`,
+      '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>',
+      '<< /Type /Annot /Subtype /Widget /FT /Sig /T (Signature1) /Rect [72 500 260 540] /P 3 0 R >>',
+    ];
+    let out = '%PDF-1.4\n';
+    const offsets: number[] = [];
+    objs.forEach((b, i) => {
+      offsets.push(out.length);
+      out += `${i + 1} 0 obj\n${b}\nendobj\n`;
+    });
+    const xref = out.length;
+    out += `xref\n0 ${objs.length + 1}\n0000000000 65535 f \n${offsets
+      .map(n => `${String(n).padStart(10, '0')} 00000 n \n`)
+      .join('')}trailer\n<< /Size ${objs.length + 1} /Root 1 0 R >>\nstartxref\n${xref}\n%%EOF`;
+
+    const res = await evaluateClientIntake({
+      path: 'matters/m1/signed-nda.pdf',
+      bytes: new TextEncoder().encode(out),
+    });
+    expect(res.verdict).toBe('YELLOW');
+    const partial = res.yellowTriggers.find(t => t.id === 'partial-extraction');
+    expect(partial).toBeDefined();
+    expect(partial?.plainEnglishExplanation).toMatch(/digital signature/i);
+    expect(partial?.plainEnglishExplanation).not.toMatch(/scanned clauses/i);
+  });
 });

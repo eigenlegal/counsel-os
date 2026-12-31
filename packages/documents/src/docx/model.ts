@@ -13,7 +13,7 @@
  * `w:ins`/`w:del`, as `extract_redlines` does.
  */
 import type { Document, Element, Node } from '@xmldom/xmldom';
-import { COMMENTS_PART, NUMBERING_PART, type DocxPackage } from './package';
+import { COMMENTS_PART, NUMBERING_PART, STYLES_PART, type DocxPackage } from './package';
 
 export const W_NS = 'http://schemas.openxmlformats.org/wordprocessingml/2006/main';
 
@@ -36,6 +36,12 @@ export interface DocxRun {
   /** `true` when the run holds something the text views drop — a drawing,
    * an object, a field instruction, a footnote/endnote reference. */
   dropped: string | null;
+  /** `true` when the run has manual strikethrough (`w:strike` or `w:dstrike`), direct or style-inherited. */
+  struck: boolean;
+  /** `true` when the run is hidden (`w:vanish` or `w:webHidden`), direct or style-inherited. */
+  hidden: boolean;
+  strikeKind: 'strike' | 'dstrike' | null;
+  hiddenKind: 'vanish' | 'webHidden' | null;
 }
 
 export interface Numbering {
@@ -59,6 +65,8 @@ export interface DocxParagraph {
   runs: DocxRun[];
   /** Comment ids anchored in this paragraph (range starts + references). */
   commentIds: string[];
+  /** Tracked table-cell or table-row change affecting this paragraph (`w:cellDel`, `w:cellIns`, `w:cellMerge`, `w:trPr/w:del`). */
+  cellChange: 'ins' | 'del' | 'merge' | null;
 }
 
 export interface DocxTable {
@@ -138,18 +146,193 @@ function hyperlinkAncestor(el: Element, stop: Element): boolean {
   return false;
 }
 
+interface RunFormatFlags {
+  strike?: boolean;
+  dstrike?: boolean;
+  vanish?: boolean;
+  webHidden?: boolean;
+}
+
+interface ResolvedRunFormat {
+  struck: boolean;
+  hidden: boolean;
+  strikeKind: 'strike' | 'dstrike' | null;
+  hiddenKind: 'vanish' | 'webHidden' | null;
+}
+
+interface StyleDef {
+  id: string;
+  type: string | null;
+  basedOn: string | null;
+  flags: RunFormatFlags;
+}
+
+interface StyleFormattingContext {
+  defaults: RunFormatFlags;
+  styles: Map<string, StyleDef>;
+  defaultParagraphStyleId: string | null;
+  defaultCharacterStyleId: string | null;
+}
+
+function readToggleProp(rPr: Element, local: string): boolean | undefined {
+  for (const child of children(rPr)) {
+    if (!isW(child, local)) continue;
+    const raw = attr(child, 'val');
+    if (raw === null) return true;
+    const lower = raw.trim().toLowerCase();
+    return !(lower === '0' || lower === 'false' || lower === 'off');
+  }
+  return undefined;
+}
+
+function readRPrFlags(rPr: Element | null): RunFormatFlags {
+  if (rPr === null) return {};
+  const flags: RunFormatFlags = {};
+  const strike = readToggleProp(rPr, 'strike');
+  if (strike !== undefined) flags.strike = strike;
+  const dstrike = readToggleProp(rPr, 'dstrike');
+  if (dstrike !== undefined) flags.dstrike = dstrike;
+  const vanish = readToggleProp(rPr, 'vanish');
+  if (vanish !== undefined) flags.vanish = vanish;
+  const webHidden = readToggleProp(rPr, 'webHidden');
+  if (webHidden !== undefined) flags.webHidden = webHidden;
+  return flags;
+}
+
+function overlayFlags(base: RunFormatFlags, override: RunFormatFlags): RunFormatFlags {
+  return {
+    ...(override.strike !== undefined ? { strike: override.strike } : base.strike !== undefined ? { strike: base.strike } : {}),
+    ...(override.dstrike !== undefined ? { dstrike: override.dstrike } : base.dstrike !== undefined ? { dstrike: base.dstrike } : {}),
+    ...(override.vanish !== undefined ? { vanish: override.vanish } : base.vanish !== undefined ? { vanish: base.vanish } : {}),
+    ...(override.webHidden !== undefined ? { webHidden: override.webHidden } : base.webHidden !== undefined ? { webHidden: base.webHidden } : {}),
+  };
+}
+
+function parseStyleFormatting(pkg: DocxPackage): StyleFormattingContext {
+  const empty: StyleFormattingContext = {
+    defaults: {},
+    styles: new Map(),
+    defaultParagraphStyleId: null,
+    defaultCharacterStyleId: null,
+  };
+  if (!pkg.hasPart(STYLES_PART)) return empty;
+  let root: Element | null;
+  try {
+    root = pkg.part(STYLES_PART).documentElement;
+  } catch {
+    return empty;
+  }
+  if (root === null) return empty;
+
+  let defaults: RunFormatFlags = {};
+  const styles = new Map<string, StyleDef>();
+  let defaultParagraphStyleId: string | null = null;
+  let defaultCharacterStyleId: string | null = null;
+
+  for (const child of children(root)) {
+    if (isW(child, 'docDefaults')) {
+      for (const d of children(child)) {
+        if (!isW(d, 'rPrDefault')) continue;
+        for (const rPr of children(d)) {
+          if (isW(rPr, 'rPr')) defaults = overlayFlags(defaults, readRPrFlags(rPr));
+        }
+      }
+    } else if (isW(child, 'style')) {
+      const id = attr(child, 'styleId');
+      if (id === null) continue;
+      const type = attr(child, 'type');
+      const defAttr = attr(child, 'default')?.trim().toLowerCase();
+      const isDefault = defAttr === '1' || defAttr === 'true';
+      let basedOn: string | null = null;
+      let flags: RunFormatFlags = {};
+      for (const sc of children(child)) {
+        if (isW(sc, 'basedOn')) basedOn = attr(sc, 'val');
+        else if (isW(sc, 'rPr')) flags = overlayFlags(flags, readRPrFlags(sc));
+      }
+      styles.set(id, { id, type, basedOn, flags });
+      if (isDefault && type === 'paragraph') defaultParagraphStyleId = id;
+      if (isDefault && type === 'character') defaultCharacterStyleId = id;
+    }
+  }
+
+  return { defaults, styles, defaultParagraphStyleId, defaultCharacterStyleId };
+}
+
+function resolveStyleChainFlags(ctx: StyleFormattingContext, styleId: string | null): RunFormatFlags {
+  if (!styleId) return {};
+  const chain: StyleDef[] = [];
+  const visited = new Set<string>();
+  let cur: string | null = styleId;
+  while (cur && !visited.has(cur) && chain.length < 32) {
+    visited.add(cur);
+    const def = ctx.styles.get(cur);
+    if (!def) break;
+    chain.push(def);
+    cur = def.basedOn;
+  }
+  let merged: RunFormatFlags = {};
+  for (let i = chain.length - 1; i >= 0; i--) {
+    merged = overlayFlags(merged, chain[i]!.flags);
+  }
+  return merged;
+}
+
+function resolveRunFormatting(
+  r: Element,
+  pStyleId: string | null,
+  styleCtx?: StyleFormattingContext,
+): ResolvedRunFormat {
+  let merged: RunFormatFlags = {};
+  if (styleCtx) {
+    merged = overlayFlags(merged, styleCtx.defaults);
+    merged = overlayFlags(merged, resolveStyleChainFlags(styleCtx, pStyleId ?? styleCtx.defaultParagraphStyleId));
+  }
+  let directRPr: Element | null = null;
+  let rStyleId: string | null = null;
+  for (const child of children(r)) {
+    if (!isW(child, 'rPr')) continue;
+    directRPr = child;
+    for (const rc of children(child)) {
+      if (isW(rc, 'rStyle')) rStyleId = attr(rc, 'val');
+    }
+    break;
+  }
+  if (styleCtx) {
+    merged = overlayFlags(merged, resolveStyleChainFlags(styleCtx, rStyleId ?? styleCtx.defaultCharacterStyleId));
+  }
+  merged = overlayFlags(merged, readRPrFlags(directRPr));
+
+  const strikeKind = merged.dstrike ? 'dstrike' : merged.strike ? 'strike' : null;
+  const hiddenKind = merged.vanish ? 'vanish' : merged.webHidden ? 'webHidden' : null;
+  return {
+    struck: strikeKind !== null,
+    hidden: hiddenKind !== null,
+    strikeKind,
+    hiddenKind,
+  };
+}
+
 /** All runs of a paragraph — every `w:r` beneath it, in order, wherever it
  * sits (direct, in a hyperlink, in a change wrapper, in a field). */
-export function runsOf(p: Element): DocxRun[] {
+export function runsOf(
+  p: Element,
+  styleCtx?: StyleFormattingContext,
+  pStyleId: string | null = null,
+): DocxRun[] {
   const out: DocxRun[] = [];
   for (const node of descendants(p)) {
     if (!isW(node, 'r')) continue;
+    const fmt = resolveRunFormatting(node, pStyleId, styleCtx);
     out.push({
       element: node,
       text: runText(node),
       change: changeAncestor(node, p),
       inHyperlink: hyperlinkAncestor(node, p),
       dropped: droppedContent(node),
+      struck: fmt.struck,
+      hidden: fmt.hidden,
+      strikeKind: fmt.strikeKind,
+      hiddenKind: fmt.hiddenKind,
     });
   }
   return out;
@@ -347,6 +530,28 @@ export class DocxModel {
     const TABLE_METADATA_TAGS = new Set([...COMMON_METADATA_TAGS, 'tblPr', 'tblGrid']);
     const ROW_METADATA_TAGS = new Set([...COMMON_METADATA_TAGS, 'trPr', 'tblPrEx']);
     const CELL_METADATA_TAGS = new Set([...COMMON_METADATA_TAGS, 'tcPr']);
+    const INLINE_WRAPPER_TAGS = new Set([
+      'hyperlink',
+      'ins',
+      'del',
+      'moveTo',
+      'moveFrom',
+      'customXml',
+      'smartTag',
+      'fldSimple',
+      'dir',
+      'bdo',
+    ]);
+    const INLINE_METADATA_TAGS = new Set([
+      ...COMMON_METADATA_TAGS,
+      'pPr',
+      'sdtPr',
+      'sdtEndPr',
+      'customXmlPr',
+      'smartTagPr',
+    ]);
+
+    const styleCtx = parseStyleFormatting(pkg);
 
     const hasWTag = (el: Element, local: string): boolean =>
       el.namespaceURI === W_NS && el.localName === local;
@@ -358,6 +563,48 @@ export class DocxModel {
         return;
       }
       this.unhandledElements.push(`${context}: unhandled element <${name}> was not extracted`);
+    };
+
+    const rowChangeOf = (tr: Element): 'ins' | 'del' | null => {
+      for (const c of children(tr)) {
+        if (!hasWTag(c, 'trPr')) continue;
+        for (const pr of children(c)) {
+          if (hasWTag(pr, 'del')) return 'del';
+          if (hasWTag(pr, 'ins')) return 'ins';
+        }
+      }
+      return null;
+    };
+
+    const cellChangeOf = (tc: Element, inheritedRowChange: 'ins' | 'del' | null): 'ins' | 'del' | 'merge' | null => {
+      let own: 'ins' | 'del' | 'merge' | null = null;
+      for (const c of children(tc)) {
+        if (!hasWTag(c, 'tcPr')) continue;
+        for (const pr of children(c)) {
+          if (hasWTag(pr, 'cellDel')) own = 'del';
+          else if (hasWTag(pr, 'cellIns') && own !== 'del') own = 'ins';
+          else if (hasWTag(pr, 'cellMerge') && own === null) own = 'merge';
+        }
+      }
+      if (own === 'del' || inheritedRowChange === 'del') return 'del';
+      return own ?? inheritedRowChange;
+    };
+
+    const scanParagraphUnhandledChildren = (container: Element, location: string): void => {
+      for (const c of children(container)) {
+        if (hasWTag(c, 'r')) continue;
+        if (hasWTag(c, 'sdt')) {
+          walkSdtChildren(c, location, sdtContent => {
+            scanParagraphUnhandledChildren(sdtContent, location);
+          });
+        } else if (c.namespaceURI === W_NS && INLINE_WRAPPER_TAGS.has(c.localName ?? '')) {
+          scanParagraphUnhandledChildren(c, location);
+        } else if (c.namespaceURI === W_NS && INLINE_METADATA_TAGS.has(c.localName ?? '')) {
+          continue;
+        } else {
+          recordUnhandled(c, location);
+        }
+      }
     };
 
     const walkSdtChildren = (
@@ -390,11 +637,19 @@ export class DocxModel {
       row: number[][],
       cellIndexRef: { value: number },
       context: string,
+      rowChange: 'ins' | 'del' | null,
     ): void => {
       for (const tc of children(container)) {
         if (hasWTag(tc, 'tc')) {
           const paras: number[] = [];
-          walkBlocks(tc, { table: tableIndex, row: rowIndex, cell: cellIndexRef.value }, paras, { value: 0 });
+          const effectiveCellChange = cellChangeOf(tc, rowChange);
+          walkBlocks(
+            tc,
+            { table: tableIndex, row: rowIndex, cell: cellIndexRef.value },
+            paras,
+            { value: 0 },
+            effectiveCellChange,
+          );
           row.push(paras);
           // python-docx numbers cells by GRID column: a cell spanning two
           // columns occupies two indices, so the cell after it is
@@ -403,10 +658,10 @@ export class DocxModel {
           cellIndexRef.value += gridSpanOf(tc);
         } else if (hasWTag(tc, 'sdt')) {
           walkSdtChildren(tc, context, sdtContent => {
-            walkRowCells(sdtContent, tableIndex, rowIndex, row, cellIndexRef, `${context}/w:sdt`);
+            walkRowCells(sdtContent, tableIndex, rowIndex, row, cellIndexRef, `${context}/w:sdt`, rowChange);
           });
         } else if (hasWTag(tc, 'customXml')) {
-          walkRowCells(tc, tableIndex, rowIndex, row, cellIndexRef, `${context}/w:customXml`);
+          walkRowCells(tc, tableIndex, rowIndex, row, cellIndexRef, `${context}/w:customXml`, rowChange);
         } else if (
           tc.namespaceURI === W_NS &&
           (ROW_METADATA_TAGS.has(tc.localName ?? '') || tc.localName === 'customXmlPr')
@@ -429,7 +684,15 @@ export class DocxModel {
           const rowIndex = rowIndexRef.value;
           const row: number[][] = [];
           const cellIndexRef = { value: 0 };
-          walkRowCells(tr, table.index, rowIndex, row, cellIndexRef, `table[${table.index}].row[${rowIndex}]`);
+          walkRowCells(
+            tr,
+            table.index,
+            rowIndex,
+            row,
+            cellIndexRef,
+            `table[${table.index}].row[${rowIndex}]`,
+            rowChangeOf(tr),
+          );
           table.rows.push(row);
           rowIndexRef.value += 1;
         } else if (hasWTag(tr, 'sdt')) {
@@ -454,6 +717,7 @@ export class DocxModel {
       inCell: { table: number; row: number; cell: number } | null,
       cellParas: number[] | null,
       cellPRef: { value: number } = { value: 0 },
+      cellChange: 'ins' | 'del' | 'merge' | null = null,
     ): void => {
       const context =
         inCell === null ? 'body' : `table[${inCell.table}].row[${inCell.row}].cell[${inCell.cell}]`;
@@ -465,16 +729,19 @@ export class DocxModel {
               ? `body[${bodyIndex++}]`
               : `table[${inCell.table}].row[${inCell.row}].cell[${inCell.cell}].p[${cellPRef.value++}]`;
           const index = this.paragraphs.length;
+          const pStyle = styleOf(child);
+          scanParagraphUnhandledChildren(child, location);
           this.paragraphs.push({
             element: child,
             index,
             location,
             cell: inCell,
-            style: styleOf(child),
+            style: pStyle,
             numbering: numberingOf(child),
             numberLabel: null,
-            runs: runsOf(child),
+            runs: runsOf(child, styleCtx, pStyle),
             commentIds: commentIdsOf(child),
+            cellChange,
           });
           cellParas?.push(index);
         } else if (hasWTag(child, 'tbl')) {
@@ -486,11 +753,11 @@ export class DocxModel {
         } else if (hasWTag(child, 'sdt')) {
           // A content control: its `w:sdtContent` holds ordinary blocks.
           walkSdtChildren(child, context, sdtContent => {
-            walkBlocks(sdtContent, inCell, cellParas, cellPRef);
+            walkBlocks(sdtContent, inCell, cellParas, cellPRef, cellChange);
           });
         } else if (hasWTag(child, 'customXml')) {
           // A customXml wrapper around blocks (w:customXmlPr holds metadata).
-          walkBlocks(child, inCell, cellParas, cellPRef);
+          walkBlocks(child, inCell, cellParas, cellPRef, cellChange);
         } else if (
           child.namespaceURI === W_NS &&
           (ignoredTags.has(child.localName ?? '') || child.localName === 'customXmlPr')

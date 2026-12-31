@@ -23,6 +23,8 @@ export interface MarkdownOptions {
   changes?: ChangesMode;
   /** Render comments inline (default true). */
   comments?: boolean;
+  /** Exclude manually struck (`w:strike`/`w:dstrike`) and hidden (`w:vanish`/`w:webHidden`) runs from output (default false). */
+  excludeStruckAndHidden?: boolean;
 }
 
 export interface MarkdownResult {
@@ -61,9 +63,11 @@ function segmentsOf(runs: DocxRun[]): Array<{ kind: 'ins' | 'del' | null; text: 
   return out;
 }
 
-export function inlineText(p: DocxParagraph, mode: ChangesMode): string {
+export function inlineText(p: DocxParagraph, mode: ChangesMode, excludeStruckAndHidden = false): string {
+  if (mode === 'accept' && p.cellChange === 'del') return '';
+  const runs = excludeStruckAndHidden ? p.runs.filter(r => !r.struck && !r.hidden) : p.runs;
   const parts: string[] = [];
-  for (const seg of segmentsOf(p.runs)) {
+  for (const seg of segmentsOf(runs)) {
     if (seg.kind === null) parts.push(seg.text);
     else if (seg.kind === 'ins') {
       if (mode === 'all') parts.push(`{++${seg.text}++}`);
@@ -81,8 +85,15 @@ function commentMark(c: DocxComment): string {
   return who === '' ? `{>>${c.text}<<}` : `{>>${c.text} (${who})<<}`;
 }
 
-function paragraphLine(p: DocxParagraph, mode: ChangesMode, comments: Map<string, DocxComment>, withComments: boolean): string {
-  let text = inlineText(p, mode);
+function paragraphLine(
+  p: DocxParagraph,
+  mode: ChangesMode,
+  comments: Map<string, DocxComment>,
+  withComments: boolean,
+  excludeStruckAndHidden: boolean,
+): string {
+  let text = inlineText(p, mode, excludeStruckAndHidden);
+  if (text === '' && mode === 'accept' && p.cellChange === 'del') return '';
   if (p.numberLabel !== null && p.numberLabel !== '') {
     text = p.numberLabel === '•' ? `- ${text}` : `${p.numberLabel} ${text}`;
   }
@@ -95,11 +106,18 @@ function paragraphLine(p: DocxParagraph, mode: ChangesMode, comments: Map<string
   return text;
 }
 
-function tableMarkdown(table: DocxTable, model: DocxModel, mode: ChangesMode, comments: Map<string, DocxComment>, withComments: boolean): string {
+function tableMarkdown(
+  table: DocxTable,
+  model: DocxModel,
+  mode: ChangesMode,
+  comments: Map<string, DocxComment>,
+  withComments: boolean,
+  excludeStruckAndHidden: boolean,
+): string {
   const width = Math.max(1, ...table.rows.map(r => r.length));
   const cell = (paraIdx: number[]): string =>
     paraIdx
-      .map(i => paragraphLine(model.paragraphs[i]!, mode, comments, withComments).trim())
+      .map(i => paragraphLine(model.paragraphs[i]!, mode, comments, withComments, excludeStruckAndHidden).trim())
       .filter(s => s !== '')
       .join('<br>')
       .replace(/\|/g, '\\|');
@@ -116,6 +134,7 @@ function tableMarkdown(table: DocxTable, model: DocxModel, mode: ChangesMode, co
 export function docxToMarkdown(pkg: DocxPackage, opts: MarkdownOptions = {}): MarkdownResult {
   const mode = opts.changes ?? 'all';
   const withComments = opts.comments ?? true;
+  const excludeStruckAndHidden = opts.excludeStruckAndHidden ?? false;
   const model = modelOf(pkg);
   const comments = new Map(commentsOf(pkg).map(c => [c.id, c]));
   const warnings: string[] = [...model.unhandledElements];
@@ -124,19 +143,21 @@ export function docxToMarkdown(pkg: DocxPackage, opts: MarkdownOptions = {}): Ma
   const hasTitle = model.paragraphs.some(p => p.style !== null && /^title$/i.test(p.style));
 
   for (const p of model.paragraphs) {
-    for (const r of p.runs) {
-      if (r.dropped !== null && (mode !== 'accept' || r.change?.kind !== 'del') && (mode !== 'reject' || r.change?.kind !== 'ins')) {
-        warnings.push(`${p.location}: a ${r.dropped} was left out`);
+    if (!(mode === 'accept' && p.cellChange === 'del')) {
+      for (const r of p.runs) {
+        if (r.dropped !== null && (mode !== 'accept' || r.change?.kind !== 'del') && (mode !== 'reject' || r.change?.kind !== 'ins')) {
+          warnings.push(`${p.location}: a ${r.dropped} was left out`);
+        }
       }
     }
     if (p.cell !== null) {
       if (renderedTables.has(p.cell.table)) continue;
       renderedTables.add(p.cell.table);
-      const md = tableMarkdown(model.tables[p.cell.table]!, model, mode, comments, withComments);
+      const md = tableMarkdown(model.tables[p.cell.table]!, model, mode, comments, withComments, excludeStruckAndHidden);
       if (md !== '') blocks.push(md);
       continue;
     }
-    const line = paragraphLine(p, mode, comments, withComments).trim();
+    const line = paragraphLine(p, mode, comments, withComments, excludeStruckAndHidden).trim();
     if (line === '') continue;
     const level = headingLevel(p.style, hasTitle);
     blocks.push(level === null ? line : `${'#'.repeat(level)} ${line}`);

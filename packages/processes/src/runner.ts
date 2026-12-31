@@ -17,7 +17,7 @@ import {
   MatterLocality,
   type VaultManifest,
 } from '@counsel-os/contracts';
-import { extractDocument, extractDocxForVerification } from '@counsel-os/documents';
+import { extractDocxForVerification, extractPdfForVerification } from '@counsel-os/documents';
 import {
   actorRefFromVaultManifest,
   computeFactSha256,
@@ -40,6 +40,8 @@ import {
 import { loadVaultManifest, type SecretStore } from '@counsel-os/platform';
 import { isProviderAllowedByLocality, type ProviderDriver } from '@counsel-os/providers';
 import {
+  MatterLedgerFile,
+  MatterProvenanceFile,
   recordProvenanceReceipt,
   sha256Bytes,
   stricterLocality,
@@ -47,6 +49,7 @@ import {
   WorkspaceStore,
   type ProvenanceActorRef,
   type StateDb,
+  type WorkspaceEntry,
 } from '@counsel-os/storage';
 import {
   LawPackRegistry,
@@ -783,6 +786,176 @@ const PRODUCT_KERNEL_FILES = new Set([
 
 const PARTNER_AUTHORITY_FILE_RE = /^partner-[a-z0-9._-]+-[0-9a-f]{12}\.json$/;
 
+function isStrictJsonObjectWithKeys(raw: unknown, allowedKeys: ReadonlySet<string>): raw is Record<string, unknown> {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return false;
+  for (const key of Object.keys(raw as Record<string, unknown>)) {
+    if (!allowedKeys.has(key)) return false;
+  }
+  return true;
+}
+
+const VALID_LEDGER_KEYS = new Set(['version', 'contracts']);
+const VALID_PROVENANCE_KEYS = new Set(['version', 'receipts', 'prunedCount']);
+const VALID_KERNEL_COLLECTION_KEYS = new Set(['version', 'items']);
+
+function isValidProductLedgerFile(workspace: WorkspaceStore, relPath: string): boolean {
+  try {
+    if (!workspace.exists(relPath)) return false;
+    const raw = JSON.parse(workspace.readText(relPath)) as unknown;
+    if (!isStrictJsonObjectWithKeys(raw, VALID_LEDGER_KEYS)) return false;
+    if (raw['version'] !== 1 || !Array.isArray(raw['contracts'])) return false;
+    return MatterLedgerFile.safeParse(raw).success;
+  } catch {
+    return false;
+  }
+}
+
+function isValidProductProvenanceFile(workspace: WorkspaceStore, relPath: string): boolean {
+  try {
+    if (!workspace.exists(relPath)) return false;
+    const raw = JSON.parse(workspace.readText(relPath)) as unknown;
+    if (!isStrictJsonObjectWithKeys(raw, VALID_PROVENANCE_KEYS)) return false;
+    if (raw['version'] !== 1 || !Array.isArray(raw['receipts'])) return false;
+    return MatterProvenanceFile.safeParse(raw).success;
+  } catch {
+    return false;
+  }
+}
+
+function isValidProductKernelJson(workspace: WorkspaceStore, relPath: string): boolean {
+  try {
+    if (!workspace.exists(relPath)) return false;
+    const raw = JSON.parse(workspace.readText(relPath)) as unknown;
+    if (!isStrictJsonObjectWithKeys(raw, VALID_KERNEL_COLLECTION_KEYS)) return false;
+    return raw['version'] === 1 && Array.isArray(raw['items']);
+  } catch {
+    return false;
+  }
+}
+
+function collectReceiptPathsForMatter(workspace: WorkspaceStore, matterId: string): Set<string> {
+  const out = new Set<string>();
+  const provPath = `matters/${matterId}/provenance.json`;
+  try {
+    if (!workspace.exists(provPath)) return out;
+    const raw = JSON.parse(workspace.readText(provPath)) as unknown;
+    const parsed = MatterProvenanceFile.safeParse(raw);
+    if (!parsed.success) return out;
+    for (const r of parsed.data.receipts) {
+      out.add(r.artifactPath.normalize('NFKC').toLowerCase());
+    }
+  } catch {
+    /* ignore */
+  }
+  return out;
+}
+
+function collectNamedPathsForProcessRun(
+  workspace: WorkspaceStore,
+  matterId: string,
+  runJsonPath: string,
+  runFolderName: string,
+): Set<string> | null {
+  try {
+    if (!workspace.exists(runJsonPath)) return null;
+    const parsed = PersistedProcessRunFile.safeParse(JSON.parse(workspace.readText(runJsonPath)));
+    if (!parsed.success || parsed.data.run.runId !== runFolderName) return null;
+    const named = new Set<string>();
+    const addPath = (p: string | undefined) => {
+      if (p) named.add(p.normalize('NFKC').toLowerCase());
+    };
+    addPath(runJsonPath);
+    if (parsed.data.run.matrix) {
+      addPath(parsed.data.run.matrix.matrixArtifactPath);
+      addPath(parsed.data.run.matrix.matrixMarkdownPath);
+      for (const f of parsed.data.run.matrix.findings) {
+        for (const a of f.remediationActs) {
+          for (const ap of a.artifactPaths) addPath(ap);
+        }
+      }
+    }
+    const folderPrefix = `matters/${matterId}/processes/${runFolderName}/`.normalize('NFKC').toLowerCase();
+    for (const rp of collectReceiptPathsForMatter(workspace, matterId)) {
+      if (rp.startsWith(folderPrefix)) named.add(rp);
+    }
+    return named;
+  } catch {
+    return null;
+  }
+}
+
+interface MarkdownVerificationSanitization {
+  cleanText: string;
+  criticDeletions: string[];
+  criticInsertions: string[];
+  criticSubstitutions: Array<{ deleted: string; inserted: string }>;
+  criticComments: string[];
+  struckSegments: string[];
+}
+
+function sanitizeMarkdownForVerification(raw: string): MarkdownVerificationSanitization {
+  const criticDeletions: string[] = [];
+  const criticInsertions: string[] = [];
+  const criticSubstitutions: Array<{ deleted: string; inserted: string }> = [];
+  const criticComments: string[] = [];
+  const struckSegments: string[] = [];
+
+  // Temporarily mask fenced code blocks (``` or ~~~) so fence delimiters are never mistaken for ~~strikethrough~~.
+  const fences: string[] = [];
+  let working = raw.replace(/(^|\r?\n)([ \t]{0,3}(`{3,}|~{3,})[^\r\n]*\r?\n[\s\S]*?\r?\n[ \t]{0,3}\3[ \t]*(?=\r?\n|$))/g, (_m, lead: string, block: string) => {
+    const idx = fences.length;
+    fences.push(block);
+    return `${lead}\u0000COUNSEL_FENCE_${idx}\u0000`;
+  });
+
+  // 1. CriticMarkup substitutions: {~~old~>new~~} -> accept view keeps `new`
+  working = working.replace(/\{~~([\s\S]*?)~>([\s\S]*?)~~\}/g, (_m, del: string, ins: string) => {
+    criticSubstitutions.push({ deleted: del.trim().slice(0, 400), inserted: ins.trim().slice(0, 400) });
+    return ins;
+  });
+
+  // 2. CriticMarkup deletions: {--deleted--} -> removed from clean view
+  working = working.replace(/\{--([\s\S]*?)--\}/g, (_m, del: string) => {
+    if (del.trim().length > 0) criticDeletions.push(del.trim().slice(0, 400));
+    return '';
+  });
+
+  // 3. CriticMarkup comments: {>>comment<<} -> removed from clean view
+  working = working.replace(/\{>>([\s\S]*?)<<\}/g, (_m, cmt: string) => {
+    if (cmt.trim().length > 0) criticComments.push(cmt.trim().slice(0, 400));
+    return '';
+  });
+
+  // 4. CriticMarkup insertions: {++inserted++} -> accept view keeps `inserted`
+  working = working.replace(/\{\+\+([\s\S]*?)\+\+\}/g, (_m, ins: string) => {
+    if (ins.trim().length > 0) criticInsertions.push(ins.trim().slice(0, 400));
+    return ins;
+  });
+
+  // 5. GFM strikethrough: ~~struck~~ (excluding ~~~+ fences)
+  working = working.replace(/(?<!~)~~(?!~)([\s\S]*?\S[\s\S]*?)(?<!~)~~(?!~)/g, (_m, struck: string) => {
+    struckSegments.push(struck.trim().slice(0, 400));
+    return '';
+  });
+
+  // 6. HTML <del>...</del> and <s>...</s> strikethrough/deletion tags
+  working = working.replace(/<(del|s)\b[^>]*>([\s\S]*?)<\/\1>/gi, (_m, _tag: string, struck: string) => {
+    if (struck.trim().length > 0) struckSegments.push(struck.trim().slice(0, 400));
+    return '';
+  });
+
+  // Restore fenced code blocks verbatim
+  const cleanText = working.replace(/\u0000COUNSEL_FENCE_(\d+)\u0000/g, (_m, idx: string) => fences[Number(idx)] ?? '');
+  return {
+    cleanText,
+    criticDeletions,
+    criticInsertions,
+    criticSubstitutions,
+    criticComments,
+    struckSegments,
+  };
+}
+
 function isProductWrittenMatterPath(
   workspace: WorkspaceStore,
   relPath: string,
@@ -792,26 +965,30 @@ function isProductWrittenMatterPath(
   const matterPrefix = `matters/${matterId}/`;
   const lower = relPath.toLowerCase();
   const lowerPrefix = matterPrefix.toLowerCase();
-  if (lower === `matters/${matterId}`.toLowerCase()) return false;
+  const flatMatterLower = `matters/${matterId}.md`.toLowerCase();
+  if (lower === `matters/${matterId}`.toLowerCase() || lower === flatMatterLower) return false;
   if (!lower.startsWith(lowerPrefix)) return true;
 
   const sub = relPath.slice(matterPrefix.length);
   const parts = sub.split('/');
 
-  // 1. Exact top-level product ledgers (case-sensitive filename check)
-  if (parts.length === 1 && (sub === 'provenance.json' || sub === 'obligations.json')) {
-    return true;
+  // 1. Exact top-level product ledgers — ONLY skip when content strictly matches the product schema.
+  if (parts.length === 1 && sub === 'provenance.json') {
+    return isValidProductProvenanceFile(workspace, relPath);
+  }
+  if (parts.length === 1 && sub === 'obligations.json') {
+    return isValidProductLedgerFile(workspace, relPath);
   }
 
   // 2. Exact product kernel collections (`matters/<id>/kernel/<collection>.json|md`)
   if (parts.length === 2 && parts[0]!.toLowerCase() === 'kernel' && PRODUCT_KERNEL_FILES.has(parts[1]!)) {
+    if (parts[1]!.endsWith('.json')) {
+      return isValidProductKernelJson(workspace, relPath);
+    }
     return true;
   }
 
   // 3. Stored partner authority snapshots (`matters/<id>/authorities/partner-<slug>-<12hex>.json`)
-  //    Match directory segment case-insensitively because on macOS APFS a pre-existing `Authorities/`
-  //    folder receives product-written `partner-*.json` snapshots, while arbitrary files like
-  //    `Authorities/side-letter.md` NEVER match PARTNER_AUTHORITY_FILE_RE and are NOT skipped.
   if (
     parts.length === 2 &&
     parts[0]!.toLowerCase() === 'authorities' &&
@@ -820,36 +997,27 @@ function isProductWrittenMatterPath(
     return true;
   }
 
-  // 4. Product-written compiled process run folders (`matters/<id>/processes/<runId>/...`)
-  //    Only skip entries inside a `<runId>/` folder that actually holds a valid product `run.json`
-  //    (matching its folder name or activeRunId). Arbitrary files like `Processes/side-letter.md`
-  //    are NEVER skipped.
+  // 4. Product-written compiled process run files (`matters/<id>/processes/<runId>/<named-product-file>`)
+  //    Skip ONLY `run.json` and paths explicitly named in that run's `run.json` or `provenance.json` receipts.
+  //    Arbitrary user files like `Processes/side-letter.md` or `processes/<oldRunId>/side-letter.md` are NEVER skipped.
   if (parts.length >= 2 && parts[0]!.toLowerCase() === 'processes') {
     const runFolderName = parts[1]!;
-    if (parts.length === 2) {
-      // Top-level entry directly under `processes/` (e.g. `Processes/side-letter.md` or a directory itself)
-      if (activeRunId && runFolderName === activeRunId) return true;
-      const runJsonCandidate = `${matterPrefix}${parts[0]}/${runFolderName}/run.json`;
-      try {
-        if (workspace.exists(runJsonCandidate)) {
-          const parsed = PersistedProcessRunFile.safeParse(JSON.parse(workspace.readText(runJsonCandidate)));
-          if (parsed.success && parsed.data.run.runId === runFolderName) return true;
-        }
-      } catch {
-        return false;
-      }
-      return false;
-    }
-    if (activeRunId && runFolderName === activeRunId) return true;
     const runJsonPath = `${matterPrefix}${parts[0]}/${runFolderName}/run.json`;
-    try {
-      if (workspace.exists(runJsonPath)) {
-        const parsed = PersistedProcessRunFile.safeParse(JSON.parse(workspace.readText(runJsonPath)));
-        if (parsed.success && parsed.data.run.runId === runFolderName) return true;
-      }
-    } catch {
-      return false;
+    if (parts.length === 2) {
+      // Directory entry directly under `processes/` (never skip regular files like `Processes/side-letter.md`).
+      const named = collectNamedPathsForProcessRun(workspace, matterId, runJsonPath, runFolderName);
+      return named !== null;
     }
+
+    const normalizedRel = relPath.normalize('NFKC').toLowerCase();
+    const normalizedRunJson = runJsonPath.normalize('NFKC').toLowerCase();
+    if (activeRunId && runFolderName === activeRunId && normalizedRel === normalizedRunJson) {
+      return true;
+    }
+
+    const named = collectNamedPathsForProcessRun(workspace, matterId, runJsonPath, runFolderName);
+    if (named === null) return false;
+    return named.has(normalizedRel);
   }
 
   return false;
@@ -1086,28 +1254,58 @@ export class ProcessRunner {
     return this.kernel.listJudgments({ matterId }).find(j => j.proposalId === proposalId) ?? null;
   }
 
+  private listMatterSourceEntries(
+    matterId: string,
+    onSkipped: (badPath: string, reason: string) => void,
+  ): WorkspaceEntry[] {
+    const files: WorkspaceEntry[] = [];
+    const seen = new Set<string>();
+    const matterDir = `matters/${matterId}`;
+    if (this.workspace.exists(matterDir)) {
+      for (const f of this.workspace.walkFiles(matterDir, onSkipped)) {
+        seen.add(f.path.normalize('NFKC').toLowerCase());
+        files.push(f);
+      }
+    }
+    // Also include any flat sibling matter file (`matters/<id>.md`) beside `matters/<id>/`.
+    if (this.workspace.exists('matters')) {
+      const targetFlatLower = `matters/${matterId}.md`.normalize('NFKC').toLowerCase();
+      const topEntries = this.workspace.list('matters', (badPath, reason) => {
+        if (badPath.normalize('NFKC').toLowerCase() === targetFlatLower) {
+          onSkipped(badPath, reason);
+        }
+      });
+      for (const entry of topEntries) {
+        if (entry.kind !== 'file') continue;
+        const norm = entry.path.normalize('NFKC').toLowerCase();
+        if (norm === targetFlatLower && !seen.has(norm)) {
+          seen.add(norm);
+          files.push(entry);
+        }
+      }
+    }
+    return files.sort((a, b) => a.path.localeCompare(b.path));
+  }
+
   private detectEvidenceDrift(run: ProcessRunRecord): string[] {
     const drifted: string[] = [];
     const expectedFiles = run.sourceFileDigests ?? {};
     const recordedIssuePaths = new Set((run.ingestionIssues ?? []).map(i => i.path));
     const currentFiles = new Map<string, string>();
-    const matterDir = `matters/${run.matterId}`;
-    if (this.workspace.exists(matterDir)) {
-      const walked = this.workspace.walkFiles(matterDir, (badPath) => {
-        if (isProductWrittenMatterPath(this.workspace, badPath, run.matterId, run.runId)) return;
-        if (!recordedIssuePaths.has(badPath)) {
-          drifted.push(`entry_skipped:${badPath}`);
-        }
-      });
-      for (const f of walked) {
-        if (isProductWrittenMatterPath(this.workspace, f.path, run.matterId, run.runId)) continue;
-        try {
-          const hash = this.workspace.version(f.path);
-          if (hash) currentFiles.set(f.path, hash);
-          else drifted.push(`file_unreadable:${f.path}`);
-        } catch {
-          drifted.push(`file_unreadable:${f.path}`);
-        }
+    const walked = this.listMatterSourceEntries(run.matterId, (badPath) => {
+      if (isProductWrittenMatterPath(this.workspace, badPath, run.matterId, run.runId)) return;
+      if (!recordedIssuePaths.has(badPath)) {
+        drifted.push(`entry_skipped:${badPath}`);
+      }
+    });
+    for (const f of walked) {
+      if (isProductWrittenMatterPath(this.workspace, f.path, run.matterId, run.runId)) continue;
+      try {
+        const hash = this.workspace.version(f.path);
+        if (hash) currentFiles.set(f.path, hash);
+        else drifted.push(`file_unreadable:${f.path}`);
+      } catch {
+        drifted.push(`file_unreadable:${f.path}`);
       }
     }
 
@@ -1267,11 +1465,7 @@ export class ProcessRunner {
     const sourceFileDigests: Record<string, string> = {};
     const issues: IngestionIssue[] = [];
     const ingestedFilePrefixes: string[] = [];
-    const matterDir = `matters/${matterId}`;
-    if (!this.workspace.exists(matterDir)) {
-      return { facts, sourceFileDigests, issues, ingestedFilePrefixes };
-    }
-    const files = this.workspace.walkFiles(matterDir, (badPath, reason) => {
+    const files = this.listMatterSourceEntries(matterId, (badPath, reason) => {
       if (isProductWrittenMatterPath(this.workspace, badPath, matterId, activeRunId)) return;
       const badExt = extname(badPath).toLowerCase();
       const kind = /EACCES|EPERM|permission denied/i.test(reason) ? 'unreadable_file' : 'skipped_entry';
@@ -1284,6 +1478,9 @@ export class ProcessRunner {
         }),
       );
     });
+    if (files.length === 0 && issues.length === 0) {
+      return { facts, sourceFileDigests, issues, ingestedFilePrefixes };
+    }
     const now = this.nowIso();
     const utf8Decoder = new TextDecoder('utf-8', { fatal: true });
 
@@ -1328,6 +1525,57 @@ export class ProcessRunner {
           );
           continue;
         }
+        if (ext === '.md' && text) {
+          const mdSanitized = sanitizeMarkdownForVerification(text);
+          const hasCriticChanges =
+            mdSanitized.criticDeletions.length > 0 ||
+            mdSanitized.criticInsertions.length > 0 ||
+            mdSanitized.criticSubstitutions.length > 0;
+          if (hasCriticChanges) {
+            issues.push(
+              IngestionIssue.parse({
+                path: f.path,
+                kind: 'unresolved_changes',
+                message: `Markdown file contains unresolved CriticMarkup tracked changes (${mdSanitized.criticDeletions.length} deletion(s), ${mdSanitized.criticInsertions.length} insertion(s), ${mdSanitized.criticSubstitutions.length} substitution(s)); deleted text was removed from the clean verification view and requires Actor review at L2 gate.`,
+                extension: ext,
+                byteLength: rawByteLength,
+              }),
+            );
+          }
+          if (mdSanitized.struckSegments.length > 0) {
+            issues.push(
+              IngestionIssue.parse({
+                path: f.path,
+                kind: 'struck_or_hidden_text',
+                message: `Markdown file contains ${mdSanitized.struckSegments.length} struck-out text segment(s) (~~...~~ or <del>/<s>); struck text was excluded from the clean verification view and requires Actor review at L2 gate.`,
+                extension: ext,
+                byteLength: rawByteLength,
+              }),
+            );
+          }
+          if (mdSanitized.criticComments.length > 0) {
+            issues.push(
+              IngestionIssue.parse({
+                path: f.path,
+                kind: 'unresolved_comments',
+                message: `Markdown file contains ${mdSanitized.criticComments.length} CriticMarkup comment(s); comments were excluded from contract body text and require Actor review at L2 gate.`,
+                extension: ext,
+                byteLength: rawByteLength,
+              }),
+            );
+          }
+          if (hasCriticChanges || mdSanitized.struckSegments.length > 0 || mdSanitized.criticComments.length > 0) {
+            extraFactData = {
+              markdownView: 'clean_no_struck_or_deleted',
+              ...(mdSanitized.criticDeletions.length > 0 ? { markdownCriticDeletions: mdSanitized.criticDeletions.slice(0, 50) } : {}),
+              ...(mdSanitized.criticInsertions.length > 0 ? { markdownCriticInsertions: mdSanitized.criticInsertions.slice(0, 50) } : {}),
+              ...(mdSanitized.criticSubstitutions.length > 0 ? { markdownCriticSubstitutions: mdSanitized.criticSubstitutions.slice(0, 50) } : {}),
+              ...(mdSanitized.struckSegments.length > 0 ? { markdownStruckSegments: mdSanitized.struckSegments.slice(0, 50) } : {}),
+              ...(mdSanitized.criticComments.length > 0 ? { markdownCriticComments: mdSanitized.criticComments.slice(0, 50) } : {}),
+            };
+            text = mdSanitized.cleanText.trim();
+          }
+        }
         if (!text) {
           issues.push(
             IngestionIssue.parse({
@@ -1351,7 +1599,19 @@ export class ProcessRunner {
               IngestionIssue.parse({
                 path: f.path,
                 kind: 'unresolved_changes',
-                message: `Word document contains ${verified.unresolvedChangeElementCount} unresolved tracked change element(s) (${verified.redlines.summary.changed_paragraphs} changed paragraph(s), ${verified.redlines.summary.inserted_fragments} insertion(s), ${verified.redlines.summary.deleted_fragments} deletion(s), ${verified.redlines.summary.non_body_insertions + verified.redlines.summary.non_body_deletions} non-body change(s)); manual Actor review required at L2 gate.`,
+                message: `Word document contains ${verified.unresolvedChangeElementCount} unresolved tracked change element(s) (${verified.redlines.summary.changed_paragraphs} changed paragraph(s), ${verified.redlines.summary.inserted_fragments} insertion(s), ${verified.redlines.summary.deleted_fragments} deletion(s), ${verified.cellChanges.length} tracked cell change(s), ${verified.redlines.summary.non_body_insertions + verified.redlines.summary.non_body_deletions} non-body change(s)); manual Actor review required at L2 gate.`,
+                extension: ext,
+                byteLength: rawByteLength,
+              }),
+            );
+          }
+
+          if (verified.struckRunCount > 0 || verified.hiddenRunCount > 0) {
+            issues.push(
+              IngestionIssue.parse({
+                path: f.path,
+                kind: 'struck_or_hidden_text',
+                message: `Word document contains ${verified.struckRunCount} manually struck run(s) (w:strike/w:dstrike) and ${verified.hiddenRunCount} hidden run(s) (w:vanish/w:webHidden); struck and hidden text was excluded from the clean verification view and requires Actor review at L2 gate.`,
                 extension: ext,
                 byteLength: rawByteLength,
               }),
@@ -1401,10 +1661,12 @@ export class ProcessRunner {
           }
 
           extraFactData = {
-            docxView: 'accept_clean_no_comments',
+            docxView: 'accept_clean_no_comments_no_struck_or_hidden',
             hasUnresolvedChanges: verified.hasUnresolvedChanges,
             unresolvedChangeElementCount: verified.unresolvedChangeElementCount,
             commentCount: verified.commentCount,
+            struckRunCount: verified.struckRunCount,
+            hiddenRunCount: verified.hiddenRunCount,
             ...(verified.redlines.changes.length > 0
               ? {
                   docxTrackedChanges: verified.redlines.changes.slice(0, 50).map(c => ({
@@ -1415,6 +1677,21 @@ export class ProcessRunner {
                     deleted: c.deleted,
                     authors: c.authors,
                   })),
+                }
+              : {}),
+            ...(verified.cellChanges.length > 0
+              ? {
+                  docxCellChanges: verified.cellChanges.slice(0, 50),
+                }
+              : {}),
+            ...(verified.struckRuns.length > 0
+              ? {
+                  docxStruckRuns: verified.struckRuns.slice(0, 50),
+                }
+              : {}),
+            ...(verified.hiddenRuns.length > 0
+              ? {
+                  docxHiddenRuns: verified.hiddenRuns.slice(0, 50),
                 }
               : {}),
             ...(verified.redlines.comments.length > 0
@@ -1437,12 +1714,43 @@ export class ProcessRunner {
         }
       } else if (ext === '.pdf') {
         try {
-          const extracted = await extractDocument(rawBytes.slice(), 'pdf');
-          text = (extracted.body ?? '').trim();
+          const verified = await extractPdfForVerification(rawBytes.slice());
+          const extracted = verified.document;
+          text = (verified.cleanText ?? '').trim();
+
+          if (verified.struckOrRedactedItems.length > 0) {
+            issues.push(
+              IngestionIssue.parse({
+                path: f.path,
+                kind: 'struck_or_hidden_text',
+                message: `PDF contains ${verified.struckOrRedactedItems.length} text segment(s) covered by StrikeOut or Redact annotations; struck/redacted text was excluded from the clean verification view and requires Actor review at L2 gate.`,
+                extension: ext,
+                byteLength: rawByteLength,
+              }),
+            );
+          }
+
+          if (extracted.textStatus === 'partial') {
+            const specificNotes = extracted.extraction.notes.slice(1).join(' ').trim();
+            const detail =
+              specificNotes ||
+              extracted.extraction.notes.join(' ').trim() ||
+              'Document extraction was partial; some pages, annotations, signatures, or form fields could not be read.';
+            issues.push(
+              IngestionIssue.parse({
+                path: f.path,
+                kind: 'partial_extraction',
+                message: detail.slice(0, 600),
+                extension: ext,
+                byteLength: rawByteLength,
+              }),
+            );
+          }
+
           if (extracted.textStatus === 'unavailable' || !text) {
             const detail =
               extracted.extraction.notes.join(' ').trim() ||
-              'Document yielded zero extractable text (possibly scanned without OCR).';
+              'Document yielded zero extractable text (possibly scanned without OCR or completely struck/redacted).';
             issues.push(
               IngestionIssue.parse({
                 path: f.path,
@@ -1454,19 +1762,16 @@ export class ProcessRunner {
             );
             continue;
           }
-          if (extracted.textStatus === 'partial') {
-            const detail =
-              extracted.extraction.notes.join(' ').trim() ||
-              'Document extraction was partial; some pages or sections could not be read.';
-            issues.push(
-              IngestionIssue.parse({
-                path: f.path,
-                kind: 'partial_extraction',
-                message: detail.slice(0, 600),
-                extension: ext,
-                byteLength: rawByteLength,
-              }),
-            );
+
+          if (verified.struckOrRedactedItems.length > 0 || verified.annotationSubtypes.length > 0) {
+            extraFactData = {
+              pdfView: 'clean_no_strikeout_or_redact',
+              ...(verified.annotationSubtypes.length > 0 ? { pdfAnnotationSubtypes: verified.annotationSubtypes } : {}),
+              ...(verified.hasSignatureFields ? { pdfHasSignatureFields: true } : {}),
+              ...(verified.struckOrRedactedItems.length > 0
+                ? { pdfStruckOrRedactedItems: verified.struckOrRedactedItems.slice(0, 50) }
+                : {}),
+            };
           }
         } catch (err) {
           issues.push(
