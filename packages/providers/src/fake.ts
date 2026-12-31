@@ -18,6 +18,7 @@ export class FakeDriver implements ProviderDriver {
   readonly vendor = 'fake';
   readonly kind = 'direct' as const;
   readonly capabilities: ProviderCapabilities;
+  readonly recordedRequests: TurnRequest[] = [];
   private readonly steps: FakeTurnScript[];
   private cursor = 0;
 
@@ -41,6 +42,7 @@ export class FakeDriver implements ProviderDriver {
   }
 
   async *runTurn(req: TurnRequest): AsyncIterable<RunEvent> {
+    this.recordedRequests.push(req);
     const step = this.steps[Math.min(this.cursor++, this.steps.length - 1)] ?? { text: '' };
     if (req.signal.aborted) {
       yield { type: 'error', message: 'aborted' };

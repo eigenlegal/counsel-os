@@ -1,6 +1,6 @@
 import { z } from 'zod';
 import { MatterLocality } from './policy';
-import { isAllowedBaseURL } from './providers';
+import { isAllowedBaseURL, ReasoningEffort } from './providers';
 
 /**
  * Sovereign Vault classification:
@@ -96,6 +96,7 @@ export const VaultManifest = z.object({
   defaultActor: VaultActorIdentity.optional(),
   credentialScope: CredentialScope.default('isolated'),
   defaultProvider: z.string().trim().min(1).optional(),
+  reasoningEffort: ReasoningEffort.optional(),
   providers: z.array(ConfiguredProviderEntry).optional(),
   connectors: z.record(z.string(), z.boolean()).default({}),
   mcpServers: z.array(ExternalMcpServerEntry).default([]),

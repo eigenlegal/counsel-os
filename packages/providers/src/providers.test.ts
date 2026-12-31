@@ -1,7 +1,18 @@
 import { describe, expect, test } from 'bun:test';
 import { PrivacyViolationError } from '@counsel-os/contracts';
 import { memoryStore } from '@counsel-os/platform';
-import { createDirectDriver, FakeDriver, normalizeOllamaBaseURL, probeProviders, ProviderRouter } from './index';
+import {
+  buildReasoningProviderOptions,
+  createDirectDriver,
+  discoverVendorModels,
+  FakeDriver,
+  isChatCapableModel,
+  normalizeOllamaBaseURL,
+  probeProviders,
+  ProviderRouter,
+  supportedReasoningEfforts,
+  supportsReasoningEffort,
+} from './index';
 
 describe('@counsel-os/providers', () => {
   test('C2 & H9 regressions: remote Ollama/LM Studio and Ollama -cloud models are cloud, and Ollama baseURL strips /api', () => {
@@ -111,5 +122,388 @@ describe('@counsel-os/providers', () => {
     const ollama2 = reports2.find(r => r.vendor === 'ollama')!;
     expect(ollama2.models).toEqual([]);
     expect(ollama2.configured).toBe(false);
+  });
+
+  test('live model discovery filters chat/reasoning models across OpenAI, Anthropic, Google, and OpenRouter without sending prompts or leaking keys', async () => {
+    const requests: Array<{ url: string; method: string; headers: Record<string, string> }> = [];
+    const fakeFetch = (async (input: string | URL, init?: RequestInit) => {
+      const url = String(input);
+      const headers: Record<string, string> = {};
+      new Headers(init?.headers).forEach((v, k) => {
+        headers[k.toLowerCase()] = v;
+      });
+      requests.push({ url, method: init?.method ?? 'GET', headers });
+
+      if (url === 'https://api.openai.com/v1/models') {
+        return Response.json({
+          data: [
+            { id: 'gpt-5.4', created: 1770000000 },
+            { id: 'o3', created: 1760000000 },
+            { id: 'gpt-4.1', created: 1750000000 },
+            { id: 'text-embedding-3-large', created: 1750000001 },
+            { id: 'whisper-1', created: 1750000002 },
+            { id: 'tts-1-hd', created: 1750000003 },
+            { id: 'dall-e-3', created: 1750000004 },
+            { id: 'gpt-image-1', created: 1750000005 },
+            { id: 'omni-moderation-latest', created: 1750000006 },
+            { id: 'gpt-4o-realtime-preview', created: 1750000007 },
+            { id: 'gpt-4o-transcribe', created: 1750000008 },
+            { id: 'gpt-3.5-turbo-instruct', created: 1750000009 },
+            { id: 'sora-2', created: 1750000010 },
+          ],
+        });
+      }
+      if (url === 'https://api.anthropic.com/v1/models?limit=100') {
+        return Response.json({
+          data: [
+            { id: 'claude-opus-4-6', display_name: 'Claude Opus 4.6', created_at: '2026-02-01T00:00:00Z' },
+            { id: 'claude-sonnet-4-6', display_name: 'Claude Sonnet 4.6', created_at: '2026-02-15T00:00:00Z' },
+          ],
+        });
+      }
+      if (url === 'https://generativelanguage.googleapis.com/v1beta/models?pageSize=200') {
+        return Response.json({
+          models: [
+            { name: 'models/gemini-3.1-pro-preview', displayName: 'Gemini 3.1 Pro', supportedGenerationMethods: ['generateContent'] },
+            { name: 'models/gemini-2.5-pro', displayName: 'Gemini 2.5 Pro', supportedGenerationMethods: ['generateContent'] },
+            { name: 'models/gemini-embedding-001', displayName: 'Embedding', supportedGenerationMethods: ['embedContent'] },
+            { name: 'models/gemini-2.5-flash-image', displayName: 'Flash Image', supportedGenerationMethods: ['generateContent'] },
+            { name: 'models/gemini-2.5-flash-preview-tts', displayName: 'Flash TTS', supportedGenerationMethods: ['generateContent'] },
+            { name: 'models/imagen-3.0-generate-002', displayName: 'Imagen', supportedGenerationMethods: ['predict'] },
+            { name: 'models/veo-2.0-generate-001', displayName: 'Veo', supportedGenerationMethods: ['predict'] },
+          ],
+        });
+      }
+      if (url === 'https://openrouter.ai/api/v1/models') {
+        return Response.json({
+          data: [
+            { id: 'anthropic/claude-opus-4-6', name: 'Claude Opus 4.6', context_length: 200000, architecture: { output_modalities: ['text'] } },
+            { id: 'openai/gpt-image-1', name: 'GPT Image', architecture: { output_modalities: ['image'] } },
+            { id: 'meta-llama/llama-guard-3-8b', name: 'Llama Guard', architecture: { output_modalities: ['text'] } },
+          ],
+        });
+      }
+      throw new Error(`unexpected url: ${url}`);
+    }) as unknown as typeof fetch;
+
+    const openaiRes = await discoverVendorModels({ vendor: 'openai', apiKey: 'sk-openai-secret', fetch: fakeFetch });
+    expect(openaiRes.source).toBe('live');
+    expect(openaiRes.models.map(m => m.id)).toEqual(['gpt-5.4', 'o3', 'gpt-4.1']);
+
+    const anthropicRes = await discoverVendorModels({ vendor: 'anthropic', apiKey: 'sk-ant-secret', fetch: fakeFetch });
+    expect(anthropicRes.source).toBe('live');
+    expect(anthropicRes.models.map(m => m.id)).toEqual(['claude-sonnet-4-6', 'claude-opus-4-6']);
+
+    const googleRes = await discoverVendorModels({ vendor: 'google', apiKey: 'AIza-secret-google', fetch: fakeFetch });
+    expect(googleRes.source).toBe('live');
+    expect(googleRes.models.map(m => m.id)).toEqual(['gemini-3.1-pro-preview', 'gemini-2.5-pro']);
+
+    const openrouterRes = await discoverVendorModels({ vendor: 'openrouter', apiKey: 'sk-or-secret', fetch: fakeFetch });
+    expect(openrouterRes.source).toBe('live');
+    expect(openrouterRes.models.map(m => m.id)).toEqual(['anthropic/claude-opus-4-6']);
+
+    // Strictly GET-only (zero prompts) and keys ONLY in headers (never in URL query strings)
+    expect(requests.every(r => r.method === 'GET')).toBe(true);
+    expect(requests.every(r => !r.url.includes('secret'))).toBe(true);
+    expect(requests.find(r => r.url.includes('googleapis.com'))?.headers['x-goog-api-key']).toBe('AIza-secret-google');
+    expect(requests.find(r => r.url.includes('anthropic.com'))?.headers['x-api-key']).toBe('sk-ant-secret');
+    expect(requests.find(r => r.url.includes('openai.com'))?.headers['authorization']).toBe('Bearer sk-openai-secret');
+  });
+
+  test('live model discovery handles auth errors, offline fallback, secret redaction, and isolated vaults cleanly', async () => {
+    const authFailFetch = (async () => new Response('unauthorized', { status: 401 })) as unknown as typeof fetch;
+    const authRes = await discoverVendorModels({ vendor: 'openai', apiKey: 'sk-bad-key-123', fetch: authFailFetch });
+    expect(authRes.source).toBe('curated');
+    expect(authRes.authError).toBe(true);
+    expect(authRes.models.length).toBeGreaterThan(0);
+
+    const secretLeakFetch = (async () => {
+      throw new Error('network failed while sending sk-super-secret-xyz');
+    }) as unknown as typeof fetch;
+    const offlineRes = await discoverVendorModels({
+      vendor: 'openai',
+      apiKey: 'sk-super-secret-xyz',
+      fetch: secretLeakFetch,
+    });
+    expect(offlineRes.source).toBe('curated');
+    expect(offlineRes.authError).toBeUndefined();
+    expect(offlineRes.warning).toContain('[redacted]');
+    expect(offlineRes.warning).not.toContain('sk-super-secret-xyz');
+
+    // Isolated vault MUST NOT use ambient OPENAI_API_KEY
+    let called = false;
+    const spyFetch = (async () => {
+      called = true;
+      return Response.json({ data: [{ id: 'gpt-5.4' }] });
+    }) as unknown as typeof fetch;
+    const isoRes = await discoverVendorModels({
+      vendor: 'openai',
+      secrets: memoryStore(),
+      env: { OPENAI_API_KEY: 'sk-ambient-personal' },
+      isolated: true,
+      fetch: spyFetch,
+    });
+    expect(called).toBe(false);
+    expect(isoRes.source).toBe('curated');
+
+    // Direct helper sanity check for custom/filtered IDs
+    expect(isChatCapableModel('openai', 'gpt-5.4-custom-2026')).toBe(true);
+    expect(isChatCapableModel('openai', 'text-embedding-ada-002')).toBe(false);
+    expect(isChatCapableModel('ollama', 'deepseek-r1:cloud', { localOnly: true })).toBe(false);
+    expect(isChatCapableModel('ollama', 'qwen3:14b', { localOnly: true })).toBe(true);
+  });
+
+  test('custom arbitrary model IDs instantiate clean DirectDrivers across vendors', () => {
+    const customOpenAi = createDirectDriver('openai/gpt-5.4-custom-snapshot', { apiKey: 'sk-test' });
+    expect(customOpenAi.id).toBe('openai/gpt-5.4-custom-snapshot');
+    expect(customOpenAi.vendor).toBe('openai');
+    expect(customOpenAi.modelId).toBe('gpt-5.4-custom-snapshot');
+
+    const customAnthropic = createDirectDriver('anthropic/claude-opus-4-6-20260201', { apiKey: 'sk-ant-test' });
+    expect(customAnthropic.modelId).toBe('claude-opus-4-6-20260201');
+
+    const customGoogle = createDirectDriver('google/gemini-3.5-pro-experimental', { apiKey: 'AIza-test' });
+    expect(customGoogle.modelId).toBe('gemini-3.5-pro-experimental');
+  });
+
+  test('reasoning effort maps natively per provider, supports flagship families, clamps restricted models, and safely ignores unsupported models', () => {
+    // Default / undefined always returns undefined
+    expect(buildReasoningProviderOptions('openai', 'gpt-5', 'default')).toBeUndefined();
+    expect(buildReasoningProviderOptions('openai', 'gpt-5', undefined)).toBeUndefined();
+    expect(buildReasoningProviderOptions('anthropic', 'claude-opus-4-6', 'default')).toBeUndefined();
+
+    // OpenAI & Azure: GPT-5, GPT-6.x (all 8 SDK models + future), o-series
+    for (const gpt6 of [
+      'gpt-6.3-astra',
+      'gpt-6.2-astra',
+      'gpt-6.2-sol',
+      'gpt-6-astra',
+      'gpt-6.1-sol',
+      'gpt-6.1-terra',
+      'gpt-6-luna',
+      'gpt-6-sol',
+      'gpt-7-preview',
+    ]) {
+      expect(supportsReasoningEffort('openai', gpt6)).toBe(true);
+      expect(buildReasoningProviderOptions('openai', gpt6, 'high')).toEqual({
+        openai: { reasoningEffort: 'high' },
+      });
+    }
+    expect(buildReasoningProviderOptions('azure', 'gpt-6-sol', 'medium')).toEqual({
+      openai: { reasoningEffort: 'medium' },
+      azure: { reasoningEffort: 'medium' },
+    });
+    expect(buildReasoningProviderOptions('openai', 'gpt-5.4', 'high')).toEqual({
+      openai: { reasoningEffort: 'high' },
+    });
+    expect(buildReasoningProviderOptions('openai', 'o3', 'low')).toEqual({
+      openai: { reasoningEffort: 'low' },
+    });
+    expect(buildReasoningProviderOptions('azure', 'gpt-5', 'medium')).toEqual({
+      openai: { reasoningEffort: 'medium' },
+      azure: { reasoningEffort: 'medium' },
+    });
+
+    // OpenAI clamping for restricted pro models (never emit unsupported effort values)
+    expect(supportedReasoningEfforts('openai', 'gpt-5-pro')).toEqual(['high']);
+    expect(buildReasoningProviderOptions('openai', 'gpt-5-pro', 'low')).toEqual({
+      openai: { reasoningEffort: 'high' },
+    });
+    expect(buildReasoningProviderOptions('openai', 'gpt-5-pro', 'medium')).toEqual({
+      openai: { reasoningEffort: 'high' },
+    });
+    expect(supportedReasoningEfforts('openai', 'gpt-5.2-pro')).toEqual(['medium', 'high']);
+    expect(buildReasoningProviderOptions('openai', 'gpt-5.2-pro', 'low')).toEqual({
+      openai: { reasoningEffort: 'medium' },
+    });
+    expect(supportedReasoningEfforts('openai', 'gpt-5.4-pro')).toEqual(['medium', 'high']);
+    expect(buildReasoningProviderOptions('openai', 'gpt-5.4-pro', 'low')).toEqual({
+      openai: { reasoningEffort: 'medium' },
+    });
+    expect(buildReasoningProviderOptions('openai', 'gpt-5.4-pro-2026-03-05', 'low')).toEqual({
+      openai: { reasoningEffort: 'medium' },
+    });
+
+    expect(supportsReasoningEffort('openai', 'gpt-4o')).toBe(false);
+    expect(buildReasoningProviderOptions('openai', 'gpt-4o', 'high')).toBeUndefined();
+    expect(buildReasoningProviderOptions('openai', 'gpt-4.1-mini', 'high')).toBeUndefined();
+    expect(buildReasoningProviderOptions('openai', 'gpt-5-chat-latest', 'high')).toBeUndefined();
+
+    // Anthropic: adaptive (4.6+, 5.x, fable family) vs budget-based (3.7, 4.0–4.5) vs non-thinking (3.5)
+    for (const fable of ['claude-fable-5', 'claude-fable-5-1', 'claude-fable-5-2']) {
+      expect(supportsReasoningEffort('anthropic', fable)).toBe(true);
+      expect(buildReasoningProviderOptions('anthropic', fable, 'high')).toEqual({
+        anthropic: { thinking: { type: 'adaptive' }, effort: 'high' },
+      });
+    }
+    expect(buildReasoningProviderOptions('anthropic', 'claude-opus-5-6', 'medium')).toEqual({
+      anthropic: { thinking: { type: 'adaptive' }, effort: 'medium' },
+    });
+    expect(buildReasoningProviderOptions('anthropic', 'claude-opus-4-6', 'high')).toEqual({
+      anthropic: { thinking: { type: 'adaptive' }, effort: 'high' },
+    });
+    expect(buildReasoningProviderOptions('anthropic', 'claude-sonnet-4-6', 'low')).toEqual({
+      anthropic: { thinking: { type: 'adaptive' }, effort: 'low' },
+    });
+    expect(buildReasoningProviderOptions('anthropic', 'claude-sonnet-4-5', 'medium')).toEqual({
+      anthropic: { thinking: { type: 'enabled', budgetTokens: 8192 } },
+    });
+    expect(buildReasoningProviderOptions('anthropic', 'claude-3-5-sonnet-20241022', 'high')).toBeUndefined();
+    expect(buildReasoningProviderOptions('anthropic', 'claude-3-haiku-20240307', 'high')).toBeUndefined();
+
+    // Google & Vertex: Gemini 3+ (thinkingLevel with gemini-3-pro clamping) vs Gemini 2.5 (thinkingBudget) vs Gemini 2.0 / Gemma
+    expect(supportedReasoningEfforts('google', 'gemini-3-pro-preview')).toEqual(['low', 'high']);
+    expect(buildReasoningProviderOptions('google', 'gemini-3-pro-preview', 'low')).toEqual({
+      google: { thinkingConfig: { thinkingLevel: 'low' } },
+    });
+    expect(buildReasoningProviderOptions('google', 'gemini-3-pro-preview', 'medium')).toEqual({
+      google: { thinkingConfig: { thinkingLevel: 'high' } },
+    });
+    expect(buildReasoningProviderOptions('google', 'gemini-3.1-pro-preview', 'medium')).toEqual({
+      google: { thinkingConfig: { thinkingLevel: 'medium' } },
+    });
+    expect(buildReasoningProviderOptions('google', 'gemini-3.1-pro-preview', 'high')).toEqual({
+      google: { thinkingConfig: { thinkingLevel: 'high' } },
+    });
+    expect(buildReasoningProviderOptions('google', 'gemini-2.5-pro', 'low')).toEqual({
+      google: { thinkingConfig: { thinkingBudget: 1024 } },
+    });
+    expect(buildReasoningProviderOptions('vertex', 'gemini-3-flash-preview', 'medium')).toEqual({
+      vertex: { thinkingConfig: { thinkingLevel: 'medium' } },
+      google: { thinkingConfig: { thinkingLevel: 'medium' } },
+    });
+    expect(buildReasoningProviderOptions('google', 'gemini-2.0-flash', 'high')).toBeUndefined();
+    expect(buildReasoningProviderOptions('google', 'gemma-3-12b-it', 'high')).toBeUndefined();
+
+    // Bedrock (adaptive including fable + budget)
+    expect(buildReasoningProviderOptions('bedrock', 'us.anthropic.claude-fable-5-2-v1:0', 'high')).toEqual({
+      bedrock: { reasoningConfig: { type: 'adaptive', maxReasoningEffort: 'high' } },
+    });
+    expect(buildReasoningProviderOptions('bedrock', 'us.anthropic.claude-opus-4-6-v1:0', 'high')).toEqual({
+      bedrock: { reasoningConfig: { type: 'adaptive', maxReasoningEffort: 'high' } },
+    });
+    expect(buildReasoningProviderOptions('bedrock', 'us.anthropic.claude-sonnet-4-5-v1:0', 'low')).toEqual({
+      bedrock: { reasoningConfig: { type: 'enabled', budgetTokens: 2048 } },
+    });
+
+    // xAI: grok-4.3 (no 'high' -> clamps to 'medium'), grok-4.5/4.6/4.7 (all), grok-3-mini (low/high), original grok-4 & 4.20 ignored
+    expect(supportedReasoningEfforts('xai', 'grok-4.3')).toEqual(['low', 'medium']);
+    expect(buildReasoningProviderOptions('xai', 'grok-4.3', 'high')).toEqual({
+      xai: { reasoningEffort: 'medium' },
+    });
+    expect(buildReasoningProviderOptions('xai', 'grok-4.3', 'low')).toEqual({
+      xai: { reasoningEffort: 'low' },
+    });
+    expect(buildReasoningProviderOptions('xai', 'grok-4.7', 'high')).toEqual({
+      xai: { reasoningEffort: 'high' },
+    });
+    expect(buildReasoningProviderOptions('xai', 'grok-4.5', 'medium')).toEqual({
+      xai: { reasoningEffort: 'medium' },
+    });
+    expect(buildReasoningProviderOptions('xai', 'grok-3-mini', 'medium')).toEqual({
+      xai: { reasoningEffort: 'high' },
+    });
+    expect(buildReasoningProviderOptions('xai', 'grok-4', 'medium')).toBeUndefined();
+    expect(buildReasoningProviderOptions('xai', 'grok-4.20-reasoning', 'high')).toBeUndefined();
+    expect(buildReasoningProviderOptions('xai', 'grok-4.20-non-reasoning', 'high')).toBeUndefined();
+
+    // DeepSeek
+    expect(buildReasoningProviderOptions('deepseek', 'deepseek-reasoner', 'high')).toEqual({
+      deepseek: { thinking: { type: 'enabled' }, reasoningEffort: 'max' },
+    });
+    expect(buildReasoningProviderOptions('deepseek', 'deepseek-chat', 'high')).toBeUndefined();
+
+    // Groq: ONLY GPT-OSS 20B/120B, Qwen 3.8 27B, and Muse Spark Open accept low/medium/high
+    expect(buildReasoningProviderOptions('groq', 'openai/gpt-oss-120b', 'low')).toEqual({
+      groq: { reasoningEffort: 'low' },
+    });
+    expect(buildReasoningProviderOptions('groq', 'openai/gpt-oss-20b', 'high')).toEqual({
+      groq: { reasoningEffort: 'high' },
+    });
+    expect(buildReasoningProviderOptions('groq', 'qwen/qwen3.8-27b', 'medium')).toEqual({
+      groq: { reasoningEffort: 'medium' },
+    });
+    expect(buildReasoningProviderOptions('groq', 'meta-models/muse-spark-open', 'high')).toEqual({
+      groq: { reasoningEffort: 'high' },
+    });
+    expect(buildReasoningProviderOptions('groq', 'qwen/qwen3-32b', 'low')).toBeUndefined();
+    expect(buildReasoningProviderOptions('groq', 'qwen-qwq-32b', 'low')).toBeUndefined();
+    expect(buildReasoningProviderOptions('groq', 'deepseek-r1-distill-llama-70b', 'high')).toBeUndefined();
+    expect(buildReasoningProviderOptions('groq', 'llama-3.3-70b-versatile', 'high')).toBeUndefined();
+
+    // OpenRouter delegates to upstream vendor rules & clamping
+    expect(buildReasoningProviderOptions('openrouter', 'openai/gpt-6.3-astra', 'high')).toEqual({
+      openrouter: { reasoning: { effort: 'high' } },
+    });
+    expect(buildReasoningProviderOptions('openrouter', 'openai/gpt-5-pro', 'low')).toEqual({
+      openrouter: { reasoning: { effort: 'high' } },
+    });
+    expect(buildReasoningProviderOptions('openrouter', 'anthropic/claude-fable-5-2', 'medium')).toEqual({
+      openrouter: { reasoning: { effort: 'medium' } },
+    });
+    expect(buildReasoningProviderOptions('openrouter', 'google/gemini-3-pro-preview', 'medium')).toEqual({
+      openrouter: { reasoning: { effort: 'high' } },
+    });
+    expect(buildReasoningProviderOptions('openrouter', 'x-ai/grok-4.3', 'high')).toEqual({
+      openrouter: { reasoning: { effort: 'medium' } },
+    });
+    expect(buildReasoningProviderOptions('openrouter', 'x-ai/grok-4', 'high')).toBeUndefined();
+    expect(buildReasoningProviderOptions('openrouter', 'openai/o3', 'high')).toEqual({
+      openrouter: { reasoning: { effort: 'high' } },
+    });
+    expect(buildReasoningProviderOptions('openrouter', 'openai/gpt-4o', 'high')).toBeUndefined();
+
+    // Local / unsupported vendors safely ignored
+    expect(buildReasoningProviderOptions('ollama', 'qwen3:14b', 'high')).toBeUndefined();
+    expect(buildReasoningProviderOptions('mistral', 'mistral-large-latest', 'high')).toBeUndefined();
+  });
+
+  test('DirectDriver sends clamped/supported reasoning payloads on the wire for gpt-6.3-astra and gpt-5-pro, and omits for gpt-4o', async () => {
+    const capturedBodies: Array<Record<string, unknown>> = [];
+    const server = Bun.serve({
+      port: 0,
+      hostname: '127.0.0.1',
+      async fetch(req) {
+        const body = (await req.json()) as Record<string, unknown>;
+        capturedBodies.push(body);
+        const sse = [
+          'event: response.created\ndata: {"type":"response.created","response":{"id":"resp_1","model":"test","created_at":1700000000}}\n\n',
+          'event: response.completed\ndata: {"type":"response.completed","response":{"id":"resp_1","model":"test","status":"completed","output":[],"usage":{"input_tokens":5,"output_tokens":2,"total_tokens":7}}}\n\n',
+        ].join('');
+        return new Response(sse, {
+          status: 200,
+          headers: { 'Content-Type': 'text/event-stream' },
+        });
+      },
+    });
+
+    try {
+      const baseURL = `http://127.0.0.1:${server.port}/v1`;
+      const runWith = async (id: string, effort: 'low' | 'medium' | 'high') => {
+        const driver = createDirectDriver(id, { apiKey: 'sk-test-wire', baseURL });
+        for await (const _ev of driver.runTurn({
+          system: 'Test',
+          messages: [{ role: 'user', content: 'Hi' }],
+          tools: [],
+          signal: new AbortController().signal,
+          reasoningEffort: effort,
+        })) {
+          /* drain */
+        }
+      };
+
+      await runWith('openai/gpt-6.3-astra', 'high');
+      await runWith('openai/gpt-5-pro', 'low');
+      await runWith('openai/gpt-5.4-pro', 'low');
+      await runWith('openai/gpt-4o', 'high');
+
+      expect(capturedBodies).toHaveLength(4);
+      expect(capturedBodies[0]?.['reasoning']).toMatchObject({ effort: 'high' });
+      expect(capturedBodies[1]?.['reasoning']).toMatchObject({ effort: 'high' });
+      expect(capturedBodies[2]?.['reasoning']).toMatchObject({ effort: 'medium' });
+      expect(capturedBodies[3]?.['reasoning']).toBeUndefined();
+    } finally {
+      server.stop(true);
+    }
   });
 });

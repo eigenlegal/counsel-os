@@ -406,6 +406,7 @@ export function sanitizeVaultManifest(manifest: VaultManifest): VaultManifest {
     ...(parsed.defaultActor ? { defaultActor: parsed.defaultActor } : {}),
     credentialScope: parsed.credentialScope,
     ...(parsed.defaultProvider ? { defaultProvider: parsed.defaultProvider } : {}),
+    ...(parsed.reasoningEffort ? { reasoningEffort: parsed.reasoningEffort } : {}),
     ...(cleanProviders !== undefined ? { providers: cleanProviders } : {}),
     connectors: { ...parsed.connectors },
     mcpServers: cleanMcpServers,

@@ -1,6 +1,7 @@
 import { jsonSchema, Output, stepCountIs, streamText, tool, type LanguageModel, type ModelMessage } from 'ai';
 import { isLoopbackURL, type ProviderCapabilities, type RunEvent } from '@counsel-os/contracts';
 import { findVendor, parseProviderId, parseVertexCredentialsJson, resolveLocality, validateProviderBaseURL } from './catalog';
+import { buildReasoningProviderOptions } from './reasoning';
 import { runToolSafely, type ProviderDriver, type TurnMessage, type TurnRequest } from './types';
 
 function toSdkMessages(messages: TurnMessage[]): ModelMessage[] {
@@ -24,6 +25,7 @@ function toSdkMessages(messages: TurnMessage[]): ModelMessage[] {
 export class DirectDriver implements ProviderDriver {
   readonly id: string;
   readonly vendor: string;
+  readonly modelId: string;
   readonly kind = 'direct' as const;
   readonly capabilities: ProviderCapabilities;
   readonly baseURL?: string;
@@ -32,12 +34,14 @@ export class DirectDriver implements ProviderDriver {
   constructor(opts: {
     id: string;
     vendor: string;
+    modelId?: string;
     model: LanguageModel;
     capabilities: ProviderCapabilities;
     baseURL?: string;
   }) {
     this.id = opts.id;
     this.vendor = opts.vendor;
+    this.modelId = opts.modelId ?? (opts.id.includes('/') ? opts.id.slice(opts.id.indexOf('/') + 1) : opts.id);
     this.model = opts.model;
     this.capabilities = opts.capabilities;
     this.baseURL = opts.baseURL;
@@ -55,6 +59,8 @@ export class DirectDriver implements ProviderDriver {
       ]),
     );
 
+    const providerOptions = buildReasoningProviderOptions(this.vendor, this.modelId, req.reasoningEffort);
+
     const result = streamText({
       model: this.model,
       system: req.system,
@@ -64,6 +70,7 @@ export class DirectDriver implements ProviderDriver {
       abortSignal: req.signal,
       ...(req.maxTokens ? { maxOutputTokens: req.maxTokens } : {}),
       ...(req.outputSchema ? { output: Output.object({ schema: req.outputSchema }) } : {}),
+      ...(providerOptions ? { providerOptions } : {}),
     });
 
     let raw = '';
@@ -72,6 +79,9 @@ export class DirectDriver implements ProviderDriver {
         case 'text-delta':
           raw += part.text;
           yield { type: 'text', text: part.text };
+          break;
+        case 'reasoning-delta':
+          yield { type: 'thinking', text: part.text };
           break;
         case 'tool-call':
           yield { type: 'tool_call', id: part.toolCallId, name: part.toolName, input: part.input };
@@ -246,6 +256,7 @@ export function createDirectDriver(
   return new DirectDriver({
     id,
     vendor: prefix,
+    modelId: model,
     model: sdkModel,
     capabilities,
     ...(effectiveBaseURL ? { baseURL: effectiveBaseURL } : {}),

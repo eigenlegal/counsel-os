@@ -5,6 +5,7 @@ import {
   type InteractionMode,
   type MatterLocality,
   type MatterPolicy,
+  type ReasoningEffort,
   type RunEvent,
   type TaskId,
 } from '@counsel-os/contracts';
@@ -54,6 +55,7 @@ export interface EngineOptions {
   workspaceRoot: string;
   drivers?: ProviderDriver[];
   defaultProviderId?: string;
+  defaultReasoningEffort?: ReasoningEffort;
   connectors?: ConnectorRegistry;
   workspaceLocality?: MatterLocality;
   stepTimeoutMs?: number;
@@ -66,6 +68,7 @@ export interface RunTurnInput {
   message: string;
   images?: ImageAttachment[];
   providerId?: string;
+  reasoningEffort?: ReasoningEffort;
   task?: TaskId;
   parentRunId?: string;
   timeoutMs?: number;
@@ -78,6 +81,7 @@ export interface BatchSubtaskInput {
   items: Array<{ label: string; prompt: string; task?: TaskId }>;
   concurrency?: number;
   providerId?: string;
+  reasoningEffort?: ReasoningEffort;
   signal?: AbortSignal;
 }
 
@@ -152,6 +156,7 @@ export class CounselEngine {
   readonly router: ProviderRouter;
   readonly connectors: ConnectorRegistry;
   private workspaceLocality: MatterLocality;
+  private reasoningEffort: ReasoningEffort;
   private readonly defaultStepTimeoutMs: number;
   private readonly extraToolsProvider?: () => PolicyScopedTool[];
   private readonly listeners = new Set<EngineListener>();
@@ -163,6 +168,7 @@ export class CounselEngine {
     this.db = StateDb.forWorkspace(this.workspace.root);
     this.connectors = opts.connectors ?? new ConnectorRegistry();
     this.workspaceLocality = opts.workspaceLocality ?? 'standard';
+    this.reasoningEffort = opts.defaultReasoningEffort ?? 'default';
     if (!opts.skipReconcileOnStart) {
       this.db.reconcileStaleRuns();
     }
@@ -174,6 +180,14 @@ export class CounselEngine {
 
   getWorkspaceLocality(): MatterLocality {
     return this.workspaceLocality;
+  }
+
+  getReasoningEffort(): ReasoningEffort {
+    return this.reasoningEffort;
+  }
+
+  setReasoningEffort(effort: ReasoningEffort): void {
+    this.reasoningEffort = effort;
   }
 
   close(): void {
@@ -309,7 +323,7 @@ export class CounselEngine {
 
   // ── Threads & Approvals ──────────────────────────────────────────────────
 
-  createThread(input: { title?: string; matterId?: string; task?: TaskId } = {}): ThreadRecord {
+  createThread(input: { title?: string; matterId?: string; task?: TaskId; reasoningEffort?: ReasoningEffort } = {}): ThreadRecord {
     if (input.matterId && !this.db.getMatter(input.matterId)) {
       throw new Error(`unknown matter: ${input.matterId}`);
     }
@@ -590,11 +604,18 @@ export class CounselEngine {
           effectivePolicy.locality,
         );
 
+      const effectiveEffort: ReasoningEffort =
+        input.reasoningEffort ?? thread.reasoningEffort ?? this.reasoningEffort;
+      if (input.reasoningEffort && input.reasoningEffort !== thread.reasoningEffort) {
+        this.db.setThreadReasoningEffort(thread.id, input.reasoningEffort);
+      }
+
       const stream = routed.driver.runTurn({
         system,
         messages: history,
         tools,
         enableWebSearch: allowNativeWebSearch,
+        reasoningEffort: effectiveEffort,
         signal: ac.signal,
       });
       iterator = stream[Symbol.asyncIterator]();
@@ -815,6 +836,7 @@ export class CounselEngine {
             task: item.task,
             parentRunId: validParentRunId,
             providerId: input.providerId,
+            reasoningEffort: input.reasoningEffort ?? parentThread.reasoningEffort ?? undefined,
             signal: input.signal,
           })) {
             runId = ev.runId;
