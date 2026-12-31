@@ -229,4 +229,95 @@ describe('CLI <-> Daemon Compiled Process parity (`counsel-os run` & `counsel-os
     expect(approved.run.status).toBe('completed');
     expect(approved.actor.name).toBe('Taylor Kim');
   });
+
+  test('enforces identical stricter-wins StateDb matter policy across CLI and Daemon in an L3 vault', async () => {
+    const l3VaultDir = mkdtempSync(join(tmpdir(), 'counsel-cli-proc-l3-'));
+    try {
+      createVault(
+        {
+          id: 'synth-l3-vault',
+          name: 'Synthetic L3 Policy Vault',
+          path: l3VaultDir,
+          kind: 'company',
+          principal: 'Synthetic Holdings Inc.',
+          defaultLocality: 'standard',
+          autonomyCeiling: 'L3',
+          defaultActor: { name: 'Taylor Kim', role: 'General Counsel', jurisdiction: 'US-DE' },
+          credentialScope: 'isolated',
+        },
+        process.env,
+      );
+
+      const daemon = await startDaemon({ workspaceRoot: l3VaultDir, port: 0, env: process.env });
+      try {
+        const matter = daemon.engine.createMatter({
+          title: 'Supervised Local Matter',
+          locality: 'local_only',
+          interactionMode: 'supervised',
+        });
+        const ws = new WorkspaceStore(l3VaultDir);
+        ws.writeText(
+          `matters/${matter.id}/agreement.md`,
+          [
+            '# Compliant Synthetic MSA',
+            'Liability is capped at 12 months of fees paid.',
+            'Expiration Date: 2027-12-31.',
+            'Governing Law: State of Delaware.',
+          ].join('\n'),
+        );
+        // Relax matter.md frontmatter on disk while StateDb still records supervised + local_only
+        const matterMd = ws.readText(`matters/${matter.id}/matter.md`);
+        ws.writeText(
+          `matters/${matter.id}/matter.md`,
+          matterMd
+            .replace(/interaction_mode:\s*\S+/, 'interaction_mode: working')
+            .replace(/locality:\s*\S+/, 'locality: standard'),
+        );
+
+        // 1. Daemon pauses because StateDb interaction_mode=supervised wins over relaxed matter.md
+        const rpcRes = await fetch(`${daemon.url}/rpc`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${daemon.token}`,
+          },
+          body: JSON.stringify({
+            id: 'l3-parity-1',
+            method: 'process.run',
+            params: { processId: 'synthetic.compliance_review', matterId: matter.id },
+          }),
+        });
+        const daemonJson = (await rpcRes.json()) as {
+          ok: boolean;
+          result: { run: { status: string; gate: { reason: string; matterInteractionMode: string } } };
+        };
+        expect(daemonJson.ok).toBe(true);
+        expect(daemonJson.result.run.status).toBe('awaiting_approval');
+        expect(daemonJson.result.run.gate.reason).toBe('matter_interaction_mode');
+        expect(daemonJson.result.run.gate.matterInteractionMode).toBe('supervised');
+
+        // 2. CLI MUST pause identically (StateDb stricter-wins parity)
+        const cliRes = await captureCli([
+          'run',
+          'synthetic.compliance_review',
+          '--vault',
+          'synth-l3-vault',
+          '--matter',
+          matter.id,
+          '--json',
+        ]);
+        expect(cliRes.code).toBe(0);
+        const cliJson = JSON.parse(cliRes.stdout) as {
+          run: { status: string; gate: { reason: string; matterInteractionMode: string } };
+        };
+        expect(cliJson.run.status).toBe('awaiting_approval');
+        expect(cliJson.run.gate.reason).toBe('matter_interaction_mode');
+        expect(cliJson.run.gate.matterInteractionMode).toBe('supervised');
+      } finally {
+        await daemon.stop();
+      }
+    } finally {
+      rmSync(l3VaultDir, { recursive: true, force: true });
+    }
+  });
 });

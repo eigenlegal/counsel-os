@@ -10,7 +10,7 @@ import {
   VaultId,
   VaultKind,
 } from '@counsel-os/contracts';
-import { DAEMON_VERSION, exportVaultZip, loadWorkspaceRuntime, startDaemon, WorkspaceStore } from '@counsel-os/daemon';
+import { DAEMON_VERSION, exportVaultZip, loadWorkspaceRuntime, startDaemon, StateDb, WorkspaceStore } from '@counsel-os/daemon';
 import {
   applyRedlines,
   autoRegisterPdfResources,
@@ -494,6 +494,7 @@ export async function runCli(argv: string[]): Promise<number> {
     const subArgs = cmd === 'run' ? rest : rest.slice(1);
     const { vaultState, vaultSecrets } = loadWorkspaceRuntime(workspaceRoot);
     const workspace = new WorkspaceStore(workspaceRoot);
+    const db = StateDb.forWorkspace(workspace.root);
     const kernel = new KernelStore(workspace);
     try {
       kernel.syncFromWorkspace();
@@ -505,6 +506,7 @@ export async function runCli(argv: string[]): Promise<number> {
       const runner = new ProcessRunner({
         workspace,
         kernel,
+        db,
         lawPacks: registries.lawPacks,
         partnerConnectors: registries.partnerConnectors,
         vaultManifest: vaultState.manifest,
@@ -666,6 +668,7 @@ export async function runCli(argv: string[]): Promise<number> {
       return 2;
     } finally {
       kernel.close();
+      db.close();
     }
   }
 

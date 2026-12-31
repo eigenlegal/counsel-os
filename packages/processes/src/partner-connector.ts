@@ -391,11 +391,36 @@ export const BUILTIN_PARTNER_MANIFESTS: readonly ConnectorManifest[] = [
 ];
 
 /**
- * Local in-process sliding-window rate limiter enforcing a connector's declared
- * `rateLimit.requestsPerMinute` directly on the user's machine.
+ * Local in-process rate & concurrency limiter enforcing a connector's declared
+ * `rateLimit.requestsPerMinute`, `rateLimit.burst`, and `rateLimit.concurrency`
+ * directly on the user's machine.
  */
 export class PartnerRateLimiter {
   private readonly timestamps = new Map<string, number[]>();
+  private readonly burstBuckets = new Map<string, { tokens: number; lastRefillMs: number }>();
+  private readonly inFlight = new Map<string, number>();
+
+  acquireConcurrency(manifest: ConnectorManifest): void {
+    const maxConcurrency = manifest.rateLimit.concurrency;
+    if (maxConcurrency === undefined) return;
+    const active = this.inFlight.get(manifest.id) ?? 0;
+    if (active >= maxConcurrency) {
+      throw new Error(
+        `Partner connector "${manifest.id}" concurrency limit exceeded (max ${maxConcurrency} in-flight requests). Wait before retrying.`,
+      );
+    }
+    this.inFlight.set(manifest.id, active + 1);
+  }
+
+  releaseConcurrency(manifest: ConnectorManifest): void {
+    if (manifest.rateLimit.concurrency === undefined) return;
+    const active = this.inFlight.get(manifest.id) ?? 0;
+    if (active <= 1) {
+      this.inFlight.delete(manifest.id);
+    } else {
+      this.inFlight.set(manifest.id, active - 1);
+    }
+  }
 
   consume(manifest: ConnectorManifest, nowMs = Date.now()): void {
     const windowStart = nowMs - 60_000;
@@ -406,6 +431,27 @@ export class PartnerRateLimiter {
         `Partner connector "${manifest.id}" rate limit exceeded (${limit} requests/min). Wait before retrying.`,
       );
     }
+
+    const burstLimit = manifest.rateLimit.burst;
+    if (burstLimit !== undefined) {
+      const refillPerMs = limit / 60_000;
+      const existing = this.burstBuckets.get(manifest.id) ?? {
+        tokens: burstLimit,
+        lastRefillMs: nowMs,
+      };
+      const elapsedMs = Math.max(0, nowMs - existing.lastRefillMs);
+      const refilled = Math.min(burstLimit, existing.tokens + elapsedMs * refillPerMs);
+      if (refilled < 1) {
+        throw new Error(
+          `Partner connector "${manifest.id}" rate limit burst exceeded (max burst ${burstLimit}). Wait before retrying.`,
+        );
+      }
+      this.burstBuckets.set(manifest.id, {
+        tokens: refilled - 1,
+        lastRefillMs: nowMs,
+      });
+    }
+
     prev.push(nowMs);
     this.timestamps.set(manifest.id, prev);
   }
@@ -413,7 +459,15 @@ export class PartnerRateLimiter {
   remaining(manifest: ConnectorManifest, nowMs = Date.now()): number {
     const windowStart = nowMs - 60_000;
     const active = (this.timestamps.get(manifest.id) ?? []).filter(t => t > windowStart).length;
-    return Math.max(0, manifest.rateLimit.requestsPerMinute - active);
+    const rpmRemaining = Math.max(0, manifest.rateLimit.requestsPerMinute - active);
+    const burstLimit = manifest.rateLimit.burst;
+    if (burstLimit === undefined) return rpmRemaining;
+    const existing = this.burstBuckets.get(manifest.id);
+    if (!existing) return Math.min(rpmRemaining, burstLimit);
+    const refillPerMs = manifest.rateLimit.requestsPerMinute / 60_000;
+    const elapsedMs = Math.max(0, nowMs - existing.lastRefillMs);
+    const refilled = Math.min(burstLimit, existing.tokens + elapsedMs * refillPerMs);
+    return Math.min(rpmRemaining, Math.floor(refilled));
   }
 }
 
@@ -449,10 +503,16 @@ export class PartnerConnectorRegistry {
   }
 
   registerPlugin(plugin: PartnerConnectorPlugin): ConnectorManifest {
+    if (typeof plugin.query !== 'function') {
+      throw new Error(
+        `Partner connector plugin "${plugin.manifest?.id ?? 'unknown'}" must implement a query() method.`,
+      );
+    }
     const parsed = ConnectorManifest.parse(plugin.manifest);
     const validated: PartnerConnectorPlugin = {
-      ...plugin,
       manifest: parsed,
+      query: (request, ctx) => plugin.query(request, ctx),
+      ...(plugin.provenanceAdapter ? { provenanceAdapter: plugin.provenanceAdapter } : {}),
     };
     this.manifests.set(parsed.id, parsed);
     this.plugins.set(parsed.id, validated);
@@ -501,15 +561,20 @@ export class PartnerConnectorRegistry {
     }
 
     const now = input.now ?? new Date();
-    this.rateLimiter.consume(manifest, now.getTime());
-
-    const rawRecords = await plugin.query(input.query, {
-      vaultId: input.vaultId,
-      matterId: input.matterId,
-      matterLocality: input.matterLocality,
-      credential,
-      now,
-    });
+    this.rateLimiter.acquireConcurrency(manifest);
+    let rawRecords: PartnerCitationRecord[];
+    try {
+      this.rateLimiter.consume(manifest, now.getTime());
+      rawRecords = await plugin.query(input.query, {
+        vaultId: input.vaultId,
+        matterId: input.matterId,
+        matterLocality: input.matterLocality,
+        credential,
+        now,
+      });
+    } finally {
+      this.rateLimiter.releaseConcurrency(manifest);
+    }
 
     const adapter = plugin.provenanceAdapter ?? defaultPartnerCitationProvenanceAdapter;
     const records: PartnerCitationRecord[] = [];

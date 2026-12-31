@@ -5,8 +5,9 @@ import { join } from 'node:path';
 import type { VaultManifest } from '@counsel-os/contracts';
 import { KernelStore } from '@counsel-os/kernel';
 import { saveVaultManifest } from '@counsel-os/platform';
+import type { ProviderDriver } from '@counsel-os/providers';
 import { verifyMatterProvenance, WorkspaceStore } from '@counsel-os/storage';
-import { validateLawPack, type LawPack } from './lawpack';
+import { validateLawPack, type ArtifactGenerator, type LawPack } from './lawpack';
 import {
   SYNTHETIC_REFERENCE_LAWPACK,
   syntheticLocalPartnerPlugin,
@@ -16,6 +17,7 @@ import {
   PROCESS_STAGES,
   ProcessRunner,
   replayProcessEvents,
+  type ProcessRunnerOptions,
 } from './runner';
 
 function makeVaultManifest(overrides: Partial<VaultManifest> = {}): VaultManifest {
@@ -301,5 +303,623 @@ describe('@counsel-os/processes ProcessRunner & LawPack runtime', () => {
     const pausedL2 = await runnerL2.run({ processId: 'synthetic.compliance_review', matterId: 'clean-l2' });
     expect(pausedL2.run.status).toBe('awaiting_approval');
     expect(pausedL2.run.gate?.reason).toBe('autonomy_ceiling_below_L3');
+  });
+
+  function makeCustomRunner(
+    pack: LawPack,
+    manifest: VaultManifest,
+    extra: Partial<ProcessRunnerOptions> = {},
+    plugins = [syntheticLocalPartnerPlugin],
+  ): ProcessRunner {
+    saveVaultManifest(root, manifest);
+    const { lawPacks, partnerConnectors } = createProcessRegistries({
+      lawPacks: [pack],
+      partnerConnectors: plugins,
+    });
+    return new ProcessRunner({
+      workspace,
+      kernel,
+      lawPacks,
+      partnerConnectors,
+      vaultManifest: manifest,
+      ...extra,
+    });
+  }
+
+  function makeTwoActPack(): LawPack {
+    const secondGen: ArtifactGenerator = {
+      id: 'gen-second-memo',
+      name: 'Secondary Remediation Generator',
+      artifactKind: 'memo',
+      actKind: 'remediation_checklist',
+      generate() {
+        return {
+          fileName: 'second-remediation.md',
+          artifactKind: 'memo',
+          title: 'Secondary Remediation Checklist',
+          summary: 'Checklist for secondary review.',
+          content: '# Secondary Remediation Checklist\n- Verify cap schedule.\n',
+          findingVerifierIds: ['verify-liability-cap'],
+        };
+      },
+    };
+    return {
+      ...SYNTHETIC_REFERENCE_LAWPACK,
+      artifactGenerators: [...SYNTHETIC_REFERENCE_LAWPACK.artifactGenerators, secondGen],
+      processes: [
+        {
+          ...SYNTHETIC_REFERENCE_LAWPACK.processes[0]!,
+          artifactGeneratorIds: ['gen-remediation-memo', 'gen-second-memo'],
+        },
+      ],
+    };
+  }
+
+  const CLEAN_CONTRACT = [
+    '# Compliant MSA (Synthetic)',
+    'Section 7. Liability: Aggregate liability is capped at 12 months of fees paid or payable.',
+    'Section 9. Term: Expiration Date: 2027-12-31 with 30-day renewal opt-out.',
+    'Section 12. Governing Law: State of Delaware.',
+  ].join('\n');
+
+  const GAPPED_CONTRACT = [
+    '# Non-Compliant MSA (Synthetic)',
+    'Section 7. Liability: Vendor assumes unlimited liability.',
+    'Section 9. Term: Expiration Date: 2027-12-31.',
+    'Section 12. Governing Law: State of Delaware.',
+  ].join('\n');
+
+  test('blocks cross-matter actId writes and rejects unknown actIds at L2 approval gate', async () => {
+    seedMatter('m-a', GAPPED_CONTRACT, { locality: 'standard' });
+    seedMatter('m-b', GAPPED_CONTRACT, { locality: 'local_only' });
+    const runner = makeRunner(makeVaultManifest({ autonomyCeiling: 'L2' }));
+
+    const runA = await runner.run({ processId: 'synthetic.compliance_review', matterId: 'm-a' });
+    const runB = await runner.run({ processId: 'synthetic.compliance_review', matterId: 'm-b' });
+    const filesInBBefore = workspace.walkFiles('matters/m-b').map(f => f.path).sort();
+
+    // Cross-matter actId MUST throw before any write or kernel mutation
+    expect(() =>
+      runner.approveGate({
+        runId: runA.run.runId,
+        matterId: 'm-a',
+        actId: runB.run.remediationActIds[0]!,
+        decision: 'edit',
+        editedContent: 'cross-matter write attempt\n',
+      }),
+    ).toThrow(/not pending approval/);
+
+    const filesInBAfter = workspace.walkFiles('matters/m-b').map(f => f.path).sort();
+    expect(filesInBAfter).toEqual(filesInBBefore);
+    expect(kernel.getAct(runB.run.remediationActIds[0]!)!.status).toBe('pending_approval');
+    expect(kernel.getAct(runA.run.remediationActIds[0]!)!.status).toBe('pending_approval');
+    expect(runner.getRunStatus(runA.run.runId)!.run.status).toBe('awaiting_approval');
+    expect(runner.getRunStatus(runB.run.runId)!.run.status).toBe('awaiting_approval');
+    expect(kernel.listJudgments()).toHaveLength(0);
+
+    // Unknown / typo actId MUST throw and leave real act pending
+    expect(() =>
+      runner.approveGate({
+        runId: runA.run.runId,
+        matterId: 'm-a',
+        actId: 'act:nonexistent-typo',
+        decision: 'approve',
+      }),
+    ).toThrow(/not pending approval/);
+    expect(runner.getRunStatus(runA.run.runId)!.run.status).toBe('awaiting_approval');
+    expect(kernel.getAct(runA.run.remediationActIds[0]!)!.status).toBe('pending_approval');
+    expect(kernel.listJudgments()).toHaveLength(0);
+  });
+
+  test('keeps multi-act run awaiting_approval across partial per-act decisions and computes mixed final status', async () => {
+    seedMatter('m-multi-mixed', GAPPED_CONTRACT);
+    seedMatter('m-multi-all-reject', GAPPED_CONTRACT);
+    const runner = makeCustomRunner(makeTwoActPack(), makeVaultManifest({ autonomyCeiling: 'L2' }));
+
+    // 1. Mixed approve + reject across 2 pending acts
+    const paused = await runner.run({ processId: 'synthetic.compliance_review', matterId: 'm-multi-mixed' });
+    expect(paused.run.status).toBe('awaiting_approval');
+    expect(paused.run.remediationActIds).toHaveLength(2);
+    expect(paused.run.gate?.pendingActIds).toEqual(paused.run.remediationActIds);
+
+    const [act1, act2] = paused.run.remediationActIds as [string, string];
+
+    const first = runner.approveGate({ runId: paused.run.runId, actId: act1, decision: 'approve' });
+    expect(first.outcome).toBe('accepted_as_is');
+    expect(first.run.status).toBe('awaiting_approval');
+    expect(first.run.gate?.status).toBe('pending');
+    expect(first.run.gate?.pendingActIds).toEqual([act2]);
+    expect(kernel.getAct(act1)!.status).toBe('executed');
+    expect(kernel.getAct(act2)!.status).toBe('pending_approval');
+    expect(replayProcessEvents(first.events).status).toBe('awaiting_approval');
+
+    // Re-deciding already-decided act1 must throw
+    expect(() =>
+      runner.approveGate({ runId: paused.run.runId, actId: act1, decision: 'reject' }),
+    ).toThrow(/not pending approval/);
+
+    const second = runner.approveGate({
+      runId: paused.run.runId,
+      actId: act2,
+      decision: 'reject',
+      rationale: 'Secondary checklist not needed for this counterparty.',
+    });
+    expect(second.outcome).toBe('rejected');
+    expect(second.run.status).toBe('completed');
+    expect(second.run.gate?.status).toBe('partially_approved');
+    expect(second.run.gate?.pendingActIds).toEqual([]);
+    expect(second.run.gate?.judgmentIds).toHaveLength(2);
+    expect(kernel.getAct(act2)!.status).toBe('rejected');
+    expect(kernel.listJudgments({ matterId: 'm-multi-mixed' })).toHaveLength(2);
+    expect(replayProcessEvents(second.events).status).toBe('completed');
+
+    // 2. All acts rejected sequentially -> run status becomes rejected
+    const paused2 = await runner.run({ processId: 'synthetic.compliance_review', matterId: 'm-multi-all-reject' });
+    const [b1, b2] = paused2.run.remediationActIds as [string, string];
+    const r1 = runner.approveGate({ runId: paused2.run.runId, actId: b1, decision: 'reject' });
+    expect(r1.run.status).toBe('awaiting_approval');
+    const r2 = runner.approveGate({ runId: paused2.run.runId, actId: b2, decision: 'reject' });
+    expect(r2.run.status).toBe('rejected');
+    expect(r2.run.gate?.status).toBe('rejected');
+    expect(replayProcessEvents(r2.events).status).toBe('rejected');
+  });
+
+  test('requires editedContent for edit decisions and requires actId when editing with multiple pending acts', async () => {
+    seedMatter('m-edit-rules', GAPPED_CONTRACT);
+    const runner = makeCustomRunner(makeTwoActPack(), makeVaultManifest({ autonomyCeiling: 'L2' }));
+    const paused = await runner.run({ processId: 'synthetic.compliance_review', matterId: 'm-edit-rules' });
+    const [act1, act2] = paused.run.remediationActIds as [string, string];
+
+    // decision=edit without editedContent must throw
+    expect(() =>
+      runner.approveGate({ runId: paused.run.runId, actId: act1, decision: 'edit' }),
+    ).toThrow(/requires non-empty editedContent/);
+
+    // decision=edit with whitespace-only editedContent must throw
+    expect(() =>
+      runner.approveGate({ runId: paused.run.runId, actId: act1, decision: 'edit', editedContent: '   \n' }),
+    ).toThrow(/requires non-empty editedContent/);
+
+    // decision=edit with multiple pending acts and no actId must throw
+    expect(() =>
+      runner.approveGate({ runId: paused.run.runId, decision: 'edit', editedContent: '# Edited\n' }),
+    ).toThrow(/specify actId/);
+
+    // decision=approve with editedContent and multiple pending acts and no actId must throw
+    expect(() =>
+      runner.approveGate({ runId: paused.run.runId, decision: 'approve', editedContent: '# Edited\n' }),
+    ).toThrow(/specify actId/);
+
+    expect(kernel.listJudgments({ matterId: 'm-edit-rules' })).toHaveLength(0);
+
+    // Specifying actId edits ONLY act1 and leaves act2 pending
+    const editedFirst = runner.approveGate({
+      runId: paused.run.runId,
+      actId: act1,
+      decision: 'edit',
+      editedContent: '# Edited First Memo\nUpdated cap.\n',
+    });
+    expect(editedFirst.outcome).toBe('edited');
+    expect(editedFirst.run.status).toBe('awaiting_approval');
+    expect(editedFirst.run.gate?.pendingActIds).toEqual([act2]);
+    expect(editedFirst.judgments).toHaveLength(1);
+    expect(editedFirst.judgments[0]!.outcome).toBe('edited');
+
+    const approvedSecond = runner.approveGate({
+      runId: paused.run.runId,
+      actId: act2,
+      decision: 'approve',
+    });
+    expect(approvedSecond.run.status).toBe('completed');
+    expect(approvedSecond.run.gate?.status).toBe('edited');
+    expect(approvedSecond.judgments[0]!.outcome).toBe('accepted_as_is');
+  });
+
+  test('fails closed on missing PartnerConnector plugin and blocks L3 auto-execution when required norms are unbound', async () => {
+    seedMatter('m-missing-conn', CLEAN_CONTRACT);
+    const missingPluginPack: LawPack = {
+      ...SYNTHETIC_REFERENCE_LAWPACK,
+      id: 'synthetic.missing-connector',
+      normSources: [
+        {
+          id: 'ns-courtlistener',
+          name: 'CourtListener',
+          jurisdiction: 'US',
+          hierarchy: 'case_law',
+          connectorId: 'courtlistener',
+          queryTemplate: { query: 'liability cap' },
+        },
+      ],
+      processes: [
+        {
+          ...SYNTHETIC_REFERENCE_LAWPACK.processes[0]!,
+          normSourceIds: ['ns-courtlistener'],
+        },
+      ],
+    };
+
+    const runnerMissing = makeCustomRunner(missingPluginPack, makeVaultManifest({ autonomyCeiling: 'L3' }));
+    await expect(
+      runnerMissing.run({ processId: 'synthetic.compliance_review', matterId: 'm-missing-conn' }),
+    ).rejects.toThrow(/connector plugin "courtlistener".*not registered/i);
+    expect(runnerMissing.listRuns({ matterId: 'm-missing-conn' })[0]?.status).toBe('failed');
+    expect(kernel.listJudgments({ matterId: 'm-missing-conn' })).toHaveLength(0);
+
+    // Even if a plugin IS registered but returns 0 norms, findings have normIds=[] -> L3 auto-execution MUST pause
+    seedMatter('m-empty-norms', CLEAN_CONTRACT);
+    const emptyPlugin = {
+      manifest: syntheticLocalPartnerPlugin.manifest,
+      query: () => [],
+    };
+    const runnerEmpty = makeCustomRunner(
+      SYNTHETIC_REFERENCE_LAWPACK,
+      makeVaultManifest({ autonomyCeiling: 'L3' }),
+      {},
+      [emptyPlugin],
+    );
+    const paused = await runnerEmpty.run({
+      processId: 'synthetic.compliance_review',
+      matterId: 'm-empty-norms',
+    });
+    expect(paused.run.verifierPolicyPassed).toBe(false);
+    expect(paused.run.status).toBe('awaiting_approval');
+    expect(paused.run.gate?.reason).toBe('verifier_policy_failed');
+  });
+
+  test('enforces isProviderAllowedByLocality before handing provider to generators and records true modelLocality in receipts', async () => {
+    const cloudDriver: ProviderDriver = {
+      id: 'openai/gpt-5',
+      vendor: 'openai',
+      kind: 'direct',
+      capabilities: {
+        locality: 'cloud',
+        auth: 'apikey',
+        tools: true,
+        caching: true,
+        thinking: true,
+        vision: false,
+        webSearch: false,
+        contextTokens: 128_000,
+      },
+      async *runTurn() {},
+    };
+    const enterpriseDriver: ProviderDriver = {
+      id: 'azure/gpt-5',
+      vendor: 'azure',
+      kind: 'direct',
+      capabilities: {
+        locality: 'cloud',
+        auth: 'azure',
+        tools: true,
+        caching: true,
+        thinking: true,
+        vision: false,
+        webSearch: false,
+        contextTokens: 128_000,
+      },
+      async *runTurn() {},
+    };
+    const localDriver: ProviderDriver = {
+      id: 'ollama/llama3',
+      vendor: 'ollama',
+      kind: 'direct',
+      capabilities: {
+        locality: 'local',
+        auth: 'local',
+        tools: true,
+        caching: false,
+        thinking: false,
+        vision: false,
+        webSearch: false,
+        contextTokens: 32_000,
+      },
+      async *runTurn() {},
+    };
+
+    const observed: Array<string | null> = [];
+    const spyingPack: LawPack = {
+      ...SYNTHETIC_REFERENCE_LAWPACK,
+      artifactGenerators: [
+        {
+          ...SYNTHETIC_REFERENCE_LAWPACK.artifactGenerators[0]!,
+          generate(ctx) {
+            observed.push(ctx.provider?.id ?? null);
+            return SYNTHETIC_REFERENCE_LAWPACK.artifactGenerators[0]!.generate(ctx);
+          },
+        },
+      ],
+    };
+
+    // 1. local_only matter blocks cloud provider (and malformed provider lacking capabilities)
+    seedMatter('m-loc-cloud', GAPPED_CONTRACT, { locality: 'local_only' });
+    const rLocalCloud = makeCustomRunner(spyingPack, makeVaultManifest(), { provider: cloudDriver });
+    await rLocalCloud.run({ processId: 'synthetic.compliance_review', matterId: 'm-loc-cloud' });
+    expect(observed.at(-1)).toBeNull();
+    const locCloudReceipts = verifyMatterProvenance(workspace, 'm-loc-cloud').receipts.filter(r =>
+      r.receipt.tool.includes('generator:gen-remediation-memo'),
+    );
+    expect(locCloudReceipts[0]!.receipt.modelLocality).toBe('local');
+    expect(locCloudReceipts[0]!.receipt.providerId).toBeUndefined();
+
+    // Malformed provider missing capabilities also fails closed on local_only
+    seedMatter('m-loc-malformed', GAPPED_CONTRACT, { locality: 'local_only' });
+    await makeCustomRunner(spyingPack, makeVaultManifest(), {
+      provider: { id: 'cloud-openai', locality: 'cloud' } as unknown as ProviderDriver,
+    }).run({ processId: 'synthetic.compliance_review', matterId: 'm-loc-malformed' });
+    expect(observed.at(-1)).toBeNull();
+
+    // 2. local_only matter allows local provider
+    seedMatter('m-loc-local', GAPPED_CONTRACT, { locality: 'local_only' });
+    const rLocalOk = makeCustomRunner(spyingPack, makeVaultManifest(), { provider: localDriver });
+    await rLocalOk.run({ processId: 'synthetic.compliance_review', matterId: 'm-loc-local' });
+    expect(observed.at(-1)).toBe('ollama/llama3');
+    const locOkReceipts = verifyMatterProvenance(workspace, 'm-loc-local').receipts.filter(r =>
+      r.receipt.tool.includes('generator:gen-remediation-memo'),
+    );
+    expect(locOkReceipts[0]!.receipt.modelLocality).toBe('local');
+    expect(locOkReceipts[0]!.receipt.providerId).toBe('ollama/llama3');
+
+    // 3. enterprise_only matter blocks non-enterprise cloud provider, allows Azure enterprise provider
+    seedMatter('m-ent-block', GAPPED_CONTRACT, { locality: 'enterprise_only' });
+    await makeCustomRunner(spyingPack, makeVaultManifest(), { provider: cloudDriver }).run({
+      processId: 'synthetic.compliance_review',
+      matterId: 'm-ent-block',
+    });
+    expect(observed.at(-1)).toBeNull();
+
+    seedMatter('m-ent-ok', GAPPED_CONTRACT, { locality: 'enterprise_only' });
+    await makeCustomRunner(spyingPack, makeVaultManifest(), { provider: enterpriseDriver }).run({
+      processId: 'synthetic.compliance_review',
+      matterId: 'm-ent-ok',
+    });
+    expect(observed.at(-1)).toBe('azure/gpt-5');
+    const entReceipts = verifyMatterProvenance(workspace, 'm-ent-ok').receipts.filter(r =>
+      r.receipt.tool.includes('generator:gen-remediation-memo'),
+    );
+    expect(entReceipts[0]!.receipt.modelLocality).toBe('cloud');
+    expect(entReceipts[0]!.receipt.providerId).toBe('azure/gpt-5');
+
+    // 4. standard matter allows cloud provider and records true modelLocality: 'cloud'
+    seedMatter('m-std-cloud', GAPPED_CONTRACT, { locality: 'standard' });
+    await makeCustomRunner(spyingPack, makeVaultManifest(), { provider: cloudDriver }).run({
+      processId: 'synthetic.compliance_review',
+      matterId: 'm-std-cloud',
+    });
+    expect(observed.at(-1)).toBe('openai/gpt-5');
+    const stdReceipts = verifyMatterProvenance(workspace, 'm-std-cloud').receipts.filter(r =>
+      r.receipt.tool.includes('generator:gen-remediation-memo'),
+    );
+    expect(stdReceipts[0]!.receipt.modelLocality).toBe('cloud');
+    expect(stdReceipts[0]!.receipt.providerId).toBe('openai/gpt-5');
+  });
+
+  test('blocks L3 auto-execution when source evidence drifts after run_verifiers', async () => {
+    seedMatter('m-drift', CLEAN_CONTRACT);
+    const runner = makeRunner(makeVaultManifest({ autonomyCeiling: 'L3' }));
+
+    const partial = await runner.run({
+      processId: 'synthetic.compliance_review',
+      matterId: 'm-drift',
+      stopAfterStage: 'run_verifiers',
+    });
+    expect(partial.run.verifierPolicyPassed).toBe(true);
+
+    // Mutate source agreement after verification
+    workspace.writeText('matters/m-drift/agreement.md', GAPPED_CONTRACT);
+
+    const resumed = await runner.run({
+      processId: 'synthetic.compliance_review',
+      matterId: 'm-drift',
+      runId: partial.run.runId,
+    });
+    expect(resumed.run.status).toBe('awaiting_approval');
+    expect(resumed.run.gate?.status).toBe('pending');
+    expect(resumed.run.gate?.reason).toBe('evidence_drifted');
+    expect(resumed.run.gate?.rationale).toContain('matters/m-drift/agreement.md');
+    expect(kernel.listJudgments({ matterId: 'm-drift' })).toHaveLength(0);
+  });
+
+  test('rejects contradictory verifier output (passed:false with status:pass or passed:true with status:fail)', async () => {
+    seedMatter('m-contra-pass', CLEAN_CONTRACT);
+    const badPassPack: LawPack = {
+      ...SYNTHETIC_REFERENCE_LAWPACK,
+      deterministicVerifiers: SYNTHETIC_REFERENCE_LAWPACK.deterministicVerifiers.map((v, idx) =>
+        idx === 0
+          ? {
+              ...v,
+              run: async ctx => ({
+                ...(await v.run(ctx)),
+                passed: false,
+                status: 'pass' as const,
+              }),
+            }
+          : v,
+      ),
+    };
+    const r1 = makeCustomRunner(badPassPack, makeVaultManifest({ autonomyCeiling: 'L3' }));
+    await expect(
+      r1.run({ processId: 'synthetic.compliance_review', matterId: 'm-contra-pass' }),
+    ).rejects.toThrow(/contradiction.*pass/i);
+    expect(kernel.listJudgments({ matterId: 'm-contra-pass' })).toHaveLength(0);
+
+    seedMatter('m-contra-fail', GAPPED_CONTRACT);
+    const badFailPack: LawPack = {
+      ...SYNTHETIC_REFERENCE_LAWPACK,
+      deterministicVerifiers: SYNTHETIC_REFERENCE_LAWPACK.deterministicVerifiers.map((v, idx) =>
+        idx === 0
+          ? {
+              ...v,
+              run: async ctx => ({
+                ...(await v.run(ctx)),
+                passed: true,
+                status: 'fail' as const,
+              }),
+            }
+          : v,
+      ),
+    };
+    const r2 = makeCustomRunner(badFailPack, makeVaultManifest({ autonomyCeiling: 'L3' }));
+    await expect(
+      r2.run({ processId: 'synthetic.compliance_review', matterId: 'm-contra-fail' }),
+    ).rejects.toThrow(/contradiction.*fail/i);
+  });
+
+  test('resumes cleanly after draft_remediations failure for both binary and varying text artifacts without EEXIST, stale errors, or broken receipts', async () => {
+    // 1. Binary artifact + flaky second generator
+    seedMatter('m-resume-bin', GAPPED_CONTRACT);
+    let attempts = 0;
+    const binGen: ArtifactGenerator = {
+      id: 'gen-bin-docx',
+      name: 'Binary Docx Generator',
+      artifactKind: 'memo',
+      actKind: 'remediation_docx',
+      generate() {
+        return {
+          fileName: 'remediation.docx',
+          artifactKind: 'memo',
+          title: 'Binary Remediation',
+          summary: 'Binary artifact.',
+          content: new Uint8Array([0x50, 0x4b, 0x03, 0x04]),
+          findingVerifierIds: ['verify-liability-cap'],
+        };
+      },
+    };
+    const flakyGen: ArtifactGenerator = {
+      id: 'gen-flaky',
+      name: 'Flaky Generator',
+      artifactKind: 'memo',
+      actKind: 'remediation_note',
+      generate() {
+        if (attempts++ === 0) throw new Error('transient');
+        return {
+          fileName: 'note.md',
+          artifactKind: 'memo',
+          title: 'Follow-up Note',
+          summary: 'Succeeded on retry.',
+          content: '# Follow-up Note\nRecovered cleanly.\n',
+          findingVerifierIds: ['verify-liability-cap'],
+        };
+      },
+    };
+    const binPack: LawPack = {
+      ...SYNTHETIC_REFERENCE_LAWPACK,
+      deterministicVerifiers: SYNTHETIC_REFERENCE_LAWPACK.deterministicVerifiers.map(v => ({
+        ...v,
+        remediationGeneratorIds: [],
+      })),
+      artifactGenerators: [binGen, flakyGen],
+      processes: [
+        {
+          ...SYNTHETIC_REFERENCE_LAWPACK.processes[0]!,
+          artifactGeneratorIds: ['gen-bin-docx', 'gen-flaky'],
+        },
+      ],
+    };
+    const rBin = makeCustomRunner(binPack, makeVaultManifest({ autonomyCeiling: 'L2' }));
+    await expect(
+      rBin.run({ processId: 'synthetic.compliance_review', matterId: 'm-resume-bin' }),
+    ).rejects.toThrow('transient');
+    const failedBin = rBin.listRuns({ matterId: 'm-resume-bin' })[0]!;
+    expect(failedBin.status).toBe('failed');
+    expect(failedBin.error).toBe('transient');
+
+    const resumedBin = await rBin.run({
+      processId: 'synthetic.compliance_review',
+      matterId: 'm-resume-bin',
+      runId: failedBin.runId,
+    });
+    expect(resumedBin.run.status).toBe('awaiting_approval');
+    expect(resumedBin.run.error).toBeNull();
+    const binProv = verifyMatterProvenance(workspace, 'm-resume-bin');
+    for (const rec of binProv.receipts) {
+      expect(rec.artifactIntegrity).toBe('verified');
+      expect(rec.receiptTampered).toBe(false);
+    }
+
+    // 2. Varying text artifact + flaky generator -> writes immutable revision, clears run.error, ALL receipts stay verified
+    seedMatter('m-resume-text', GAPPED_CONTRACT);
+    let textAttempt = 0;
+    const varyingGen: ArtifactGenerator = {
+      id: 'gen-varying',
+      name: 'Varying Text Generator',
+      artifactKind: 'memo',
+      actKind: 'remediation_memo',
+      generate() {
+        return {
+          fileName: 'varying.md',
+          artifactKind: 'memo',
+          title: 'Varying Memo',
+          summary: 'Content changes across retries.',
+          content: `# Varying Draft ${textAttempt}\n`,
+          findingVerifierIds: ['verify-liability-cap'],
+        };
+      },
+    };
+    const flakyNullGen: ArtifactGenerator = {
+      id: 'gen-flaky-null',
+      name: 'Flaky Null Generator',
+      artifactKind: 'memo',
+      actKind: 'remediation_check',
+      generate() {
+        if (textAttempt++ === 0) throw new Error('transient');
+        return null;
+      },
+    };
+    const textPack: LawPack = {
+      ...SYNTHETIC_REFERENCE_LAWPACK,
+      deterministicVerifiers: SYNTHETIC_REFERENCE_LAWPACK.deterministicVerifiers.map(v => ({
+        ...v,
+        remediationGeneratorIds: [],
+      })),
+      artifactGenerators: [varyingGen, flakyNullGen],
+      processes: [
+        {
+          ...SYNTHETIC_REFERENCE_LAWPACK.processes[0]!,
+          artifactGeneratorIds: ['gen-varying', 'gen-flaky-null'],
+        },
+      ],
+    };
+    const rText = makeCustomRunner(textPack, makeVaultManifest({ autonomyCeiling: 'L2' }));
+    await expect(
+      rText.run({ processId: 'synthetic.compliance_review', matterId: 'm-resume-text' }),
+    ).rejects.toThrow('transient');
+    const failedText = rText.listRuns({ matterId: 'm-resume-text' })[0]!;
+    expect(failedText.error).toBe('transient');
+
+    const resumedText = await rText.run({
+      processId: 'synthetic.compliance_review',
+      matterId: 'm-resume-text',
+      runId: failedText.runId,
+    });
+    expect(resumedText.run.status).toBe('awaiting_approval');
+    expect(resumedText.run.error).toBeNull();
+    expect(resumedText.acts[0]!.artifactPaths[0]).toMatch(/varying-r2\.md$/);
+
+    const textProv = verifyMatterProvenance(workspace, 'm-resume-text');
+    expect(textProv.receipts.length).toBeGreaterThanOrEqual(4);
+    for (const rec of textProv.receipts) {
+      expect(rec.artifactIntegrity).toBe('verified');
+      expect(rec.receiptTampered).toBe(false);
+    }
+  });
+
+  test('serializes concurrent resumes of the same runId so only one L3 execution and judgment occur', async () => {
+    seedMatter('m-concurrent', CLEAN_CONTRACT);
+    const runner = makeRunner(makeVaultManifest({ autonomyCeiling: 'L3' }));
+    const partial = await runner.run({
+      processId: 'synthetic.compliance_review',
+      matterId: 'm-concurrent',
+      stopAfterStage: 'ingest_facts',
+    });
+
+    const [a, b] = await Promise.all([
+      runner.run({ processId: 'synthetic.compliance_review', matterId: 'm-concurrent', runId: partial.run.runId }),
+      runner.run({ processId: 'synthetic.compliance_review', matterId: 'm-concurrent', runId: partial.run.runId }),
+    ]);
+    expect(a.run.status).toBe('completed');
+    expect(b.run.status).toBe('completed');
+    expect(a.run.gate?.status).toBe('auto_executed');
+    expect(b.run.gate?.status).toBe('auto_executed');
+    expect(kernel.listJudgments({ matterId: 'm-concurrent' })).toHaveLength(1);
   });
 });

@@ -194,4 +194,40 @@ describe('Daemon K3 Compiled Process RPCs (process.list, process.run, process.st
     expect(ran.result?.judgments[0]?.autonomyLevel).toBe('L3');
     expect(ran.result?.judgments[0]?.outcome).toBe('accepted_as_is');
   });
+
+  test('rejects unknown/cross-matter actId and missing editedContent over process.approve RPC', async () => {
+    const matterA = daemon.engine.createMatter({ title: 'Matter A', locality: 'standard' });
+    const matterB = daemon.engine.createMatter({ title: 'Matter B', locality: 'local_only' });
+    const gapped = '# MSA\nLiability: unlimited liability.\nExpiration Date: 2027-09-30\nGoverning Law: Delaware.\n';
+    daemon.engine.workspace.writeText(`matters/${matterA.id}/msa.md`, gapped);
+    daemon.engine.workspace.writeText(`matters/${matterB.id}/msa.md`, gapped);
+
+    const runA = await rpc<{ run: { runId: string; remediationActIds: string[] } }>(daemon, 'process.run', {
+      processId: 'synthetic.compliance_review',
+      matterId: matterA.id,
+    });
+    const runB = await rpc<{ run: { runId: string; remediationActIds: string[] } }>(daemon, 'process.run', {
+      processId: 'synthetic.compliance_review',
+      matterId: matterB.id,
+    });
+    expect(runA.ok && runB.ok).toBe(true);
+
+    const crossMatter = await rpc(daemon, 'process.approve', {
+      runId: runA.result!.run.runId,
+      matterId: matterA.id,
+      actId: runB.result!.run.remediationActIds[0]!,
+      decision: 'edit',
+      editedContent: 'cross-matter edit attempt\n',
+    });
+    expect(crossMatter.ok).toBe(false);
+    expect(crossMatter.message).toMatch(/not pending approval/);
+
+    const missingEdit = await rpc(daemon, 'process.approve', {
+      runId: runA.result!.run.runId,
+      matterId: matterA.id,
+      decision: 'edit',
+    });
+    expect(missingEdit.ok).toBe(false);
+    expect(missingEdit.message).toMatch(/requires non-empty editedContent/);
+  });
 });

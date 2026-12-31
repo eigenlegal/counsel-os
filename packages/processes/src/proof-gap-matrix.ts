@@ -49,26 +49,35 @@ export type ProofGapRemediationActLink = z.infer<typeof ProofGapRemediationActLi
  * Every finding carries linked Fact(s) + Norm(s) + deterministic verifier status +
  * severity + candidate Remediation Act(s) + ProvenanceReceipt hash.
  */
-export const ProofGapFinding = z.object({
-  id: KernelEntityId,
-  verifierId: KernelEntityId,
-  verifierName: z.string().min(1),
-  title: z.string().min(1),
-  summary: z.string().min(1),
-  status: VerifierStatus,
-  passed: z.boolean(),
-  severity: PositionSeverity,
-  blocking: z.boolean(),
-  factIds: z.array(KernelEntityId),
-  facts: z.array(ProofGapFactLink),
-  normIds: z.array(KernelEntityId),
-  norms: z.array(ProofGapNormLink),
-  clockIds: z.array(KernelEntityId).default([]),
-  positionId: KernelEntityId.optional(),
-  remediationActs: z.array(ProofGapRemediationActLink).default([]),
-  provenanceReceiptHash: z.string().regex(SHA256_RE),
-  evidence: z.record(z.string(), z.unknown()).optional(),
-});
+export const ProofGapFinding = z
+  .object({
+    id: KernelEntityId,
+    verifierId: KernelEntityId,
+    verifierName: z.string().min(1),
+    title: z.string().min(1),
+    summary: z.string().min(1),
+    status: VerifierStatus,
+    passed: z.boolean(),
+    severity: PositionSeverity,
+    blocking: z.boolean(),
+    factIds: z.array(KernelEntityId),
+    facts: z.array(ProofGapFactLink),
+    normIds: z.array(KernelEntityId),
+    norms: z.array(ProofGapNormLink),
+    clockIds: z.array(KernelEntityId).default([]),
+    positionId: KernelEntityId.optional(),
+    remediationActs: z.array(ProofGapRemediationActLink).default([]),
+    provenanceReceiptHash: z.string().regex(SHA256_RE),
+    evidence: z.record(z.string(), z.unknown()).optional(),
+  })
+  .refine(
+    v => !(v.status === 'pass' && !v.passed),
+    'ProofGapFinding contradiction: status "pass" requires passed=true.',
+  )
+  .refine(
+    v => !(v.status === 'fail' && v.passed),
+    'ProofGapFinding contradiction: status "fail" requires passed=false.',
+  );
 export type ProofGapFinding = z.infer<typeof ProofGapFinding>;
 
 export const ProofGapMatrixSummary = z.object({

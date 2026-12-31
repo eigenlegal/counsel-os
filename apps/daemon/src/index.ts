@@ -160,6 +160,7 @@ import {
   ObligationCategory,
   ObligationOwner,
   ObligationStatus,
+  StateDb,
   WorkspaceConflictError,
   WorkspaceStore,
   exportVaultZip,
@@ -175,7 +176,7 @@ import {
 } from '@counsel-os/storage';
 
 export const DAEMON_VERSION = '2.0.0-alpha.0';
-export { exportVaultZip, WorkspaceStore };
+export { exportVaultZip, StateDb, WorkspaceStore };
 const MAX_UPLOAD_BYTES = 25_000_000;
 
 export interface DaemonOptions {

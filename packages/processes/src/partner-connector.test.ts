@@ -248,4 +248,140 @@ describe('PartnerConnector / NormSource zero-data-custody contract', () => {
       }),
     ).rejects.toThrow(/rate limit exceeded/i);
   });
+
+  test('preserves prototype query() and instance binding on class-based PartnerConnectorPlugin', async () => {
+    class ClassBasedPartnerPlugin implements PartnerConnectorPlugin {
+      private readonly tag = 'CLASS-SYN';
+      readonly manifest = ConnectorManifest.parse({
+        id: 'synthetic-class-plugin',
+        name: 'Class-Based Synthetic Publisher',
+        publisher: 'Synthetic Press',
+        domain: 'test',
+        authType: 'none',
+        rateLimit: { requestsPerMinute: 60 },
+        locality: 'local',
+      });
+
+      query(_req: { query: string }, ctx: { now: Date }) {
+        return [
+          {
+            connectorId: this.manifest.id,
+            publisher: this.manifest.publisher,
+            citation: `${this.tag}-1`,
+            jurisdiction: 'US-SYN',
+            hierarchy: 'policy' as const,
+            url: 'https://docs.example.invalid/class-1',
+            versionDate: '2026-01-01',
+            retrievedAt: ctx.now.toISOString(),
+            bodyText: 'Prototype method query succeeded with preserved instance state.',
+            verificationStatus: 'verified_cached' as const,
+          },
+        ];
+      }
+    }
+
+    const registry = new PartnerConnectorRegistry();
+    registry.registerPlugin(new ClassBasedPartnerPlugin());
+    expect(typeof registry.getPlugin('synthetic-class-plugin')!.query).toBe('function');
+
+    const res = await registry.executeQuery({
+      connectorId: 'synthetic-class-plugin',
+      query: { query: 'class check' },
+      vaultId: 'v1',
+      matterLocality: 'local_only',
+    });
+    expect(res.records).toHaveLength(1);
+    expect(res.records[0]!.citation).toBe('CLASS-SYN-1');
+  });
+
+  test('enforces local rateLimit.burst and rateLimit.concurrency per connector', async () => {
+    let releaseFirst!: () => void;
+    let firstBlocked = false;
+    const burstAndConcurrencyPlugin: PartnerConnectorPlugin = {
+      manifest: ConnectorManifest.parse({
+        id: 'synthetic-burst-concurrency',
+        name: 'Burst & Concurrency Publisher',
+        publisher: 'Synthetic Press',
+        domain: 'test',
+        authType: 'none',
+        rateLimit: { requestsPerMinute: 60, burst: 2, concurrency: 1 },
+        locality: 'local',
+      }),
+      async query(req, ctx) {
+        if (req.query === 'hold') {
+          firstBlocked = true;
+          await new Promise<void>(resolve => {
+            releaseFirst = resolve;
+          });
+        }
+        return [
+          {
+            connectorId: 'synthetic-burst-concurrency',
+            publisher: 'Synthetic Press',
+            citation: `SYN-BC-${req.query}`,
+            jurisdiction: 'US-SYN',
+            hierarchy: 'policy',
+            url: 'https://docs.example.invalid/bc',
+            versionDate: '2026-01-01',
+            retrievedAt: ctx.now.toISOString(),
+            bodyText: 'Burst/concurrency verified.',
+            verificationStatus: 'verified_cached',
+          },
+        ];
+      },
+    };
+
+    const registry = new PartnerConnectorRegistry();
+    registry.registerPlugin(burstAndConcurrencyPlugin);
+    const t0 = new Date('2026-12-31T10:00:00.000Z');
+
+    // Concurrency=1 blocks second in-flight call and releases on completion
+    const inFlight = registry.executeQuery({
+      connectorId: 'synthetic-burst-concurrency',
+      query: { query: 'hold' },
+      vaultId: 'v1',
+      matterLocality: 'standard',
+      now: t0,
+    });
+    expect(firstBlocked).toBe(true);
+    await expect(
+      registry.executeQuery({
+        connectorId: 'synthetic-burst-concurrency',
+        query: { query: 'concurrent' },
+        vaultId: 'v1',
+        matterLocality: 'standard',
+        now: t0,
+      }),
+    ).rejects.toThrow(/concurrency limit exceeded/i);
+    releaseFirst();
+    await inFlight;
+
+    // Burst=2: 1 token used above, 2nd at t0 succeeds, 3rd at t0 hits burst limit
+    await registry.executeQuery({
+      connectorId: 'synthetic-burst-concurrency',
+      query: { query: 'b2' },
+      vaultId: 'v1',
+      matterLocality: 'standard',
+      now: t0,
+    });
+    await expect(
+      registry.executeQuery({
+        connectorId: 'synthetic-burst-concurrency',
+        query: { query: 'b3' },
+        vaultId: 'v1',
+        matterLocality: 'standard',
+        now: t0,
+      }),
+    ).rejects.toThrow(/burst exceeded/i);
+
+    // After 1000ms (60 rpm = 1 token/sec), 1 burst token refills and succeeds
+    const afterRefill = await registry.executeQuery({
+      connectorId: 'synthetic-burst-concurrency',
+      query: { query: 'b4' },
+      vaultId: 'v1',
+      matterLocality: 'standard',
+      now: new Date(t0.getTime() + 1000),
+    });
+    expect(afterRefill.records).toHaveLength(1);
+  });
 });

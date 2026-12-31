@@ -62,7 +62,7 @@ export interface ProcessRunSnapshot {
     }>;
   } | null;
   gate: {
-    status: 'pending' | 'auto_executed' | 'approved' | 'edited' | 'rejected';
+    status: 'pending' | 'auto_executed' | 'approved' | 'edited' | 'partially_approved' | 'rejected';
     reason?: string;
     vaultAutonomyCeiling: 'L1' | 'L2' | 'L3';
     verifierPolicyPassed: boolean;

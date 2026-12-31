@@ -117,6 +117,28 @@ export interface VerifierContext {
   now: Date;
 }
 
+export const VerifierCheckOutputSchema = z
+  .object({
+    passed: z.boolean(),
+    status: VerifierStatus,
+    severity: PositionSeverity.optional(),
+    title: z.string().trim().min(1).max(240),
+    summary: z.string().trim().min(1).max(2000),
+    factIds: z.array(KernelEntityId),
+    normIds: z.array(KernelEntityId),
+    clockIds: z.array(KernelEntityId).optional(),
+    positionRelation: PositionRelation.optional(),
+    evidence: z.record(z.string(), z.unknown()).optional(),
+  })
+  .refine(
+    v => !(v.status === 'pass' && !v.passed),
+    'Verifier output contradiction: status "pass" requires passed=true.',
+  )
+  .refine(
+    v => !(v.status === 'fail' && v.passed),
+    'Verifier output contradiction: status "fail" requires passed=false.',
+  );
+
 export interface VerifierCheckOutput {
   passed: boolean;
   status: VerifierStatus;
