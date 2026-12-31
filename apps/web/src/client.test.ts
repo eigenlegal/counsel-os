@@ -61,6 +61,56 @@ describe('@counsel-os/web CounselClient', () => {
     }
   });
 
+  test('executes compiled processes via CounselClient process.* RPCs and streams live process notifications', async () => {
+    const client = new CounselClient({ url: daemon.url, wsUrl: daemon.wsUrl, token: daemon.token });
+    await client.connect();
+    try {
+      const matter = await client.call<{ id: string }>('matters.create', { title: 'Synthetic Process Web Matter' });
+      daemon.engine.workspace.writeText(
+        `matters/${matter.id}/agreement.md`,
+        'Liability: unlimited liability.\nExpiration Date: 2027-05-01.\nGoverning Law: Delaware.\n',
+      );
+
+      const processEvents: string[] = [];
+      client.onNotification(n => {
+        if (n.event === 'process.event' || n.event === 'process.updated') {
+          processEvents.push(n.event);
+        }
+      });
+
+      const listed = await client.listProcesses<{ processes: Array<{ processId: string }> }>({
+        matterId: matter.id,
+      });
+      expect(listed.processes.some(p => p.processId === 'synthetic.compliance_review')).toBe(true);
+
+      const ran = await client.runProcess<{ run: { runId: string; status: string } }>({
+        processId: 'synthetic.compliance_review',
+        matterId: matter.id,
+      });
+      expect(ran.run.status).toBe('awaiting_approval');
+
+      const status = await client.getProcessStatus<{ run: { runId: string; status: string } }>({
+        runId: ran.run.runId,
+        matterId: matter.id,
+      });
+      expect(status.run.runId).toBe(ran.run.runId);
+
+      const decided = await client.approveProcessGate<{ outcome: string; run: { status: string } }>({
+        runId: ran.run.runId,
+        matterId: matter.id,
+        decision: 'approve',
+      });
+      expect(decided.outcome).toBe('accepted_as_is');
+      expect(decided.run.status).toBe('completed');
+
+      await new Promise(r => setTimeout(r, 30));
+      expect(processEvents).toContain('process.event');
+      expect(processEvents).toContain('process.updated');
+    } finally {
+      client.disconnect();
+    }
+  });
+
   test('H6: deduplicates overlapping connect(), settles invalid requests via echoed id, and reconnects after multi-second outage', async () => {
     const fixedPort = daemon.port;
     const token = daemon.token;

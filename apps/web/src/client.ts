@@ -380,4 +380,48 @@ export class CounselClient {
     const fileName = match?.[1] ?? 'vault-export.zip';
     return { blob: await res.blob(), fileName };
   }
+
+  listProcesses<T = unknown>(params?: { matterId?: string; processId?: string; status?: string }): Promise<T> {
+    return this.call<T>('process.list', params ?? {});
+  }
+
+  runProcess<T = unknown>(params: {
+    processId: string;
+    matterId: string;
+    runId?: string;
+    forceGate?: boolean;
+    stopAfterStage?: string;
+    inputs?: Record<string, unknown>;
+  }): Promise<T> {
+    return this.call<T>('process.run', params);
+  }
+
+  getProcessStatus<T = unknown>(params: {
+    runId?: string;
+    matterId?: string;
+    processId?: string;
+    status?: string;
+  }): Promise<T> {
+    return this.call<T>('process.status', params);
+  }
+
+  approveProcessGate<T = unknown>(params: {
+    runId: string;
+    matterId?: string;
+    decision: 'approve' | 'edit' | 'reject';
+    actId?: string;
+    editedContent?: string;
+    disengagementCategory?: string;
+    rationale?: string;
+    diffSummary?: string;
+    actor?: {
+      id?: string;
+      name: string;
+      kind?: string;
+      capacity?: string;
+      jurisdiction?: string;
+    };
+  }): Promise<T> {
+    return this.call<T>('process.approve', params);
+  }
 }

@@ -18,6 +18,7 @@
     "@counsel-os/kernel": "workspace:*",
     "@counsel-os/mcp-server": "workspace:*",
     "@counsel-os/platform": "workspace:*",
+    "@counsel-os/processes": "workspace:*",
     "@counsel-os/providers": "workspace:*",
     "@modelcontextprotocol/sdk": "^1.30.0"
   }

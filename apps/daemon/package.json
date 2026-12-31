@@ -16,6 +16,7 @@
     "@counsel-os/kernel": "workspace:*",
     "@counsel-os/mcp-server": "workspace:*",
     "@counsel-os/platform": "workspace:*",
+    "@counsel-os/processes": "workspace:*",
     "@counsel-os/providers": "workspace:*",
     "@counsel-os/storage": "workspace:*",
     "zod": "^4.4.3"

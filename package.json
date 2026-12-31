@@ -15,6 +15,7 @@
     "test": "bun test packages/*/src apps/*/src scripts",
     "test:contracts": "bun test packages/contracts/src",
     "test:kernel": "bun test packages/kernel/src",
+    "test:processes": "bun test packages/processes/src",
     "test:platform": "bun test packages/platform/src",
     "test:documents": "bun test packages/documents/src",
     "test:connectors": "bun test packages/connectors/src"

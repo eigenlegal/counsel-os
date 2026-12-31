@@ -341,7 +341,7 @@ export function readKey(store: SecretStore | undefined, id: string, entry: { bas
   }
 }
 
-const STRICT_VAULT_KEY_PREFIXES = ['oauth:', 'oauth_client:', 'oauth_secret:', 'mcp_creds:', 'vault:'] as const;
+const STRICT_VAULT_KEY_PREFIXES = ['oauth:', 'oauth_client:', 'oauth_secret:', 'mcp_creds:', 'partner:', 'vault:'] as const;
 
 /**
  * Hard rule: OAuth tokens (`google_drive`, `microsoft_365`), OAuth client secrets,

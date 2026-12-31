@@ -1,5 +1,5 @@
 #!/usr/bin/env bun
-import { existsSync, mkdirSync, realpathSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
@@ -27,7 +27,13 @@ import {
   renderReport,
 } from '@counsel-os/documents';
 import { CounselEngine, generateEvalSuite, loadEvalSuite, runEvalSuite } from '@counsel-os/engine';
-import { KernelStore } from '@counsel-os/kernel';
+import { DisengagementCategory, KernelStore } from '@counsel-os/kernel';
+import {
+  createProcessRegistries,
+  ProcessRunner,
+  SYNTHETIC_REFERENCE_LAWPACK,
+  syntheticLocalPartnerPlugin,
+} from '@counsel-os/processes';
 import { runMcpStdio } from '@counsel-os/mcp-server';
 import {
   createVault,
@@ -56,6 +62,8 @@ Usage:
   counsel-os serve [--vault <id|name> | --workspace <dir>] [--port <n>] [--fake]
   counsel-os mcp [--vault <id|name> | --workspace <dir>] [--allow-local-matters] [--read-only]
   counsel-os ask [--vault <id|name> | --workspace <dir>] [--matter <id>] [--provider <vendor/model>] "<prompt>"
+  counsel-os run <process> --vault <id|name> --matter <id> [--run-id <id>] [--force-gate] [--json]
+  counsel-os process list|run|status|approve [--vault <id|name> | --workspace <dir>] [--matter <id>] [--json]
   counsel-os docket [--vault <id|name> | --workspace <dir>] [--days <n>] [--json]
   counsel-os disengagements [--vault <id|name> | --workspace <dir>] [--task <taskClass>] [--matter <id>] [--days <n>] [--json]
   counsel-os eval generate [--vault <id|name> | --workspace <dir>] [--use-model] [--json]
@@ -161,6 +169,14 @@ export async function runCli(argv: string[]): Promise<number> {
         'credential-scope': { type: 'string' },
         'actor-name': { type: 'string' },
         'actor-role': { type: 'string' },
+        'run-id': { type: 'string' },
+        'force-gate': { type: 'boolean' },
+        decision: { type: 'string' },
+        act: { type: 'string' },
+        'edited-content': { type: 'string' },
+        'edited-file': { type: 'string' },
+        category: { type: 'string' },
+        rationale: { type: 'string' },
         port: { type: 'string' },
         provider: { type: 'string' },
         providers: { type: 'string' },
@@ -466,6 +482,190 @@ export async function runCli(argv: string[]): Promise<number> {
       return 2;
     } finally {
       engine.close();
+    }
+  }
+
+  if (cmd === 'run' || cmd === 'process') {
+    if ((values.workspace || values.vault) && !existsSync(workspaceRoot)) {
+      console.error(`Workspace not found: ${workspaceRoot}`);
+      return 1;
+    }
+    const sub = cmd === 'run' ? 'run' : (rest[0] ?? 'list');
+    const subArgs = cmd === 'run' ? rest : rest.slice(1);
+    const { vaultState, vaultSecrets } = loadWorkspaceRuntime(workspaceRoot);
+    const workspace = new WorkspaceStore(workspaceRoot);
+    const kernel = new KernelStore(workspace);
+    try {
+      kernel.syncFromWorkspace();
+      kernel.ensureVaultActor(vaultState.manifest);
+      const registries = createProcessRegistries({
+        lawPacks: [SYNTHETIC_REFERENCE_LAWPACK],
+        partnerConnectors: [syntheticLocalPartnerPlugin],
+      });
+      const runner = new ProcessRunner({
+        workspace,
+        kernel,
+        lawPacks: registries.lawPacks,
+        partnerConnectors: registries.partnerConnectors,
+        vaultManifest: vaultState.manifest,
+        vaultSecrets,
+      });
+
+      if (sub === 'list') {
+        const payload = {
+          lawPacks: runner.lawPacks.listLawPacks(),
+          processes: runner.lawPacks.listProcesses(),
+          partnerConnectors: runner.partnerConnectors.listManifests(),
+          runs: runner.listRuns({
+            ...(values.matter ? { matterId: values.matter } : {}),
+          }),
+        };
+        if (values.json) {
+          console.log(JSON.stringify(payload, null, 2));
+        } else {
+          console.log(`Compiled Processes (${payload.processes.length}):`);
+          for (const p of payload.processes) {
+            console.log(`  - ${p.processId} (${p.lawPackId}@${p.lawPackVersion}) — ${p.name}`);
+          }
+          console.log(`Process Runs (${payload.runs.length}):`);
+          for (const r of payload.runs) {
+            console.log(`  - ${r.runId} [${r.status}] ${r.processId} (matter=${r.matterId})`);
+          }
+        }
+        return 0;
+      }
+
+      if (sub === 'run') {
+        const processId = subArgs[0]?.trim();
+        if (!processId) {
+          console.error('run requires a process id: counsel-os run <process> --vault <id> --matter <id>');
+          return 2;
+        }
+        if (!values.matter) {
+          console.error('run requires --matter <id>: counsel-os run <process> --vault <id> --matter <id>');
+          return 2;
+        }
+        const view = await runner.run({
+          processId,
+          matterId: values.matter,
+          ...(values['run-id'] ? { runId: values['run-id'] } : {}),
+          forceGate: values['force-gate'] === true,
+        });
+        if (values.json) {
+          console.log(JSON.stringify(view, null, 2));
+        } else {
+          const m = view.run.matrix;
+          console.log(
+            `Process ${view.run.processId} [${view.run.status}] (run=${view.run.runId}, matter=${view.run.matterId})`,
+          );
+          console.log(
+            `  Stages: ${view.run.completedStages.join(' -> ')} · Facts=${view.run.factIds.length} · Norms=${view.run.normIds.length} · Verifiers=${view.run.verifierOutcomes.length}`,
+          );
+          if (m) {
+            console.log(
+              `  Proof & Gap Matrix: ${m.summary.passed} passed, ${m.summary.failed} failed, ${m.summary.warned} warned (receipt=${m.matrixReceiptHash.slice(0, 12)})`,
+            );
+          }
+          if (view.run.status === 'awaiting_approval') {
+            console.log(
+              `  Paused at L2 Actor approval gate (reason=${view.run.gate?.reason ?? 'policy'}). Decide with: counsel-os process approve ${view.run.runId} --decision approve|edit|reject`,
+            );
+          }
+        }
+        return 0;
+      }
+
+      if (sub === 'status') {
+        const runId = subArgs[0]?.trim() || values['run-id']?.trim();
+        if (!runId) {
+          const runs = runner.listRuns({
+            ...(values.matter ? { matterId: values.matter } : {}),
+          });
+          if (values.json) {
+            console.log(JSON.stringify({ runs }, null, 2));
+          } else {
+            for (const r of runs) {
+              console.log(`${r.runId} [${r.status}] ${r.processId} (matter=${r.matterId})`);
+            }
+          }
+          return 0;
+        }
+        const view = runner.getRunStatus(runId, values.matter);
+        if (!view) {
+          console.error(`Process run not found: ${runId}`);
+          return 1;
+        }
+        if (values.json) {
+          console.log(JSON.stringify(view, null, 2));
+        } else {
+          console.log(
+            `Run ${view.run.runId}: ${view.run.processId} [${view.run.status}] (matter=${view.run.matterId}, events=${view.events.length})`,
+          );
+          console.log(`  Completed stages: ${view.run.completedStages.join(', ') || 'none'}`);
+          if (view.run.gate) {
+            console.log(
+              `  Gate: status=${view.run.gate.status} autonomy=${view.run.gate.vaultAutonomyCeiling} verifierPolicyPassed=${view.run.gate.verifierPolicyPassed}`,
+            );
+          }
+        }
+        return 0;
+      }
+
+      if (sub === 'approve') {
+        const runId = subArgs[0]?.trim() || values['run-id']?.trim();
+        const decisionRaw = values.decision?.trim();
+        if (!runId) {
+          console.error('process approve requires <runId>: counsel-os process approve <runId> --decision approve|edit|reject');
+          return 2;
+        }
+        if (decisionRaw !== 'approve' && decisionRaw !== 'edit' && decisionRaw !== 'reject') {
+          console.error('process approve requires --decision approve|edit|reject');
+          return 2;
+        }
+        let editedContent = values['edited-content'];
+        if (values['edited-file']) {
+          if (!existsSync(values['edited-file'])) {
+            console.error(`Edited file not found: ${values['edited-file']}`);
+            return 1;
+          }
+          editedContent = readFileSync(values['edited-file'], 'utf8');
+        }
+        const disengagementCategory = values.category
+          ? DisengagementCategory.parse(values.category)
+          : undefined;
+        const actor = values['actor-name']
+          ? {
+              name: values['actor-name'].trim(),
+              ...(values['actor-role'] ? { capacity: values['actor-role'].trim() } : {}),
+            }
+          : undefined;
+        const result = runner.approveGate({
+          runId,
+          ...(values.matter ? { matterId: values.matter } : {}),
+          decision: decisionRaw,
+          ...(values.act ? { actId: values.act } : {}),
+          ...(editedContent !== undefined ? { editedContent } : {}),
+          ...(disengagementCategory ? { disengagementCategory } : {}),
+          ...(values.rationale ? { rationale: values.rationale } : {}),
+          ...(actor ? { actor } : {}),
+        });
+        if (values.json) {
+          console.log(JSON.stringify(result, null, 2));
+        } else {
+          console.log(
+            `Gate decided for ${result.run.runId}: ${result.outcome} by ${result.actor.name} (${result.actor.id}) -> status=${result.run.status}`,
+          );
+          console.log(
+            `  Judgments recorded: ${result.judgments.map(j => j.id).join(', ')} · Executed acts: ${result.executedActs.length} · Rejected acts: ${result.rejectedActs.length}`,
+          );
+        }
+        return 0;
+      }
+
+      console.error(`Unknown process subcommand: ${sub}. Use "list", "run", "status", or "approve".`);
+      return 2;
+    } finally {
+      kernel.close();
     }
   }
 

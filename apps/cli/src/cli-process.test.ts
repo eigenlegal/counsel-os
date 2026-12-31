@@ -1,0 +1,232 @@
+import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { startDaemon, WorkspaceStore } from '@counsel-os/daemon';
+import { createVault } from '@counsel-os/platform';
+import { runCli } from './index';
+
+async function captureCli(argv: string[]): Promise<{ code: number; stdout: string; stderr: string }> {
+  const out: string[] = [];
+  const err: string[] = [];
+  const origLog = console.log;
+  const origErr = console.error;
+  console.log = (...args: unknown[]) => out.push(args.map(String).join(' '));
+  console.error = (...args: unknown[]) => err.push(args.map(String).join(' '));
+  try {
+    const code = await runCli(argv);
+    return { code, stdout: out.join('\n'), stderr: err.join('\n') };
+  } finally {
+    console.log = origLog;
+    console.error = origErr;
+  }
+}
+
+describe('CLI <-> Daemon Compiled Process parity (`counsel-os run` & `counsel-os process`)', () => {
+  let homeDir: string;
+  let vaultDir: string;
+  const origHome = process.env['COUNSEL_OS_HOME'];
+  const origSecrets = process.env['COUNSEL_OS_SECRETS'];
+
+  beforeEach(() => {
+    homeDir = mkdtempSync(join(tmpdir(), 'counsel-cli-proc-home-'));
+    vaultDir = mkdtempSync(join(tmpdir(), 'counsel-cli-proc-vault-'));
+    process.env['COUNSEL_OS_HOME'] = homeDir;
+    process.env['COUNSEL_OS_SECRETS'] = 'file';
+
+    createVault(
+      {
+        id: 'synth-vault',
+        name: 'Synthetic CLI Vault',
+        path: vaultDir,
+        kind: 'company',
+        principal: 'Synthetic Holdings Inc.',
+        defaultLocality: 'standard',
+        autonomyCeiling: 'L2',
+        defaultActor: { name: 'Taylor Kim', role: 'General Counsel', jurisdiction: 'US-DE' },
+        credentialScope: 'isolated',
+      },
+      process.env,
+    );
+
+    const ws = new WorkspaceStore(vaultDir);
+    ws.ensureLayout();
+    ws.writeText(
+      'matters/m-cli-parity/matter.md',
+      '---\ntitle: CLI Parity Matter\nlocality: standard\ninteraction_mode: working\n---\n',
+    );
+    ws.writeText(
+      'matters/m-cli-parity/contract.md',
+      [
+        '# Synthetic Commercial Contract',
+        'Section 6. Liability: Unlimited liability applies to all breaches.',
+        'Section 8. Term: Expiration Date: 2027-08-15.',
+        'Section 11. Governing Law: State of Delaware.',
+      ].join('\n'),
+    );
+  });
+
+  afterEach(() => {
+    if (origHome === undefined) delete process.env['COUNSEL_OS_HOME'];
+    else process.env['COUNSEL_OS_HOME'] = origHome;
+    if (origSecrets === undefined) delete process.env['COUNSEL_OS_SECRETS'];
+    else process.env['COUNSEL_OS_SECRETS'] = origSecrets;
+    rmSync(homeDir, { recursive: true, force: true });
+    rmSync(vaultDir, { recursive: true, force: true });
+  });
+
+  test('CLI `counsel-os run` pauses at L2 gate, Daemon RPC approves & records Disengagement, and CLI inspects identical state', async () => {
+    // 1. List processes via CLI
+    const listRes = await captureCli(['process', 'list', '--vault', 'synth-vault', '--json']);
+    expect(listRes.code).toBe(0);
+    const listPayload = JSON.parse(listRes.stdout) as { processes: Array<{ processId: string }> };
+    expect(listPayload.processes.some(p => p.processId === 'synthetic.compliance_review')).toBe(true);
+
+    // 2. Run compiled process headlessly via CLI: `counsel-os run <process> --vault <id> --matter <id>`
+    const runRes = await captureCli([
+      'run',
+      'synthetic.compliance_review',
+      '--vault',
+      'synth-vault',
+      '--matter',
+      'm-cli-parity',
+      '--json',
+    ]);
+    expect(runRes.code).toBe(0);
+    const cliRunView = JSON.parse(runRes.stdout) as {
+      run: {
+        runId: string;
+        status: string;
+        matrix: { findings: Array<{ provenanceReceiptHash: string; factIds: string[]; normIds: string[] }> };
+      };
+    };
+    expect(cliRunView.run.status).toBe('awaiting_approval');
+    expect(cliRunView.run.matrix.findings).toHaveLength(3);
+    const runId = cliRunView.run.runId;
+
+    // 3. Start Daemon on the exact same vault and verify Daemon RPC sees identical run state & approves L2 gate
+    const daemon = await startDaemon({ workspaceRoot: vaultDir, port: 0, env: process.env });
+    try {
+      const rpcStatus = await fetch(`${daemon.url}/rpc`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${daemon.token}`,
+        },
+        body: JSON.stringify({
+          id: 'status-1',
+          method: 'process.status',
+          params: { runId, matterId: 'm-cli-parity' },
+        }),
+      });
+      const statusJson = (await rpcStatus.json()) as {
+        ok: boolean;
+        result: { run: { runId: string; status: string } };
+      };
+      expect(statusJson.ok).toBe(true);
+      expect(statusJson.result.run.runId).toBe(runId);
+      expect(statusJson.result.run.status).toBe('awaiting_approval');
+
+      // Approve with edit over Daemon RPC
+      const rpcApprove = await fetch(`${daemon.url}/rpc`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${daemon.token}`,
+        },
+        body: JSON.stringify({
+          id: 'approve-1',
+          method: 'process.approve',
+          params: {
+            runId,
+            matterId: 'm-cli-parity',
+            decision: 'edit',
+            editedContent: '# Remediation Memo\nCap aggregate liability at 12 months fees.\n',
+            disengagementCategory: 'commercial_posture',
+          },
+        }),
+      });
+      const approveJson = (await rpcApprove.json()) as {
+        ok: boolean;
+        result: { outcome: string; run: { status: string } };
+      };
+      expect(approveJson.ok).toBe(true);
+      expect(approveJson.result.outcome).toBe('edited');
+      expect(approveJson.result.run.status).toBe('completed');
+    } finally {
+      await daemon.stop();
+    }
+
+    // 4. Verify CLI `process status` and CLI `disengagements` reflect the exact same completed run & Disengagement
+    const cliStatusAfter = await captureCli([
+      'process',
+      'status',
+      runId,
+      '--vault',
+      'synth-vault',
+      '--matter',
+      'm-cli-parity',
+      '--json',
+    ]);
+    expect(cliStatusAfter.code).toBe(0);
+    const statusAfter = JSON.parse(cliStatusAfter.stdout) as { run: { status: string } };
+    expect(statusAfter.run.status).toBe('completed');
+
+    const disRes = await captureCli([
+      'disengagements',
+      '--vault',
+      'synth-vault',
+      '--matter',
+      'm-cli-parity',
+      '--task',
+      'process.synthetic.compliance_review',
+      '--json',
+    ]);
+    expect(disRes.code).toBe(0);
+    const disPayload = JSON.parse(disRes.stdout) as {
+      summary: { totalJudgments: number; edited: number; disengagements: number };
+    };
+    expect(disPayload.summary.totalJudgments).toBe(1);
+    expect(disPayload.summary.edited).toBe(1);
+    expect(disPayload.summary.disengagements).toBe(1);
+  });
+
+  test('CLI `process approve` works completely headlessly without starting the daemon', async () => {
+    const runRes = await captureCli([
+      'run',
+      'synthetic.compliance_review',
+      '--vault',
+      'synth-vault',
+      '--matter',
+      'm-cli-parity',
+      '--json',
+    ]);
+    expect(runRes.code).toBe(0);
+    const { run } = JSON.parse(runRes.stdout) as { run: { runId: string; status: string } };
+    expect(run.status).toBe('awaiting_approval');
+
+    const approveRes = await captureCli([
+      'process',
+      'approve',
+      run.runId,
+      '--vault',
+      'synth-vault',
+      '--matter',
+      'm-cli-parity',
+      '--decision',
+      'approve',
+      '--actor-name',
+      'Taylor Kim',
+      '--json',
+    ]);
+    expect(approveRes.code).toBe(0);
+    const approved = JSON.parse(approveRes.stdout) as {
+      outcome: string;
+      run: { status: string };
+      actor: { name: string };
+    };
+    expect(approved.outcome).toBe('accepted_as_is');
+    expect(approved.run.status).toBe('completed');
+    expect(approved.actor.name).toBe('Taylor Kim');
+  });
+});

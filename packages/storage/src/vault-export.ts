@@ -3,7 +3,7 @@ import { createZipArchive } from '@counsel-os/documents';
 import { sanitizeVaultManifest } from '@counsel-os/platform';
 import { foldSegment, sha256Bytes, type WorkspaceStore } from './workspace';
 
-const EXPORT_ROOT_DIRS = ['practice', 'counterparties', 'matters', 'kernel'] as const;
+const EXPORT_ROOT_DIRS = ['practice', 'counterparties', 'matters', 'kernel', 'processes'] as const;
 
 const EXCLUDED_DATABASE_RE = /\.(db|db-wal|db-shm|sqlite|sqlite3)$/i;
 const EXCLUDED_SECRET_NAMES = new Set([
