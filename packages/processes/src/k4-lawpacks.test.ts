@@ -3,12 +3,15 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { AutonomyCeiling, MatterLocality, VaultKind, VaultManifest } from '@counsel-os/contracts';
-import { extractRedlines, openDocx } from '@counsel-os/documents';
+import { applyRedlines, extractRedlines, openDocx, paragraphViews } from '@counsel-os/documents';
 import { buildDocx } from '@counsel-os/documents/testing';
 import { KernelStore } from '@counsel-os/kernel';
 import { saveVaultManifest } from '@counsel-os/platform';
 import { verifyMatterProvenance, WorkspaceStore } from '@counsel-os/storage';
-import { createDefaultProcessRegistries, ProcessRunner } from './index';
+import { COMMERCIAL_DEAL_LAWPACK, createDefaultProcessRegistries, ProcessRunner } from './index';
+import { buildDeterministicRedlineOps } from './lawpacks/commercial-deal';
+import { hasAffirmative83bFilingEvidence } from './lawpacks/personal-audit';
+import { extractNoticeWindow, parseDateToIso } from './lawpacks/shared';
 
 interface IsolatedVaultHarness {
   root: string;
@@ -688,5 +691,588 @@ describe('K4 Compiled Processes (audit.company, deal.commercial, audit.personal)
     expect(co.kernel.listClocks().some(c => c.matterId === 'm-pe' || c.matterId === 'm-cl')).toBe(false);
     expect(cl.kernel.listClocks().some(c => c.matterId === 'm-co' || c.matterId === 'm-pe')).toBe(false);
     expect(pe.kernel.listClocks().some(c => c.matterId === 'm-co' || c.matterId === 'm-cl')).toBe(false);
+  });
+});
+
+function buildMinimalSyntheticPdf(stream: string): Uint8Array {
+  const objs = [
+    '<< /Type /Catalog /Pages 2 0 R >>',
+    '<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
+    '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>',
+    `<< /Length ${stream.length} >>\nstream\n${stream}\nendstream`,
+    '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>',
+  ];
+  let out = '%PDF-1.4\n';
+  const off: number[] = [];
+  objs.forEach((b, i) => {
+    off.push(out.length);
+    out += `${i + 1} 0 obj\n${b}\nendobj\n`;
+  });
+  const x = out.length;
+  out += `xref\n0 ${objs.length + 1}\n0000000000 65535 f \n${off
+    .map(n => `${String(n).padStart(10, '0')} 00000 n \n`)
+    .join('')}trailer\n<< /Size ${objs.length + 1} /Root 1 0 R >>\nstartxref\n${x}\n%%EOF`;
+  return new TextEncoder().encode(out);
+}
+
+describe('K4 Adversarial & Negative Regression Suite (QA Blockers 1-4 & Findings 5-7)', () => {
+  test('1a. audit.personal (L3): instructional/modal 83(b) text ("must be filed") NEVER false-passes or auto-executes', async () => {
+    const vault = createIsolatedVault({
+      id: 'neg-pers-83b-modal',
+      name: 'Personal L3 83b Modal',
+      kind: 'personal',
+      principal: 'Jordan Synthetic',
+      actorName: 'Jordan Synthetic',
+      actorRole: 'Owner',
+      autonomyCeiling: 'L3',
+    });
+
+    vault.workspace.writeText(
+      'matters/m-83b-modal/matter.md',
+      '---\ntitle: 83b Modal Repro\nlocality: standard\ninteraction_mode: working\n---\n',
+    );
+    vault.workspace.writeText(
+      'matters/m-83b-modal/lease.md',
+      'Residential Lease Agreement between Landlord and Tenant. Lease End Date: 2027-06-30 with 30 days prior written notice.',
+    );
+    vault.workspace.writeText(
+      'matters/m-83b-modal/equity.md',
+      [
+        'Restricted Stock Purchase Agreement (equity grant). Grant Date: 2026-06-01.',
+        'An 83(b) election must be filed with the IRS within 30 days of the Grant Date.',
+      ].join('\n'),
+    );
+    vault.workspace.writeText(
+      'matters/m-83b-modal/insurance.md',
+      'Homeowners and $1,000,000 Personal Umbrella Policy Declarations Page. Personal Liability Limit: $500,000. Policy Expiration Date: 2027-03-15.',
+    );
+    vault.workspace.writeText(
+      'matters/m-83b-modal/estate.md',
+      [
+        '- [x] Executed Revocable Living Trust and Last Will',
+        '- [x] Executed Durable Financial Power of Attorney',
+        '- [x] Executed Advance Healthcare Directive',
+        '- [x] Verified Beneficiary Designations',
+      ].join('\n'),
+    );
+
+    expect(
+      hasAffirmative83bFilingEvidence('An 83(b) election must be filed with the IRS within 30 days of the Grant Date.'),
+    ).toBe(false);
+    expect(hasAffirmative83bFilingEvidence('Purchaser is responsible for filing an 83(b) election.')).toBe(false);
+    expect(hasAffirmative83bFilingEvidence('An 83(b) election may be filed or shall be filed by Recipient.')).toBe(false);
+    expect(hasAffirmative83bFilingEvidence('An 83(b) election is to be filed by Employee.')).toBe(false);
+
+    const view = await vault.runner.run({
+      processId: 'audit.personal',
+      matterId: 'm-83b-modal',
+    });
+
+    expect(view.run.status).toBe('awaiting_approval');
+    expect(view.run.gate?.status).toBe('pending');
+    const empFinding = view.run.matrix!.findings.find(f => f.verifierId === 'verify-pers-employment-equity')!;
+    expect(empFinding.status).toBe('fail');
+    expect(empFinding.severity).toBe('critical');
+    expect(empFinding.title).toContain('URGENT');
+    expect(view.acts.some(a => a.kind === 'section_83b_filing_checklist')).toBe(true);
+  });
+
+  test('1b. audit.personal (L3): a timely filed 2024 grant NEVER clears an unfiled 2026 grant (separate files or same file)', async () => {
+    const vault = createIsolatedVault({
+      id: 'neg-pers-83b-multi',
+      name: 'Personal L3 Multi-Grant',
+      kind: 'personal',
+      principal: 'Morgan Synthetic',
+      actorName: 'Morgan Synthetic',
+      actorRole: 'Owner',
+      autonomyCeiling: 'L3',
+    });
+
+    const seedCleanSupport = (matterId: string) => {
+      vault.workspace.writeText(
+        `matters/${matterId}/matter.md`,
+        `---\ntitle: ${matterId}\nlocality: standard\ninteraction_mode: working\n---\n`,
+      );
+      vault.workspace.writeText(
+        `matters/${matterId}/lease.md`,
+        'Residential Lease Agreement between Landlord and Tenant. Lease End Date: 2027-06-30 with 30 days prior written notice.',
+      );
+      vault.workspace.writeText(
+        `matters/${matterId}/insurance.md`,
+        'Homeowners and $1,000,000 Personal Umbrella Policy Declarations Page. Personal Liability Limit: $500,000. Policy Expiration Date: 2027-03-15.',
+      );
+      vault.workspace.writeText(
+        `matters/${matterId}/estate.md`,
+        [
+          '- [x] Executed Last Will',
+          '- [x] Executed Durable Financial Power of Attorney',
+          '- [x] Executed Advance Healthcare Directive',
+          '- [x] Verified Beneficiary Designations',
+        ].join('\n'),
+      );
+    };
+
+    // Case A: Two separate grant files
+    seedCleanSupport('m-two-files');
+    vault.workspace.writeText(
+      'matters/m-two-files/grant-2024.md',
+      'Restricted Stock Grant 2024. Grant Date: 2024-03-01. IRC § 83(b) election timely filed with IRS via certified mail on 2024-03-10.',
+    );
+    vault.workspace.writeText(
+      'matters/m-two-files/grant-2026.md',
+      'Restricted Stock Grant 2026. Grant Date: 2026-06-01. An 83(b) election may be filed within 30 days.',
+    );
+
+    const viewSeparate = await vault.runner.run({
+      processId: 'audit.personal',
+      matterId: 'm-two-files',
+    });
+    expect(viewSeparate.run.status).toBe('awaiting_approval');
+    expect(viewSeparate.run.gate?.status).toBe('pending');
+    const empSeparate = viewSeparate.run.matrix!.findings.find(f => f.verifierId === 'verify-pers-employment-equity')!;
+    expect(empSeparate.status).toBe('fail');
+    expect(empSeparate.summary).toContain('grant-2026.md');
+    expect(viewSeparate.acts.some(a => a.kind === 'section_83b_filing_checklist')).toBe(true);
+
+    // Case B: Two grants inside one single equity file
+    seedCleanSupport('m-one-file');
+    vault.workspace.writeText(
+      'matters/m-one-file/equity.md',
+      [
+        '## 2024 Grant',
+        'Restricted Stock Grant. Grant Date: 2024-03-01. IRC § 83(b) election timely filed with IRS via certified mail on 2024-03-10.',
+        '',
+        '## 2026 Grant',
+        'Restricted Stock Grant. Grant Date: 2026-06-01. Purchaser is responsible for filing an 83(b) election.',
+      ].join('\n'),
+    );
+
+    const viewCombined = await vault.runner.run({
+      processId: 'audit.personal',
+      matterId: 'm-one-file',
+    });
+    expect(viewCombined.run.status).toBe('awaiting_approval');
+    const empCombined = viewCombined.run.matrix!.findings.find(f => f.verifierId === 'verify-pers-employment-equity')!;
+    expect(empCombined.status).toBe('fail');
+    expect(empCombined.summary).toContain('2026-06-01');
+  });
+
+  test('2. audit.company (L3): negated & blank-template corporate records NEVER false-pass or auto-execute, and bare mentions warn instead of claiming verified', async () => {
+    const vault = createIsolatedVault({
+      id: 'neg-co-l3',
+      name: 'Negated Corp L3',
+      kind: 'company',
+      principal: 'Negated Synthetic Corp.',
+      actorName: 'Avery Synthetic',
+      actorRole: 'General Counsel',
+      autonomyCeiling: 'L3',
+    });
+
+    // Exact QA Repro 2
+    vault.workspace.writeText(
+      'matters/m-negated-co/matter.md',
+      '---\ntitle: Negated Company Audit\nlocality: standard\ninteraction_mode: working\n---\n',
+    );
+    vault.workspace.writeText(
+      'matters/m-negated-co/gov.md',
+      'Certificate of Incorporation: not located. No bylaws were ever adopted. No board minutes exist. We have no cap table.',
+    );
+    vault.workspace.writeText(
+      'matters/m-negated-co/ip.md',
+      'Template PIIA (blank form): Employee hereby assigns all inventions. Nobody has executed this form yet.',
+    );
+    vault.workspace.writeText(
+      'matters/m-negated-co/com.md',
+      'Vendor agreement. Governing law: Delaware.',
+    );
+    vault.workspace.writeText(
+      'matters/m-negated-co/priv.md',
+      'We have not entered into a data processing agreement with any subprocessor. Our breach plan targets 72 hours.',
+    );
+
+    const view = await vault.runner.run({
+      processId: 'audit.company',
+      matterId: 'm-negated-co',
+    });
+
+    expect(view.run.status).toBe('awaiting_approval');
+    expect(view.run.gate?.status).toBe('pending');
+    expect(view.run.matrix!.summary.passed).toBe(0);
+    for (const f of view.run.matrix!.findings) {
+      expect(f.status).not.toBe('pass');
+      expect(f.summary.toLowerCase()).not.toContain('verified');
+    }
+    expect(view.run.matrix!.findings.find(f => f.verifierId === 'verify-co-governance-hygiene')?.status).toBe('fail');
+    expect(view.run.matrix!.findings.find(f => f.verifierId === 'verify-co-piia-ip-chain')?.status).toBe('fail');
+    expect(view.run.matrix!.findings.find(f => f.verifierId === 'verify-co-commercial-contracts')?.status).toBe('warn');
+    expect(view.run.matrix!.findings.find(f => f.verifierId === 'verify-co-privacy-dpa')?.status).toBe('fail');
+
+    // Bare mentions without affirmative execution evidence must return warn (not pass)
+    vault.workspace.writeText(
+      'matters/m-mentions-only/matter.md',
+      '---\ntitle: Mentions Only Audit\nlocality: standard\ninteraction_mode: working\n---\n',
+    );
+    vault.workspace.writeText(
+      'matters/m-mentions-only/gov.md',
+      'Certificate of Incorporation. Bylaws. Board minutes. Cap table.',
+    );
+    vault.workspace.writeText(
+      'matters/m-mentions-only/ip.md',
+      'PIIA form text: Employee hereby assigns all inventions.',
+    );
+    vault.workspace.writeText(
+      'matters/m-mentions-only/com.md',
+      'Customer SaaS agreement. Governing law: Delaware.',
+    );
+    vault.workspace.writeText(
+      'matters/m-mentions-only/priv.md',
+      'Data processing agreement notes. Subprocessors listed internally. Our breach plan targets 72 hours.',
+    );
+
+    const mentionView = await vault.runner.run({
+      processId: 'audit.company',
+      matterId: 'm-mentions-only',
+    });
+    expect(mentionView.run.status).toBe('awaiting_approval');
+    expect(mentionView.run.matrix!.summary.passed).toBe(0);
+    for (const f of mentionView.run.matrix!.findings) {
+      expect(f.status).not.toBe('pass');
+      expect(f.summary.toLowerCase()).not.toContain('verified');
+    }
+  });
+
+  test('3. Renewal opt-out notice window binds strictly to renewal/expiration sentence, supports "word (N) days", and flags conflicts / missing windows', async () => {
+    // Repro A: Residential Lease with 2-day entry notice before 60-day renewal notice
+    const leaseText =
+      'Landlord may enter the premises on 2 days notice.\nLease End Date: 2027-06-30. The lease renews automatically unless Tenant gives sixty (60) days prior written notice of non-renewal.';
+    const leaseWin = extractNoticeWindow(leaseText, 60);
+    expect(leaseWin.days).toBe(60);
+    expect(leaseWin.matched).toBe(true);
+    expect(leaseWin.needsReview).toBe(false);
+
+    const persVault = createIsolatedVault({
+      id: 'neg-lease-clock',
+      name: 'Personal Lease Clock Vault',
+      kind: 'personal',
+      principal: 'Taylor Synthetic',
+      actorName: 'Taylor Synthetic',
+      actorRole: 'Owner',
+      autonomyCeiling: 'L2',
+    });
+    persVault.workspace.writeText('matters/m-lease-notice/matter.md', '---\ntitle: Lease Notice\n---\n');
+    persVault.workspace.writeText('matters/m-lease-notice/lease.md', leaseText);
+    await persVault.runner.run({ processId: 'audit.personal', matterId: 'm-lease-notice' });
+    const leaseClock = persVault.kernel
+      .listClocks({ matterId: 'm-lease-notice' })
+      .find(c => c.metadata?.['clockRuleId'] === 'clk-pers-lease-opt-out');
+    expect(leaseClock?.computedDeadline).toBe('2027-05-01');
+
+    // Repro B: MSA with 10-day breach cure notice before ninety (90) days renewal notice
+    const msaText =
+      'Either party may cure a breach on 10 days written notice. Renewal Date: 2027-08-31. The agreement automatically renews unless ninety (90) days prior written notice is delivered. Aggregate liability is capped at 12 months of fees. Governing Law: Delaware.';
+    const msaWin = extractNoticeWindow(msaText, 30);
+    expect(msaWin.days).toBe(90);
+    expect(msaWin.matched).toBe(true);
+    expect(msaWin.needsReview).toBe(false);
+
+    const coVault = createIsolatedVault({
+      id: 'neg-msa-clock',
+      name: 'Company MSA Clock Vault',
+      kind: 'company',
+      principal: 'Meridian Synthetic',
+      actorName: 'GC Synthetic',
+      actorRole: 'General Counsel',
+      autonomyCeiling: 'L2',
+    });
+    coVault.workspace.writeText('matters/m-msa-notice/matter.md', '---\ntitle: MSA Notice\n---\n');
+    coVault.workspace.writeText('matters/m-msa-notice/msa.md', msaText);
+    await coVault.runner.run({ processId: 'audit.company', matterId: 'm-msa-notice' });
+    const msaClock = coVault.kernel
+      .listClocks({ matterId: 'm-msa-notice' })
+      .find(c => c.metadata?.['clockRuleId'] === 'clk-co-contract-renewal');
+    expect(msaClock?.computedDeadline).toBe('2027-06-02');
+
+    // Conflict: 30 days vs 90 days in renewal clauses -> selects 90 (earliest deadline) & flags needsReview
+    const conflictText =
+      'Renewal Date: 2027-08-31. Agreement automatically renews unless 30 days prior written notice is given. Non-renewal notice of at least ninety (90) days is required for enterprise tiers.';
+    const conflictWin = extractNoticeWindow(conflictText, 30);
+    expect(conflictWin.days).toBe(90);
+    expect(conflictWin.conflict).toBe(true);
+    expect(conflictWin.needsReview).toBe(true);
+
+    // No match -> flags needsReview
+    const missingWin = extractNoticeWindow('Renewal Date: 2027-08-31. Agreement automatically renews annually.', 30);
+    expect(missingWin.matched).toBe(false);
+    expect(missingWin.needsReview).toBe(true);
+  });
+
+  test('4. deal.commercial redline generator skips negated liability, never touches payment terms, uses match disambiguators, and comments-only on ambiguous clauses', () => {
+    // Repro A: Negated protective liability clause MUST NOT be rewritten
+    const pkgNegated = openDocx(
+      buildDocx({
+        blocks: [
+          { runs: ['In no event shall Customer have unlimited liability under this Agreement.'] },
+        ],
+      }),
+    );
+    const opsA = buildDeterministicRedlineOps(pkgNegated, 'Counsel');
+    expect(opsA.length).toBe(0);
+
+    // Repro B: Payment term 90 days + non-renewal 30 days MUST NOT touch payment term
+    const pkgPayment = openDocx(
+      buildDocx({
+        blocks: [
+          {
+            runs: [
+              'Customer shall pay invoices within 90 days of receipt. Either party may deliver a non-renewal notice 30 days before expiry.',
+            ],
+          },
+        ],
+      }),
+    );
+    const opsB = buildDeterministicRedlineOps(pkgPayment, 'Counsel');
+    expect(opsB.length).toBe(0);
+
+    // Disambiguation: "60 days" appears in BOTH payment clause AND renewal clause -> only renewal clause edited via match disambiguator
+    const pkgDisambig = openDocx(
+      buildDocx({
+        blocks: [
+          { runs: ['Section 3. Payment. Customer shall pay invoices within 60 days of receipt.'] },
+          { runs: ['Section 8. Renewal. Agreement automatically renews unless 60 days prior written notice is delivered.'] },
+        ],
+      }),
+    );
+    const opsC = buildDeterministicRedlineOps(pkgDisambig, 'Counsel');
+    expect(opsC.length).toBe(1);
+    expect(opsC[0]!.match).toBeDefined();
+    expect(opsC[0]!.match?.location).toBe('body[1]');
+    const appliedC = applyRedlines(pkgDisambig, opsC, { track: true, defaultAuthor: 'Counsel' });
+    expect(appliedC.applied.length).toBe(1);
+    expect(appliedC.skipped.length).toBe(0);
+    const viewsC = paragraphViews(openDocx(pkgDisambig.save()));
+    expect(viewsC[0]!.revised).toContain('within 60 days of receipt');
+    expect(viewsC[1]!.revised).toContain('thirty (30) days prior written notice');
+
+    // Ambiguous / carved-out liability clause -> comment-only (zero text mutation)
+    const pkgAmbig = openDocx(
+      buildDocx({
+        blocks: [
+          { runs: ['Liability caps do not apply to indemnification claims, which carry unlimited liability.'] },
+        ],
+      }),
+    );
+    const opsD = buildDeterministicRedlineOps(pkgAmbig, 'Counsel');
+    expect(opsD.length).toBe(1);
+    expect(opsD[0]!.current).toBe(opsD[0]!.proposed);
+    expect(opsD[0]!.comment).toBeTruthy();
+    const appliedD = applyRedlines(pkgAmbig, opsD, { track: true, defaultAuthor: 'Counsel' });
+    expect(appliedD.applied.length).toBe(1);
+    expect(appliedD.stats.regions).toBe(0);
+    expect(appliedD.stats.comments).toBe(1);
+    const extractedD = extractRedlines(openDocx(pkgAmbig.save()), 'ambig.docx');
+    expect(extractedD.changes.length).toBe(0);
+    expect(extractedD.comments.length).toBe(1);
+  });
+
+  test('5. verify-deal-brackets-and-qa warns (never passes) when mechanical QA did not run (qa: null or .pdf input)', async () => {
+    // Direct verifier check with qa: null
+    const verifier = COMMERCIAL_DEAL_LAWPACK.deterministicVerifiers.find(v => v.id === 'verify-deal-brackets-and-qa')!;
+    const out = await verifier.run({
+      runId: 'run-qa-null',
+      matterId: 'm-qa-null',
+      actor: {
+        id: 'actor:test',
+        name: 'Test Counsel',
+        kind: 'counsel',
+        capacity: 'Counsel',
+        delegatedAuthority: [],
+        conflictWalls: [],
+        createdAt: '2026-06-15T00:00:00.000Z',
+        updatedAt: '2026-06-15T00:00:00.000Z',
+      },
+      matterPolicy: {
+        matterId: 'm-qa-null',
+        title: 'QA Null Test',
+        stage: 'working',
+        locality: 'standard',
+        interactionMode: 'working',
+        counterparty: null,
+        privilegeTags: [],
+        conflictWalls: [],
+        legalHold: false,
+        source: 'matter_md',
+      },
+      facts: [
+        {
+          id: 'fact:deal:m-qa-null:analysis',
+          matterId: 'm-qa-null',
+          content: 'analysis',
+          data: {
+            telemetry: {
+              primaryPath: 'matters/m-qa-null/contract.pdf',
+              intake: {
+                agreementType: 'MSA',
+                verdict: 'GREEN',
+                disposition: 'OK',
+                selfServiceAllowed: true,
+                checksEvaluated: 5,
+                redTriggers: [],
+                yellowTriggers: [],
+                openBracketsCount: 0,
+                practiceRulesApplied: false,
+                practiceRulesCount: 0,
+                assessmentLimitations: [],
+              },
+              rounds: null,
+              restraint: null,
+              qa: null,
+              openBracketsTotal: 0,
+              openBracketSamples: [],
+            },
+          },
+          sourceRef: { kind: 'workspace_file', uri: 'matters/m-qa-null/contract.pdf' },
+          sha256: '0'.repeat(64),
+          epistemicStatus: 'verified_record',
+          asOf: '2026-06-15T00:00:00.000Z',
+          privilegeTags: [],
+          legalHold: false,
+          createdAt: '2026-06-15T00:00:00.000Z',
+          updatedAt: '2026-06-15T00:00:00.000Z',
+        },
+      ],
+      norms: [],
+      clocks: [],
+      workspace: null as never,
+      now: new Date('2026-06-15T00:00:00.000Z'),
+    });
+    expect(out.passed).toBe(false);
+    expect(out.status).toBe('warn');
+    expect(out.summary).toContain('did not run');
+    expect(out.summary).not.toContain('0 mechanical QA errors');
+
+    // End-to-end .pdf deal in L3 vault: QA verifier warns and blocks L3 auto-execution
+    const pdfVault = createIsolatedVault({
+      id: 'neg-deal-pdf-l3',
+      name: 'Client PDF L3 Vault',
+      kind: 'client',
+      principal: 'PDF Synthetic LLC',
+      actorName: 'Casey Synthetic',
+      actorRole: 'Commercial Counsel',
+      autonomyCeiling: 'L3',
+    });
+    pdfVault.workspace.writeText(
+      'matters/m-pdf-deal/matter.md',
+      '---\ntitle: PDF MSA\nlocality: standard\ninteraction_mode: working\n---\n',
+    );
+    const pdfStream =
+      'BT /F1 12 Tf 72 720 Td (Aggregate liability shall not exceed 12 months of fees.) Tj 0 -20 Td (Expiration Date: 2027-07-01 with 30 days prior written notice.) Tj 0 -20 Td (Governing Law: Delaware.) Tj ET';
+    pdfVault.workspace.writeBytesExclusive('matters/m-pdf-deal/contract.pdf', buildMinimalSyntheticPdf(pdfStream));
+
+    const pdfRun = await pdfVault.runner.run({
+      processId: 'deal.commercial',
+      matterId: 'm-pdf-deal',
+    });
+    expect(pdfRun.run.status).toBe('awaiting_approval');
+    const qaFinding = pdfRun.run.matrix!.findings.find(f => f.verifierId === 'verify-deal-brackets-and-qa')!;
+    expect(qaFinding.status).toBe('warn');
+    expect(qaFinding.summary).toContain('did not run');
+  });
+
+  test('6. ProcessRunner.run() enforces supportedVaultKinds across company, client, and personal vaults', async () => {
+    const co = createIsolatedVault({
+      id: 'vk-co',
+      name: 'Company Vault',
+      kind: 'company',
+      principal: 'Co',
+      actorName: 'Co GC',
+      actorRole: 'GC',
+    });
+    const cl = createIsolatedVault({
+      id: 'vk-cl',
+      name: 'Client Vault',
+      kind: 'client',
+      principal: 'Client',
+      actorName: 'Client Counsel',
+      actorRole: 'Counsel',
+    });
+    const pe = createIsolatedVault({
+      id: 'vk-pe',
+      name: 'Personal Vault',
+      kind: 'personal',
+      principal: 'Person',
+      actorName: 'Person',
+      actorRole: 'Owner',
+    });
+
+    co.workspace.writeText('matters/m1/matter.md', '---\ntitle: M1\n---\n');
+    cl.workspace.writeText('matters/m1/matter.md', '---\ntitle: M1\n---\n');
+    pe.workspace.writeText('matters/m1/matter.md', '---\ntitle: M1\n---\n');
+
+    await expect(cl.runner.run({ processId: 'audit.personal', matterId: 'm1' })).rejects.toThrow(
+      /not supported in "client" vault/i,
+    );
+    await expect(co.runner.run({ processId: 'audit.personal', matterId: 'm1' })).rejects.toThrow(
+      /not supported in "company" vault/i,
+    );
+    await expect(pe.runner.run({ processId: 'audit.company', matterId: 'm1' })).rejects.toThrow(
+      /not supported in "personal" vault/i,
+    );
+    await expect(cl.runner.run({ processId: 'audit.company', matterId: 'm1' })).rejects.toThrow(
+      /not supported in "client" vault/i,
+    );
+    await expect(pe.runner.run({ processId: 'deal.commercial', matterId: 'm1' })).rejects.toThrow(
+      /not supported in "personal" vault/i,
+    );
+  });
+
+  test('7. Common date formats ("March 1, 2027", "03/01/2027", "1 March 2027") produce Clocks and auto-renewal is checked PER CONTRACT', async () => {
+    expect(parseDateToIso('March 1, 2027')).toBe('2027-03-01');
+    expect(parseDateToIso('Mar. 1st, 2027')).toBe('2027-03-01');
+    expect(parseDateToIso('1 March 2027')).toBe('2027-03-01');
+    expect(parseDateToIso('03/01/2027')).toBe('2027-03-01');
+    expect(parseDateToIso('February 30, 2027')).toBeNull();
+
+    const coVault = createIsolatedVault({
+      id: 'neg-dates-co',
+      name: 'Dates & Per-Contract Vault',
+      kind: 'company',
+      principal: 'Dates Synthetic Inc.',
+      actorName: 'GC Synthetic',
+      actorRole: 'General Counsel',
+      autonomyCeiling: 'L3',
+    });
+
+    // Contract A (ISO) + Contract B ("automatically renews on March 1, 2027") -> BOTH get Clocks!
+    coVault.workspace.writeText('matters/m-dates-ok/matter.md', '---\ntitle: Multi-Format Dates\n---\n');
+    coVault.workspace.writeText(
+      'matters/m-dates-ok/contract-a.md',
+      'Vendor MSA. Aggregate liability capped at 12 months of fees. Expiration Date: 2027-12-31 with 30 days prior written notice.',
+    );
+    coVault.workspace.writeText(
+      'matters/m-dates-ok/contract-b.md',
+      'Customer SaaS Agreement. Aggregate liability capped at 12 months of fees. This Agreement automatically renews on March 1, 2027 unless 30 days prior written notice is delivered.',
+    );
+
+    const okRun = await coVault.runner.run({ processId: 'audit.company', matterId: 'm-dates-ok' });
+    const okClocks = coVault.kernel.listClocks({ matterId: 'm-dates-ok' });
+    expect(okClocks.some(c => c.computedDeadline === '2027-12-01')).toBe(true);
+    expect(okClocks.some(c => c.computedDeadline === '2027-01-30')).toBe(true); // March 1, 2027 - 30d
+    expect(okRun.run.matrix!.findings.find(f => f.verifierId === 'verify-co-commercial-contracts')?.status).toBe('pass');
+
+    // Contract A has a Clock, Contract C auto-renews with NO parseable date -> per-contract check FAILS citing contract-c.md!
+    coVault.workspace.writeText('matters/m-dates-missing/matter.md', '---\ntitle: Per-Contract Missing Date\n---\n');
+    coVault.workspace.writeText(
+      'matters/m-dates-missing/contract-a.md',
+      'Vendor MSA. Aggregate liability capped at 12 months of fees. Expiration Date: 2027-12-31 with 30 days prior written notice.',
+    );
+    coVault.workspace.writeText(
+      'matters/m-dates-missing/contract-c.md',
+      'Supplier Agreement. Aggregate liability capped at 12 months of fees. This Agreement automatically renews each year unless 30 days prior written notice is given.',
+    );
+
+    const missRun = await coVault.runner.run({ processId: 'audit.company', matterId: 'm-dates-missing' });
+    const comFinding = missRun.run.matrix!.findings.find(f => f.verifierId === 'verify-co-commercial-contracts')!;
+    expect(comFinding.status).toBe('fail');
+    expect(comFinding.summary).toContain('contract-c.md');
   });
 });

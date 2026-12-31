@@ -2,6 +2,7 @@ import { describe, expect, test } from 'bun:test';
 import {
   computeAutonomyReadiness,
   formatGatePauseReason,
+  isProcessSupportedForVault,
   isTextEditableArtifact,
   sortProcessesForVault,
 } from './ProcessProofPanel';
@@ -123,5 +124,21 @@ describe('ProcessProofPanel helpers', () => {
     expect(formatGatePauseReason('evidence_drifted')).toContain('drift');
     expect(formatGatePauseReason('autonomy_ceiling_below_L3')).toContain('L3');
     expect(formatGatePauseReason('incomplete_evidence')).toContain('evidence');
+  });
+
+  test('isProcessSupportedForVault enforces supportedVaultKinds for Run button gating', () => {
+    const byId = new Map(SAMPLE_PROCESSES.map(p => [p.processId, p]));
+    expect(isProcessSupportedForVault(byId.get('audit.company'), 'company')).toBe(true);
+    expect(isProcessSupportedForVault(byId.get('audit.company'), 'client')).toBe(false);
+    expect(isProcessSupportedForVault(byId.get('audit.company'), 'personal')).toBe(false);
+
+    expect(isProcessSupportedForVault(byId.get('deal.commercial'), 'company')).toBe(true);
+    expect(isProcessSupportedForVault(byId.get('deal.commercial'), 'client')).toBe(true);
+    expect(isProcessSupportedForVault(byId.get('deal.commercial'), 'personal')).toBe(false);
+
+    expect(isProcessSupportedForVault(byId.get('audit.personal'), 'personal')).toBe(true);
+    expect(isProcessSupportedForVault(byId.get('audit.personal'), 'company')).toBe(false);
+    expect(isProcessSupportedForVault(byId.get('audit.personal'), 'client')).toBe(false);
+    expect(isProcessSupportedForVault(null, 'personal')).toBe(false);
   });
 });

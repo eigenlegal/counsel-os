@@ -770,5 +770,18 @@ describe('CLI <-> Daemon Compiled Process parity (`counsel-os run` & `counsel-os
     expect(view.run.processId).toBe('audit.company');
     expect(view.run.status).toBe('awaiting_approval');
     expect(view.run.matrix.findings.length).toBe(4);
+
+    // CLI rejects processes whose supportedVaultKinds exclude the active vault kind (company != personal)
+    await expect(
+      captureCli([
+        'run',
+        'audit.personal',
+        '--vault',
+        'synth-vault',
+        '--matter',
+        'm-cli-parity',
+        '--json',
+      ]),
+    ).rejects.toThrow(/not supported in "company" vault/i);
   });
 });

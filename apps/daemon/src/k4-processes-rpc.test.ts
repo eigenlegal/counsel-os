@@ -204,5 +204,27 @@ describe('Daemon K4 Compiled Processes RPC (audit.company, deal.commercial, audi
     expect(coRate.ok).toBe(true);
     expect(coRate.result!.disengagements).toBe(0);
     expect(coRate.result!.per100Runs).toBe(0);
+
+    // 5. Verify process.run enforces supportedVaultKinds over RPC
+    const badClientPersonal = await rpc(client.daemon, 'process.run', {
+      processId: 'audit.personal',
+      matterId: clMatter.id,
+    });
+    expect(badClientPersonal.ok).toBe(false);
+    expect(badClientPersonal.message).toMatch(/not supported in "client" vault/i);
+
+    const badPersonalCompany = await rpc(personal.daemon, 'process.run', {
+      processId: 'audit.company',
+      matterId: peMatter.id,
+    });
+    expect(badPersonalCompany.ok).toBe(false);
+    expect(badPersonalCompany.message).toMatch(/not supported in "personal" vault/i);
+
+    const badPersonalDeal = await rpc(personal.daemon, 'process.run', {
+      processId: 'deal.commercial',
+      matterId: peMatter.id,
+    });
+    expect(badPersonalDeal.ok).toBe(false);
+    expect(badPersonalDeal.message).toMatch(/not supported in "personal" vault/i);
   });
 });

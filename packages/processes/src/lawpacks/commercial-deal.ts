@@ -4,11 +4,12 @@ import {
   applyRedlines,
   checkDocx,
   checkText,
+  modelOf,
   openDocx,
-  paragraphViews,
   scanDocxBrackets,
   scanTextBrackets,
   type CheckReport,
+  type MatchSpec,
   type RedlineItem,
   type RestraintReport,
 } from '@counsel-os/documents';
@@ -24,8 +25,8 @@ import type { LawPack } from '../lawpack';
 import {
   addDaysIso,
   addYearsIso,
-  extractLabeledIsoDates,
-  extractNoticeWindowDays,
+  extractLabeledDates,
+  extractNoticeWindow,
   factFileLabel,
   normIdsByCitation,
   safeSlug,
@@ -69,6 +70,7 @@ interface DealTelemetryPayload {
     total: number;
     findings: CheckReport['findings'];
   } | null;
+  qaSkippedReason?: string;
   openBracketsTotal: number;
   openBracketSamples: string[];
 }
@@ -126,7 +128,67 @@ function extractNetPaymentDays(text: string): number | null {
   return Number.isInteger(n) && n >= 1 && n <= 180 ? n : null;
 }
 
-function buildDeterministicRedlineOps(
+interface SentenceSpan {
+  text: string;
+  start: number;
+  end: number;
+}
+
+function sentenceSpansInParagraph(paraText: string): SentenceSpan[] {
+  const spans: SentenceSpan[] = [];
+  const boundaryRe = /(?<=[.!?])\s+(?=[A-Z0-9(\["'])/g;
+  let last = 0;
+  let m: RegExpExecArray | null;
+  while ((m = boundaryRe.exec(paraText)) !== null) {
+    const segEnd = m.index;
+    const raw = paraText.slice(last, segEnd);
+    if (raw.trim().length > 0) {
+      spans.push({ text: raw, start: last, end: segEnd });
+    }
+    last = m.index + m[0].length;
+  }
+  const tail = paraText.slice(last);
+  if (tail.trim().length > 0) {
+    spans.push({ text: tail, start: last, end: paraText.length });
+  }
+  return spans;
+}
+
+function buildMatchSpec(location: string, paraText: string, absStart: number, absEnd: number): MatchSpec {
+  const before = paraText.slice(Math.max(0, absStart - 28), absStart);
+  const after = paraText.slice(absEnd, Math.min(paraText.length, absEnd + 28));
+  return {
+    location,
+    ...(before ? { before } : {}),
+    ...(after ? { after } : {}),
+  };
+}
+
+const REDLINE_NEGATED_LIABILITY_RE =
+  /\b(?:in\s+no\s+event|under\s+no\s+circumstances|shall\s+not\s+(?:have|be\s+subject\s+to|incur|assume)|will\s+not\s+(?:have|be\s+subject\s+to|incur|assume)|does\s+not\s+(?:have|incur|assume)|never\s+(?:have|incur|assume)|neither\s+party\s+(?:shall|will)\s+(?:have|incur|assume)|no\s+unlimited\s+liability|no\s+uncapped\s+liability|excluding\s+unlimited|not\s+(?:unlimited|uncapped))\b/i;
+
+const REDLINE_DIRECT_LIABILITY_RE =
+  /\b(?:assumes?|accepts?|shall\s+have|will\s+have|has|bears?|is\s+subject\s+to|subject\s+to)\s+(?:unlimited|uncapped)\s+liability\b/i;
+
+const REDLINE_LIABILITY_CARVEOUT_RE =
+  /\b(?:except|carve-?out|indemnif|gross\s+negligence|willful\s+misconduct|fraud|breach\s+of\s+confidentiality|data\s+breach|ip\s+infringement|supercap)\b/i;
+
+const REDLINE_RENEWAL_SENTENCE_RE =
+  /\b(?:auto(?:matically)?[\s-]*renew\w*|renews?\s+automatically|non-?renewal|opt-?out|not\s+to\s+renew|expiration\s+date|renewal\s+date)\b/i;
+
+const REDLINE_AMBIGUOUS_PAYMENT_OR_CURE_RE =
+  /\b(?:invoice|payment|pay\s+(?:all\s+)?(?:undisputed\s+)?(?:invoices?|fees?)\s+within|cure\s+(?:a\s+|any\s+)?breach)\b/i;
+
+const REDLINE_LONG_NOTICE_FORWARD_RE =
+  /\b((?:sixty|ninety|one\s+hundred\s+(?:and\s+)?twenty|one\s+hundred\s+(?:and\s+)?eighty)\s*(?:\(\s*\d{2,3}\s*\)\s*)?(?:calendar\s+|business\s+)?days?|(?:6\d|7\d|8\d|9\d|1\d\d)\s*(?:\(\s*\d{2,3}\s*\)\s*)?(?:calendar\s+|business\s+)?days?)(?=(?:'|\s)?\s+(?:prior\s+|advance\s+)?(?:written\s+)?(?:notice|opt-?out|non-?renewal|before\s+(?:the\s+)?(?:expiration|expiry|renewal)|prior\s+to\s+(?:the\s+)?(?:expiration|expiry|renewal)))/gi;
+
+const REDLINE_LONG_NOTICE_REVERSE_RE =
+  /(?:non-?renewal\s+notice|opt-?out\s+notice|notice\s+of\s+non-?renewal)\s+(?:of\s+|at\s+least\s+)?((?:sixty|ninety|one\s+hundred\s+(?:and\s+)?twenty|one\s+hundred\s+(?:and\s+)?eighty)\s*(?:\(\s*\d{2,3}\s*\)\s*)?(?:calendar\s+|business\s+)?days?|(?:6\d|7\d|8\d|9\d|1\d\d)\s*(?:\(\s*\d{2,3}\s*\)\s*)?(?:calendar\s+|business\s+)?days?)/gi;
+
+const REDLINE_NEGATED_RESIDUAL_RE =
+  /\b(?:no\s+residual|neither\s+party\s+grants?\s+residual|not\s+(?:grant|retain|use)\s+(?:any\s+)?residual|without\s+(?:any\s+)?residual|prohibit(?:s|ed)?\s+residual|excludes?\s+residual)\b/i;
+
+export function buildDeterministicRedlineOps(
   pkg: ReturnType<typeof openDocx>,
   actorName: string,
   inputs?: Record<string, unknown>,
@@ -148,52 +210,150 @@ function buildDeterministicRedlineOps(
           proposed: String(rec['proposed']),
           comment: typeof rec['comment'] === 'string' ? rec['comment'] : undefined,
           author: typeof rec['author'] === 'string' ? rec['author'] : actorName,
+          ...(rec['match'] && typeof rec['match'] === 'object' ? { match: rec['match'] as MatchSpec } : {}),
         });
       }
     }
     if (validated.length > 0) return validated;
   }
 
-  // 2. Otherwise synthesize surgical, high-precision OOXML tracked changes for known commercial red flags.
-  const views = paragraphViews(pkg);
+  // 2. Synthesize surgical, sentence-scoped, disambiguated OOXML tracked changes (or comment-only flags when unclear).
+  const model = modelOf(pkg);
   const ops: RedlineItem[] = [];
-  const seenTargets = new Set<string>();
+  const seenKeys = new Set<string>();
 
-  const addOp = (current: string, proposed: string, comment: string) => {
-    if (!current || current === proposed || seenTargets.has(current)) return;
-    seenTargets.add(current);
-    ops.push({ current, proposed, comment, author: actorName });
+  const addOp = (
+    location: string,
+    paraText: string,
+    absStart: number,
+    absEnd: number,
+    current: string,
+    proposed: string,
+    comment: string,
+  ) => {
+    if (!current) return;
+    if (current === proposed && !comment) return;
+    const key = `${location}:${absStart}:${absEnd}`;
+    if (seenKeys.has(key)) return;
+    seenKeys.add(key);
+    ops.push({
+      current,
+      proposed,
+      comment,
+      author: actorName,
+      match: buildMatchSpec(location, paraText, absStart, absEnd),
+    });
   };
 
-  for (const v of views) {
-    const text = v.revised;
-    if (!text) continue;
+  for (const para of model.paragraphs) {
+    const paraText = para.runs
+      .filter(r => r.change?.kind !== 'del')
+      .map(r => r.text)
+      .join('');
+    if (!paraText.trim()) continue;
 
-    const uncapMatch = /\b(?:unlimited\s+liability|uncapped\s+liability)\b/i.exec(text);
-    if (uncapMatch) {
-      addOp(
-        uncapMatch[0],
-        'liability capped at twelve (12) months of fees paid or payable',
-        'DEAL-COM-01: Replace uncapped general liability with standard 12-month fee cap.',
-      );
-    }
+    for (const span of sentenceSpansInParagraph(paraText)) {
+      const sentence = span.text;
 
-    const longAutoMatch = /\b(?:ninety\s*\(90\)\s*days|90\s+days|sixty\s*\(60\)\s*days|60\s+days)\b/i.exec(text);
-    if (longAutoMatch && /\b(?:auto(?:matically)?[\s-]*renew|non-renewal|opt-out)\b/i.test(text)) {
-      addOp(
-        longAutoMatch[0],
-        'thirty (30) days',
-        'DEAL-COM-01: Shorten auto-renewal opt-out notice window to standard 30 days.',
-      );
-    }
+      // 2a. Unlimited / uncapped liability — NEVER redline protective negations ("In no event shall Customer have unlimited liability")
+      const uncapRe = /\b(?:unlimited\s+liability|uncapped\s+liability)\b/gi;
+      let uncapMatch: RegExpExecArray | null;
+      while ((uncapMatch = uncapRe.exec(sentence)) !== null) {
+        if (REDLINE_NEGATED_LIABILITY_RE.test(sentence)) continue;
+        const absStart = span.start + uncapMatch.index;
+        const absEnd = absStart + uncapMatch[0].length;
+        const isDirect = REDLINE_DIRECT_LIABILITY_RE.test(sentence) && !REDLINE_LIABILITY_CARVEOUT_RE.test(sentence);
+        if (isDirect) {
+          addOp(
+            para.location,
+            paraText,
+            absStart,
+            absEnd,
+            uncapMatch[0],
+            'liability capped at twelve (12) months of fees paid or payable',
+            'DEAL-COM-01: Replace uncapped general liability with standard 12-month fee cap.',
+          );
+        } else {
+          // Ambiguous or carve-out liability clause: attach margin comment only (zero text mutation)
+          addOp(
+            para.location,
+            paraText,
+            absStart,
+            absEnd,
+            uncapMatch[0],
+            uncapMatch[0],
+            'DEAL-COM-01: Review uncapped/unlimited liability phrasing — clause context is ambiguous or carved out; manual counsel redline required.',
+          );
+        }
+      }
 
-    const residualMatch = /\b(?:residual\s+knowledge|unaided\s+memory)\b/i.exec(text);
-    if (residualMatch && !/\bno\s+residual|neither\s+party\s+grants\s+residual\b/i.test(text)) {
-      addOp(
-        residualMatch[0],
-        'no residual knowledge or unaided memory license',
-        'DEAL-COM-01: Remove unaided memory / residual knowledge IP carve-out.',
-      );
+      // 2b. Auto-renewal long opt-out window — strictly bound to renewal/non-renewal sentence & notice phrase
+      if (REDLINE_RENEWAL_SENTENCE_RE.test(sentence)) {
+        const isAmbiguous = REDLINE_AMBIGUOUS_PAYMENT_OR_CURE_RE.test(sentence);
+        const collectMatches = (re: RegExp) => {
+          re.lastIndex = 0;
+          let m: RegExpExecArray | null;
+          while ((m = re.exec(sentence)) !== null) {
+            const target = m[1];
+            if (!target) continue;
+            const relIdx = m.index + m[0].indexOf(target);
+            const absStart = span.start + relIdx;
+            const absEnd = absStart + target.length;
+            if (isAmbiguous) {
+              addOp(
+                para.location,
+                paraText,
+                absStart,
+                absEnd,
+                target,
+                target,
+                'DEAL-COM-01: Long notice window appears in a mixed renewal/payment/cure sentence — confirm manually before shortening.',
+              );
+            } else {
+              addOp(
+                para.location,
+                paraText,
+                absStart,
+                absEnd,
+                target,
+                'thirty (30) days',
+                'DEAL-COM-01: Shorten auto-renewal opt-out notice window to standard 30 days.',
+              );
+            }
+          }
+        };
+        collectMatches(REDLINE_LONG_NOTICE_FORWARD_RE);
+        collectMatches(REDLINE_LONG_NOTICE_REVERSE_RE);
+      }
+
+      // 2c. Residual knowledge / unaided memory — skip protective negations; comment-only if context unclear
+      const residualMatch = /\b(?:residual\s+knowledge|unaided\s+memory)\b/i.exec(sentence);
+      if (residualMatch && !REDLINE_NEGATED_RESIDUAL_RE.test(sentence)) {
+        const absStart = span.start + residualMatch.index;
+        const absEnd = absStart + residualMatch[0].length;
+        const isDirectGrant = /\b(?:retains?|grants?|may\s+use|entitled\s+to\s+use|free\s+to\s+use)\b/i.test(sentence);
+        if (isDirectGrant) {
+          addOp(
+            para.location,
+            paraText,
+            absStart,
+            absEnd,
+            residualMatch[0],
+            'no residual knowledge or unaided memory license',
+            'DEAL-COM-01: Remove unaided memory / residual knowledge IP carve-out.',
+          );
+        } else {
+          addOp(
+            para.location,
+            paraText,
+            absStart,
+            absEnd,
+            residualMatch[0],
+            residualMatch[0],
+            'DEAL-COM-01: Review residual knowledge / unaided memory reference — confirm whether to strike manually.',
+          );
+        }
+      }
     }
   }
 
@@ -310,12 +470,13 @@ export const COMMERCIAL_DEAL_LAWPACK: LawPack = {
         const seen = new Set<string>();
         for (const f of facts) {
           if (f.id.startsWith('fact:deal:')) continue;
-          const dates = extractLabeledIsoDates(
+          const dates = extractLabeledDates(
             f.content,
-            /(?:expiration\s*date|expires?\s*on|renewal\s*date|initial\s+term\s+ends?)\s*[:\-]?\s*(\d{4}-\d{2}-\d{2})/gi,
+            'expiration\\s*date|expires?\\s*on|renewal\\s*date|initial\\s+term\\s+ends?|term\\s+ends?\\s+on|auto(?:matically)?[\\s-]*renews?\\s+on|renews?\\s+automatically\\s+on',
           );
           if (dates.length === 0) continue;
-          const noticeDays = extractNoticeWindowDays(f.content, 30);
+          const notice = extractNoticeWindow(f.content, 30);
+          const noticeDays = notice.days;
           for (const exp of dates) {
             const deadline = addDaysIso(exp, -noticeDays);
             if (!deadline) continue;
@@ -331,9 +492,18 @@ export const COMMERCIAL_DEAL_LAWPACK: LawPack = {
               computedDeadline: deadline,
               consequenceSeverity: 'auto_renew',
               status: 'open',
-              description: `Compiled from ${f.sourceRef.uri} (expires ${exp}, notice window ${noticeDays} days).`,
+              description: `Compiled from ${f.sourceRef.uri} (expires ${exp}, notice window ${noticeDays} days)${notice.reason ? ` — ${notice.reason}` : ''}.`,
               sourceRef: f.sourceRef,
-              metadata: { expirationDate: exp, noticeDays, sourceFactId: f.id },
+              metadata: {
+                expirationDate: exp,
+                noticeDays,
+                noticeWindowMatched: notice.matched,
+                noticeWindowConflict: notice.conflict,
+                noticeWindowNeedsReview: notice.needsReview,
+                ...(notice.candidates.length > 0 ? { noticeWindowCandidates: notice.candidates } : {}),
+                ...(notice.reason ? { noticeWindowReason: notice.reason } : {}),
+                sourceFactId: f.id,
+              },
             });
           }
         }
@@ -356,9 +526,9 @@ export const COMMERCIAL_DEAL_LAWPACK: LawPack = {
           if (f.id.startsWith('fact:deal:')) continue;
           const survivalYears = extractConfidentialityYears(f.content);
           if (!survivalYears) continue;
-          const anchorDates = extractLabeledIsoDates(
+          const anchorDates = extractLabeledDates(
             f.content,
-            /(?:expiration\s*date|expires?\s*on|effective\s*date)\s*[:\-]?\s*(\d{4}-\d{2}-\d{2})/gi,
+            'expiration\\s*date|expires?\\s*on|effective\\s*date',
           );
           const anchor = anchorDates[0];
           if (!anchor) continue;
@@ -398,13 +568,13 @@ export const COMMERCIAL_DEAL_LAWPACK: LawPack = {
         const seen = new Set<string>();
         for (const f of facts) {
           if (f.id.startsWith('fact:deal:')) continue;
-          const explicitDue = extractLabeledIsoDates(
+          const explicitDue = extractLabeledDates(
             f.content,
-            /(?:payment\s+due\s+date|invoice\s+due\s+date)\s*[:\-]?\s*(\d{4}-\d{2}-\d{2})/gi,
+            'payment\\s+due\\s+date|invoice\\s+due\\s+date',
           );
-          const invoiceDates = extractLabeledIsoDates(
+          const invoiceDates = extractLabeledDates(
             f.content,
-            /(?:initial\s+invoice\s+date|invoice\s+date)\s*[:\-]?\s*(\d{4}-\d{2}-\d{2})/gi,
+            'initial\\s+invoice\\s+date|invoice\\s+date',
           );
           const netDays = extractNetPaymentDays(f.content);
           const computedDates = [...explicitDue];
@@ -551,6 +721,7 @@ export const COMMERCIAL_DEAL_LAWPACK: LawPack = {
           };
         }
 
+        const qaRun = telemetry.qa !== null;
         const qaErrors = telemetry.qa?.error ?? 0;
         const brackets = telemetry.openBracketsTotal;
         if (brackets > 0 || qaErrors > 0) {
@@ -567,6 +738,9 @@ export const COMMERCIAL_DEAL_LAWPACK: LawPack = {
               .map(f => f.message);
             issues.push(`${qaErrors} mechanical QA error(s): ${errMsgs.join('; ')}`);
           }
+          if (!qaRun) {
+            issues.push(`mechanical QA did not run (${telemetry.qaSkippedReason ?? 'QA unavailable'})`);
+          }
           return {
             passed: false,
             status: 'fail',
@@ -578,8 +752,30 @@ export const COMMERCIAL_DEAL_LAWPACK: LawPack = {
             evidence: {
               openBracketsTotal: brackets,
               openBracketSamples: telemetry.openBracketSamples,
-              qaErrorCount: qaErrors,
-              qaWarningCount: telemetry.qa?.warning ?? 0,
+              qaRun,
+              qaErrorCount: qaRun ? qaErrors : null,
+              qaWarningCount: qaRun ? telemetry.qa!.warning : null,
+              ...(telemetry.qaSkippedReason ? { qaSkippedReason: telemetry.qaSkippedReason } : {}),
+            },
+          };
+        }
+
+        if (!qaRun) {
+          const reason = telemetry.qaSkippedReason ?? 'mechanical QA was not executed for this file';
+          return {
+            passed: false,
+            status: 'warn',
+            severity: 'medium',
+            title: 'Mechanical Document QA Not Run',
+            summary: `${basename(telemetry.primaryPath)} has 0 unresolved brackets, but mechanical document QA did not run (${reason}) under DEAL-COM-02.`,
+            factIds,
+            normIds,
+            evidence: {
+              openBracketsTotal: 0,
+              qaRun: false,
+              qaErrorCount: null,
+              qaWarningCount: null,
+              qaSkippedReason: reason,
             },
           };
         }
@@ -594,8 +790,9 @@ export const COMMERCIAL_DEAL_LAWPACK: LawPack = {
           normIds,
           evidence: {
             openBracketsTotal: 0,
+            qaRun: true,
             qaErrorCount: 0,
-            qaWarningCount: telemetry.qa?.warning ?? 0,
+            qaWarningCount: telemetry.qa!.warning,
           },
         };
       },
@@ -717,12 +914,31 @@ export const COMMERCIAL_DEAL_LAWPACK: LawPack = {
         );
         const netPaymentDays = extractNetPaymentDays(corpus);
         const confidentialityYears = extractConfidentialityYears(corpus);
-        const hasRenewalOrTermClock = clocks.some(c => c.metadata?.['clockRuleId'] === 'clk-deal-renewal-opt-out');
+        const renewalClocks = clocks.filter(c => c.metadata?.['clockRuleId'] === 'clk-deal-renewal-opt-out');
+        const hasRenewalOrTermClock = renewalClocks.length > 0;
+        const missingAutoRenewDocs: string[] = [];
+        for (const f of docFacts) {
+          const hasAutoRenew = /\b(?:auto(?:matically)?[\s-]*renew\w*|renews?\s+automatically)\b/i.test(f.content);
+          if (hasAutoRenew && !renewalClocks.some(c => c.metadata?.['sourceFactId'] === f.id)) {
+            missingAutoRenewDocs.push(factFileLabel(f));
+          }
+        }
+        const noticeReviewWarnings = renewalClocks
+          .filter(c => c.metadata?.['noticeWindowNeedsReview'] === true)
+          .map(c =>
+            typeof c.metadata?.['noticeWindowReason'] === 'string'
+              ? c.metadata['noticeWindowReason']
+              : `Renewal notice window for ${c.triggerEvent} requires manual review`,
+          );
 
         const missing: string[] = [];
         if (!hasGoverningLaw) missing.push('governing law clause');
         if (!hasLiabilityClause) missing.push('liability cap clause');
         if (!hasRenewalOrTermClock) missing.push('expiration / renewal opt-out Clock');
+        if (missingAutoRenewDocs.length > 0) {
+          missing.push(`parseable auto-renewal Clock for ${missingAutoRenewDocs.join(', ')}`);
+        }
+        missing.push(...noticeReviewWarnings);
 
         if (missing.length > 0) {
           return {
@@ -805,11 +1021,16 @@ export const COMMERCIAL_DEAL_LAWPACK: LawPack = {
         openDocx(savedBytes);
 
         const baseName = basename(primaryPath, extname(primaryPath));
+        const commentOnly = applied.stats.regions === 0 && applied.stats.comments > 0;
         return {
           fileName: `${safeSlug(baseName, 40)}-redline.docx`,
           artifactKind: 'docx-redline',
-          title: `OOXML Tracked-Changes Redline (${applied.applied.length} surgical edit${applied.applied.length === 1 ? '' : 's'})`,
-          summary: `Applied ${applied.applied.length} tracked-change redline(s) with ${applied.stats.comments} margin comment(s) to ${basename(primaryPath)}.`,
+          title: commentOnly
+            ? `OOXML Review Comments (${applied.stats.comments} margin comment${applied.stats.comments === 1 ? '' : 's'})`
+            : `OOXML Tracked-Changes Redline (${applied.applied.length} surgical edit${applied.applied.length === 1 ? '' : 's'})`,
+          summary: commentOnly
+            ? `Attached ${applied.stats.comments} margin review comment(s) (0 text edits) to ${basename(primaryPath)}.`
+            : `Applied ${applied.applied.length} tracked-change redline(s) with ${applied.stats.comments} margin comment(s) to ${basename(primaryPath)}.`,
           content: savedBytes,
           findingVerifierIds: ['verify-deal-governed-intake', 'verify-deal-brackets-and-qa'],
           preconditions: [
@@ -933,6 +1154,7 @@ export const COMMERCIAL_DEAL_LAWPACK: LawPack = {
 
         let restraint: DealTelemetryPayload['restraint'] = null;
         let qa: DealTelemetryPayload['qa'] = null;
+        let qaSkippedReason: string | undefined;
         let openBracketsTotal = intake.openBracketsCount;
         let openBracketSamples: string[] = [];
 
@@ -966,8 +1188,8 @@ export const COMMERCIAL_DEAL_LAWPACK: LawPack = {
               commentsCount: rr.commentsCount,
               summary: rr.summary,
             };
-          } catch {
-            /* preserve intake failure transparently if docx is corrupt */
+          } catch (err) {
+            qaSkippedReason = `Mechanical .docx QA failed to run: ${err instanceof Error ? err.message : String(err)}`;
           }
         } else if (ext === '.md' || ext === '.txt') {
           const text = new TextDecoder('utf-8').decode(primaryBytes);
@@ -983,6 +1205,8 @@ export const COMMERCIAL_DEAL_LAWPACK: LawPack = {
             total: qaReport.summary.total,
             findings: qaReport.findings.slice(0, 12),
           };
+        } else {
+          qaSkippedReason = `Mechanical document QA is not supported for ${ext || 'unknown'} inputs (supports .docx, .md, .txt)`;
         }
 
         const telemetry: DealTelemetryPayload = {
@@ -1012,6 +1236,7 @@ export const COMMERCIAL_DEAL_LAWPACK: LawPack = {
             : null,
           restraint,
           qa,
+          ...(qaSkippedReason ? { qaSkippedReason } : {}),
           openBracketsTotal,
           openBracketSamples,
         };
@@ -1021,7 +1246,7 @@ export const COMMERCIAL_DEAL_LAWPACK: LawPack = {
           matterId,
           content:
             `Commercial deal analysis for ${basename(primaryPath)} (${intake.agreementType}): ` +
-            `intake=${intake.verdict}, brackets=${openBracketsTotal}, qaErrors=${qa?.error ?? 0}` +
+            `intake=${intake.verdict}, brackets=${openBracketsTotal}, qaErrors=${qa ? qa.error : 'not_run'}` +
             (rounds ? `, rounds=${rounds.roundCount}` : '') +
             (restraint ? `, restraint=${restraint.posture}` : '') +
             '.',

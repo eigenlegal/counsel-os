@@ -2536,6 +2536,12 @@ export class ProcessRunner {
           this.syncKernelSafely();
         }
         const vaultManifest = this.resolveVaultManifest();
+        const supportedVaultKinds = processDef.supportedVaultKinds ?? ['company', 'client', 'personal'];
+        if (!supportedVaultKinds.includes(vaultManifest.kind)) {
+          throw new Error(
+            `Process "${processDef.id}" is not supported in "${vaultManifest.kind}" vault "${vaultManifest.id}" (supported vault kinds: ${supportedVaultKinds.join(', ')}).`,
+          );
+        }
         const matterPolicy = this.resolveMatterPolicy(matterId, vaultManifest);
         const actor = this.kernel.ensureVaultActor(vaultManifest);
         const actorRef: ProvenanceActorRef = actorRefFromVaultManifest(vaultManifest);

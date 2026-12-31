@@ -1,15 +1,145 @@
 import type { UpsertClockInput } from '@counsel-os/kernel';
 import type { LawPack } from '../lawpack';
 import {
+  COMMON_DATE_FRAGMENT,
   addDaysIso,
   addYearsIso,
-  extractLabeledIsoDates,
-  extractNoticeWindowDays,
+  extractLabeledDates,
+  extractNoticeWindow,
   factFileLabel,
   normIdsByCitation,
+  parseDateToIso,
   safeSlug,
   selectRelevantFacts,
+  splitSentences,
 } from './shared';
+
+const GRANT_DATE_LABEL =
+  'grant\\s+date|purchase\\s+date|early[\\s-]exercise\\s+date|stock\\s+issuance\\s+date';
+
+const SECTION_83B_NEGATION_OR_UNCONFIRMED_RE =
+  /\b(?:not|never|unfiled|unsubmitted|pending|hasn't|haven't|didn't|did\s+not|have\s+not|has\s+not|failed\s+to|forgot\s+to|missed|yet\s+to|still\s+need|no\s+(?:record|proof|receipt)|unconfirmed|unsigned|draft|blank|template)\b/i;
+
+const SECTION_83B_MODAL_OR_INSTRUCTIONAL_RE =
+  /\b(?:must\s+be|shall\s+be|should\s+be|may\s+be|can\s+be|will\s+be|to\s+be|needs?\s+to\s+be|has\s+to\s+be|ought\s+to\s+be|is\s+to\s+be|must\s+file|shall\s+file|should\s+file|may\s+file|will\s+file|need\s+to\s+file|needs\s+to\s+file|plan(?:s|ning)?\s+to\s+file|intend(?:s|ing)?\s+to\s+file|responsible\s+for|sole\s+responsibility|within\s+(?:30|thirty(?:\s*\(30\))?)\s+(?:calendar\s+)?days|if\s+(?:you|purchaser|recipient|grantee|employee)\s+(?:elect|file|filed|decide|choose)|eligible\s+to\s+file|option\s+to\s+file|consult\s+(?:your\s+)?tax)\b/i;
+
+const SECTION_83B_PAST_EVIDENCE_RE = new RegExp(
+  `(?:(?:timely\\s+)?(?:filed|submitted|mailed|postmarked|sent\\s+to\\s+(?:the\\s+)?irs)\\b[^.!?\\n]{0,90}\\b(?:on\\s+${COMMON_DATE_FRAGMENT}|via\\s+(?:usps\\s+)?certified\\s+mail|certified\\s+mail\\s+receipt|return\\s+receipt|postmark\\s+receipt|irs\\s+stamp|confirmation\\s+(?:number|#)|tracking\\s+(?:number|#))|\\b(?:certified\\s+mail\\s+receipt|return\\s+receipt|stamped\\s+postmark|irs\\s+(?:filing\\s+)?receipt|proof\\s+of\\s+(?:timely\\s+)?filing)\\b|\\b(?:was|has\\s+been)\\s+(?:timely\\s+)?(?:filed|submitted|mailed|postmarked)\\s+(?:with\\s+(?:the\\s+)?irs|on\\s+${COMMON_DATE_FRAGMENT}|via\\s+(?:usps\\s+)?certified\\s+mail))`,
+  'i',
+);
+
+const FILING_DATE_RE = new RegExp(
+  `(?:filed|submitted|mailed|postmarked|sent)[^.!?\\n]{0,60}?\\bon\\s+(${COMMON_DATE_FRAGMENT})`,
+  'gi',
+);
+
+/**
+ * Returns true ONLY when `text` contains affirmative past-tense proof of an IRS § 83(b) filing
+ * (e.g. "filed on <date>", "certified mail receipt", "timely filed ... via certified mail on <date>").
+ * Rejects modal/future/instructional language ("must be filed", "shall be filed", "responsible for",
+ * "within 30 days") and negations ("not filed", "pending", "unfiled").
+ */
+export function hasAffirmative83bFilingEvidence(text: string): boolean {
+  for (const sentence of splitSentences(text)) {
+    if (!/(?:\b83\(b\)(?!\w)|\bsection\s+83\(b\)|\belection\b)/i.test(sentence)) continue;
+    if (SECTION_83B_NEGATION_OR_UNCONFIRMED_RE.test(sentence)) continue;
+    if (SECTION_83B_MODAL_OR_INSTRUCTIONAL_RE.test(sentence)) continue;
+    if (SECTION_83B_PAST_EVIDENCE_RE.test(sentence)) return true;
+  }
+  return false;
+}
+
+function extractAffirmative83bFilingDates(text: string): string[] {
+  const dates = new Set<string>();
+  for (const sentence of splitSentences(text)) {
+    if (!/(?:\b83\(b\)(?!\w)|\bsection\s+83\(b\)|\belection\b)/i.test(sentence)) continue;
+    if (SECTION_83B_NEGATION_OR_UNCONFIRMED_RE.test(sentence)) continue;
+    if (SECTION_83B_MODAL_OR_INSTRUCTIONAL_RE.test(sentence)) continue;
+    if (!SECTION_83B_PAST_EVIDENCE_RE.test(sentence)) continue;
+    FILING_DATE_RE.lastIndex = 0;
+    let m: RegExpExecArray | null;
+    while ((m = FILING_DATE_RE.exec(sentence)) !== null) {
+      const iso = m[1] ? parseDateToIso(m[1]) : null;
+      if (iso) dates.add(iso);
+    }
+  }
+  return [...dates].sort();
+}
+
+interface EquityGrantUnit {
+  factId: string;
+  label: string;
+  grantDate: string | null;
+  text: string;
+}
+
+/** Splits an equity document into per-grant units when multiple grant dates appear in one file. */
+function splitEquityGrantUnits(factId: string, label: string, content: string): EquityGrantUnit[] {
+  const allGrantDates = extractLabeledDates(content, GRANT_DATE_LABEL);
+  if (allGrantDates.length <= 1) {
+    return [{ factId, label, grantDate: allGrantDates[0] ?? null, text: content }];
+  }
+
+  // Split into sections by blank lines or markdown headings; if multiple grants sit in the same
+  // paragraph/list without blank lines, split at each line carrying a grant date.
+  const blocks = content
+    .split(/\n\s*\n+/)
+    .map(b => b.trim())
+    .filter(Boolean);
+
+  const units: EquityGrantUnit[] = [];
+  for (const block of blocks) {
+    const blockDates = extractLabeledDates(block, GRANT_DATE_LABEL);
+    if (blockDates.length === 0) continue;
+    if (blockDates.length === 1) {
+      units.push({
+        factId,
+        label: `${label} (grant ${blockDates[0]})`,
+        grantDate: blockDates[0]!,
+        text: block,
+      });
+    } else {
+      // Multiple grants inside one contiguous block — partition by line containing a grant date
+      const lines = block.split(/\r?\n/);
+      let currentLines: string[] = [];
+      let currentDate: string | null = null;
+      for (const line of lines) {
+        const lineDates = extractLabeledDates(line, GRANT_DATE_LABEL);
+        if (lineDates.length > 0 && currentDate !== null) {
+          units.push({
+            factId,
+            label: `${label} (grant ${currentDate})`,
+            grantDate: currentDate,
+            text: currentLines.join('\n'),
+          });
+          currentLines = [line];
+          currentDate = lineDates[0]!;
+        } else {
+          if (lineDates.length > 0 && currentDate === null) currentDate = lineDates[0]!;
+          currentLines.push(line);
+        }
+      }
+      if (currentDate !== null) {
+        units.push({
+          factId,
+          label: `${label} (grant ${currentDate})`,
+          grantDate: currentDate,
+          text: currentLines.join('\n'),
+        });
+      }
+    }
+  }
+
+  if (units.length === 0) {
+    return allGrantDates.map(gd => ({
+      factId,
+      label: `${label} (grant ${gd})`,
+      grantDate: gd,
+      text: content,
+    }));
+  }
+  return units;
+}
 
 function parseDollarLimit(text: string): number | null {
   const m = /(?:liability\s+limit|personal\s+liability|bodily\s+injury|coverage\s+limit)\s*[:\-]?\s*\$\s*([\d,]+)(?:\s*(k|thousand|m|million))?/i.exec(
@@ -134,10 +264,7 @@ export const PERSONAL_AUDIT_LAWPACK: LawPack = {
         const seen = new Set<string>();
         for (const f of facts) {
           if (!/(?:\b83\(b\)(?!\w)|\brestricted\s+stock\b|\bearly[\s-]exercise\b|\brsa\b)/i.test(f.content)) continue;
-          const grantDates = extractLabeledIsoDates(
-            f.content,
-            /(?:grant\s+date|purchase\s+date|early[\s-]exercise\s+date|stock\s+issuance\s+date)\s*[:\-]?\s*(\d{4}-\d{2}-\d{2})/gi,
-          );
+          const grantDates = extractLabeledDates(f.content, GRANT_DATE_LABEL);
           for (const gd of grantDates) {
             const deadline = addDaysIso(gd, 30);
             if (!deadline) continue;
@@ -175,13 +302,13 @@ export const PERSONAL_AUDIT_LAWPACK: LawPack = {
         const clocks: UpsertClockInput[] = [];
         const seen = new Set<string>();
         for (const f of facts) {
-          const explicitCliffs = extractLabeledIsoDates(
+          const explicitCliffs = extractLabeledDates(
             f.content,
-            /(?:cliff\s+date|first\s+vesting\s+date)\s*[:\-]?\s*(\d{4}-\d{2}-\d{2})/gi,
+            'cliff\\s+date|first\\s+vesting\\s+date',
           );
-          const startDates = extractLabeledIsoDates(
+          const startDates = extractLabeledDates(
             f.content,
-            /(?:vesting\s+commencement\s+date|vesting\s+start\s+date)\s*[:\-]?\s*(\d{4}-\d{2}-\d{2})/gi,
+            'vesting\\s+commencement\\s+date|vesting\\s+start\\s+date',
           );
           const cliffDates = [
             ...explicitCliffs,
@@ -225,12 +352,13 @@ export const PERSONAL_AUDIT_LAWPACK: LawPack = {
           if (!/\b(?:lease|landlord|tenant|premises|rent|apartment)\b/i.test(`${f.sourceRef.uri} ${f.content}`)) {
             continue;
           }
-          const endDates = extractLabeledIsoDates(
+          const endDates = extractLabeledDates(
             f.content,
-            /(?:lease\s+(?:end|expiration)\s+date|lease\s+expires?\s+on|term\s+ends?\s+on|expiration\s+date)\s*[:\-]?\s*(\d{4}-\d{2}-\d{2})/gi,
+            'lease\\s+(?:end|expiration)\\s+date|lease\\s+expires?\\s+on|term\\s+ends?\\s+on|expiration\\s+date|auto(?:matically)?[\\s-]*renews?\\s+on|renews?\\s+automatically\\s+on',
           );
           if (endDates.length === 0) continue;
-          const noticeDays = extractNoticeWindowDays(f.content, 60);
+          const notice = extractNoticeWindow(f.content, 60);
+          const noticeDays = notice.days;
           for (const endDate of endDates) {
             const deadline = addDaysIso(endDate, -noticeDays);
             if (!deadline) continue;
@@ -246,9 +374,18 @@ export const PERSONAL_AUDIT_LAWPACK: LawPack = {
               computedDeadline: deadline,
               consequenceSeverity: 'auto_renew',
               status: 'open',
-              description: `Lease ends ${endDate}; ${noticeDays}-day advance opt-out notice due ${deadline} (${f.sourceRef.uri}).`,
+              description: `Lease ends ${endDate}; ${noticeDays}-day advance opt-out notice due ${deadline} (${f.sourceRef.uri})${notice.reason ? ` — ${notice.reason}` : ''}.`,
               sourceRef: f.sourceRef,
-              metadata: { leaseEndDate: endDate, noticeDays, sourceFactId: f.id },
+              metadata: {
+                leaseEndDate: endDate,
+                noticeDays,
+                noticeWindowMatched: notice.matched,
+                noticeWindowConflict: notice.conflict,
+                noticeWindowNeedsReview: notice.needsReview,
+                ...(notice.candidates.length > 0 ? { noticeWindowCandidates: notice.candidates } : {}),
+                ...(notice.reason ? { noticeWindowReason: notice.reason } : {}),
+                sourceFactId: f.id,
+              },
             });
           }
         }
@@ -271,9 +408,9 @@ export const PERSONAL_AUDIT_LAWPACK: LawPack = {
           if (!/\b(?:insurance|policy|umbrella|renters|homeowners|auto\s+policy|declarations?)\b/i.test(`${f.sourceRef.uri} ${f.content}`)) {
             continue;
           }
-          const dates = extractLabeledIsoDates(
+          const dates = extractLabeledDates(
             f.content,
-            /(?:policy\s+(?:expiration|end|renewal)\s+date|coverage\s+(?:ends|through)|expires?\s+on)\s*[:\-]?\s*(\d{4}-\d{2}-\d{2})/gi,
+            'policy\\s+(?:expiration|end|renewal)\\s+date|coverage\\s+(?:ends|through)|expires?\\s+on',
           );
           const slug = safeSlug(factFileLabel(f), 20);
           for (const exp of dates) {
@@ -318,9 +455,8 @@ export const PERSONAL_AUDIT_LAWPACK: LawPack = {
           /lease|landlord|tenant|premises|security\s+deposit|rent|apartment/i,
         );
         const corpus = (matched.length > 0 ? matched : facts).map(f => `${f.sourceRef.uri}\n${f.content}`).join('\n');
-        const leaseClockIds = clocks
-          .filter(c => c.metadata?.['clockRuleId'] === 'clk-pers-lease-opt-out')
-          .map(c => c.id);
+        const leaseClocks = clocks.filter(c => c.metadata?.['clockRuleId'] === 'clk-pers-lease-opt-out');
+        const leaseClockIds = leaseClocks.map(c => c.id);
 
         const gaps: string[] = [];
         const hasLeaseDoc = /\b(?:residential\s+lease|lease\s+agreement|landlord|tenant)\b/i.test(corpus);
@@ -333,8 +469,9 @@ export const PERSONAL_AUDIT_LAWPACK: LawPack = {
             corpus,
           );
         const hasLongAutoRenew =
-          /\b(?:auto(?:matically)?[\s-]*renew|renews?\s+automatically)\b/i.test(corpus) &&
-          /\b(?:60|90|sixty|ninety)\s*(?:\(\d+\)\s*)?days?\b/i.test(corpus);
+          /\b(?:auto(?:matically)?[\s-]*renew\w*|renews?\s+automatically)\b/i.test(corpus) &&
+          leaseClocks.some(c => typeof c.metadata?.['noticeDays'] === 'number' && c.metadata['noticeDays'] >= 60);
+        const noticeReviewClocks = leaseClocks.filter(c => c.metadata?.['noticeWindowNeedsReview'] === true);
 
         if (!hasLeaseDoc) gaps.push('No residential lease agreement found in personal folder');
         if (hasLeaseDoc && leaseClockIds.length === 0) {
@@ -343,6 +480,13 @@ export const PERSONAL_AUDIT_LAWPACK: LawPack = {
         if (hasHabitabilityWaiver) gaps.push('Potential unlawful tenant waiver of habitability / repair rights');
         if (hasPunitiveHoldover) gaps.push('Punitive holdover rent multiplier (>= 200%) detected');
         if (hasLongAutoRenew) gaps.push('Long residential auto-renewal opt-out window (60–90+ days)');
+        for (const clk of noticeReviewClocks) {
+          const reason =
+            typeof clk.metadata?.['noticeWindowReason'] === 'string'
+              ? clk.metadata['noticeWindowReason']
+              : 'Lease renewal notice window requires manual verification';
+          gaps.push(reason);
+        }
 
         if (gaps.length > 0) {
           return {
@@ -394,7 +538,8 @@ export const PERSONAL_AUDIT_LAWPACK: LawPack = {
           facts,
           /offer\s+letter|employment|equity|stock\s+option|restricted\s+stock|83\(b\)|vesting|exercise\s+window|piia|non-compete/i,
         );
-        const corpus = (matched.length > 0 ? matched : facts).map(f => `${f.sourceRef.uri}\n${f.content}`).join('\n');
+        const scopedFacts = matched.length > 0 ? matched : facts;
+        const corpus = scopedFacts.map(f => `${f.sourceRef.uri}\n${f.content}`).join('\n');
         const empClockIds = clocks
           .filter(
             c =>
@@ -404,21 +549,56 @@ export const PERSONAL_AUDIT_LAWPACK: LawPack = {
           .map(c => c.id);
 
         const gaps: string[] = [];
-        const hasEmploymentDoc = /\b(?:offer\s+letter|employment\s+agreement|equity\s+grant|stock\s+option|restricted\s+stock)\b/i.test(
+        const hasEmploymentDoc = /\b(?:offer\s+letter|employment\s+agreement|equity\s+grant|stock\s+option|restricted\s+stock|stock\s+purchase\s+agreement)\b/i.test(
           corpus,
         );
-        const has83bMention = /(?:\b83\(b\)(?!\w)|\brestricted\s+stock\b|\bearly[\s-]exercise\b)/i.test(corpus);
-        const is83bFiled = corpus
-          .split(/\r?\n|(?<=[.!?])\s+/)
-          .some(
-            sentence =>
-              /\b83\(b\)(?!\w)/i.test(sentence) &&
-              /\b(?:filed|submitted|timely\s+filed|completed|sent\s+to\s+irs)\b/i.test(sentence) &&
-              !/\b(?:not|never|unfiled|unsubmitted|pending|hasn't|haven't|need\s+to\s+file|must\s+file)\b/i.test(
-                sentence,
-              ),
-          );
-        const unfiled83b = has83bMention && !is83bFiled;
+
+        // Evaluate IRC § 83(b) filing evidence PER GRANT / PER FACT (never let one grant's filing clear another).
+        const equity83bFacts = scopedFacts.filter(f =>
+          /(?:\b83\(b\)(?!\w)|\brestricted\s+stock\b|\bearly[\s-]exercise\b|\brsa\b)/i.test(f.content),
+        );
+        const receiptFacts = scopedFacts
+          .filter(f => hasAffirmative83bFilingEvidence(f.content))
+          .map(f => ({
+            factId: f.id,
+            content: f.content,
+            filingDates: extractAffirmative83bFilingDates(f.content),
+          }));
+
+        const grantUnits: EquityGrantUnit[] = [];
+        for (const f of equity83bFacts) {
+          // Skip standalone receipt files that have no grant terms of their own when computing required grants
+          const isStandaloneReceipt =
+            !/\b(?:restricted\s+stock|early[\s-]exercise|grant\s+date|purchase\s+date|equity\s+grant|stock\s+purchase)\b/i.test(
+              f.content,
+            ) && hasAffirmative83bFilingEvidence(f.content);
+          if (isStandaloneReceipt) continue;
+          grantUnits.push(...splitEquityGrantUnits(f.id, factFileLabel(f), f.content));
+        }
+
+        const has83bMention = grantUnits.length > 0;
+        const unconfirmed83bGrants: string[] = [];
+
+        for (const unit of grantUnits) {
+          let confirmed = hasAffirmative83bFilingEvidence(unit.text);
+          if (!confirmed && unit.grantDate) {
+            const windowEnd = addDaysIso(unit.grantDate, 30);
+            confirmed = receiptFacts.some(rf => {
+              if (rf.factId === unit.factId) return false;
+              if (rf.content.includes(unit.grantDate!)) return true;
+              if (windowEnd && rf.filingDates.some(fd => fd >= unit.grantDate! && fd <= windowEnd)) {
+                return true;
+              }
+              return false;
+            });
+          }
+          if (!confirmed) {
+            unconfirmed83bGrants.push(unit.label);
+          }
+        }
+
+        const is83bFiled = has83bMention && unconfirmed83bGrants.length === 0;
+        const unfiled83b = unconfirmed83bGrants.length > 0;
         const hasShortPte =
           /\b(?:post[\s-]termination\s+exercise|pte|exercise\s+period)[^\n.]{0,60}\b(?:30|60|90)\s+days?\b/i.test(
             corpus,
@@ -434,7 +614,9 @@ export const PERSONAL_AUDIT_LAWPACK: LawPack = {
 
         if (!hasEmploymentDoc) gaps.push('No employment offer or equity grant record found');
         if (unfiled83b) {
-          gaps.push('Unconfirmed IRC § 83(b) election on restricted stock / early-exercised equity (fatal 30-day IRS deadline)');
+          gaps.push(
+            `Unconfirmed IRC § 83(b) election for ${unconfirmed83bGrants.join(', ')} (fatal 30-day IRS deadline; affirmative past-tense filing date or certified mail receipt required)`,
+          );
         }
         if (hasShortPte) gaps.push('Short post-termination option exercise window (<= 90 days)');
         if (hasNonCompete) gaps.push('Post-employment non-compete restriction present');
@@ -459,6 +641,8 @@ export const PERSONAL_AUDIT_LAWPACK: LawPack = {
               has83bMention,
               is83bFiled,
               unfiled83b,
+              evaluatedGrantCount: grantUnits.length,
+              unconfirmed83bGrants,
               hasShortPte,
               hasNonCompete,
               missingOutsideInventionCarveout,
@@ -574,11 +758,22 @@ export const PERSONAL_AUDIT_LAWPACK: LawPack = {
           const lines = corpus.split(/\r?\n/);
           for (const line of lines) {
             if (!itemRe.test(line)) continue;
-            if (/\b(?:missing|none|not\s+(?:completed|executed|signed|designated)|unsigned|pending|todo|needed|outdated)\b/i.test(line)) {
+            if (
+              /\b(?:missing|none|not\s+(?:completed|executed|signed|designated|located|found|in\s+place)|unsigned|unexecuted|pending|todo|needed|outdated|no\s+(?:will|trust|power\s+of\s+attorney|poa|healthcare\s+directive|beneficiar)|have\s+no|never\s+(?:executed|signed|completed))\b/i.test(
+                line,
+              )
+            ) {
               return false;
             }
             if (/^\s*-\s*\[\s\]/.test(line)) return false;
-            return true;
+            if (
+              /^\s*-\s*\[[xX]\]/.test(line) ||
+              /\b(?:executed|signed|notarized|completed|verified|updated|designated|on\s+file|in\s+place|active)\b/i.test(
+                line,
+              )
+            ) {
+              return true;
+            }
           }
           return false;
         };

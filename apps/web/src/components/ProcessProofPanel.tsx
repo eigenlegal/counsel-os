@@ -62,6 +62,16 @@ export function isTextEditableArtifact(path?: string | null): boolean {
   return false;
 }
 
+export function isProcessSupportedForVault(
+  process: ProcessSummaryView | null | undefined,
+  vaultKind?: VaultKind | null,
+): boolean {
+  if (!process) return false;
+  if (!vaultKind) return true;
+  const supported = process.supportedVaultKinds ?? ['company', 'client', 'personal'];
+  return supported.includes(vaultKind);
+}
+
 export function sortProcessesForVault(
   processes: readonly ProcessSummaryView[],
   vaultKind?: VaultKind | null,
@@ -301,6 +311,11 @@ export function ProcessProofPanel({
     [sortedProcesses, selectedProcessId],
   );
 
+  const selectedProcessSupported = useMemo(
+    () => isProcessSupportedForVault(selectedProcess, vault?.kind),
+    [selectedProcess, vault?.kind],
+  );
+
   const readiness = useMemo(
     () => computeAutonomyReadiness(disengagementStats),
     [disengagementStats],
@@ -324,7 +339,7 @@ export function ProcessProofPanel({
   }, [activeRun]);
 
   async function handleRunProcess() {
-    if (!selectedMatterId || !selectedProcessId) return;
+    if (!selectedMatterId || !selectedProcessId || !selectedProcessSupported) return;
     setNotice(null);
     setLocalError(null);
     try {
@@ -547,7 +562,12 @@ export function ProcessProofPanel({
             </label>
             <Button
               variant="primary"
-              disabled={loading || !selectedMatterId || !selectedProcessId}
+              disabled={loading || !selectedMatterId || !selectedProcessId || !selectedProcessSupported}
+              title={
+                !selectedProcessSupported && selectedProcess && vault
+                  ? `${selectedProcess.processId} requires a ${(selectedProcess.supportedVaultKinds ?? []).join(' or ')} vault (current vault is ${vault.kind})`
+                  : undefined
+              }
               onClick={() => void handleRunProcess()}
             >
               <Play size={13} />
@@ -555,6 +575,14 @@ export function ProcessProofPanel({
             </Button>
           </div>
         </div>
+
+        {selectedProcess && !selectedProcessSupported && vault && (
+          <div className="muted" style={{ marginTop: 8, fontSize: 12.5, color: 'var(--warn-fg, #b45309)' }}>
+            <code>{selectedProcess.processId}</code> is restricted to{' '}
+            <strong>{(selectedProcess.supportedVaultKinds ?? []).join(' / ')}</strong> vault(s) and cannot run in this{' '}
+            <strong>{vault.kind}</strong> vault.
+          </div>
+        )}
 
         {selectedProcess && (
           <div className="process-selected-meta">
