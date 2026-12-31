@@ -135,12 +135,10 @@ import {
   type SecretStore,
 } from '@counsel-os/platform';
 import {
-  createProcessRegistries,
+  createDefaultProcessRegistries,
   ProcessRunner,
   ProcessRunStatus,
   ProcessStage,
-  SYNTHETIC_REFERENCE_LAWPACK,
-  syntheticLocalPartnerPlugin,
   type LawPack,
   type PartnerConnectorPlugin,
 } from '@counsel-os/processes';
@@ -608,10 +606,7 @@ export async function dispatchRpc(
   const processRunner =
     ctx.processRunner ??
     (() => {
-      const registries = createProcessRegistries({
-        lawPacks: [SYNTHETIC_REFERENCE_LAWPACK],
-        partnerConnectors: [syntheticLocalPartnerPlugin],
-      });
+      const registries = createDefaultProcessRegistries();
       return new ProcessRunner({
         workspace: engine.workspace,
         kernel,
@@ -3372,6 +3367,9 @@ export async function dispatchRpc(
           actor: input.actor,
         });
         broadcast({ event: 'process.updated', payload: { run: result.run } });
+        for (const j of result.judgments) {
+          broadcast({ event: 'kernel.judgment.recorded', payload: j });
+        }
         return ok(result);
       }
 
@@ -3475,9 +3473,9 @@ export async function startDaemon(opts: DaemonOptions): Promise<RunningDaemon> {
   };
   const unsubscribe = engine.subscribe(broadcast);
 
-  const processRegistries = createProcessRegistries({
-    lawPacks: [SYNTHETIC_REFERENCE_LAWPACK, ...(opts.lawPacks ?? [])],
-    partnerConnectors: [syntheticLocalPartnerPlugin, ...(opts.partnerConnectors ?? [])],
+  const processRegistries = createDefaultProcessRegistries({
+    extraLawPacks: opts.lawPacks,
+    extraPartnerConnectors: opts.partnerConnectors,
   });
   const processRunner = new ProcessRunner({
     workspace: engine.workspace,

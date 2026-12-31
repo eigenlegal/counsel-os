@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { ArtifactKind } from '@counsel-os/contracts';
+import { ArtifactKind, VaultKind } from '@counsel-os/contracts';
 import type { ProviderDriver } from '@counsel-os/providers';
 import type { WorkspaceStore } from '@counsel-os/storage';
 import {
@@ -218,6 +218,7 @@ export const ProcessDefinitionManifest = z.object({
   name: z.string().trim().min(1).max(160),
   description: z.string().trim().max(1000),
   taskClass: z.string().trim().min(1).max(120),
+  supportedVaultKinds: z.array(VaultKind).min(1).default(['company', 'client', 'personal']),
   normSourceIds: z.array(KernelEntityId).max(64).default([]),
   clockRuleIds: z.array(KernelEntityId).max(64).default([]),
   verifierIds: z.array(KernelEntityId).max(64).default([]),
@@ -240,7 +241,8 @@ export interface IngestFactsContext {
   now: Date;
 }
 
-export interface ProcessDefinition extends ProcessDefinitionManifest {
+export interface ProcessDefinition extends Omit<ProcessDefinitionManifest, 'supportedVaultKinds'> {
+  supportedVaultKinds?: VaultKind[];
   /** Optional LawPack-specific fact ingestion hook (runs alongside built-in workspace fact discovery). */
   ingestFacts?: (ctx: IngestFactsContext) => Promise<UpsertFactInput[]> | UpsertFactInput[];
 }
@@ -281,6 +283,7 @@ export interface RegisteredProcessSummary {
   name: string;
   description: string;
   taskClass: string;
+  supportedVaultKinds: VaultKind[];
   lawPackId: string;
   lawPackVersion: string;
   domain: string;
@@ -339,6 +342,7 @@ export function validateLawPack(pack: LawPack): LawPackManifest {
       name: p.name,
       description: p.description,
       taskClass: p.taskClass,
+      supportedVaultKinds: p.supportedVaultKinds ?? ['company', 'client', 'personal'],
       normSourceIds: p.normSourceIds,
       clockRuleIds: p.clockRuleIds,
       verifierIds: p.verifierIds,
@@ -442,6 +446,7 @@ export class LawPackRegistry {
         name: process.name,
         description: process.description,
         taskClass: process.taskClass,
+        supportedVaultKinds: [...(process.supportedVaultKinds ?? ['company', 'client', 'personal'])],
         lawPackId: pack.id,
         lawPackVersion: pack.version,
         domain: pack.domain,

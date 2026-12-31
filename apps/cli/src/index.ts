@@ -29,10 +29,8 @@ import {
 import { CounselEngine, generateEvalSuite, loadEvalSuite, runEvalSuite } from '@counsel-os/engine';
 import { DisengagementCategory, KernelStore } from '@counsel-os/kernel';
 import {
-  createProcessRegistries,
+  createDefaultProcessRegistries,
   ProcessRunner,
-  SYNTHETIC_REFERENCE_LAWPACK,
-  syntheticLocalPartnerPlugin,
 } from '@counsel-os/processes';
 import { runMcpStdio } from '@counsel-os/mcp-server';
 import {
@@ -500,10 +498,7 @@ export async function runCli(argv: string[]): Promise<number> {
     try {
       kernel.syncFromWorkspace();
       kernel.ensureVaultActor(vaultState.manifest);
-      const registries = createProcessRegistries({
-        lawPacks: [SYNTHETIC_REFERENCE_LAWPACK],
-        partnerConnectors: [syntheticLocalPartnerPlugin],
-      });
+      const registries = createDefaultProcessRegistries();
       const runner = new ProcessRunner({
         workspace,
         kernel,

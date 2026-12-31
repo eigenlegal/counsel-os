@@ -14,6 +14,7 @@
     "@counsel-os/connectors": "workspace:*",
     "@counsel-os/contracts": "workspace:*",
     "@counsel-os/documents": "workspace:*",
+    "@counsel-os/engine": "workspace:*",
     "@counsel-os/kernel": "workspace:*",
     "@counsel-os/platform": "workspace:*",
     "@counsel-os/providers": "workspace:*",
