@@ -1,0 +1,52 @@
+name: Electron Smoke (macOS)
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - "apps/desktop/**"
+      - "apps/web/**"
+      - "apps/daemon/**"
+      - "package.json"
+      - "bun.lock"
+      - ".github/workflows/macos-smoke.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: macos-smoke-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  electron-smoke-macos:
+    name: Electron Smoke Test (macOS)
+    runs-on: macos-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Bun
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version: 1.3.14
+
+      - name: Install dependencies
+        run: bun install --frozen-lockfile
+
+      - name: Build web, desktop, and standalone daemon
+        run: bun run --cwd apps/web build && bun run --cwd apps/desktop build && bun run --cwd apps/desktop build:daemon
+
+      - name: Run real Electron launch/connect/quit smoke test
+        run: bun test apps/desktop/src/electron.smoke.test.ts
+
+      - name: Package macOS .app (unsigned) and run packaged smoke test
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: "false"
+        run: |
+          bun run --cwd apps/desktop build:voice:mac
+          bun run --cwd apps/desktop build:daemon:mac
+          bun run --cwd apps/desktop electron-builder --mac --arm64 --dir
+          bun apps/desktop/scripts/smoke-packaged-app.ts "apps/desktop/release/mac-arm64/Counsel OS.app"
