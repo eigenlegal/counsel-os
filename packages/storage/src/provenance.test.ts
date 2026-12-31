@@ -80,4 +80,61 @@ describe('Verifiable SHA-256 / HMAC Provenance Receipts (Milestone D + Opus 5.6 
     const v4 = verifyMatterProvenance(workspace, 'acme', artPath, { hmacKey: secretKey });
     expect(v4.receipts[0]!.artifactIntegrity).toBe('missing');
   });
+
+  test('K2 optional actor + disengagementRef bind cryptographically without breaking pre-K2 receipts/hashes', () => {
+    const artPath = 'matters/legacy/Output.docx';
+    const artBytes = new TextEncoder().encode('legacy-doc-bytes');
+    workspace.writeBytesExclusive(artPath, artBytes);
+
+    // 1. Simulate a pre-K2 receipt (without actor or disengagementRef) recorded and then verified
+    const legacyReceipt = recordProvenanceReceipt(workspace, {
+      matterId: 'legacy',
+      artifactPath: artPath,
+      artifactKind: 'docx-redline',
+      artifactBytes: artBytes,
+      tool: 'documents.redline',
+      author: 'Counsel OS',
+      matterLocality: 'standard',
+    });
+    expect(legacyReceipt.actor).toBeUndefined();
+    expect(legacyReceipt.disengagementRef).toBeUndefined();
+    const verifyLegacy = verifyMatterProvenance(workspace, 'legacy', artPath);
+    expect(verifyLegacy.receipts).toHaveLength(1);
+    expect(verifyLegacy.receipts[0]!.receiptTampered).toBe(false);
+
+    // 2. Record a K2 receipt WITH actor + disengagementRef chained onto the legacy receipt
+    const k2Receipt = recordProvenanceReceipt(workspace, {
+      matterId: 'legacy',
+      artifactPath: artPath,
+      artifactKind: 'docx-redline',
+      artifactBytes: artBytes,
+      tool: 'documents.redline',
+      author: 'Alex Rivera',
+      actor: {
+        id: 'actor:vault:demo',
+        name: 'Alex Rivera',
+        kind: 'counsel',
+        capacity: 'General Counsel',
+        jurisdiction: 'US-CA',
+      },
+      disengagementRef: 'jdg-abc12345',
+      matterLocality: 'standard',
+    });
+    expect(k2Receipt.prevReceiptHash).toBe(legacyReceipt.receiptHash);
+    expect(k2Receipt.actor?.id).toBe('actor:vault:demo');
+    expect(k2Receipt.disengagementRef).toBe('jdg-abc12345');
+
+    const verifyChain = verifyMatterProvenance(workspace, 'legacy', artPath);
+    expect(verifyChain.receipts).toHaveLength(2);
+    expect(verifyChain.receipts.every(r => !r.receiptTampered)).toBe(true);
+
+    // 3. Tampering with actor or disengagementRef on disk MUST be caught!
+    const provPath = provenancePathForMatter('legacy');
+    const tampered = workspace.readText(provPath).replace('jdg-abc12345', 'jdg-forged99');
+    workspace.writeText(provPath, tampered);
+    const verifyTampered = verifyMatterProvenance(workspace, 'legacy', artPath);
+    expect(verifyTampered.receipts[0]!.receiptTampered).toBe(true);
+    // Legacy predecessor receipt still verifies cleanly
+    expect(verifyTampered.receipts[1]!.receiptTampered).toBe(false);
+  });
 });

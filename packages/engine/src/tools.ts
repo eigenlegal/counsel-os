@@ -60,6 +60,7 @@ import {
   WorkspaceStore,
   foldSegment,
   isEvalPath,
+  isKernelPath,
   isMatterPath,
   isProtectedKnowledgePath,
   ledgerPathForMatter,
@@ -369,6 +370,11 @@ function assertPathReadableByDriver(
       'Access denied: evals/ benchmark artifacts are isolated from chat workspace tools.',
     );
   }
+  if (isKernelPath(normalized)) {
+    throw new PrivacyViolationError(
+      'Access denied: kernel/ metadata and ledgers are isolated from generic workspace tools.',
+    );
+  }
   const { kind, matterId } = workspace.classifyPath(normalized);
   if (kind === 'matter' && matterId && disallowedMatters.has(foldSegment(matterId))) {
     throw new PrivacyViolationError(
@@ -408,6 +414,11 @@ function assertTargetMatterWritable(
   opts?: { allowStricterTurnWithWarning?: boolean },
 ): { normalized: string; targetMatterId: string; targetPolicy: MatterPolicy; localityWarning?: string } {
   const { normalized } = ctx.workspace.resolveSafe(targetPath);
+  if (isKernelPath(normalized)) {
+    throw new PrivacyViolationError(
+      'Access denied: kernel/ metadata and ledgers cannot be modified by workspace write tools.',
+    );
+  }
   if (!isMatterPath(normalized)) {
     throw new Error(`Output must be saved inside matters/: got ${normalized}`);
   }
@@ -603,7 +614,7 @@ export function buildEngineTools(ctx: ToolAssemblyContext): ToolDef[] {
           workspaceDefault: wsDefault,
         });
         return ctx.workspace.list(dir).filter(entry => {
-          if (isEvalPath(entry.path)) return false;
+          if (isEvalPath(entry.path) || isKernelPath(entry.path)) return false;
           const { kind, matterId } = ctx.workspace.classifyPath(entry.path);
           if (kind === 'matter' && matterId && disallowed.has(foldSegment(matterId))) return false;
           if (kind === 'practice' && entry.kind === 'file') {

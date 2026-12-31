@@ -336,8 +336,8 @@ export class CounselEngine {
     return this.db.listApprovals(status);
   }
 
-  async decideApproval(id: string, decision: 'approve' | 'reject') {
-    const result = this.db.decideApproval(id, decision, this.workspace);
+  async decideApproval(id: string, decision: 'approve' | 'reject', opts?: { editedContent?: string }) {
+    const result = this.db.decideApproval(id, decision, this.workspace, opts);
     this.emit('approval.decided', result);
     if (result.approval.status === 'approved') {
       await this.reindex();

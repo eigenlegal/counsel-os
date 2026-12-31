@@ -22,6 +22,15 @@ export const ProvenanceGates = z.object({
 });
 export type ProvenanceGates = z.infer<typeof ProvenanceGates>;
 
+export const ProvenanceActorRef = z.object({
+  id: z.string().trim().min(1).max(120),
+  name: z.string().trim().min(1).max(200),
+  kind: z.string().trim().min(1).max(60).optional(),
+  capacity: z.string().trim().max(160).optional(),
+  jurisdiction: z.string().trim().max(120).optional(),
+});
+export type ProvenanceActorRef = z.infer<typeof ProvenanceActorRef>;
+
 export const ProvenanceReceipt = z.object({
   id: z.string().min(1),
   matterId: z.string().min(1),
@@ -35,6 +44,8 @@ export const ProvenanceReceipt = z.object({
   providerId: z.string().optional(),
   modelLocality: z.enum(['local', 'cloud']).optional(),
   author: z.string().optional(),
+  actor: ProvenanceActorRef.optional(),
+  disengagementRef: z.string().trim().min(1).max(160).optional(),
   matterLocality: MatterLocality.optional(),
   gates: ProvenanceGates.optional(),
   prevReceiptHash: z.string().regex(/^[0-9a-f]{64}$/).optional(),
@@ -92,6 +103,9 @@ function computeReceiptDigest(r: Omit<ProvenanceReceipt, 'receiptHash'>, hmacKey
     gates: r.gates ?? null,
     prevReceiptHash: r.prevReceiptHash ?? null,
     signedWithKey: Boolean(r.signedWithKey),
+    // Only include K2 fields when present so pre-K2 receipts verify with byte-identical hashes.
+    ...(r.actor !== undefined ? { actor: r.actor } : {}),
+    ...(r.disengagementRef !== undefined ? { disengagementRef: r.disengagementRef } : {}),
   });
   if (hmacKey) {
     return createHmac('sha256', hmacKey).update(canonical).digest('hex');
@@ -138,6 +152,8 @@ export function recordProvenanceReceipt(
     providerId?: string;
     modelLocality?: 'local' | 'cloud';
     author?: string;
+    actor?: ProvenanceActorRef;
+    disengagementRef?: string;
     matterLocality?: z.infer<typeof MatterLocality>;
     gates?: ProvenanceGates;
     hmacKey?: string;
@@ -171,6 +187,8 @@ export function recordProvenanceReceipt(
       ...(input.providerId ? { providerId: input.providerId } : {}),
       ...(input.modelLocality ? { modelLocality: input.modelLocality } : {}),
       ...(input.author ? { author: input.author } : {}),
+      ...(input.actor ? { actor: ProvenanceActorRef.parse(input.actor) } : {}),
+      ...(input.disengagementRef?.trim() ? { disengagementRef: input.disengagementRef.trim() } : {}),
       ...(input.matterLocality ? { matterLocality: input.matterLocality } : {}),
       ...(input.gates ? { gates: input.gates } : {}),
       ...(prevHash ? { prevReceiptHash: prevHash } : {}),
