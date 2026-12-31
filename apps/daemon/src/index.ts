@@ -3347,6 +3347,7 @@ export async function dispatchRpc(
             disengagementCategory: DisengagementCategory.optional(),
             rationale: z.string().max(4000).optional(),
             diffSummary: z.string().max(4000).optional(),
+            acknowledgeDrift: z.boolean().optional(),
             actor: z
               .object({
                 id: z.string().min(1).optional(),
@@ -3367,6 +3368,7 @@ export async function dispatchRpc(
           disengagementCategory: input.disengagementCategory,
           rationale: input.rationale,
           diffSummary: input.diffSummary,
+          acknowledgeDrift: input.acknowledgeDrift,
           actor: input.actor,
         });
         broadcast({ event: 'process.updated', payload: { run: result.run } });

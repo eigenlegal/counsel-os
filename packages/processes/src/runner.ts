@@ -1,5 +1,16 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { extname } from 'node:path';
+import {
+  closeSync,
+  linkSync,
+  mkdirSync,
+  openSync,
+  readFileSync,
+  statSync,
+  unlinkSync,
+  writeFileSync,
+  writeSync,
+} from 'node:fs';
+import { basename, extname, join } from 'node:path';
 import { z } from 'zod';
 import {
   AutonomyCeiling,
@@ -32,6 +43,7 @@ import {
   recordProvenanceReceipt,
   sha256Bytes,
   stricterLocality,
+  verifyMatterProvenance,
   WorkspaceStore,
   type ProvenanceActorRef,
   type StateDb,
@@ -52,6 +64,7 @@ import {
   actToRemediationLink,
   buildFactLinks,
   buildNormLinks,
+  IngestionIssue,
   ProofGapFinding,
   ProofGapMatrix,
   renderProofGapMatrixMarkdown,
@@ -84,9 +97,19 @@ export const GatePauseReason = z.enum([
   'verifier_policy_failed',
   'matter_interaction_mode',
   'evidence_drifted',
+  'incomplete_evidence',
+  'draft_integrity_failed',
   'forced_gate',
 ]);
 export type GatePauseReason = z.infer<typeof GatePauseReason>;
+
+export interface EvidenceCompletenessReport {
+  complete: boolean;
+  ingestionIssues: IngestionIssue[];
+  driftedEvidence: string[];
+  tamperedDrafts: string[];
+  verifierPolicyPassed: boolean;
+}
 
 export const ProcessGateState = z.object({
   status: z.enum(['pending', 'auto_executed', 'approved', 'edited', 'partially_approved', 'rejected']),
@@ -168,8 +191,10 @@ export const ProcessRunRecord = z.object({
   factIds: z.array(KernelEntityId).default([]),
   sourceFileDigests: z.record(z.string(), z.string()).default({}),
   factDigests: z.record(z.string(), z.string()).default({}),
+  ingestionIssues: z.array(IngestionIssue).default([]),
   clockIds: z.array(KernelEntityId).default([]),
   normIds: z.array(KernelEntityId).default([]),
+  normIdAliases: z.record(z.string(), KernelEntityId).default({}),
   positionIds: z.array(KernelEntityId).default([]),
   remediationActIds: z.array(KernelEntityId).default([]),
   partnerReceiptHashes: z.array(z.string()).default([]),
@@ -228,6 +253,8 @@ export interface ApproveGateInput {
   disengagementCategory?: DisengagementCategory;
   rationale?: string;
   diffSummary?: string;
+  /** Must be explicitly true to approve or edit when matter source evidence changed after ingestion. */
+  acknowledgeDrift?: boolean;
   actor?: {
     id?: string;
     name: string;
@@ -278,10 +305,281 @@ function withRevisionSuffix(relPath: string, revision: number): string {
 
 const INGESTABLE_TEXT_EXTS = new Set(['.md', '.txt', '.json', '.yaml', '.yml', '.csv']);
 const INGESTABLE_DOC_EXTS = new Set(['.docx', '.pdf']);
+const MAX_FACT_CHUNK_CHARS = 7000;
+const MAX_CHUNKS_PER_FILE = 100;
 
 function isIngestableWorkspaceExt(ext: string): boolean {
   const lower = ext.toLowerCase();
   return INGESTABLE_TEXT_EXTS.has(lower) || INGESTABLE_DOC_EXTS.has(lower);
+}
+
+/**
+ * Deterministically scopes a LawPack or PartnerConnector norm ID to a specific matter
+ * so binding the same LawPack norm in matter B never overwrites or removes matter A's norm.
+ */
+export function scopeNormIdForMatter(rawNormId: string, matterId: string): string {
+  const safeMatter = KernelMatterId.parse(matterId);
+  const safeRaw = KernelEntityId.parse(rawNormId);
+  const prefix = `norm:m:${safeMatter}:`;
+  if (safeRaw.startsWith(prefix)) return safeRaw;
+  const body = safeRaw.startsWith('norm:') ? safeRaw.slice('norm:'.length) : safeRaw;
+  const candidate = `${prefix}${body}`;
+  if (candidate.length <= 160) return candidate;
+  const digest = createHash('sha256').update(safeRaw, 'utf8').digest('hex').slice(0, 16);
+  const maxBody = Math.max(1, 160 - prefix.length - 17);
+  return `${prefix}${body.slice(0, maxBody)}:${digest}`;
+}
+
+function canonicalJson(value: unknown): string {
+  if (value === null || typeof value !== 'object') {
+    return JSON.stringify(value);
+  }
+  if (Array.isArray(value)) {
+    return `[${value.map(item => (item === undefined ? 'null' : canonicalJson(item))).join(',')}]`;
+  }
+  const obj = value as Record<string, unknown>;
+  const keys = Object.keys(obj)
+    .filter(k => obj[k] !== undefined)
+    .sort();
+  return `{${keys.map(k => `${JSON.stringify(k)}:${canonicalJson(obj[k])}`).join(',')}}`;
+}
+
+function splitTextIntoChunks(
+  text: string,
+  maxChars = MAX_FACT_CHUNK_CHARS,
+  maxChunks = MAX_CHUNKS_PER_FILE,
+): { chunks: Array<{ text: string; charStart: number; charEnd: number }>; truncated: boolean } {
+  if (text.length <= maxChars) {
+    return {
+      chunks: [{ text, charStart: 0, charEnd: text.length }],
+      truncated: false,
+    };
+  }
+  const chunks: Array<{ text: string; charStart: number; charEnd: number }> = [];
+  let start = 0;
+  let truncated = false;
+
+  while (start < text.length) {
+    if (chunks.length >= maxChunks) {
+      truncated = true;
+      break;
+    }
+    const hardEnd = Math.min(text.length, start + maxChars);
+    let end = hardEnd;
+    if (hardEnd < text.length) {
+      const minBreak = start + Math.floor(maxChars * 0.6);
+      const paraIdx = text.lastIndexOf('\n\n', hardEnd);
+      if (paraIdx >= minBreak) {
+        end = paraIdx + 2;
+      } else {
+        const nlIdx = text.lastIndexOf('\n', hardEnd);
+        if (nlIdx >= minBreak) {
+          end = nlIdx + 1;
+        } else {
+          const spIdx = text.lastIndexOf(' ', hardEnd);
+          if (spIdx >= minBreak) {
+            end = spIdx + 1;
+          }
+        }
+      }
+    }
+    const rawSlice = text.slice(start, end);
+    const trimmed = rawSlice.trim();
+    if (trimmed.length > 0) {
+      chunks.push({ text: trimmed, charStart: start, charEnd: end });
+    }
+    start = end;
+  }
+
+  return { chunks, truncated };
+}
+
+interface CrossProcessLockPayload {
+  pid: number;
+  token: string;
+  runId: string;
+  holder: 'run' | 'approveGate';
+  acquiredAt: number;
+}
+
+interface CrossProcessLockHandle {
+  lockPath: string;
+  token: string;
+}
+
+const SYNC_WAIT_BUFFER = new Int32Array(new SharedArrayBuffer(4));
+
+function sleepSyncMs(ms: number): void {
+  Atomics.wait(SYNC_WAIT_BUFFER, 0, 0, ms);
+}
+
+function isPidAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    return code === 'EPERM';
+  }
+}
+
+function runLockFilePath(workspaceRoot: string, runId: string): string {
+  const hash = createHash('sha256').update(runId, 'utf8').digest('hex').slice(0, 24);
+  return join(workspaceRoot, '.counsel', 'locks', `process-${hash}.lock`);
+}
+
+function readLockPayload(lockPath: string): CrossProcessLockPayload | null {
+  try {
+    const raw = readFileSync(lockPath, 'utf8');
+    if (!raw.trim()) return null;
+    const parsed = JSON.parse(raw) as Partial<CrossProcessLockPayload>;
+    if (typeof parsed.pid === 'number' && typeof parsed.token === 'string') {
+      return {
+        pid: parsed.pid,
+        token: parsed.token,
+        runId: String(parsed.runId ?? ''),
+        holder: parsed.holder === 'run' ? 'run' : 'approveGate',
+        acquiredAt: typeof parsed.acquiredAt === 'number' ? parsed.acquiredAt : 0,
+      };
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+function maybeCleanStaleLock(lockPath: string): boolean {
+  const owner = readLockPayload(lockPath);
+  if (owner) {
+    if (!isPidAlive(owner.pid)) {
+      try {
+        unlinkSync(lockPath);
+        return true;
+      } catch {
+        return false;
+      }
+    }
+    return false;
+  }
+  try {
+    const st = statSync(lockPath);
+    if (Date.now() - st.mtimeMs > 1000) {
+      unlinkSync(lockPath);
+      return true;
+    }
+  } catch {
+    /* file disappeared */
+  }
+  return false;
+}
+
+function tryAcquireCrossProcessLock(
+  lockPath: string,
+  runId: string,
+  holder: 'run' | 'approveGate',
+): CrossProcessLockHandle | null {
+  const locksDir = join(lockPath, '..');
+  mkdirSync(locksDir, { recursive: true, mode: 0o700 });
+  const token = randomUUID();
+  const payload = JSON.stringify({
+    pid: process.pid,
+    token,
+    runId,
+    holder,
+    acquiredAt: Date.now(),
+  } satisfies CrossProcessLockPayload);
+
+  const tmpPath = `${lockPath}.${process.pid}.${token.slice(0, 8)}.tmp`;
+  try {
+    writeFileSync(tmpPath, payload, { mode: 0o600 });
+    try {
+      linkSync(tmpPath, lockPath);
+      return { lockPath, token };
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException)?.code;
+      if (code === 'EEXIST') return null;
+      // Fallback for filesystems that disallow hard links
+      if (code === 'EPERM' || code === 'EXDEV' || code === 'ENOTSUP' || code === 'ENOSYS') {
+        try {
+          const fd = openSync(lockPath, 'wx', 0o600);
+          try {
+            writeSync(fd, payload);
+          } finally {
+            closeSync(fd);
+          }
+          return { lockPath, token };
+        } catch (wxErr) {
+          if ((wxErr as NodeJS.ErrnoException)?.code === 'EEXIST') return null;
+          throw wxErr;
+        }
+      }
+      throw err;
+    }
+  } finally {
+    try {
+      unlinkSync(tmpPath);
+    } catch {
+      /* ignore */
+    }
+  }
+}
+
+function releaseCrossProcessLock(handle: CrossProcessLockHandle): void {
+  const current = readLockPayload(handle.lockPath);
+  if (current && current.token !== handle.token) return;
+  try {
+    unlinkSync(handle.lockPath);
+  } catch {
+    /* ignore */
+  }
+}
+
+async function acquireCrossProcessLockAsync(
+  workspaceRoot: string,
+  runId: string,
+  holder: 'run' | 'approveGate',
+  timeoutMs = 5000,
+): Promise<CrossProcessLockHandle> {
+  const lockPath = runLockFilePath(workspaceRoot, runId);
+  const deadline = Date.now() + timeoutMs;
+  while (true) {
+    const acquired = tryAcquireCrossProcessLock(lockPath, runId, holder);
+    if (acquired) return acquired;
+    if (maybeCleanStaleLock(lockPath)) continue;
+    if (Date.now() >= deadline) {
+      const owner = readLockPayload(lockPath);
+      throw new Error(
+        `Process run "${runId}" is locked by another active process (pid=${owner?.pid ?? 'unknown'}, holder=${owner?.holder ?? 'unknown'}); retry shortly.`,
+      );
+    }
+    await new Promise(resolve => setTimeout(resolve, 15));
+  }
+}
+
+function acquireCrossProcessLockSync(
+  workspaceRoot: string,
+  runId: string,
+  holder: 'run' | 'approveGate',
+  timeoutMs = 4000,
+): CrossProcessLockHandle {
+  const lockPath = runLockFilePath(workspaceRoot, runId);
+  const deadline = Date.now() + timeoutMs;
+  while (true) {
+    const acquired = tryAcquireCrossProcessLock(lockPath, runId, holder);
+    if (acquired) return acquired;
+    const owner = readLockPayload(lockPath);
+    if (holder === 'approveGate' && owner?.holder === 'run') {
+      throw new Error(`Process run "${runId}" is currently executing; retry once paused.`);
+    }
+    if (maybeCleanStaleLock(lockPath)) continue;
+    if (Date.now() >= deadline) {
+      throw new Error(
+        `Process run "${runId}" is locked by another active process (pid=${owner?.pid ?? 'unknown'}, holder=${owner?.holder ?? 'unknown'}); retry shortly.`,
+      );
+    }
+    sleepSyncMs(15);
+  }
 }
 
 const RUN_LOCKS = new Map<string, Promise<void>>();
@@ -600,36 +898,20 @@ export class ProcessRunner {
     throw new Error(`Could not allocate an immutable revision path for "${baseRelPath}".`);
   }
 
-  private captureEvidenceDigests(
-    matterId: string,
-    facts: readonly Fact[],
-  ): { sourceFileDigests: Record<string, string>; factDigests: Record<string, string> } {
-    const sourceFileDigests: Record<string, string> = {};
-    const matterDir = `matters/${matterId}`;
-    if (this.workspace.exists(matterDir)) {
-      for (const f of this.workspace.walkFiles(matterDir)) {
-        if (isSkippableMatterIngestPath(f.path, matterId)) continue;
-        if (!isIngestableWorkspaceExt(extname(f.path))) continue;
-        const hash = this.workspace.version(f.path);
-        if (hash) sourceFileDigests[f.path] = hash;
-      }
-    }
-    const factDigests: Record<string, string> = {};
-    for (const fact of facts) {
-      factDigests[fact.id] = fact.sha256;
-      if (fact.sourceRef.kind === 'workspace_file') {
-        const uri = fact.sourceRef.uri;
-        try {
-          const info = this.workspace.classifyPath(uri);
-          if (info.kind === 'matter' && info.matterId === matterId.normalize('NFKC').toLowerCase()) {
-            sourceFileDigests[uri] = this.workspace.version(uri) ?? 'MISSING';
-          }
-        } catch {
-          /* ignore non-workspace refs */
+  private syncKernelSafely(): void {
+    for (let attempt = 0; attempt < 5; attempt++) {
+      try {
+        this.kernel.syncFromWorkspace();
+        return;
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (/SQLITE_BUSY|database is locked/i.test(msg) && attempt < 4) {
+          sleepSyncMs(20 * (attempt + 1));
+          continue;
         }
+        throw err;
       }
     }
-    return { sourceFileDigests, factDigests };
   }
 
   private detectEvidenceDrift(run: ProcessRunRecord): string[] {
@@ -640,7 +922,7 @@ export class ProcessRunner {
     if (this.workspace.exists(matterDir)) {
       for (const f of this.workspace.walkFiles(matterDir)) {
         if (isSkippableMatterIngestPath(f.path, run.matterId)) continue;
-        if (!isIngestableWorkspaceExt(extname(f.path))) continue;
+        if (basename(f.path).startsWith('.')) continue;
         const hash = this.workspace.version(f.path);
         if (hash) currentFiles.set(f.path, hash);
       }
@@ -669,63 +951,284 @@ export class ProcessRunner {
     return drifted.sort();
   }
 
+  private verifyDraftArtifactIntegrity(run: ProcessRunRecord, targetActs: readonly Act[]): string[] {
+    const tampered: string[] = [];
+    const prov = verifyMatterProvenance(this.workspace, run.matterId);
+    if (prov.parseError) {
+      tampered.push(`provenance_corrupt:${prov.parseError}`);
+      return tampered;
+    }
+
+    const byReceiptHash = new Map(prov.receipts.map(r => [r.receipt.receiptHash, r]));
+    const latestByPath = new Map<string, (typeof prov.receipts)[number]>();
+    for (const r of prov.receipts) {
+      const norm = r.receipt.artifactPath.normalize('NFKC').toLowerCase();
+      if (!latestByPath.has(norm)) {
+        latestByPath.set(norm, r);
+      }
+    }
+
+    const checkReceiptHash = (label: string, receiptHash: string | undefined, artifactPath?: string): void => {
+      if (!receiptHash) return;
+      const verified = byReceiptHash.get(receiptHash);
+      if (!verified) {
+        tampered.push(`receipt_missing:${label}:${artifactPath ?? receiptHash.slice(0, 12)}`);
+      } else if (verified.receiptTampered) {
+        tampered.push(`receipt_tampered:${label}:${verified.receipt.artifactPath}`);
+      } else if (verified.artifactIntegrity !== 'verified') {
+        tampered.push(`artifact_${verified.artifactIntegrity}:${label}:${verified.receipt.artifactPath}`);
+      }
+    };
+
+    if (run.matrix) {
+      checkReceiptHash('matrix_md', run.matrix.matrixReceiptHash, run.matrix.matrixMarkdownPath);
+      const normMatrixJson = run.matrix.matrixArtifactPath.normalize('NFKC').toLowerCase();
+      const jsonRec = latestByPath.get(normMatrixJson);
+      if (jsonRec && (jsonRec.receiptTampered || jsonRec.artifactIntegrity !== 'verified')) {
+        tampered.push(
+          `artifact_${jsonRec.receiptTampered ? 'receipt_tampered' : jsonRec.artifactIntegrity}:matrix_json:${run.matrix.matrixArtifactPath}`,
+        );
+      }
+    }
+
+    for (const act of targetActs) {
+      checkReceiptHash(act.id, act.receiptHash, act.artifactPaths[0]);
+      for (const artPath of act.artifactPaths) {
+        if (!this.workspace.exists(artPath)) {
+          tampered.push(`artifact_missing:${act.id}:${artPath}`);
+          continue;
+        }
+        const normPath = this.workspace.resolveSafe(artPath).normalized.normalize('NFKC').toLowerCase();
+        const latest = latestByPath.get(normPath);
+        if (!latest) {
+          tampered.push(`receipt_missing:${act.id}:${artPath}`);
+        } else if (latest.receiptTampered) {
+          tampered.push(`receipt_tampered:${act.id}:${artPath}`);
+        } else if (latest.artifactIntegrity !== 'verified') {
+          tampered.push(`artifact_${latest.artifactIntegrity}:${act.id}:${artPath}`);
+        }
+      }
+    }
+
+    return [...new Set(tampered)].sort();
+  }
+
+  /**
+   * Unified evidence-completeness check shared by both the L3 auto-execution gate
+   * and L2 `approveGate`: verifies all sources were fully ingested, source digests
+   * still match, verifiers bound required Facts & Norms, and drafted artifacts match
+   * their hash-chained ProvenanceReceipts.
+   */
+  assessEvidenceCompleteness(run: ProcessRunRecord, targetActs: readonly Act[]): EvidenceCompletenessReport {
+    const ingestionIssues = [...(run.ingestionIssues ?? [])];
+    const driftedEvidence = this.detectEvidenceDrift(run);
+    const tamperedDrafts = this.verifyDraftArtifactIntegrity(run, targetActs);
+    const verifierPolicyPassed = run.verifierPolicyPassed === true;
+    const complete =
+      ingestionIssues.length === 0 &&
+      driftedEvidence.length === 0 &&
+      tamperedDrafts.length === 0 &&
+      verifierPolicyPassed;
+    return {
+      complete,
+      ingestionIssues,
+      driftedEvidence,
+      tamperedDrafts,
+      verifierPolicyPassed,
+    };
+  }
+
   private async defaultIngestWorkspaceFacts(
     matterId: string,
     matterPolicy: MatterKernelPolicy,
-  ): Promise<UpsertFactInput[]> {
-    const out: UpsertFactInput[] = [];
+  ): Promise<{
+    facts: UpsertFactInput[];
+    sourceFileDigests: Record<string, string>;
+    issues: IngestionIssue[];
+    ingestedFilePrefixes: string[];
+  }> {
+    const facts: UpsertFactInput[] = [];
+    const sourceFileDigests: Record<string, string> = {};
+    const issues: IngestionIssue[] = [];
+    const ingestedFilePrefixes: string[] = [];
     const matterDir = `matters/${matterId}`;
-    if (!this.workspace.exists(matterDir)) return out;
+    if (!this.workspace.exists(matterDir)) {
+      return { facts, sourceFileDigests, issues, ingestedFilePrefixes };
+    }
     const files = this.workspace.walkFiles(matterDir);
     const now = this.nowIso();
+    const utf8Decoder = new TextDecoder('utf-8', { fatal: true });
 
     for (const f of files) {
       if (isSkippableMatterIngestPath(f.path, matterId)) continue;
+      if (basename(f.path).startsWith('.')) continue;
+
       const ext = extname(f.path).toLowerCase();
+      let rawBytes: Uint8Array;
+      try {
+        rawBytes = this.workspace.readBytes(f.path);
+      } catch (err) {
+        issues.push(
+          IngestionIssue.parse({
+            path: f.path,
+            kind: 'unreadable_file',
+            message: `Failed to read source file: ${err instanceof Error ? err.message : String(err)}`,
+            ...(ext ? { extension: ext } : {}),
+          }),
+        );
+        continue;
+      }
+
+      // Hash the exact bytes being ingested (eliminates TOCTOU drift during async hooks).
+      const rawByteLength = rawBytes.byteLength;
+      sourceFileDigests[f.path] = sha256Bytes(rawBytes);
+
       let text = '';
       if (INGESTABLE_TEXT_EXTS.has(ext)) {
         try {
-          text = this.workspace.readText(f.path).trim();
-        } catch {
+          text = utf8Decoder.decode(rawBytes).trim();
+        } catch (err) {
+          issues.push(
+            IngestionIssue.parse({
+              path: f.path,
+              kind: 'unreadable_file',
+              message: `File could not be decoded as UTF-8 text: ${err instanceof Error ? err.message : String(err)}`,
+              extension: ext,
+              byteLength: rawByteLength,
+            }),
+          );
+          continue;
+        }
+        if (!text) {
+          issues.push(
+            IngestionIssue.parse({
+              path: f.path,
+              kind: 'empty_file',
+              message: 'Source text file is empty and yielded zero extractable facts.',
+              extension: ext,
+              byteLength: rawByteLength,
+            }),
+          );
           continue;
         }
       } else if (INGESTABLE_DOC_EXTS.has(ext)) {
         try {
-          const bytes = this.workspace.readBytes(f.path);
-          const extracted = await extractDocument(bytes, f.path);
+          const extracted = await extractDocument(rawBytes.slice(), ext.slice(1));
           text = (extracted.body ?? '').trim();
-        } catch {
+          if (extracted.textStatus === 'unavailable' || !text) {
+            const detail =
+              extracted.extraction.notes.join(' ').trim() ||
+              'Document yielded zero extractable text (possibly scanned without OCR).';
+            issues.push(
+              IngestionIssue.parse({
+                path: f.path,
+                kind: 'empty_file',
+                message: detail.slice(0, 600),
+                extension: ext,
+                byteLength: rawByteLength,
+              }),
+            );
+            continue;
+          }
+          if (extracted.textStatus === 'partial') {
+            const detail =
+              extracted.extraction.notes.join(' ').trim() ||
+              'Document extraction was partial; some pages or sections could not be read.';
+            issues.push(
+              IngestionIssue.parse({
+                path: f.path,
+                kind: 'partial_extraction',
+                message: detail.slice(0, 600),
+                extension: ext,
+                byteLength: rawByteLength,
+              }),
+            );
+          }
+        } catch (err) {
+          issues.push(
+            IngestionIssue.parse({
+              path: f.path,
+              kind: 'unreadable_file',
+              message: `Document extraction failed: ${err instanceof Error ? err.message : String(err)}`,
+              extension: ext,
+              byteLength: rawByteLength,
+            }),
+          );
           continue;
         }
       } else {
+        issues.push(
+          IngestionIssue.parse({
+            path: f.path,
+            kind: 'unsupported_file',
+            message: `Unsupported source file extension "${ext || '(none)'}" cannot be verified automatically.`,
+            ...(ext ? { extension: ext } : {}),
+            byteLength: rawByteLength,
+          }),
+        );
         continue;
       }
-      if (!text) continue;
+
       const pathHash = createHash('sha256').update(f.path, 'utf8').digest('hex').slice(0, 12);
-      const sourceRef = {
-        kind: 'workspace_file' as const,
-        uri: f.path,
-        label: f.path.split('/').pop() ?? f.path,
-        excerpt: text.slice(0, 400),
-      };
-      out.push({
-        id: `fact:doc:${pathHash}`,
-        matterId,
-        content: text.slice(0, 7500),
-        data: {
+      const baseFactId = `fact:doc:${pathHash}`;
+      ingestedFilePrefixes.push(baseFactId);
+
+      const { chunks, truncated } = splitTextIntoChunks(text);
+      if (truncated) {
+        issues.push(
+          IngestionIssue.parse({
+            path: f.path,
+            kind: 'truncated_file',
+            message: `Source document exceeded maximum ingestion limit (${text.length} chars > ${MAX_CHUNKS_PER_FILE} chunks of ${MAX_FACT_CHUNK_CHARS} chars); tail text was not ingested.`,
+            extension: ext,
+            byteLength: rawByteLength,
+          }),
+        );
+      }
+
+      for (let i = 0; i < chunks.length; i++) {
+        const chunk = chunks[i]!;
+        const factId =
+          chunks.length === 1
+            ? baseFactId
+            : `${baseFactId}:p${String(i + 1).padStart(4, '0')}`;
+        const label =
+          chunks.length === 1
+            ? (f.path.split('/').pop() ?? f.path)
+            : `${f.path.split('/').pop() ?? f.path} (part ${i + 1}/${chunks.length})`;
+        const sourceRef = {
+          kind: 'workspace_file' as const,
+          uri: f.path,
+          label,
+          excerpt: chunk.text.slice(0, 400),
+        };
+        const data = {
           sourcePath: f.path,
-          byteLength: f.size,
+          byteLength: rawByteLength,
           extension: ext,
-        },
-        sourceRef,
-        sha256: computeFactSha256({ content: text.slice(0, 7500), data: { sourcePath: f.path, byteLength: f.size, extension: ext }, sourceRef }),
-        epistemicStatus: 'verified_record',
-        asOf: now,
-        privilegeTags: matterPolicy.privilegeTags,
-        legalHold: matterPolicy.legalHold,
-      });
+          chunkIndex: i,
+          chunkCount: chunks.length,
+          totalCharLength: text.length,
+          charStart: chunk.charStart,
+          charEnd: chunk.charEnd,
+          truncated,
+        };
+        facts.push({
+          id: factId,
+          matterId,
+          content: chunk.text,
+          data,
+          sourceRef,
+          sha256: computeFactSha256({ content: chunk.text, data, sourceRef }),
+          epistemicStatus: 'verified_record',
+          asOf: now,
+          privilegeTags: matterPolicy.privilegeTags,
+          legalHold: matterPolicy.legalHold,
+        });
+      }
     }
-    return out;
+
+    return { facts, sourceFileDigests, issues, ingestedFilePrefixes };
   }
 
   /**
@@ -742,123 +1245,141 @@ export class ProcessRunner {
     const lockKey = `${this.workspace.root}:${runId}`;
 
     return withRunLock(lockKey, async () => {
-      const vaultManifest = this.resolveVaultManifest();
-      const matterPolicy = this.resolveMatterPolicy(matterId, vaultManifest);
-      const actor = this.kernel.ensureVaultActor(vaultManifest);
-      const actorRef: ProvenanceActorRef = actorRefFromVaultManifest(vaultManifest);
-
-      let run: ProcessRunRecord;
-      let events: ProcessEvent[];
-
-      if (input.runId) {
-        const existing = this.loadRun(runId, matterId);
-        if (!existing) {
-          throw new Error(`Process run "${runId}" not found in matter "${matterId}".`);
-        }
-        if (existing.run.processId !== processDef.id) {
-          throw new Error(
-            `Process run "${runId}" belongs to process "${existing.run.processId}", not "${processDef.id}".`,
-          );
-        }
-        run = existing.run;
-        events = existing.events;
-        if (input.inputs) {
-          run.inputs = { ...(run.inputs ?? {}), ...input.inputs };
-        }
-        const replayed = replayProcessEvents(events);
-        run.completedStages = replayed.completedStages;
-        if (run.status === 'awaiting_approval' || run.status === 'completed' || run.status === 'rejected') {
-          return this.getRunStatus(run.runId, matterId)!;
-        }
-        run.error = null;
-      } else {
-        const now = this.nowIso();
-        run = ProcessRunRecord.parse({
-          version: 1,
-          runId,
-          processId: processDef.id,
-          lawPackId: pack.id,
-          lawPackVersion: pack.version,
-          taskClass: processDef.taskClass,
-          vaultId: vaultManifest.id,
-          matterId,
-          status: 'running',
-          currentStage: null,
-          completedStages: [],
-          actorId: actor.id,
-          ...(input.inputs ? { inputs: input.inputs } : {}),
-          createdAt: now,
-          updatedAt: now,
-          completedAt: null,
-        });
-        events = [];
-        this.appendEvent(run, events, 'run.created', undefined, {
-          processId: processDef.id,
-          lawPackId: pack.id,
-          lawPackVersion: pack.version,
-          vaultId: vaultManifest.id,
-          matterId,
-          actorId: actor.id,
-        });
-      }
-
+      const crossLock = await acquireCrossProcessLockAsync(this.workspace.root, runId, 'run');
       try {
-        for (const stage of PROCESS_STAGES) {
-          if (run.completedStages.includes(stage)) {
-            if (input.stopAfterStage === stage) break;
-            continue;
-          }
-
-          run.status = 'running';
-          run.error = null;
-          run.currentStage = stage;
-          this.appendEvent(run, events, 'stage.started', stage, {});
-
-          if (stage === 'ingest_facts') {
-            await this.executeIngestFacts(run, events, pack, processDef, matterPolicy);
-          } else if (stage === 'bind_norms') {
-            await this.executeBindNorms(run, events, pack, processDef, vaultManifest, matterPolicy, actorRef);
-          } else if (stage === 'run_verifiers') {
-            await this.executeRunVerifiers(run, events, pack, processDef, actor, matterPolicy);
-          } else if (stage === 'emit_proof_gap_matrix') {
-            this.executeEmitProofGapMatrix(run, events, pack, processDef, matterPolicy, actorRef);
-          } else if (stage === 'draft_remediations') {
-            await this.executeDraftRemediations(
-              run,
-              events,
-              pack,
-              processDef,
-              vaultManifest,
-              actor,
-              actorRef,
-              matterPolicy,
-            );
-          } else if (stage === 'gate_or_execute') {
-            const paused = this.executeGateOrAutoExecute(
-              run,
-              events,
-              processDef,
-              vaultManifest,
-              matterPolicy,
-              actor,
-              input.forceGate === true,
-            );
-            if (paused) break;
-          }
-
-          if (input.stopAfterStage === stage) {
-            break;
-          }
+        if (input.runId) {
+          this.syncKernelSafely();
         }
-      } catch (err) {
-        const message = err instanceof Error ? err.message : String(err);
-        run.status = 'failed';
-        run.error = message;
-        this.appendEvent(run, events, 'run.failed', run.currentStage ?? undefined, { error: message });
-        throw err;
-      }
+        const vaultManifest = this.resolveVaultManifest();
+        const matterPolicy = this.resolveMatterPolicy(matterId, vaultManifest);
+        const actor = this.kernel.ensureVaultActor(vaultManifest);
+        const actorRef: ProvenanceActorRef = actorRefFromVaultManifest(vaultManifest);
 
-      return this.getRunStatus(run.runId, matterId)!;
+        let run: ProcessRunRecord;
+        let events: ProcessEvent[];
+
+        if (input.runId) {
+          const existing = this.loadRun(runId, matterId);
+          if (!existing) {
+            throw new Error(`Process run "${runId}" not found in matter "${matterId}".`);
+          }
+          if (existing.run.processId !== processDef.id) {
+            throw new Error(
+              `Process run "${runId}" belongs to process "${existing.run.processId}", not "${processDef.id}".`,
+            );
+          }
+          run = existing.run;
+          events = existing.events;
+          const replayed = replayProcessEvents(events);
+          run.completedStages = replayed.completedStages;
+
+          if (input.inputs !== undefined) {
+            if (run.completedStages.includes('ingest_facts')) {
+              if (canonicalJson(input.inputs) !== canonicalJson(run.inputs ?? {})) {
+                throw new Error(
+                  `Cannot change process inputs when resuming run "${run.runId}" after ingest_facts has completed. Start a new run with the updated inputs.`,
+                );
+              }
+            } else {
+              run.inputs = { ...(run.inputs ?? {}), ...input.inputs };
+            }
+          }
+
+          if (run.status === 'awaiting_approval' || run.status === 'completed' || run.status === 'rejected') {
+            return this.getRunStatus(run.runId, matterId)!;
+          }
+          run.error = null;
+        } else {
+          const now = this.nowIso();
+          run = ProcessRunRecord.parse({
+            version: 1,
+            runId,
+            processId: processDef.id,
+            lawPackId: pack.id,
+            lawPackVersion: pack.version,
+            taskClass: processDef.taskClass,
+            vaultId: vaultManifest.id,
+            matterId,
+            status: 'running',
+            currentStage: null,
+            completedStages: [],
+            actorId: actor.id,
+            ...(input.inputs ? { inputs: input.inputs } : {}),
+            createdAt: now,
+            updatedAt: now,
+            completedAt: null,
+          });
+          events = [];
+          this.appendEvent(run, events, 'run.created', undefined, {
+            processId: processDef.id,
+            lawPackId: pack.id,
+            lawPackVersion: pack.version,
+            vaultId: vaultManifest.id,
+            matterId,
+            actorId: actor.id,
+          });
+        }
+
+        try {
+          for (const stage of PROCESS_STAGES) {
+            if (run.completedStages.includes(stage)) {
+              if (input.stopAfterStage === stage) break;
+              continue;
+            }
+
+            run.status = 'running';
+            run.error = null;
+            run.currentStage = stage;
+            this.appendEvent(run, events, 'stage.started', stage, {});
+
+            if (stage === 'ingest_facts') {
+              await this.executeIngestFacts(run, events, pack, processDef, matterPolicy);
+            } else if (stage === 'bind_norms') {
+              await this.executeBindNorms(run, events, pack, processDef, vaultManifest, matterPolicy, actorRef);
+            } else if (stage === 'run_verifiers') {
+              await this.executeRunVerifiers(run, events, pack, processDef, actor, matterPolicy);
+            } else if (stage === 'emit_proof_gap_matrix') {
+              this.executeEmitProofGapMatrix(run, events, pack, processDef, matterPolicy, actorRef);
+            } else if (stage === 'draft_remediations') {
+              await this.executeDraftRemediations(
+                run,
+                events,
+                pack,
+                processDef,
+                vaultManifest,
+                actor,
+                actorRef,
+                matterPolicy,
+              );
+            } else if (stage === 'gate_or_execute') {
+              const paused = this.executeGateOrAutoExecute(
+                run,
+                events,
+                processDef,
+                vaultManifest,
+                matterPolicy,
+                actor,
+                input.forceGate === true,
+              );
+              if (paused) break;
+            }
+
+            if (input.stopAfterStage === stage) {
+              break;
+            }
+          }
+        } catch (err) {
+          const message = err instanceof Error ? err.message : String(err);
+          run.status = 'failed';
+          run.error = message;
+          this.appendEvent(run, events, 'run.failed', run.currentStage ?? undefined, { error: message });
+          throw err;
+        }
+
+        return this.getRunStatus(run.runId, matterId)!;
+      } finally {
+        releaseCrossProcessLock(crossLock);
+      }
     });
   }
 
@@ -883,9 +1404,18 @@ export class ProcessRunner {
         })
       : [];
 
+    const ingestionIssues: IngestionIssue[] = [...discovered.issues];
     const factMap = new Map<string, Fact>();
-    for (const f of existingFacts) factMap.set(f.id, f);
-    for (const item of [...discovered, ...custom]) {
+    for (const f of existingFacts) {
+      // Drop stale auto-ingested doc chunks for files freshly re-ingested in this run
+      const isReplacedDocChunk = discovered.ingestedFilePrefixes.some(
+        prefix => f.id === prefix || f.id.startsWith(`${prefix}:`),
+      );
+      if (!isReplacedDocChunk) {
+        factMap.set(f.id, f);
+      }
+    }
+    for (const item of [...discovered.facts, ...custom]) {
       const upserted = this.kernel.upsertFact({
         ...item,
         matterId: run.matterId,
@@ -893,6 +1423,18 @@ export class ProcessRunner {
         legalHold: Boolean(item.legalHold || matterPolicy.legalHold),
       });
       factMap.set(upserted.id, upserted);
+    }
+
+    for (const item of custom) {
+      if (item.data && item.data['truncated'] === true) {
+        ingestionIssues.push(
+          IngestionIssue.parse({
+            path: item.sourceRef.uri,
+            kind: 'truncated_file',
+            message: 'Custom fact ingestion reported truncated evidence content.',
+          }),
+        );
+      }
     }
 
     const facts = [...factMap.values()].sort((a, b) => a.id.localeCompare(b.id));
@@ -911,25 +1453,48 @@ export class ProcessRunner {
         now: this.clockNow(),
       });
       for (const clkInput of produced) {
+        const rawGoverningNormId = clkInput.governingNormId ?? rule.governingNormId;
+        let scopedGoverningNormId: string | undefined;
+        if (rawGoverningNormId) {
+          const existingVaultNorm = this.kernel.getNorm(rawGoverningNormId);
+          scopedGoverningNormId =
+            existingVaultNorm && !existingVaultNorm.matterId
+              ? rawGoverningNormId
+              : scopeNormIdForMatter(rawGoverningNormId, run.matterId);
+        }
         const clk = this.kernel.upsertClock({
           ...clkInput,
           matterId: run.matterId,
           jurisdiction: clkInput.jurisdiction ?? rule.jurisdiction,
           consequenceSeverity: clkInput.consequenceSeverity ?? rule.consequenceSeverity,
-          ...(clkInput.governingNormId
-            ? { governingNormId: clkInput.governingNormId }
-            : rule.governingNormId
-              ? { governingNormId: rule.governingNormId }
-              : {}),
+          ...(scopedGoverningNormId ? { governingNormId: scopedGoverningNormId } : {}),
         });
         clockIds.add(clk.id);
       }
     }
 
-    const digests = this.captureEvidenceDigests(run.matterId, facts);
+    // Preserve exact-byte digests captured during defaultIngestWorkspaceFacts (no TOCTOU overwrite).
+    const sourceFileDigests: Record<string, string> = { ...discovered.sourceFileDigests };
+    const factDigests: Record<string, string> = {};
+    for (const fact of facts) {
+      factDigests[fact.id] = fact.sha256;
+      if (fact.sourceRef.kind === 'workspace_file' && !(fact.sourceRef.uri in sourceFileDigests)) {
+        const uri = fact.sourceRef.uri;
+        try {
+          const info = this.workspace.classifyPath(uri);
+          if (info.kind === 'matter' && info.matterId === run.matterId.normalize('NFKC').toLowerCase()) {
+            sourceFileDigests[uri] = this.workspace.version(uri) ?? 'MISSING';
+          }
+        } catch {
+          /* ignore non-workspace refs */
+        }
+      }
+    }
+
     run.factIds = facts.map(f => f.id);
-    run.sourceFileDigests = digests.sourceFileDigests;
-    run.factDigests = digests.factDigests;
+    run.sourceFileDigests = sourceFileDigests;
+    run.factDigests = factDigests;
+    run.ingestionIssues = ingestionIssues;
     run.clockIds = [...clockIds].sort();
     run.completedStages.push('ingest_facts');
     this.appendEvent(run, events, 'stage.completed', 'ingest_facts', {
@@ -937,6 +1502,8 @@ export class ProcessRunner {
       factIds: run.factIds,
       clockCount: run.clockIds.length,
       clockIds: run.clockIds,
+      skippedFileCount: ingestionIssues.length,
+      ...(ingestionIssues.length > 0 ? { ingestionIssues } : {}),
     });
   }
 
@@ -958,19 +1525,30 @@ export class ProcessRunner {
     );
 
     const boundNormIds = new Set<string>(run.normIds);
+    const normIdAliases: Record<string, string> = { ...(run.normIdAliases ?? {}) };
     const partnerReceiptHashes = new Set<string>(run.partnerReceiptHashes);
+
+    const upsertScopedNorm = (normInput: Omit<Parameters<KernelStore['upsertNorm']>[0], 'matterId'>) => {
+      const rawId =
+        normInput.id?.trim() ||
+        `norm:${createHash('sha256').update(`${normInput.jurisdiction}:${normInput.citation}`, 'utf8').digest('hex').slice(0, 16)}`;
+      const scopedId = scopeNormIdForMatter(rawId, run.matterId);
+      const saved = this.kernel.upsertNorm({
+        ...normInput,
+        id: scopedId,
+        matterId: run.matterId,
+      });
+      normIdAliases[rawId] = saved.id;
+      boundNormIds.add(saved.id);
+    };
 
     for (const sourceId of processDef.normSourceIds) {
       const source = pack.normSources.find(s => s.id === sourceId);
       if (!source) continue;
 
-      // 1. Bind deterministic bundled static norms
+      // 1. Bind deterministic bundled static norms (matter-scoped IDs prevent cross-matter overwrite)
       for (const staticNorm of source.staticNorms ?? []) {
-        const saved = this.kernel.upsertNorm({
-          ...staticNorm,
-          matterId: run.matterId,
-        });
-        boundNormIds.add(saved.id);
+        upsertScopedNorm(staticNorm);
       }
 
       // 2. Execute registered zero-data-custody PartnerConnectorPlugin if declared (fail closed if missing)
@@ -1015,11 +1593,7 @@ export class ProcessRunner {
             now: this.clockNow(),
           });
           for (const normInput of result.norms) {
-            const saved = this.kernel.upsertNorm({
-              ...normInput,
-              matterId: run.matterId,
-            });
-            boundNormIds.add(saved.id);
+            upsertScopedNorm(normInput);
           }
           for (const rcpt of result.receipts) {
             partnerReceiptHashes.add(rcpt.receipt.receiptHash);
@@ -1029,6 +1603,7 @@ export class ProcessRunner {
     }
 
     run.normIds = [...boundNormIds].sort();
+    run.normIdAliases = normIdAliases;
     run.partnerReceiptHashes = [...partnerReceiptHashes].sort();
     run.completedStages.push('bind_norms');
     this.appendEvent(run, events, 'stage.completed', 'bind_norms', {
@@ -1056,6 +1631,11 @@ export class ProcessRunner {
       .map(id => this.kernel.getClock(id))
       .filter((c): c is Clock => c !== null);
 
+    const knownFactIds = new Set(facts.map(f => f.id));
+    const knownNormIds = new Set(norms.map(n => n.id));
+    const knownClockIds = new Set(clocks.map(c => c.id));
+    const normAliases = run.normIdAliases ?? {};
+
     const outcomes: StoredVerifierOutcome[] = [];
     const positionIds: string[] = [];
 
@@ -1075,6 +1655,30 @@ export class ProcessRunner {
         now: this.clockNow(),
       });
       const check: VerifierCheckOutput = VerifierCheckOutputSchema.parse(rawCheck);
+
+      // Map LawPack-local norm IDs to this matter's scoped kernel norm IDs when applicable.
+      const resolvedNormIds = check.normIds.map(id => (knownNormIds.has(id) ? id : (normAliases[id] ?? id)));
+      const resolvedClockIds = check.clockIds ?? [];
+
+      const unknownFactIds = check.factIds.filter(id => !knownFactIds.has(id));
+      if (unknownFactIds.length > 0) {
+        throw new Error(
+          `Verifier "${verifier.id}" referenced unknown factId(s): ${unknownFactIds.join(', ')}.`,
+        );
+      }
+      const unknownNormIds = resolvedNormIds.filter(id => !knownNormIds.has(id));
+      if (unknownNormIds.length > 0) {
+        throw new Error(
+          `Verifier "${verifier.id}" referenced unknown normId(s): ${unknownNormIds.join(', ')}.`,
+        );
+      }
+      const unknownClockIds = resolvedClockIds.filter(id => !knownClockIds.has(id));
+      if (unknownClockIds.length > 0) {
+        throw new Error(
+          `Verifier "${verifier.id}" referenced unknown clockId(s): ${unknownClockIds.join(', ')}.`,
+        );
+      }
+
       const severity = check.severity ?? verifier.severity;
       const relation = check.positionRelation ?? verifier.positionRelation;
       const position: Position = this.kernel.upsertPosition({
@@ -1084,7 +1688,7 @@ export class ProcessRunner {
         subjectActorId: actor.id,
         summary: `${check.title}: ${check.summary}`.slice(0, 1000),
         factIds: check.factIds,
-        normIds: check.normIds,
+        normIds: resolvedNormIds,
         status: check.status === 'pass' ? 'satisfied' : check.status === 'fail' ? 'breached' : 'active',
         severity,
       });
@@ -1101,8 +1705,8 @@ export class ProcessRunner {
           title: check.title,
           summary: check.summary,
           factIds: check.factIds,
-          normIds: check.normIds,
-          clockIds: check.clockIds ?? [],
+          normIds: resolvedNormIds,
+          clockIds: resolvedClockIds,
           positionId: position.id,
           ...(check.evidence ? { evidence: check.evidence } : {}),
         }),
@@ -1110,11 +1714,14 @@ export class ProcessRunner {
     }
 
     const policy = processDef.policy;
-    const knownNormIds = new Set(norms.map(n => n.id));
     const requiresBoundNorms = processDef.normSourceIds.length > 0;
+    const applicableOutcomes = outcomes.filter(o => o.status !== 'not_applicable');
+    const unboundFactVerifierIds: string[] = [];
     const unboundNormVerifierIds: string[] = [];
-    let verifierPolicyPassed = true;
-    for (const o of outcomes) {
+
+    // Require at least one applicable deterministic verifier for L3 auto-execution.
+    let verifierPolicyPassed = applicableOutcomes.length > 0;
+    for (const o of applicableOutcomes) {
       if (o.blocking && o.status === 'fail') {
         verifierPolicyPassed = false;
       }
@@ -1128,7 +1735,12 @@ export class ProcessRunner {
       ) {
         verifierPolicyPassed = false;
       }
-      if (requiresBoundNorms && o.status !== 'not_applicable') {
+      const linkedBoundFacts = o.factIds.filter(id => knownFactIds.has(id));
+      if (linkedBoundFacts.length === 0) {
+        verifierPolicyPassed = false;
+        unboundFactVerifierIds.push(o.verifierId);
+      }
+      if (requiresBoundNorms) {
         const linkedBoundNorms = o.normIds.filter(id => knownNormIds.has(id));
         if (linkedBoundNorms.length === 0) {
           verifierPolicyPassed = false;
@@ -1143,9 +1755,11 @@ export class ProcessRunner {
     run.completedStages.push('run_verifiers');
     this.appendEvent(run, events, 'stage.completed', 'run_verifiers', {
       verifierCount: outcomes.length,
+      applicableVerifierCount: applicableOutcomes.length,
       passedCount: outcomes.filter(o => o.status === 'pass').length,
       failedCount: outcomes.filter(o => o.status === 'fail').length,
       verifierPolicyPassed,
+      ...(unboundFactVerifierIds.length > 0 ? { unboundFactVerifierIds } : {}),
       ...(unboundNormVerifierIds.length > 0 ? { unboundNormVerifierIds } : {}),
       positionIds,
     });
@@ -1214,6 +1828,32 @@ export class ProcessRunner {
       evidence: o.evidence,
     }));
 
+    const ingestionFindings = (run.ingestionIssues ?? []).map((issue, idx) => ({
+      id: `finding:${run.runId}:ingest-${idx + 1}`,
+      verifierId: 'builtin:evidence-ingestion',
+      verifierName: 'Source Evidence Completeness Check',
+      title: `Incomplete Source Evidence (${issue.kind}): ${basename(issue.path)}`,
+      summary: `${issue.path} — ${issue.message}`,
+      status: 'fail' as const,
+      passed: false,
+      severity: 'high' as const,
+      blocking: true,
+      factIds: [] as string[],
+      normIds: [] as string[],
+      clockIds: [] as string[],
+      positionId: undefined as string | undefined,
+      remediationActs: [] as ReturnType<typeof actToRemediationLink>[],
+      evidence: {
+        path: issue.path,
+        kind: issue.kind,
+        message: issue.message,
+        ...(issue.extension ? { extension: issue.extension } : {}),
+        ...(issue.byteLength !== undefined ? { byteLength: issue.byteLength } : {}),
+      },
+    }));
+
+    const allRawFindings = [...rawFindings, ...ingestionFindings];
+
     const mdContent = renderProofGapMatrixMarkdown({
       runId: run.runId,
       processId: processDef.id,
@@ -1221,7 +1861,8 @@ export class ProcessRunner {
       lawPackVersion: pack.version,
       matterId: run.matterId,
       generatedAt,
-      findings: rawFindings,
+      ingestionIssues: run.ingestionIssues,
+      findings: allRawFindings,
     });
     const mdWrite = this.writeImmutableArtifact(mdPath, mdContent);
     const mdReceipt = recordProvenanceReceipt(this.workspace, {
@@ -1235,13 +1876,13 @@ export class ProcessRunner {
       actor: actorRef,
       matterLocality: matterPolicy.locality,
       gates: {
-        qaErrors: run.verifierOutcomes.filter(o => o.status === 'fail').length,
-        readyToSign: run.verifierPolicyPassed === true,
+        qaErrors: allRawFindings.filter(o => o.status === 'fail').length,
+        readyToSign: run.verifierPolicyPassed === true && (run.ingestionIssues?.length ?? 0) === 0,
       },
     });
 
     // 2. Build canonical ProofGapMatrix JSON referencing mdReceipt.receiptHash (immutable!).
-    const findings: ProofGapFinding[] = rawFindings.map(rf =>
+    const findings: ProofGapFinding[] = allRawFindings.map(rf =>
       ProofGapFinding.parse({
         id: rf.id,
         verifierId: rf.verifierId,
@@ -1278,6 +1919,7 @@ export class ProcessRunner {
         matrixArtifactPath: targetJsonPath,
         matrixMarkdownPath: mdWrite.artifactPath,
         matrixReceiptHash: mdReceipt.receiptHash,
+        ingestionIssues: run.ingestionIssues ?? [],
         summary: summarizeFindings(findings),
         findings,
       });
@@ -1304,6 +1946,7 @@ export class ProcessRunner {
       matrixArtifactPath: targetJsonPath,
       matrixMarkdownPath: mdWrite.artifactPath,
       matrixReceiptHash: mdReceipt.receiptHash,
+      ingestionIssues: run.ingestionIssues ?? [],
       summary: summarizeFindings(findings),
       findings,
     });
@@ -1530,15 +2173,27 @@ export class ProcessRunner {
     actor: Actor,
     forceGate: boolean,
   ): boolean {
-    const verifierPolicyPassed = run.verifierPolicyPassed === true;
+    const targets = run.remediationActIds
+      .map(id => this.kernel.getAct(id))
+      .filter((a): a is Act => a !== null);
+
+    const evidence = this.assessEvidenceCompleteness(run, targets);
+    const verifierPolicyPassed = evidence.verifierPolicyPassed;
     const vaultAutonomyCeiling = vaultManifest.autonomyCeiling;
-    const driftedEvidence = this.detectEvidenceDrift(run);
     let pauseReason: GatePauseReason | undefined;
+    let pauseRationale: string | undefined;
 
     if (forceGate) {
       pauseReason = 'forced_gate';
-    } else if (driftedEvidence.length > 0) {
+    } else if (evidence.tamperedDrafts.length > 0) {
+      pauseReason = 'draft_integrity_failed';
+      pauseRationale = `Drafted artifact failed provenance receipt verification (${evidence.tamperedDrafts.join(', ')}); L3 auto-execution blocked.`;
+    } else if (evidence.driftedEvidence.length > 0) {
       pauseReason = 'evidence_drifted';
+      pauseRationale = `Source evidence changed after ingestion (${evidence.driftedEvidence.join(', ')}); L3 auto-execution blocked.`;
+    } else if (evidence.ingestionIssues.length > 0) {
+      pauseReason = 'incomplete_evidence';
+      pauseRationale = `Incomplete source ingestion (${evidence.ingestionIssues.map(i => `${i.path}:${i.kind}`).join(', ')}); L3 auto-execution blocked.`;
     } else if (vaultAutonomyCeiling !== 'L3') {
       pauseReason = 'autonomy_ceiling_below_L3';
     } else if (!verifierPolicyPassed) {
@@ -1556,11 +2211,7 @@ export class ProcessRunner {
         verifierPolicyPassed,
         matterInteractionMode: matterPolicy.interactionMode,
         pendingActIds: [...run.remediationActIds],
-        ...(pauseReason === 'evidence_drifted'
-          ? {
-              rationale: `Source evidence changed after ingestion (${driftedEvidence.join(', ')}); L3 auto-execution blocked.`,
-            }
-          : {}),
+        ...(pauseRationale ? { rationale: pauseRationale } : {}),
       });
       this.appendEvent(run, events, 'gate.paused', 'gate_or_execute', {
         reason: pauseReason,
@@ -1568,20 +2219,18 @@ export class ProcessRunner {
         verifierPolicyPassed,
         matterInteractionMode: matterPolicy.interactionMode,
         pendingActIds: run.remediationActIds,
-        ...(driftedEvidence.length > 0 ? { driftedEvidence } : {}),
+        ...(evidence.driftedEvidence.length > 0 ? { driftedEvidence: evidence.driftedEvidence } : {}),
+        ...(evidence.tamperedDrafts.length > 0 ? { tamperedDrafts: evidence.tamperedDrafts } : {}),
+        ...(evidence.ingestionIssues.length > 0 ? { ingestionIssues: evidence.ingestionIssues } : {}),
       });
       return true;
     }
 
-    // Auto-execute at L3 (strictly when vault autonomyCeiling === 'L3' AND verifierPolicyPassed === true)
+    // Auto-execute at L3 (strictly when vault autonomyCeiling === 'L3' AND evidence.complete === true)
     const now = this.nowIso();
     const verifierResults = this.verifierResultsForJudgment(run);
     const executedActs: Act[] = [];
     const judgmentIds: string[] = [];
-
-    const targets = run.remediationActIds
-      .map(id => this.kernel.getAct(id))
-      .filter((a): a is Act => a !== null);
 
     if (targets.length === 0) {
       const completionAct = this.kernel.upsertAct({
@@ -1692,201 +2341,195 @@ export class ProcessRunner {
       throw new Error(`Process run "${safeRunId}" is currently executing; retry once paused.`);
     }
 
-    const loaded = this.loadRun(safeRunId, input.matterId);
-    if (!loaded) {
-      throw new Error(`Process run "${input.runId}" not found.`);
-    }
-    const { run, events } = loaded;
-    if (run.status !== 'awaiting_approval' || !run.gate) {
-      throw new Error(
-        `Process run "${run.runId}" is in status "${run.status}" and cannot be decided at an L2 approval gate.`,
-      );
-    }
+    const crossLock = acquireCrossProcessLockSync(this.workspace.root, safeRunId, 'approveGate');
+    try {
+      // Reload kernel index from disk inside the cross-process lock so CLI and Daemon
+      // always observe each other's latest gate decisions and act statuses.
+      this.syncKernelSafely();
 
-    const currentPendingIds = [...run.gate.pendingActIds];
-
-    // Strict actId & matter ownership validation BEFORE any disk or kernel writes.
-    let targetIds: string[];
-    if (input.actId !== undefined) {
-      if (!currentPendingIds.includes(input.actId)) {
+      const loaded = this.loadRun(safeRunId, input.matterId);
+      if (!loaded) {
+        throw new Error(`Process run "${input.runId}" not found.`);
+      }
+      const { run, events } = loaded;
+      if (run.status !== 'awaiting_approval' || !run.gate) {
         throw new Error(
-          `Act "${input.actId}" is not pending approval for process run "${run.runId}" (pending: ${currentPendingIds.join(', ') || 'none'}).`,
+          `Process run "${run.runId}" is in status "${run.status}" and cannot be decided at an L2 approval gate.`,
         );
       }
-      targetIds = [input.actId];
-    } else {
-      targetIds = [...currentPendingIds];
-    }
 
-    if (input.decision === 'edit') {
-      if (typeof input.editedContent !== 'string' || input.editedContent.trim().length === 0) {
-        throw new Error('Decision "edit" requires non-empty editedContent.');
-      }
-    }
+      const currentPendingIds = [...run.gate.pendingActIds];
 
-    if ((input.decision === 'edit' || input.editedContent !== undefined) && targetIds.length > 1) {
-      throw new Error(
-        `Multiple acts are pending (${targetIds.join(', ')}); specify actId when supplying editedContent.`,
-      );
-    }
-
-    const targetActs: Act[] = [];
-    for (const id of targetIds) {
-      const act = this.kernel.getAct(id);
-      if (!act) {
-        throw new Error(`Pending act "${id}" not found in kernel store for process run "${run.runId}".`);
-      }
-      if (act.matterId !== run.matterId) {
-        throw new Error(
-          `Act "${id}" belongs to matter "${act.matterId}", not process run matter "${run.matterId}".`,
-        );
-      }
-      if (act.status !== 'pending_approval') {
-        throw new Error(
-          `Act "${id}" is in status "${act.status}" and is no longer pending approval.`,
-        );
-      }
-      targetActs.push(act);
-    }
-
-    const vaultManifest = this.resolveVaultManifest();
-    const matterPolicy = this.resolveMatterPolicy(run.matterId, vaultManifest);
-    const effectiveLocality: MatterLocality = stricterLocality(
-      matterPolicy.locality,
-      vaultManifest.defaultLocality,
-    );
-
-    // Resolve named Actor (explicit actor override or vault default actor)
-    const actor: Actor = input.actor
-      ? this.kernel.upsertActor({
-          id: input.actor.id,
-          name: input.actor.name,
-          kind: input.actor.kind ?? 'counsel',
-          capacity: input.actor.capacity,
-          jurisdiction: input.actor.jurisdiction,
-          delegatedAuthority: ['approval_gate'],
-        })
-      : this.kernel.ensureVaultActor(vaultManifest);
-
-    const actorRef: ProvenanceActorRef = {
-      id: actor.id,
-      name: actor.name,
-      kind: actor.kind,
-      ...(actor.capacity ? { capacity: actor.capacity } : {}),
-      ...(actor.jurisdiction ? { jurisdiction: actor.jurisdiction } : {}),
-    };
-
-    const verifierResults = this.verifierResultsForJudgment(run);
-    const now = this.nowIso();
-
-    // Determine whether edits were supplied
-    let originalDraftText: string | undefined;
-    if (
-      targetActs.length === 1 &&
-      targetActs[0]!.artifactPaths[0] &&
-      this.workspace.exists(targetActs[0]!.artifactPaths[0]!)
-    ) {
-      const firstPath = targetActs[0]!.artifactPaths[0]!;
-      if (WorkspaceStore.isTextFile(firstPath)) {
-        originalDraftText = this.workspace.readText(firstPath);
-      }
-    }
-
-    const hasEditedModification =
-      input.decision === 'edit' ||
-      (input.decision === 'approve' &&
-        typeof input.editedContent === 'string' &&
-        originalDraftText !== undefined &&
-        input.editedContent !== originalDraftText);
-
-    const outcome: JudgmentOutcome =
-      input.decision === 'reject'
-        ? 'rejected'
-        : hasEditedModification
-          ? 'edited'
-          : 'accepted_as_is';
-
-    const disengagementCategory: DisengagementCategory | undefined =
-      outcome === 'accepted_as_is'
-        ? undefined
-        : input.disengagementCategory ?? (outcome === 'edited' ? 'drafting_style' : 'substantive_law');
-
-    const judgments: JudgmentRecord[] = [];
-    const executedActs: Act[] = [];
-    const rejectedActs: Act[] = [];
-
-    if (targetActs.length === 0) {
-      // No drafted remediation acts (e.g., review-only clearance gate paused in L2 vault)
-      const clearanceAct = this.kernel.upsertAct({
-        id: `act:${run.runId}:gate_decision`,
-        matterId: run.matterId,
-        kind: 'process_gate_decision',
-        title: `${run.processId} — Actor Gate Decision (${outcome})`,
-        artifactPaths: run.matrix ? [run.matrix.matrixArtifactPath, run.matrix.matrixMarkdownPath] : [],
-        receiptHash: run.matrix?.matrixReceiptHash,
-        status: outcome === 'rejected' ? 'rejected' : 'executed',
-        executedByActorId: actor.id,
-        ...(outcome !== 'rejected' ? { executedAt: now } : {}),
-      });
-      const judgment = this.kernel.recordJudgment({
-        proposalId: `${run.runId}:${clearanceAct.id}`,
-        matterId: run.matterId,
-        taskClass: run.taskClass,
-        verifierResults,
-        decidedByActorId: actor.id,
-        autonomyLevel: 'L2',
-        outcome,
-        ...(disengagementCategory ? { disengagementCategory } : {}),
-        diffSummary: input.diffSummary ?? input.rationale ?? `Actor ${actor.name} decided "${input.decision}" at L2 gate.`,
-        artifactPath: run.matrix?.matrixArtifactPath,
-        receiptHash: run.matrix?.matrixReceiptHash,
-      });
-      const finalizedAct = this.kernel.upsertAct({
-        ...clearanceAct,
-        disengagementRef: judgment.id,
-      });
-      run.remediationActIds = [...new Set([...run.remediationActIds, finalizedAct.id])];
-      judgments.push(judgment);
-      if (outcome === 'rejected') rejectedActs.push(finalizedAct);
-      else executedActs.push(finalizedAct);
-    } else {
-      for (let i = 0; i < targetActs.length; i++) {
-        const act = targetActs[i]!;
-        let finalArtifactPath = act.artifactPaths[0];
-        let finalReceiptHash = act.receiptHash;
-        let finalArtifactPaths = [...act.artifactPaths];
-        let computedDiffSummary = input.diffSummary ?? input.rationale;
-
-        // If edited content was provided, write an immutable edited revision so original draft's receipt stays verified.
-        if (outcome === 'edited' && typeof input.editedContent === 'string' && finalArtifactPath && i === 0) {
-          const priorText =
-            this.workspace.exists(finalArtifactPath) && WorkspaceStore.isTextFile(finalArtifactPath)
-              ? this.workspace.readText(finalArtifactPath)
-              : '';
-          const editedWrite = this.writeImmutableArtifact(withEditedSuffix(finalArtifactPath), input.editedContent);
-          const sourceInputs = this.workspace.exists(finalArtifactPath)
-            ? [{ path: finalArtifactPath, bytes: this.workspace.readBytes(finalArtifactPath) }]
-            : [];
-          const editedReceipt = recordProvenanceReceipt(this.workspace, {
-            matterId: run.matterId,
-            artifactPath: editedWrite.artifactPath,
-            artifactKind: 'memo',
-            artifactBytes: editedWrite.bytes,
-            sourceInputs,
-            tool: `process:${run.processId}:l2_actor_edit`,
-            modelLocality: 'local',
-            actor: actorRef,
-            matterLocality: effectiveLocality,
-          });
-          finalArtifactPath = editedWrite.artifactPath;
-          finalReceiptHash = editedReceipt.receiptHash;
-          finalArtifactPaths = [...new Set([...finalArtifactPaths, editedWrite.artifactPath])];
-          computedDiffSummary =
-            computedDiffSummary ?? summarizeTextDiff(priorText, input.editedContent);
+      // Strict actId & matter ownership validation BEFORE any disk or kernel writes.
+      let targetIds: string[];
+      if (input.actId !== undefined) {
+        if (!currentPendingIds.includes(input.actId)) {
+          throw new Error(
+            `Act "${input.actId}" is not pending approval for process run "${run.runId}" (pending: ${currentPendingIds.join(', ') || 'none'}).`,
+          );
         }
+        targetIds = [input.actId];
+      } else {
+        targetIds = [...currentPendingIds];
+      }
 
+      const hasEditedParam = input.editedContent !== undefined;
+      if (input.decision === 'reject' && hasEditedParam) {
+        throw new Error('editedContent cannot be supplied with decision "reject".');
+      }
+      if (input.decision === 'edit') {
+        if (typeof input.editedContent !== 'string' || input.editedContent.trim().length === 0) {
+          throw new Error('Decision "edit" requires non-empty editedContent.');
+        }
+      } else if (hasEditedParam && input.editedContent!.trim().length === 0) {
+        throw new Error('editedContent must be non-empty when supplied.');
+      }
+
+      if ((input.decision === 'edit' || hasEditedParam) && targetIds.length === 0) {
+        throw new Error(
+          `Cannot apply "${input.decision}" with editedContent: process run "${run.runId}" has no pending remediation acts to edit.`,
+        );
+      }
+
+      if ((input.decision === 'edit' || hasEditedParam) && targetIds.length > 1) {
+        throw new Error(
+          `Multiple acts are pending (${targetIds.join(', ')}); specify actId when supplying editedContent.`,
+        );
+      }
+
+      const targetActs: Act[] = [];
+      for (const id of targetIds) {
+        const act = this.kernel.getAct(id);
+        if (!act) {
+          throw new Error(`Pending act "${id}" not found in kernel store for process run "${run.runId}".`);
+        }
+        if (act.matterId !== run.matterId) {
+          throw new Error(
+            `Act "${id}" belongs to matter "${act.matterId}", not process run matter "${run.matterId}".`,
+          );
+        }
+        if (act.status !== 'pending_approval') {
+          throw new Error(
+            `Act "${id}" is in status "${act.status}" and is no longer pending approval.`,
+          );
+        }
+        targetActs.push(act);
+      }
+
+      // Reject text edits to binary/non-text artifacts (e.g. .docx, .pdf) — never corrupt OOXML or drop editedContent.
+      if (input.decision === 'edit' || hasEditedParam) {
+        const targetAct = targetActs[0]!;
+        const firstPath = targetAct.artifactPaths[0];
+        if (!firstPath) {
+          throw new Error(`Act "${targetAct.id}" has no editable artifact path.`);
+        }
+        if (!WorkspaceStore.isTextFile(firstPath)) {
+          throw new Error(
+            `Cannot apply plain-text editedContent to binary/non-text artifact "${firstPath}". Use the document redline pipeline for binary formats or reject the draft.`,
+          );
+        }
+      }
+
+      // Unified evidence-completeness & draft-integrity check before approving/editing.
+      const evidence = this.assessEvidenceCompleteness(run, targetActs);
+      if (input.decision !== 'reject') {
+        if (evidence.tamperedDrafts.length > 0) {
+          throw new Error(
+            `Drafted artifact failed provenance receipt verification (${evidence.tamperedDrafts.join(', ')}). Refusing to ${input.decision} a modified or unverified draft; re-run the process or reject this gate.`,
+          );
+        }
+        if (evidence.driftedEvidence.length > 0 && input.acknowledgeDrift !== true) {
+          throw new Error(
+            `Source evidence drifted since ingestion (${evidence.driftedEvidence.join(', ')}). Re-run the process on current evidence, reject the stale gate, or pass acknowledgeDrift: true to explicitly proceed.`,
+          );
+        }
+      }
+
+      const vaultManifest = this.resolveVaultManifest();
+      const matterPolicy = this.resolveMatterPolicy(run.matterId, vaultManifest);
+      const effectiveLocality: MatterLocality = stricterLocality(
+        matterPolicy.locality,
+        vaultManifest.defaultLocality,
+      );
+
+      // Resolve named Actor (explicit actor override or vault default actor)
+      const actor: Actor = input.actor
+        ? this.kernel.upsertActor({
+            id: input.actor.id,
+            name: input.actor.name,
+            kind: input.actor.kind ?? 'counsel',
+            capacity: input.actor.capacity,
+            jurisdiction: input.actor.jurisdiction,
+            delegatedAuthority: ['approval_gate'],
+          })
+        : this.kernel.ensureVaultActor(vaultManifest);
+
+      const actorRef: ProvenanceActorRef = {
+        id: actor.id,
+        name: actor.name,
+        kind: actor.kind,
+        ...(actor.capacity ? { capacity: actor.capacity } : {}),
+        ...(actor.jurisdiction ? { jurisdiction: actor.jurisdiction } : {}),
+      };
+
+      const verifierResults = this.verifierResultsForJudgment(run);
+      const now = this.nowIso();
+
+      // Determine whether edits were supplied
+      let originalDraftText: string | undefined;
+      if (
+        targetActs.length === 1 &&
+        targetActs[0]!.artifactPaths[0] &&
+        this.workspace.exists(targetActs[0]!.artifactPaths[0]!) &&
+        WorkspaceStore.isTextFile(targetActs[0]!.artifactPaths[0]!)
+      ) {
+        originalDraftText = this.workspace.readText(targetActs[0]!.artifactPaths[0]!);
+      }
+
+      const hasEditedModification =
+        input.decision === 'edit' ||
+        (input.decision === 'approve' &&
+          typeof input.editedContent === 'string' &&
+          (originalDraftText === undefined || input.editedContent !== originalDraftText));
+
+      const outcome: JudgmentOutcome =
+        input.decision === 'reject'
+          ? 'rejected'
+          : hasEditedModification
+            ? 'edited'
+            : 'accepted_as_is';
+
+      const disengagementCategory: DisengagementCategory | undefined =
+        outcome === 'accepted_as_is'
+          ? undefined
+          : input.disengagementCategory ?? (outcome === 'edited' ? 'drafting_style' : 'substantive_law');
+
+      const driftNote =
+        input.decision !== 'reject' && evidence.driftedEvidence.length > 0 && input.acknowledgeDrift === true
+          ? ` [Actor acknowledged source evidence drift: ${evidence.driftedEvidence.join(', ')}]`
+          : '';
+
+      const judgments: JudgmentRecord[] = [];
+      const executedActs: Act[] = [];
+      const rejectedActs: Act[] = [];
+
+      if (targetActs.length === 0) {
+        // No drafted remediation acts (e.g., review-only clearance gate paused in L2 vault)
+        const clearanceAct = this.kernel.upsertAct({
+          id: `act:${run.runId}:gate_decision`,
+          matterId: run.matterId,
+          kind: 'process_gate_decision',
+          title: `${run.processId} — Actor Gate Decision (${outcome})`,
+          artifactPaths: run.matrix ? [run.matrix.matrixArtifactPath, run.matrix.matrixMarkdownPath] : [],
+          receiptHash: run.matrix?.matrixReceiptHash,
+          status: outcome === 'rejected' ? 'rejected' : 'executed',
+          executedByActorId: actor.id,
+          ...(outcome !== 'rejected' ? { executedAt: now } : {}),
+        });
+        const baseDiff =
+          input.diffSummary ?? input.rationale ?? `Actor ${actor.name} decided "${input.decision}" at L2 gate.`;
         const judgment = this.kernel.recordJudgment({
-          proposalId: `${run.runId}:${act.id}`,
+          proposalId: `${run.runId}:${clearanceAct.id}`,
           matterId: run.matterId,
           taskClass: run.taskClass,
           verifierResults,
@@ -1894,82 +2537,217 @@ export class ProcessRunner {
           autonomyLevel: 'L2',
           outcome,
           ...(disengagementCategory ? { disengagementCategory } : {}),
-          diffSummary:
-            computedDiffSummary ??
-            `Actor ${actor.name} ${outcome === 'accepted_as_is' ? 'approved as-is' : outcome} remediation act ${act.id}.`,
-          ...(finalArtifactPath ? { artifactPath: finalArtifactPath } : {}),
-          ...(finalReceiptHash ? { receiptHash: finalReceiptHash } : {}),
+          diffSummary: `${baseDiff}${driftNote}`,
+          artifactPath: run.matrix?.matrixArtifactPath,
+          receiptHash: run.matrix?.matrixReceiptHash,
         });
+        const finalizedAct = this.kernel.upsertAct({
+          ...clearanceAct,
+          disengagementRef: judgment.id,
+        });
+        run.remediationActIds = [...new Set([...run.remediationActIds, finalizedAct.id])];
         judgments.push(judgment);
+        if (outcome === 'rejected') rejectedActs.push(finalizedAct);
+        else executedActs.push(finalizedAct);
+      } else {
+        for (let i = 0; i < targetActs.length; i++) {
+          const act = targetActs[i]!;
+          let finalArtifactPath = act.artifactPaths[0];
+          let finalReceiptHash = act.receiptHash;
+          let finalArtifactPaths = [...act.artifactPaths];
+          let computedDiffSummary = input.diffSummary ?? input.rationale;
 
-        // If edited, also record a linked ProvenanceReceipt referencing disengagementRef when an edited artifact was written
-        if (
-          outcome === 'edited' &&
-          finalArtifactPath &&
-          finalArtifactPath !== act.artifactPaths[0] &&
-          this.workspace.exists(finalArtifactPath)
-        ) {
-          const linkedReceipt = recordProvenanceReceipt(this.workspace, {
+          // If edited content was provided, write an immutable edited revision so original draft's receipt stays verified.
+          if (outcome === 'edited' && typeof input.editedContent === 'string' && finalArtifactPath && i === 0) {
+            const priorText =
+              this.workspace.exists(finalArtifactPath) && WorkspaceStore.isTextFile(finalArtifactPath)
+                ? this.workspace.readText(finalArtifactPath)
+                : '';
+            const editedWrite = this.writeImmutableArtifact(withEditedSuffix(finalArtifactPath), input.editedContent);
+            const sourceInputs = this.workspace.exists(finalArtifactPath)
+              ? [{ path: finalArtifactPath, bytes: this.workspace.readBytes(finalArtifactPath) }]
+              : [];
+            const editedReceipt = recordProvenanceReceipt(this.workspace, {
+              matterId: run.matterId,
+              artifactPath: editedWrite.artifactPath,
+              artifactKind: 'memo',
+              artifactBytes: editedWrite.bytes,
+              sourceInputs,
+              tool: `process:${run.processId}:l2_actor_edit`,
+              modelLocality: 'local',
+              actor: actorRef,
+              matterLocality: effectiveLocality,
+            });
+            finalArtifactPath = editedWrite.artifactPath;
+            finalReceiptHash = editedReceipt.receiptHash;
+            finalArtifactPaths = [...new Set([...finalArtifactPaths, editedWrite.artifactPath])];
+            computedDiffSummary =
+              computedDiffSummary ?? summarizeTextDiff(priorText, input.editedContent);
+          }
+
+          const baseDiff =
+            computedDiffSummary ??
+            `Actor ${actor.name} ${outcome === 'accepted_as_is' ? 'approved as-is' : outcome} remediation act ${act.id}.`;
+
+          const judgment = this.kernel.recordJudgment({
+            proposalId: `${run.runId}:${act.id}`,
             matterId: run.matterId,
-            artifactPath: finalArtifactPath,
-            artifactKind: 'memo',
-            artifactBytes: this.workspace.readBytes(finalArtifactPath),
-            tool: `process:${run.processId}:l2_disengagement_seal`,
-            modelLocality: 'local',
-            actor: actorRef,
-            disengagementRef: judgment.id,
-            matterLocality: effectiveLocality,
-          });
-          finalReceiptHash = linkedReceipt.receiptHash;
-        }
-
-        if (outcome === 'rejected') {
-          const updated = this.kernel.upsertAct({
-            ...act,
-            status: 'rejected',
-            executedByActorId: actor.id,
-            disengagementRef: judgment.id,
-          });
-          rejectedActs.push(updated);
-        } else {
-          const updated = this.kernel.upsertAct({
-            ...act,
-            artifactPaths: finalArtifactPaths,
+            taskClass: run.taskClass,
+            verifierResults,
+            decidedByActorId: actor.id,
+            autonomyLevel: 'L2',
+            outcome,
+            ...(disengagementCategory ? { disengagementCategory } : {}),
+            diffSummary: `${baseDiff}${driftNote}`,
+            ...(finalArtifactPath ? { artifactPath: finalArtifactPath } : {}),
             ...(finalReceiptHash ? { receiptHash: finalReceiptHash } : {}),
-            status: 'executed',
-            executedByActorId: actor.id,
-            disengagementRef: judgment.id,
-            executedAt: now,
-            preconditions: act.preconditions.map(p => ({ ...p, satisfied: true, verifiedBy: actor.id })),
           });
-          executedActs.push(updated);
+          judgments.push(judgment);
+
+          // If edited, also record a linked ProvenanceReceipt referencing disengagementRef when an edited artifact was written
+          if (
+            outcome === 'edited' &&
+            finalArtifactPath &&
+            finalArtifactPath !== act.artifactPaths[0] &&
+            this.workspace.exists(finalArtifactPath)
+          ) {
+            const linkedReceipt = recordProvenanceReceipt(this.workspace, {
+              matterId: run.matterId,
+              artifactPath: finalArtifactPath,
+              artifactKind: 'memo',
+              artifactBytes: this.workspace.readBytes(finalArtifactPath),
+              tool: `process:${run.processId}:l2_disengagement_seal`,
+              modelLocality: 'local',
+              actor: actorRef,
+              disengagementRef: judgment.id,
+              matterLocality: effectiveLocality,
+            });
+            finalReceiptHash = linkedReceipt.receiptHash;
+          }
+
+          if (outcome === 'rejected') {
+            const updated = this.kernel.upsertAct({
+              ...act,
+              status: 'rejected',
+              executedByActorId: actor.id,
+              disengagementRef: judgment.id,
+            });
+            rejectedActs.push(updated);
+          } else {
+            const updated = this.kernel.upsertAct({
+              ...act,
+              artifactPaths: finalArtifactPaths,
+              ...(finalReceiptHash ? { receiptHash: finalReceiptHash } : {}),
+              status: 'executed',
+              executedByActorId: actor.id,
+              disengagementRef: judgment.id,
+              executedAt: now,
+              preconditions: act.preconditions.map(p => ({ ...p, satisfied: true, verifiedBy: actor.id })),
+            });
+            executedActs.push(updated);
+          }
         }
       }
-    }
 
-    this.syncMatrixActLinks(run, [...executedActs, ...rejectedActs]);
-    const decidedIds = new Set(targetIds);
-    const remainingPendingIds = currentPendingIds.filter(id => !decidedIds.has(id));
-    const judgmentIds = judgments.map(j => j.id);
-    const allGateJudgmentIds = [...new Set([...run.gate.judgmentIds, ...judgmentIds])];
-    run.judgmentIds = [...new Set([...run.judgmentIds, ...judgmentIds])];
+      this.syncMatrixActLinks(run, [...executedActs, ...rejectedActs]);
+      const decidedIds = new Set(targetIds);
+      const remainingPendingIds = currentPendingIds.filter(id => !decidedIds.has(id));
+      const judgmentIds = judgments.map(j => j.id);
+      const allGateJudgmentIds = [...new Set([...run.gate.judgmentIds, ...judgmentIds])];
+      run.judgmentIds = [...new Set([...run.judgmentIds, ...judgmentIds])];
 
-    if (remainingPendingIds.length > 0) {
-      // Partial gate decision: keep run awaiting_approval until every pending act is decided.
+      if (remainingPendingIds.length > 0) {
+        // Partial gate decision: keep run awaiting_approval until every pending act is decided.
+        run.gate = ProcessGateState.parse({
+          status: 'pending',
+          ...(run.gate.reason ? { reason: run.gate.reason } : {}),
+          vaultAutonomyCeiling: run.gate.vaultAutonomyCeiling,
+          verifierPolicyPassed: run.gate.verifierPolicyPassed,
+          matterInteractionMode: run.gate.matterInteractionMode,
+          pendingActIds: remainingPendingIds,
+          decidedByActorId: actor.id,
+          decision: input.decision,
+          judgmentIds: allGateJudgmentIds,
+          decidedAt: now,
+          ...(input.rationale ? { rationale: input.rationale } : {}),
+        });
+        run.status = 'awaiting_approval';
+
+        this.appendEvent(run, events, 'gate.decided', 'gate_or_execute', {
+          actorId: actor.id,
+          actorName: actor.name,
+          decision: input.decision,
+          outcome,
+          ...(disengagementCategory ? { disengagementCategory } : {}),
+          ...(driftNote ? { acknowledgedDrift: evidence.driftedEvidence } : {}),
+          judgmentIds,
+          executedActIds: executedActs.map(a => a.id),
+          rejectedActIds: rejectedActs.map(a => a.id),
+          remainingPendingActIds: remainingPendingIds,
+        });
+
+        return {
+          run,
+          events,
+          outcome,
+          actor,
+          judgments,
+          executedActs,
+          rejectedActs,
+        };
+      }
+
+      // All pending acts decided: determine aggregate final disposition across all run acts & judgments.
+      const allRunActs = run.remediationActIds
+        .map(id => this.kernel.getAct(id))
+        .filter((a): a is Act => a !== null);
+      const totalExecuted = allRunActs.filter(a => a.status === 'executed').length;
+      const totalRejected = allRunActs.filter(a => a.status === 'rejected').length;
+      const allGateJudgments = allGateJudgmentIds
+        .map(id => this.kernel.getJudgment(id))
+        .filter((j): j is JudgmentRecord => j !== null);
+      const anyEdited = allGateJudgments.some(j => j.outcome === 'edited');
+
+      let finalGateStatus: ProcessGateState['status'];
+      let finalRunStatus: ProcessRunStatus;
+      let finalStageOutcome: string;
+      if (totalExecuted === 0 && totalRejected > 0) {
+        finalGateStatus = 'rejected';
+        finalRunStatus = 'rejected';
+        finalStageOutcome = 'rejected';
+      } else if (totalExecuted > 0 && totalRejected > 0) {
+        finalGateStatus = 'partially_approved';
+        finalRunStatus = 'completed';
+        finalStageOutcome = 'partially_approved';
+      } else if (anyEdited) {
+        finalGateStatus = 'edited';
+        finalRunStatus = 'completed';
+        finalStageOutcome = 'edited';
+      } else {
+        finalGateStatus = 'approved';
+        finalRunStatus = 'completed';
+        finalStageOutcome = 'accepted_as_is';
+      }
+
       run.gate = ProcessGateState.parse({
-        status: 'pending',
+        status: finalGateStatus,
         ...(run.gate.reason ? { reason: run.gate.reason } : {}),
         vaultAutonomyCeiling: run.gate.vaultAutonomyCeiling,
         verifierPolicyPassed: run.gate.verifierPolicyPassed,
         matterInteractionMode: run.gate.matterInteractionMode,
-        pendingActIds: remainingPendingIds,
+        pendingActIds: [],
         decidedByActorId: actor.id,
         decision: input.decision,
         judgmentIds: allGateJudgmentIds,
         decidedAt: now,
         ...(input.rationale ? { rationale: input.rationale } : {}),
       });
-      run.status = 'awaiting_approval';
+
+      if (!run.completedStages.includes('gate_or_execute')) {
+        run.completedStages.push('gate_or_execute');
+      }
+      run.status = finalRunStatus;
+      run.completedAt = now;
 
       this.appendEvent(run, events, 'gate.decided', 'gate_or_execute', {
         actorId: actor.id,
@@ -1977,11 +2755,27 @@ export class ProcessRunner {
         decision: input.decision,
         outcome,
         ...(disengagementCategory ? { disengagementCategory } : {}),
+        ...(driftNote ? { acknowledgedDrift: evidence.driftedEvidence } : {}),
         judgmentIds,
         executedActIds: executedActs.map(a => a.id),
         rejectedActIds: rejectedActs.map(a => a.id),
-        remainingPendingActIds: remainingPendingIds,
+        remainingPendingActIds: [],
       });
+      this.appendEvent(run, events, 'stage.completed', 'gate_or_execute', {
+        outcome: finalStageOutcome,
+      });
+      this.appendEvent(
+        run,
+        events,
+        finalRunStatus === 'rejected' ? 'run.rejected' : 'run.completed',
+        'gate_or_execute',
+        {
+          actorId: actor.id,
+          judgmentIds: allGateJudgmentIds,
+          executedActIds: allRunActs.filter(a => a.status === 'executed').map(a => a.id),
+          rejectedActIds: allRunActs.filter(a => a.status === 'rejected').map(a => a.id),
+        },
+      );
 
       return {
         run,
@@ -1992,96 +2786,9 @@ export class ProcessRunner {
         executedActs,
         rejectedActs,
       };
+    } finally {
+      releaseCrossProcessLock(crossLock);
     }
-
-    // All pending acts decided: determine aggregate final disposition across all run acts & judgments.
-    const allRunActs = run.remediationActIds
-      .map(id => this.kernel.getAct(id))
-      .filter((a): a is Act => a !== null);
-    const totalExecuted = allRunActs.filter(a => a.status === 'executed').length;
-    const totalRejected = allRunActs.filter(a => a.status === 'rejected').length;
-    const allGateJudgments = allGateJudgmentIds
-      .map(id => this.kernel.getJudgment(id))
-      .filter((j): j is JudgmentRecord => j !== null);
-    const anyEdited = allGateJudgments.some(j => j.outcome === 'edited');
-
-    let finalGateStatus: ProcessGateState['status'];
-    let finalRunStatus: ProcessRunStatus;
-    let finalStageOutcome: string;
-    if (totalExecuted === 0 && totalRejected > 0) {
-      finalGateStatus = 'rejected';
-      finalRunStatus = 'rejected';
-      finalStageOutcome = 'rejected';
-    } else if (totalExecuted > 0 && totalRejected > 0) {
-      finalGateStatus = 'partially_approved';
-      finalRunStatus = 'completed';
-      finalStageOutcome = 'partially_approved';
-    } else if (anyEdited) {
-      finalGateStatus = 'edited';
-      finalRunStatus = 'completed';
-      finalStageOutcome = 'edited';
-    } else {
-      finalGateStatus = 'approved';
-      finalRunStatus = 'completed';
-      finalStageOutcome = 'accepted_as_is';
-    }
-
-    run.gate = ProcessGateState.parse({
-      status: finalGateStatus,
-      ...(run.gate.reason ? { reason: run.gate.reason } : {}),
-      vaultAutonomyCeiling: run.gate.vaultAutonomyCeiling,
-      verifierPolicyPassed: run.gate.verifierPolicyPassed,
-      matterInteractionMode: run.gate.matterInteractionMode,
-      pendingActIds: [],
-      decidedByActorId: actor.id,
-      decision: input.decision,
-      judgmentIds: allGateJudgmentIds,
-      decidedAt: now,
-      ...(input.rationale ? { rationale: input.rationale } : {}),
-    });
-
-    if (!run.completedStages.includes('gate_or_execute')) {
-      run.completedStages.push('gate_or_execute');
-    }
-    run.status = finalRunStatus;
-    run.completedAt = now;
-
-    this.appendEvent(run, events, 'gate.decided', 'gate_or_execute', {
-      actorId: actor.id,
-      actorName: actor.name,
-      decision: input.decision,
-      outcome,
-      ...(disengagementCategory ? { disengagementCategory } : {}),
-      judgmentIds,
-      executedActIds: executedActs.map(a => a.id),
-      rejectedActIds: rejectedActs.map(a => a.id),
-      remainingPendingActIds: [],
-    });
-    this.appendEvent(run, events, 'stage.completed', 'gate_or_execute', {
-      outcome: finalStageOutcome,
-    });
-    this.appendEvent(
-      run,
-      events,
-      finalRunStatus === 'rejected' ? 'run.rejected' : 'run.completed',
-      'gate_or_execute',
-      {
-        actorId: actor.id,
-        judgmentIds: allGateJudgmentIds,
-        executedActIds: allRunActs.filter(a => a.status === 'executed').map(a => a.id),
-        rejectedActIds: allRunActs.filter(a => a.status === 'rejected').map(a => a.id),
-      },
-    );
-
-    return {
-      run,
-      events,
-      outcome,
-      actor,
-      judgments,
-      executedActs,
-      rejectedActs,
-    };
   }
 }
 

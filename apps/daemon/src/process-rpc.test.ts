@@ -230,4 +230,55 @@ describe('Daemon K3 Compiled Process RPCs (process.list, process.run, process.st
     expect(missingEdit.ok).toBe(false);
     expect(missingEdit.message).toMatch(/requires non-empty editedContent/);
   });
+
+  test('enforces draft integrity and acknowledgeDrift over process.approve RPC', async () => {
+    const matter = daemon.engine.createMatter({ title: 'RPC Drift & Tamper', locality: 'standard' });
+    const gapped = '# MSA\nLiability: unlimited liability.\nExpiration Date: 2027-09-30\nGoverning Law: Delaware.\n';
+    daemon.engine.workspace.writeText(`matters/${matter.id}/msa.md`, gapped);
+
+    const ran = await rpc<{ run: { runId: string }; acts: Array<{ artifactPaths: string[] }> }>(
+      daemon,
+      'process.run',
+      { processId: 'synthetic.compliance_review', matterId: matter.id },
+    );
+    expect(ran.ok).toBe(true);
+
+    // 1. Source evidence drifts after pause -> blocked until acknowledgeDrift: true
+    daemon.engine.workspace.writeText(
+      `matters/${matter.id}/msa.md`,
+      '# MSA\nLiability is capped at 12 months of fees.\nExpiration Date: 2027-09-30\nGoverning Law: Delaware.\n',
+    );
+    const blockedDrift = await rpc(daemon, 'process.approve', {
+      runId: ran.result!.run.runId,
+      matterId: matter.id,
+      decision: 'approve',
+    });
+    expect(blockedDrift.ok).toBe(false);
+    expect(blockedDrift.message).toMatch(/Source evidence drifted/i);
+
+    // 2. Tampering with drafted remediation blocks approval even with acknowledgeDrift: true
+    const draftPath = ran.result!.acts[0]!.artifactPaths[0]!;
+    const originalDraft = daemon.engine.workspace.readText(draftPath);
+    daemon.engine.workspace.writeText(draftPath, 'TAMPERED OVER RPC\n');
+    const blockedTamper = await rpc(daemon, 'process.approve', {
+      runId: ran.result!.run.runId,
+      matterId: matter.id,
+      decision: 'approve',
+      acknowledgeDrift: true,
+    });
+    expect(blockedTamper.ok).toBe(false);
+    expect(blockedTamper.message).toMatch(/failed provenance receipt verification/i);
+
+    // 3. Restoring authentic draft + passing acknowledgeDrift: true succeeds
+    daemon.engine.workspace.writeText(draftPath, originalDraft);
+    const approved = await rpc<{ run: { status: string }; outcome: string }>(daemon, 'process.approve', {
+      runId: ran.result!.run.runId,
+      matterId: matter.id,
+      decision: 'approve',
+      acknowledgeDrift: true,
+    });
+    expect(approved.ok).toBe(true);
+    expect(approved.result?.run.status).toBe('completed');
+    expect(approved.result?.outcome).toBe('accepted_as_is');
+  });
 });

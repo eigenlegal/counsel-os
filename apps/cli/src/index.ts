@@ -177,6 +177,7 @@ export async function runCli(argv: string[]): Promise<number> {
         'edited-file': { type: 'string' },
         category: { type: 'string' },
         rationale: { type: 'string' },
+        'acknowledge-drift': { type: 'boolean' },
         port: { type: 'string' },
         provider: { type: 'string' },
         providers: { type: 'string' },
@@ -649,6 +650,7 @@ export async function runCli(argv: string[]): Promise<number> {
           ...(editedContent !== undefined ? { editedContent } : {}),
           ...(disengagementCategory ? { disengagementCategory } : {}),
           ...(values.rationale ? { rationale: values.rationale } : {}),
+          ...(values['acknowledge-drift'] ? { acknowledgeDrift: true } : {}),
           ...(actor ? { actor } : {}),
         });
         if (values.json) {

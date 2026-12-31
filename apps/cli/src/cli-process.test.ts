@@ -3,6 +3,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { startDaemon, WorkspaceStore } from '@counsel-os/daemon';
+import { KernelStore } from '@counsel-os/kernel';
 import { createVault } from '@counsel-os/platform';
 import { runCli } from './index';
 
@@ -320,4 +321,102 @@ describe('CLI <-> Daemon Compiled Process parity (`counsel-os run` & `counsel-os
       rmSync(l3VaultDir, { recursive: true, force: true });
     }
   });
+
+  test('serializes concurrent cross-process CLI gate decisions and preserves per-matter norms and long/corrupt evidence checks', async () => {
+    const l3VaultDir = mkdtempSync(join(tmpdir(), 'counsel-cli-proc-xproc-'));
+    const cliEntry = join(import.meta.dir, 'index.ts');
+    try {
+      createVault(
+        {
+          id: 'synth-xproc-vault',
+          name: 'Synthetic Cross-Process Vault',
+          path: l3VaultDir,
+          kind: 'company',
+          principal: 'Synthetic Holdings Inc.',
+          defaultLocality: 'standard',
+          autonomyCeiling: 'L3',
+          defaultActor: { name: 'Taylor Kim', role: 'General Counsel', jurisdiction: 'US-DE' },
+          credentialScope: 'isolated',
+        },
+        process.env,
+      );
+      const ws = new WorkspaceStore(l3VaultDir);
+      const good =
+        '# MSA\nLiability is capped at 12 months of fees.\nExpiration Date: 2027-01-15.\nGoverning Law: Delaware.\n';
+      const bad = good.replace('is capped at 12 months of fees', 'is unlimited liability');
+
+      const spawnCli = async (...args: string[]) => {
+        const proc = Bun.spawn(['bun', cliEntry, ...args, '--vault', 'synth-xproc-vault', '--json'], {
+          env: { ...process.env },
+          stdout: 'pipe',
+          stderr: 'pipe',
+        });
+        const [stdout, stderr] = await Promise.all([
+          new Response(proc.stdout).text(),
+          new Response(proc.stderr).text(),
+        ]);
+        await proc.exited;
+        let json: unknown = null;
+        try {
+          json = JSON.parse(stdout);
+        } catch {
+          /* non-json error output */
+        }
+        return { code: proc.exitCode, stdout, stderr, json };
+      };
+
+      // 1. Long contract > 7,500 chars & corrupt PDF both pause at L3 via CLI, and each matter keeps its own norms
+      ws.writeText('matters/m-cli-long/matter.md', '---\ntitle: Long\nlocality: standard\ninteraction_mode: working\n---\n');
+      ws.writeText(
+        'matters/m-cli-long/agreement.md',
+        `${good}${'The parties cooperate in good faith on scheduling.\n'.repeat(180)}Vendor accepts unlimited liability.\n`,
+      );
+      ws.writeText('matters/m-cli-pdf/matter.md', '---\ntitle: Corrupt PDF\nlocality: standard\ninteraction_mode: working\n---\n');
+      ws.writeText('matters/m-cli-pdf/agreement.md', good);
+      ws.writeBytesExclusive('matters/m-cli-pdf/amendment.pdf', new TextEncoder().encode('%PDF-1.4 broken'));
+
+      const longRes = await spawnCli('run', 'synthetic.compliance_review', '--matter', 'm-cli-long');
+      expect(longRes.code).toBe(0);
+      expect((longRes.json as { run: { status: string; gate: { reason: string } } }).run.status).toBe('awaiting_approval');
+      expect((longRes.json as { run: { gate: { reason: string } } }).run.gate.reason).toBe('verifier_policy_failed');
+
+      const pdfRes = await spawnCli('run', 'synthetic.compliance_review', '--matter', 'm-cli-pdf');
+      expect(pdfRes.code).toBe(0);
+      expect((pdfRes.json as { run: { status: string; gate: { reason: string } } }).run.status).toBe('awaiting_approval');
+      expect((pdfRes.json as { run: { gate: { reason: string } } }).run.gate.reason).toBe('incomplete_evidence');
+
+      const longNorms = JSON.parse(ws.readText('matters/m-cli-long/kernel/norms.json')) as { items: Array<{ matterId: string }> };
+      const pdfNorms = JSON.parse(ws.readText('matters/m-cli-pdf/kernel/norms.json')) as { items: Array<{ matterId: string }> };
+      expect(longNorms.items).toHaveLength(3);
+      expect(pdfNorms.items).toHaveLength(3);
+      expect(longNorms.items.every(n => n.matterId === 'm-cli-long')).toBe(true);
+      expect(pdfNorms.items.every(n => n.matterId === 'm-cli-pdf')).toBe(true);
+
+      // 2. Two simultaneous CLI processes deciding the same run: strictly 1 succeeds, 1 fails, 1 judgment written
+      for (let i = 0; i < 4; i++) {
+        const mId = `m-cli-race-${i}`;
+        ws.writeText(`matters/${mId}/matter.md`, `---\ntitle: Race ${i}\nlocality: standard\ninteraction_mode: working\n---\n`);
+        ws.writeText(`matters/${mId}/agreement.md`, bad);
+        const paused = await spawnCli('run', 'synthetic.compliance_review', '--matter', mId);
+        expect(paused.code).toBe(0);
+        const runId = (paused.json as { run: { runId: string } }).run.runId;
+
+        const [a, b] = await Promise.all([
+          spawnCli('process', 'approve', runId, '--decision', 'approve'),
+          spawnCli('process', 'approve', runId, '--decision', 'reject'),
+        ]);
+        expect([a.code, b.code].sort()).toEqual([0, 1]);
+
+        const checkKernel = new KernelStore(ws);
+        try {
+          checkKernel.syncFromWorkspace();
+          expect(checkKernel.listJudgments({ matterId: mId })).toHaveLength(1);
+        } finally {
+          checkKernel.close();
+        }
+      }
+    } finally {
+      rmSync(l3VaultDir, { recursive: true, force: true });
+    }
+  }, 60_000);
 });

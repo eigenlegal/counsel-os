@@ -922,4 +922,417 @@ describe('@counsel-os/processes ProcessRunner & LawPack runtime', () => {
     expect(b.run.gate?.status).toBe('auto_executed');
     expect(kernel.listJudgments({ matterId: 'm-concurrent' })).toHaveLength(1);
   });
+
+  test('chunks long contracts past 7,500 chars into linked Facts without dropping tail clauses at L3', async () => {
+    const filler = 'Section. The parties agree to cooperate in good faith on scheduling matters.\n'.repeat(120);
+    const longContract = `${CLEAN_CONTRACT}\n${filler}\nAmendment: Vendor accepts unlimited liability.\n`;
+    expect(longContract.length).toBeGreaterThan(8500);
+    seedMatter('m-long-l3', longContract);
+
+    const runner = makeRunner(makeVaultManifest({ autonomyCeiling: 'L3' }));
+    const view = await runner.run({
+      processId: 'synthetic.compliance_review',
+      matterId: 'm-long-l3',
+    });
+
+    expect(view.run.status).toBe('awaiting_approval');
+    expect(view.run.gate?.status).toBe('pending');
+    expect(view.run.gate?.reason).toBe('verifier_policy_failed');
+    expect(view.run.verifierOutcomes.find(v => v.verifierId === 'verify-liability-cap')?.status).toBe('fail');
+    expect(kernel.listJudgments({ matterId: 'm-long-l3' })).toHaveLength(0);
+
+    const docFacts = kernel
+      .listFacts({ matterId: 'm-long-l3' })
+      .filter(f => f.sourceRef.uri === 'matters/m-long-l3/agreement.md')
+      .sort((a, b) => a.id.localeCompare(b.id));
+    expect(docFacts.length).toBeGreaterThanOrEqual(2);
+    expect(docFacts.every(f => f.data?.['truncated'] === false)).toBe(true);
+    expect(docFacts.map(f => f.content).join('\n')).toContain('Vendor accepts unlimited liability.');
+  });
+
+  test('records unreadable, corrupt, and empty documents in ingest_facts event and matrix and forces L2 gate at L3', async () => {
+    seedMatter('m-bad-docs', CLEAN_CONTRACT);
+    workspace.writeBytesExclusive('matters/m-bad-docs/amendment.pdf', new TextEncoder().encode('%PDF-1.4 broken'));
+    workspace.writeBytesExclusive('matters/m-bad-docs/sideletter.docx', new Uint8Array([1, 2, 3, 4]));
+    workspace.writeText('matters/m-bad-docs/empty-notes.md', '   \n\t\n');
+
+    const runner = makeRunner(makeVaultManifest({ autonomyCeiling: 'L3' }));
+    const view = await runner.run({
+      processId: 'synthetic.compliance_review',
+      matterId: 'm-bad-docs',
+    });
+
+    expect(view.run.status).toBe('awaiting_approval');
+    expect(view.run.gate?.status).toBe('pending');
+    expect(view.run.gate?.reason).toBe('incomplete_evidence');
+    expect(kernel.listJudgments({ matterId: 'm-bad-docs' })).toHaveLength(0);
+
+    // Recorded in run record, ingest_facts stage event, Proof & Gap Matrix JSON, findings, and markdown
+    expect(view.run.ingestionIssues).toHaveLength(3);
+    const issuePaths = view.run.ingestionIssues.map(i => i.path).sort();
+    expect(issuePaths).toEqual([
+      'matters/m-bad-docs/amendment.pdf',
+      'matters/m-bad-docs/empty-notes.md',
+      'matters/m-bad-docs/sideletter.docx',
+    ]);
+    const pdfIssue = view.run.ingestionIssues.find(i => i.path.endsWith('amendment.pdf'));
+    expect(pdfIssue?.kind).toBe('unreadable_file');
+    expect(pdfIssue?.byteLength).toBe(15);
+
+    const ingestEvent = view.events.find(e => e.type === 'stage.completed' && e.stage === 'ingest_facts');
+    expect(ingestEvent?.payload['skippedFileCount']).toBe(3);
+    expect(Array.isArray(ingestEvent?.payload['ingestionIssues'])).toBe(true);
+
+    expect(view.run.matrix?.ingestionIssues).toHaveLength(3);
+    const ingestFindings = view.run.matrix?.findings.filter(f => f.verifierId === 'builtin:evidence-ingestion') ?? [];
+    expect(ingestFindings).toHaveLength(3);
+    expect(ingestFindings.every(f => f.status === 'fail' && f.blocking)).toBe(true);
+
+    const matrixMd = workspace.readText(view.run.matrix!.matrixMarkdownPath);
+    expect(matrixMd).toContain('Incomplete / Skipped Evidence');
+    expect(matrixMd).toContain('matters/m-bad-docs/amendment.pdf');
+    expect(matrixMd).toContain('matters/m-bad-docs/sideletter.docx');
+    expect(matrixMd).toContain('matters/m-bad-docs/empty-notes.md');
+  });
+
+  test('scopes bound norms per matter so running matter B never removes or overwrites matter A norms', async () => {
+    seedMatter('m-norm-a', GAPPED_CONTRACT, { locality: 'standard' });
+    seedMatter('m-norm-b', GAPPED_CONTRACT, { locality: 'local_only' });
+    const runner = makeRunner(makeVaultManifest({ autonomyCeiling: 'L2' }));
+
+    const partialA = await runner.run({
+      processId: 'synthetic.compliance_review',
+      matterId: 'm-norm-a',
+      stopAfterStage: 'bind_norms',
+    });
+    const normsABefore = kernel.listNorms({ matterId: 'm-norm-a' }).map(n => n.id).sort();
+    expect(normsABefore).toHaveLength(3);
+
+    await runner.run({
+      processId: 'synthetic.compliance_review',
+      matterId: 'm-norm-b',
+    });
+
+    const normsAAfter = kernel.listNorms({ matterId: 'm-norm-a' }).map(n => n.id).sort();
+    const normsB = kernel.listNorms({ matterId: 'm-norm-b' }).map(n => n.id).sort();
+    expect(normsAAfter).toEqual(normsABefore);
+    expect(normsB).toHaveLength(3);
+    expect(normsAAfter.every(id => !normsB.includes(id))).toBe(true);
+
+    const diskNormsA = JSON.parse(workspace.readText('matters/m-norm-a/kernel/norms.json')) as { items: unknown[] };
+    const diskNormsB = JSON.parse(workspace.readText('matters/m-norm-b/kernel/norms.json')) as { items: unknown[] };
+    expect(diskNormsA.items).toHaveLength(3);
+    expect(diskNormsB.items).toHaveLength(3);
+
+    // Resuming matter A after matter B ran binds all 3 norms cleanly
+    const resumedA = await runner.run({
+      processId: 'synthetic.compliance_review',
+      matterId: 'm-norm-a',
+      runId: partialA.run.runId,
+    });
+    expect(resumedA.run.status).toBe('awaiting_approval');
+    for (const f of resumedA.run.matrix!.findings) {
+      expect(f.norms.length).toBeGreaterThanOrEqual(1);
+    }
+  });
+
+  test('verifies drafted artifact receipt integrity before L3 auto-execution and before L2 approve/edit', async () => {
+    // 1. L3 run: tamper with draft after draft_remediations -> blocks L3 with draft_integrity_failed
+    seedMatter('m-tamper-l3', CLEAN_CONTRACT);
+    const alwaysDraftGen: ArtifactGenerator = {
+      ...SYNTHETIC_REFERENCE_LAWPACK.artifactGenerators[0]!,
+      id: 'gen-always',
+      generate: () => ({
+        fileName: 'clearance.md',
+        artifactKind: 'memo',
+        title: 'Clearance Draft',
+        summary: 'Draft for L3',
+        content: '# Original Clearance\n',
+        findingVerifierIds: ['verify-liability-cap'],
+      }),
+    };
+    const packAlways: LawPack = {
+      ...SYNTHETIC_REFERENCE_LAWPACK,
+      deterministicVerifiers: SYNTHETIC_REFERENCE_LAWPACK.deterministicVerifiers.map(v => ({
+        ...v,
+        remediationGeneratorIds: [],
+      })),
+      artifactGenerators: [alwaysDraftGen],
+      processes: [
+        {
+          ...SYNTHETIC_REFERENCE_LAWPACK.processes[0]!,
+          artifactGeneratorIds: ['gen-always'],
+        },
+      ],
+    };
+    const l3Runner = makeCustomRunner(packAlways, makeVaultManifest({ autonomyCeiling: 'L3' }));
+    const partial = await l3Runner.run({
+      processId: 'synthetic.compliance_review',
+      matterId: 'm-tamper-l3',
+      stopAfterStage: 'draft_remediations',
+    });
+    workspace.writeText(partial.acts[0]!.artifactPaths[0]!, 'TAMPERED DRAFT\n');
+
+    const resumed = await l3Runner.run({
+      processId: 'synthetic.compliance_review',
+      matterId: 'm-tamper-l3',
+      runId: partial.run.runId,
+    });
+    expect(resumed.run.status).toBe('awaiting_approval');
+    expect(resumed.run.gate?.reason).toBe('draft_integrity_failed');
+    expect(kernel.getAct(partial.acts[0]!.id)?.status).toBe('pending_approval');
+    expect(kernel.listJudgments({ matterId: 'm-tamper-l3' })).toHaveLength(0);
+
+    // 2. L2 run: tamper with draft between pause and approve -> approve & edit throw, reject succeeds
+    seedMatter('m-tamper-l2', GAPPED_CONTRACT);
+    const l2Runner = makeRunner(makeVaultManifest({ autonomyCeiling: 'L2' }));
+    const paused = await l2Runner.run({
+      processId: 'synthetic.compliance_review',
+      matterId: 'm-tamper-l2',
+    });
+    workspace.writeText(paused.acts[0]!.artifactPaths[0]!, 'TAMPERED L2 DRAFT\n');
+
+    expect(() =>
+      l2Runner.approveGate({ runId: paused.run.runId, decision: 'approve' }),
+    ).toThrow(/failed provenance receipt verification/i);
+    expect(() =>
+      l2Runner.approveGate({
+        runId: paused.run.runId,
+        decision: 'edit',
+        editedContent: '# Attempted edit\n',
+      }),
+    ).toThrow(/failed provenance receipt verification/i);
+
+    const rejected = l2Runner.approveGate({
+      runId: paused.run.runId,
+      decision: 'reject',
+      rationale: 'Draft was modified outside provenance seal.',
+    });
+    expect(rejected.run.status).toBe('rejected');
+    expect(rejected.outcome).toBe('rejected');
+  });
+
+  test('rejects plain-text editedContent on binary (.docx) acts and on zero-act gates without dropping edits', async () => {
+    const docxGen: ArtifactGenerator = {
+      ...SYNTHETIC_REFERENCE_LAWPACK.artifactGenerators[0]!,
+      id: 'gen-docx',
+      generate: () => ({
+        fileName: 'redline.docx',
+        artifactKind: 'memo',
+        title: 'DOCX Redline',
+        summary: 'Binary Word redline',
+        content: new Uint8Array([0x50, 0x4b, 0x03, 0x04]),
+        findingVerifierIds: ['verify-liability-cap'],
+      }),
+    };
+    const docxPack: LawPack = {
+      ...SYNTHETIC_REFERENCE_LAWPACK,
+      deterministicVerifiers: SYNTHETIC_REFERENCE_LAWPACK.deterministicVerifiers.map(v => ({
+        ...v,
+        remediationGeneratorIds: [],
+      })),
+      artifactGenerators: [docxGen],
+      processes: [
+        {
+          ...SYNTHETIC_REFERENCE_LAWPACK.processes[0]!,
+          artifactGeneratorIds: ['gen-docx'],
+        },
+      ],
+    };
+
+    seedMatter('m-docx-edit', GAPPED_CONTRACT);
+    const rDocx = makeCustomRunner(docxPack, makeVaultManifest({ autonomyCeiling: 'L2' }));
+    const pausedDocx = await rDocx.run({
+      processId: 'synthetic.compliance_review',
+      matterId: 'm-docx-edit',
+    });
+
+    expect(() =>
+      rDocx.approveGate({
+        runId: pausedDocx.run.runId,
+        decision: 'edit',
+        editedContent: 'plain text replacement\n',
+      }),
+    ).toThrow(/binary\/non-text artifact/i);
+
+    expect(() =>
+      rDocx.approveGate({
+        runId: pausedDocx.run.runId,
+        decision: 'approve',
+        editedContent: 'plain text replacement\n',
+      }),
+    ).toThrow(/binary\/non-text artifact/i);
+
+    expect(() =>
+      rDocx.approveGate({
+        runId: pausedDocx.run.runId,
+        decision: 'reject',
+        editedContent: 'cannot supply with reject\n',
+      }),
+    ).toThrow(/cannot be supplied with decision "reject"/i);
+
+    // Zero-act gate rejects decision=edit and editedContent
+    seedMatter('m-zero-act', CLEAN_CONTRACT);
+    const rZero = makeRunner(makeVaultManifest({ autonomyCeiling: 'L2' }));
+    const pausedZero = await rZero.run({
+      processId: 'synthetic.compliance_review',
+      matterId: 'm-zero-act',
+    });
+    expect(pausedZero.acts).toHaveLength(0);
+    expect(() =>
+      rZero.approveGate({
+        runId: pausedZero.run.runId,
+        decision: 'edit',
+        editedContent: 'cannot edit zero acts\n',
+      }),
+    ).toThrow(/no pending remediation acts to edit/i);
+  });
+
+  test('enforces bound Fact links, rejects unknown fact/norm IDs, and requires >= 1 applicable verifier for L3', async () => {
+    const patchVerifiers = (override: Partial<{ factIds: string[]; normIds: string[]; status: 'not_applicable'; passed: boolean }>): LawPack => ({
+      ...SYNTHETIC_REFERENCE_LAWPACK,
+      deterministicVerifiers: SYNTHETIC_REFERENCE_LAWPACK.deterministicVerifiers.map(v => ({
+        ...v,
+        run: async ctx => ({
+          ...(await v.run(ctx)),
+          ...override,
+        }),
+      })),
+    });
+
+    // 1. factIds: [] -> pauses at L3 (verifier_policy_failed)
+    seedMatter('m-no-facts-ref', CLEAN_CONTRACT);
+    const noFactsRes = await makeCustomRunner(
+      patchVerifiers({ factIds: [] }),
+      makeVaultManifest({ autonomyCeiling: 'L3' }),
+    ).run({ processId: 'synthetic.compliance_review', matterId: 'm-no-facts-ref' });
+    expect(noFactsRes.run.status).toBe('awaiting_approval');
+    expect(noFactsRes.run.gate?.reason).toBe('verifier_policy_failed');
+    expect(noFactsRes.run.verifierPolicyPassed).toBe(false);
+
+    // 2. unknown factId -> throws
+    seedMatter('m-bogus-fact', CLEAN_CONTRACT);
+    await expect(
+      makeCustomRunner(
+        patchVerifiers({ factIds: ['fact:nonexistent'] }),
+        makeVaultManifest({ autonomyCeiling: 'L3' }),
+      ).run({ processId: 'synthetic.compliance_review', matterId: 'm-bogus-fact' }),
+    ).rejects.toThrow(/unknown factId\(s\): fact:nonexistent/i);
+
+    // 3. unknown normId -> throws
+    seedMatter('m-bogus-norm', CLEAN_CONTRACT);
+    await expect(
+      makeCustomRunner(
+        patchVerifiers({ normIds: ['norm:nonexistent'] }),
+        makeVaultManifest({ autonomyCeiling: 'L3' }),
+      ).run({ processId: 'synthetic.compliance_review', matterId: 'm-bogus-norm' }),
+    ).rejects.toThrow(/unknown normId\(s\): norm:nonexistent/i);
+
+    // 4. all verifiers not_applicable -> pauses at L3
+    seedMatter('m-all-na', GAPPED_CONTRACT);
+    const allNaRes = await makeCustomRunner(
+      patchVerifiers({ status: 'not_applicable', passed: true }),
+      makeVaultManifest({ autonomyCeiling: 'L3' }),
+    ).run({ processId: 'synthetic.compliance_review', matterId: 'm-all-na' });
+    expect(allNaRes.run.status).toBe('awaiting_approval');
+    expect(allNaRes.run.gate?.reason).toBe('verifier_policy_failed');
+
+    // 5. zero verifiers declared -> pauses at L3
+    seedMatter('m-zero-verifiers', GAPPED_CONTRACT);
+    const noVerifierPack: LawPack = {
+      ...SYNTHETIC_REFERENCE_LAWPACK,
+      processes: [
+        {
+          ...SYNTHETIC_REFERENCE_LAWPACK.processes[0]!,
+          verifierIds: [],
+        },
+      ],
+    };
+    const zeroVerRes = await makeCustomRunner(
+      noVerifierPack,
+      makeVaultManifest({ autonomyCeiling: 'L3' }),
+    ).run({ processId: 'synthetic.compliance_review', matterId: 'm-zero-verifiers' });
+    expect(zeroVerRes.run.status).toBe('awaiting_approval');
+    expect(zeroVerRes.run.gate?.reason).toBe('verifier_policy_failed');
+  });
+
+  test('requires explicit acknowledgeDrift when evidence changes between L2 pause and approveGate', async () => {
+    seedMatter('m-l2-drift', GAPPED_CONTRACT);
+    const runner = makeRunner(makeVaultManifest({ autonomyCeiling: 'L2' }));
+    const paused = await runner.run({
+      processId: 'synthetic.compliance_review',
+      matterId: 'm-l2-drift',
+    });
+
+    // Mutate source agreement after pause
+    workspace.writeText('matters/m-l2-drift/agreement.md', CLEAN_CONTRACT);
+
+    expect(() =>
+      runner.approveGate({ runId: paused.run.runId, decision: 'approve' }),
+    ).toThrow(/Source evidence drifted since ingestion.*acknowledgeDrift/i);
+
+    // Explicitly acknowledging drift records the acknowledgement on both event and Judgment
+    const approved = runner.approveGate({
+      runId: paused.run.runId,
+      decision: 'approve',
+      acknowledgeDrift: true,
+    });
+    expect(approved.run.status).toBe('completed');
+    expect(approved.judgments[0]?.diffSummary).toContain('acknowledged source evidence drift');
+    const decideEvent = approved.events.find(e => e.type === 'gate.decided');
+    expect(decideEvent?.payload['acknowledgedDrift']).toEqual(['file:matters/m-l2-drift/agreement.md']);
+  });
+
+  test('detects evidence drift when source changes during an async ingestFacts hook and rejects changed inputs on resume', async () => {
+    // 1. Source edited during async ingestFacts hook -> caught as evidence_drifted before L3
+    seedMatter('m-toctou', CLEAN_CONTRACT);
+    const toctouPack: LawPack = {
+      ...SYNTHETIC_REFERENCE_LAWPACK,
+      processes: [
+        {
+          ...SYNTHETIC_REFERENCE_LAWPACK.processes[0]!,
+          ingestFacts: async () => {
+            workspace.writeText('matters/m-toctou/agreement.md', GAPPED_CONTRACT);
+            return [];
+          },
+        },
+      ],
+    };
+    const toctouRes = await makeCustomRunner(
+      toctouPack,
+      makeVaultManifest({ autonomyCeiling: 'L3' }),
+    ).run({ processId: 'synthetic.compliance_review', matterId: 'm-toctou' });
+    expect(toctouRes.run.status).toBe('awaiting_approval');
+    expect(toctouRes.run.gate?.reason).toBe('evidence_drifted');
+    expect(kernel.listJudgments({ matterId: 'm-toctou' })).toHaveLength(0);
+
+    // 2. Changed inputs on resume after ingest_facts -> rejected
+    seedMatter('m-resume-inputs', CLEAN_CONTRACT);
+    const rInputs = makeRunner(makeVaultManifest({ autonomyCeiling: 'L3' }));
+    const partial = await rInputs.run({
+      processId: 'synthetic.compliance_review',
+      matterId: 'm-resume-inputs',
+      inputs: { amount: 1 },
+      stopAfterStage: 'run_verifiers',
+    });
+
+    await expect(
+      rInputs.run({
+        processId: 'synthetic.compliance_review',
+        matterId: 'm-resume-inputs',
+        runId: partial.run.runId,
+        inputs: { amount: 999 },
+      }),
+    ).rejects.toThrow(/Cannot change process inputs when resuming/i);
+
+    // Resuming with identical inputs succeeds cleanly
+    const resumedSame = await rInputs.run({
+      processId: 'synthetic.compliance_review',
+      matterId: 'm-resume-inputs',
+      runId: partial.run.runId,
+      inputs: { amount: 1 },
+    });
+    expect(resumedSame.run.status).toBe('completed');
+    expect(resumedSame.run.gate?.status).toBe('auto_executed');
+  });
 });

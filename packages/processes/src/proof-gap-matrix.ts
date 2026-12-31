@@ -97,6 +97,24 @@ export const ProofGapMatrixSummary = z.object({
 });
 export type ProofGapMatrixSummary = z.infer<typeof ProofGapMatrixSummary>;
 
+export const IngestionIssueKind = z.enum([
+  'unreadable_file',
+  'empty_file',
+  'partial_extraction',
+  'truncated_file',
+  'unsupported_file',
+]);
+export type IngestionIssueKind = z.infer<typeof IngestionIssueKind>;
+
+export const IngestionIssue = z.object({
+  path: z.string().min(1),
+  kind: IngestionIssueKind,
+  message: z.string().min(1),
+  extension: z.string().optional(),
+  byteLength: z.number().int().nonnegative().optional(),
+});
+export type IngestionIssue = z.infer<typeof IngestionIssue>;
+
 export const ProofGapMatrix = z.object({
   version: z.literal(1).default(1),
   runId: KernelEntityId,
@@ -108,6 +126,7 @@ export const ProofGapMatrix = z.object({
   matrixArtifactPath: z.string().min(1),
   matrixMarkdownPath: z.string().min(1),
   matrixReceiptHash: z.string().regex(SHA256_RE),
+  ingestionIssues: z.array(IngestionIssue).default([]),
   summary: ProofGapMatrixSummary,
   findings: z.array(ProofGapFinding),
 });
@@ -203,6 +222,7 @@ export function renderProofGapMatrixMarkdown(input: {
   lawPackVersion: string;
   matterId: string;
   generatedAt: string;
+  ingestionIssues?: readonly IngestionIssue[];
   findings: ReadonlyArray<{
     id: string;
     verifierId: string;
@@ -226,9 +246,27 @@ export function renderProofGapMatrixMarkdown(input: {
     `- **Matter:** \`${input.matterId}\``,
     `- **Generated At:** ${input.generatedAt}`,
     '',
+  ];
+
+  if (input.ingestionIssues && input.ingestionIssues.length > 0) {
+    lines.push(
+      '## Incomplete / Skipped Evidence',
+      '',
+      '| Path | Issue | Details |',
+      '|---|---|---|',
+    );
+    for (const issue of input.ingestionIssues) {
+      lines.push(
+        `| ${escapeCell(issue.path)} | ${issue.kind} | ${escapeCell(issue.message)} |`,
+      );
+    }
+    lines.push('');
+  }
+
+  lines.push(
     '| Finding | Verifier | Status | Severity | Blocking | Facts | Norms | Remediation Acts | Receipt |',
     '|---|---|---|---|---|---|---|---|---|',
-  ];
+  );
 
   for (const f of input.findings) {
     const acts =

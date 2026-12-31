@@ -188,6 +188,7 @@ export function useProcessRunner(
       editedContent?: string;
       disengagementCategory?: string;
       rationale?: string;
+      acknowledgeDrift?: boolean;
       actor?: { id?: string; name: string; capacity?: string; jurisdiction?: string };
     }) => {
       if (!client) throw new Error('Daemon client is not connected.');
