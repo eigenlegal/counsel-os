@@ -18,6 +18,7 @@ import {
   PROCESS_STAGES,
   ProcessRunner,
   replayProcessEvents,
+  sanitizeTextMarkupForVerification,
   type GatePauseReason,
   type ProcessRunnerOptions,
 } from './runner';
@@ -2072,4 +2073,178 @@ describe('@counsel-os/processes ProcessRunner & LawPack runtime', () => {
     expect(obRun.run.status).toBe('awaiting_approval');
     expect(obRun.run.gate?.reason).toBe('verifier_policy_failed');
   });
+
+  test('enforces linear O(N) text/Markdown sanitization, PDF drawn strikes/hidden layers, DOCX table-style strike/white text, and flat multi-run scaling', async () => {
+    const lines = [
+      'Liability is capped at 12 months of fees.',
+      'Expiration Date: 2027-01-15.',
+      'Governing Law: Delaware.',
+    ];
+    const tail = `${lines[1]}\n${lines[2]}\n`;
+    const l3Runner = makeRunner(makeVaultManifest({ autonomyCeiling: 'L3' }));
+
+    // 1. Linear O(N) sanitizer: 200 KB with unclosed ~~ and adversarial openers finishes in < 1s
+    const pad200k = 'The parties agree to the terms. '.repeat(6400);
+    const t0 = performance.now();
+    const resUnclosed = sanitizeTextMarkupForVerification(`Fee is ~~ 5 units. ${pad200k}`, '.md');
+    const resManyOpeners = sanitizeTextMarkupForVerification('~a ~~b {--c <!--d <strike>e '.repeat(7000), '.md');
+    const elapsedMs = performance.now() - t0;
+    expect(elapsedMs).toBeLessThan(1000);
+    expect(resUnclosed.struckSegments).toHaveLength(0);
+    expect(resManyOpeners.struckSegments).toHaveLength(0);
+
+    // Approximate numeric tildes (~$10,000, ~500 users and ~1000 seats) do NOT false-positive as strikethrough
+    const approx = sanitizeTextMarkupForVerification(
+      `${lines[0]}\nEstimated fee is ~$10,000 for ~500 users and ~1000 seats.\n${tail}`,
+      '.md',
+    );
+    expect(approx.struckSegments).toHaveLength(0);
+    expect(approx.cleanText).toContain('~$10,000');
+
+    // 2. HTML comments, <strike>, single-tilde ~...~, raw hidden HTML, and .txt CriticMarkup/~~ all block L3 & fail liability cap
+    const markupCases: Array<[string, string, string]> = [
+      ['m-html-cmt', 'a.md', `<!-- ${lines[0]} -->\n${tail}`],
+      ['m-strike-tag', 'a.md', `<strike>${lines[0]}</strike>\n${tail}`],
+      ['m-one-tilde', 'a.md', `~${lines[0]}~\n${tail}`],
+      ['m-txt-critic', 'a.txt', `{--${lines[0]}--}\n${tail}`],
+      ['m-txt-tilde', 'a.txt', `~~${lines[0]}~~\n${tail}`],
+      ['m-hidden-html', 'a.md', `<span style="display:none">${lines[0]}</span>\n${tail}`],
+    ];
+    for (const [mId, fileName, content] of markupCases) {
+      workspace.writeText(`matters/${mId}/matter.md`, `---\ntitle: ${mId}\nlocality: standard\ninteraction_mode: working\n---\n`);
+      workspace.writeText(`matters/${mId}/${fileName}`, content);
+      const res = await l3Runner.run({ processId: 'synthetic.compliance_review', matterId: mId });
+      expect(res.run.status).toBe('awaiting_approval');
+      expect(res.run.gate?.reason).toBe('incomplete_evidence');
+      expect(res.run.matrix?.findings[0]?.status).toBe('fail');
+    }
+
+    // 3. PDF drawn strike line (m/l/S), drawn filled rect (re/f), invisible Tr3, hidden OCG layer vs underline-only control
+    const makePdf = (st: string, extra: string[] = [], res = '', cat = '') => {
+      const o = [
+        `<< /Type /Catalog /Pages 2 0 R ${cat} >>`,
+        '<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
+        `<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> ${res} >> >>`,
+        `<< /Length ${st.length} >>\nstream\n${st}\nendstream`,
+        '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>',
+        ...extra,
+      ];
+      let out = '%PDF-1.5\n';
+      const off: number[] = [];
+      o.forEach((b, i) => {
+        off.push(out.length);
+        out += `${i + 1} 0 obj\n${b}\nendobj\n`;
+      });
+      const x = out.length;
+      out += `xref\n0 ${o.length + 1}\n0000000000 65535 f \n${off
+        .map(n => `${String(n).padStart(10, '0')} 00000 n \n`)
+        .join('')}trailer\n<< /Size ${o.length + 1} /Root 1 0 R >>\nstartxref\n${x}\n%%EOF`;
+      return new TextEncoder().encode(out);
+    };
+    const pLine = (t: string, y: number, pre = '') => `BT ${pre} /F1 12 Tf 72 ${y} Td (${t}) Tj ET\n`;
+    const pTail = pLine(lines[1]!, 680) + pLine(lines[2]!, 660);
+
+    const pdfFailCases: Array<[string, Uint8Array]> = [
+      ['m-pdf-line-strike', makePdf(`${pLine(lines[0]!, 720)}${pTail}1 0 0 RG 1 w 72 724 m 300 724 l S\n`)],
+      [
+        'm-pdf-rect-strike',
+        makePdf(
+          `1 0 0 rg ${pLine(lines[0]!, 720)}72 723.5 228 0.8 re f\n0 0 1 rg ${pLine('Liability is not limited.', 700)}72 698 130 0.8 re f\n0 g ${pTail}`,
+        ),
+      ],
+      ['m-pdf-tr3', makePdf(`q ${pLine(lines[0]!, 720, '3 Tr')} Q\n${pTail}`)],
+      [
+        'm-pdf-ocg-off',
+        makePdf(
+          `/OC /Lyr BDC ${pLine(lines[0]!, 720)} EMC\n${pTail}`,
+          ['<< /Type /OCG /Name (Draft) >>'],
+          '/Properties << /Lyr 6 0 R >>',
+          '/OCProperties << /OCGs [6 0 R] /D << /OFF [6 0 R] >> >>',
+        ),
+      ],
+    ];
+    for (const [mId, bytes] of pdfFailCases) {
+      workspace.writeText(`matters/${mId}/matter.md`, `---\ntitle: ${mId}\nlocality: standard\ninteraction_mode: working\n---\n`);
+      writeFileSync(join(workspace.root, `matters/${mId}/a.pdf`), bytes);
+      const res = await l3Runner.run({ processId: 'synthetic.compliance_review', matterId: mId });
+      expect(res.run.status).toBe('awaiting_approval');
+      expect(res.run.gate?.reason).toBe('incomplete_evidence');
+      expect(res.run.matrix?.findings[0]?.status).toBe('fail');
+      expect(res.run.ingestionIssues.some(i => i.kind === 'struck_or_hidden_text')).toBe(true);
+    }
+
+    // Underline-only PDF control still auto-executes cleanly at L3
+    workspace.writeText('matters/m-pdf-underline/matter.md', '---\ntitle: Underline\nlocality: standard\ninteraction_mode: working\n---\n');
+    writeFileSync(
+      join(workspace.root, 'matters/m-pdf-underline/a.pdf'),
+      makePdf(`${pLine(lines[0]!, 720)}72 718 228 0.8 re f\n${pTail}`),
+    );
+    const underlineRun = await l3Runner.run({ processId: 'synthetic.compliance_review', matterId: 'm-pdf-underline' });
+    expect(underlineRun.run.status).toBe('completed');
+    expect(underlineRun.run.gate?.status).toBe('auto_executed');
+
+    // 4. DOCX table-style w:strike and white text pause & fail; ordinary Word markup auto-executes
+    const makeDocx = (body: string, styles?: string) =>
+      buildDocx({
+        blocks: [],
+        rawParts: {
+          'word/document.xml': `<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="${W_NS}"><w:body>${body}</w:body></w:document>`,
+          ...(styles
+            ? { 'word/styles.xml': `<?xml version="1.0" encoding="UTF-8"?><w:styles xmlns:w="${W_NS}">${styles}</w:styles>` }
+            : {}),
+        },
+      });
+    const wp = (t: string, r = '') => `<w:p><w:r>${r ? `<w:rPr>${r}</w:rPr>` : ''}<w:t>${t}</w:t></w:r></w:p>`;
+    const dTail = wp(lines[1]!) + wp(lines[2]!);
+
+    const docxFailCases: Array<[string, Uint8Array]> = [
+      [
+        'm-docx-tbl-strike',
+        makeDocx(
+          `<w:tbl><w:tblPr><w:tblStyle w:val="TS"/></w:tblPr><w:tr><w:tc>${wp(lines[0]!)}</w:tc></w:tr></w:tbl>${dTail}`,
+          '<w:style w:type="table" w:styleId="TS"><w:name w:val="TS"/><w:rPr><w:strike/></w:rPr></w:style>',
+        ),
+      ],
+      ['m-docx-white', makeDocx(wp(lines[0]!, '<w:color w:val="FFFFFF"/>') + dTail)],
+    ];
+    for (const [mId, bytes] of docxFailCases) {
+      workspace.writeText(`matters/${mId}/matter.md`, `---\ntitle: ${mId}\nlocality: standard\ninteraction_mode: working\n---\n`);
+      writeFileSync(join(workspace.root, `matters/${mId}/a.docx`), bytes);
+      const res = await l3Runner.run({ processId: 'synthetic.compliance_review', matterId: mId });
+      expect(res.run.status).toBe('awaiting_approval');
+      expect(res.run.gate?.reason).toBe('incomplete_evidence');
+      expect(res.run.matrix?.findings[0]?.status).toBe('fail');
+      expect(res.run.ingestionIssues.some(i => i.kind === 'struck_or_hidden_text')).toBe(true);
+    }
+
+    // Ordinary Word markup control still auto-executes at L3
+    workspace.writeText('matters/m-docx-ordinary/matter.md', '---\ntitle: Ordinary\nlocality: standard\ninteraction_mode: working\n---\n');
+    writeFileSync(
+      join(workspace.root, 'matters/m-docx-ordinary/a.docx'),
+      makeDocx(
+        `<w:p><w:pPr><w:jc w:val="both"/></w:pPr><w:bookmarkStart w:id="0" w:name="_x"/><w:proofErr w:type="spellStart"/><w:r><w:lastRenderedPageBreak/><w:t>${lines[0]}</w:t></w:r><w:proofErr w:type="spellEnd"/><w:bookmarkEnd w:id="0"/><w:hyperlink w:anchor="_x"><w:r><w:t> See 1.</w:t></w:r></w:hyperlink></w:p>${dTail}<w:sectPr/>`,
+      ),
+    );
+    const ordinaryRun = await l3Runner.run({ processId: 'synthetic.compliance_review', matterId: 'm-docx-ordinary' });
+    expect(ordinaryRun.run.status).toBe('completed');
+    expect(ordinaryRun.run.gate?.status).toBe('auto_executed');
+
+    // 5. Multi-run scaling: cached product-path filtering avoids quadratic growth across 40 consecutive runs
+    seedMatter('m-scale', CLEAN_CONTRACT);
+    const scaleStart = performance.now();
+    for (let i = 0; i < 40; i++) {
+      const freshRunner = new ProcessRunner({
+        workspace,
+        kernel,
+        ...createProcessRegistries({
+          lawPacks: [SYNTHETIC_REFERENCE_LAWPACK],
+          partnerConnectors: [syntheticLocalPartnerPlugin],
+        }),
+        vaultManifest: makeVaultManifest({ autonomyCeiling: 'L3' }),
+      });
+      const r = await freshRunner.run({ processId: 'synthetic.compliance_review', matterId: 'm-scale' });
+      expect(r.run.status).toBe('completed');
+    }
+    expect(performance.now() - scaleStart).toBeLessThan(8000);
+  }, 30_000);
 });

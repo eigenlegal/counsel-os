@@ -38,10 +38,10 @@ export interface DocxRun {
   dropped: string | null;
   /** `true` when the run has manual strikethrough (`w:strike` or `w:dstrike`), direct or style-inherited. */
   struck: boolean;
-  /** `true` when the run is hidden (`w:vanish` or `w:webHidden`), direct or style-inherited. */
+  /** `true` when the run is hidden (`w:vanish`, `w:webHidden`, `w:specVanish`, white/same-as-bg text, or micro-text), direct or style-inherited. */
   hidden: boolean;
   strikeKind: 'strike' | 'dstrike' | null;
-  hiddenKind: 'vanish' | 'webHidden' | null;
+  hiddenKind: 'vanish' | 'webHidden' | 'specVanish' | 'whiteText' | 'microText' | null;
 }
 
 export interface Numbering {
@@ -151,13 +151,19 @@ interface RunFormatFlags {
   dstrike?: boolean;
   vanish?: boolean;
   webHidden?: boolean;
+  specVanish?: boolean;
+  color?: string | null;
+  shdFill?: string | null;
+  highlight?: string | null;
+  sz?: number | null;
+  charScale?: number | null;
 }
 
 interface ResolvedRunFormat {
   struck: boolean;
   hidden: boolean;
   strikeKind: 'strike' | 'dstrike' | null;
-  hiddenKind: 'vanish' | 'webHidden' | null;
+  hiddenKind: 'vanish' | 'webHidden' | 'specVanish' | 'whiteText' | 'microText' | null;
 }
 
 interface StyleDef {
@@ -170,8 +176,58 @@ interface StyleDef {
 interface StyleFormattingContext {
   defaults: RunFormatFlags;
   styles: Map<string, StyleDef>;
+  defaultTableStyleId: string | null;
   defaultParagraphStyleId: string | null;
   defaultCharacterStyleId: string | null;
+}
+
+const HEX6_RE = /^[0-9A-Fa-f]{6}$/;
+
+const HIGHLIGHT_RGB: Record<string, string> = {
+  black: '000000',
+  blue: '0000FF',
+  cyan: '00FFFF',
+  darkBlue: '00008B',
+  darkCyan: '008B8B',
+  darkGray: 'A9A9A9',
+  darkGreen: '006400',
+  darkMagenta: '8B008B',
+  darkRed: '8B0000',
+  darkYellow: '808000',
+  green: '00FF00',
+  lightGray: 'D3D3D3',
+  magenta: 'FF00FF',
+  red: 'FF0000',
+  white: 'FFFFFF',
+  yellow: 'FFFF00',
+};
+
+function parseHexRgb(raw: string | null | undefined): [number, number, number] | null {
+  if (!raw) return null;
+  const cleaned = raw.trim().replace(/^#/, '');
+  if (!HEX6_RE.test(cleaned)) return null;
+  return [
+    parseInt(cleaned.slice(0, 2), 16),
+    parseInt(cleaned.slice(2, 4), 16),
+    parseInt(cleaned.slice(4, 6), 16),
+  ];
+}
+
+function rgbLuminance(rgb: readonly [number, number, number]): number {
+  return (0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2]) / 255;
+}
+
+function rgbDistance(a: readonly [number, number, number], b: readonly [number, number, number]): number {
+  return Math.hypot(a[0] - b[0], a[1] - b[1], a[2] - b[2]);
+}
+
+function normalizeColorVal(raw: string | null): string | null | undefined {
+  if (raw === null) return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  if (trimmed.toLowerCase() === 'auto' || trimmed.toLowerCase() === 'none') return null;
+  const hex = trimmed.replace(/^#/, '').toUpperCase();
+  return HEX6_RE.test(hex) ? hex : undefined;
 }
 
 function readToggleProp(rPr: Element, local: string): boolean | undefined {
@@ -196,6 +252,27 @@ function readRPrFlags(rPr: Element | null): RunFormatFlags {
   if (vanish !== undefined) flags.vanish = vanish;
   const webHidden = readToggleProp(rPr, 'webHidden');
   if (webHidden !== undefined) flags.webHidden = webHidden;
+  const specVanish = readToggleProp(rPr, 'specVanish');
+  if (specVanish !== undefined) flags.specVanish = specVanish;
+
+  for (const child of children(rPr)) {
+    if (isW(child, 'color')) {
+      const c = normalizeColorVal(attr(child, 'val'));
+      if (c !== undefined) flags.color = c;
+    } else if (isW(child, 'shd')) {
+      const fill = normalizeColorVal(attr(child, 'fill'));
+      if (fill !== undefined) flags.shdFill = fill;
+    } else if (isW(child, 'highlight')) {
+      const val = attr(child, 'val')?.trim();
+      if (val) flags.highlight = val.toLowerCase() === 'none' ? null : val;
+    } else if (isW(child, 'sz')) {
+      const raw = Number(attr(child, 'val'));
+      if (Number.isFinite(raw) && raw > 0) flags.sz = raw;
+    } else if (isW(child, 'w')) {
+      const raw = Number(attr(child, 'val'));
+      if (Number.isFinite(raw) && raw >= 0) flags.charScale = raw;
+    }
+  }
   return flags;
 }
 
@@ -205,6 +282,12 @@ function overlayFlags(base: RunFormatFlags, override: RunFormatFlags): RunFormat
     ...(override.dstrike !== undefined ? { dstrike: override.dstrike } : base.dstrike !== undefined ? { dstrike: base.dstrike } : {}),
     ...(override.vanish !== undefined ? { vanish: override.vanish } : base.vanish !== undefined ? { vanish: base.vanish } : {}),
     ...(override.webHidden !== undefined ? { webHidden: override.webHidden } : base.webHidden !== undefined ? { webHidden: base.webHidden } : {}),
+    ...(override.specVanish !== undefined ? { specVanish: override.specVanish } : base.specVanish !== undefined ? { specVanish: base.specVanish } : {}),
+    ...(override.color !== undefined ? { color: override.color } : base.color !== undefined ? { color: base.color } : {}),
+    ...(override.shdFill !== undefined ? { shdFill: override.shdFill } : base.shdFill !== undefined ? { shdFill: base.shdFill } : {}),
+    ...(override.highlight !== undefined ? { highlight: override.highlight } : base.highlight !== undefined ? { highlight: base.highlight } : {}),
+    ...(override.sz !== undefined ? { sz: override.sz } : base.sz !== undefined ? { sz: base.sz } : {}),
+    ...(override.charScale !== undefined ? { charScale: override.charScale } : base.charScale !== undefined ? { charScale: base.charScale } : {}),
   };
 }
 
@@ -212,6 +295,7 @@ function parseStyleFormatting(pkg: DocxPackage): StyleFormattingContext {
   const empty: StyleFormattingContext = {
     defaults: {},
     styles: new Map(),
+    defaultTableStyleId: null,
     defaultParagraphStyleId: null,
     defaultCharacterStyleId: null,
   };
@@ -226,6 +310,7 @@ function parseStyleFormatting(pkg: DocxPackage): StyleFormattingContext {
 
   let defaults: RunFormatFlags = {};
   const styles = new Map<string, StyleDef>();
+  let defaultTableStyleId: string | null = null;
   let defaultParagraphStyleId: string | null = null;
   let defaultCharacterStyleId: string | null = null;
 
@@ -248,14 +333,20 @@ function parseStyleFormatting(pkg: DocxPackage): StyleFormattingContext {
       for (const sc of children(child)) {
         if (isW(sc, 'basedOn')) basedOn = attr(sc, 'val');
         else if (isW(sc, 'rPr')) flags = overlayFlags(flags, readRPrFlags(sc));
+        else if (isW(sc, 'tblStylePr') && attr(sc, 'type') === 'wholeTable') {
+          for (const tsp of children(sc)) {
+            if (isW(tsp, 'rPr')) flags = overlayFlags(flags, readRPrFlags(tsp));
+          }
+        }
       }
       styles.set(id, { id, type, basedOn, flags });
+      if (isDefault && type === 'table') defaultTableStyleId = id;
       if (isDefault && type === 'paragraph') defaultParagraphStyleId = id;
       if (isDefault && type === 'character') defaultCharacterStyleId = id;
     }
   }
 
-  return { defaults, styles, defaultParagraphStyleId, defaultCharacterStyleId };
+  return { defaults, styles, defaultTableStyleId, defaultParagraphStyleId, defaultCharacterStyleId };
 }
 
 function resolveStyleChainFlags(ctx: StyleFormattingContext, styleId: string | null): RunFormatFlags {
@@ -281,10 +372,17 @@ function resolveRunFormatting(
   r: Element,
   pStyleId: string | null,
   styleCtx?: StyleFormattingContext,
+  tblStyleId: string | null = null,
+  inheritedBgFill: string | null = null,
 ): ResolvedRunFormat {
   let merged: RunFormatFlags = {};
   if (styleCtx) {
     merged = overlayFlags(merged, styleCtx.defaults);
+    if (tblStyleId !== null || styleCtx.defaultTableStyleId !== null) {
+      if (tblStyleId !== null) {
+        merged = overlayFlags(merged, resolveStyleChainFlags(styleCtx, tblStyleId));
+      }
+    }
     merged = overlayFlags(merged, resolveStyleChainFlags(styleCtx, pStyleId ?? styleCtx.defaultParagraphStyleId));
   }
   let directRPr: Element | null = null;
@@ -303,7 +401,39 @@ function resolveRunFormatting(
   merged = overlayFlags(merged, readRPrFlags(directRPr));
 
   const strikeKind = merged.dstrike ? 'dstrike' : merged.strike ? 'strike' : null;
-  const hiddenKind = merged.vanish ? 'vanish' : merged.webHidden ? 'webHidden' : null;
+  let hiddenKind: ResolvedRunFormat['hiddenKind'] = merged.vanish
+    ? 'vanish'
+    : merged.webHidden
+      ? 'webHidden'
+      : merged.specVanish
+        ? 'specVanish'
+        : null;
+
+  if (hiddenKind === null && merged.color) {
+    const fgRgb = parseHexRgb(merged.color);
+    if (fgRgb) {
+      const highlightHex = merged.highlight ? (HIGHLIGHT_RGB[merged.highlight] ?? null) : null;
+      const bgHex = highlightHex ?? merged.shdFill ?? inheritedBgFill ?? 'FFFFFF';
+      const bgRgb = parseHexRgb(bgHex) ?? [255, 255, 255];
+      const fgLum = rgbLuminance(fgRgb);
+      const bgLum = rgbLuminance(bgRgb);
+      if (bgLum >= 0.92 && fgLum >= 0.95) {
+        hiddenKind = 'whiteText';
+      } else if (Math.abs(fgLum - bgLum) <= 0.04 && rgbDistance(fgRgb, bgRgb) <= 18) {
+        hiddenKind = 'whiteText';
+      }
+    }
+  }
+
+  if (hiddenKind === null) {
+    if (
+      (merged.sz !== undefined && merged.sz !== null && merged.sz <= 2) ||
+      (merged.charScale !== undefined && merged.charScale !== null && merged.charScale <= 5)
+    ) {
+      hiddenKind = 'microText';
+    }
+  }
+
   return {
     struck: strikeKind !== null,
     hidden: hiddenKind !== null,
@@ -318,11 +448,13 @@ export function runsOf(
   p: Element,
   styleCtx?: StyleFormattingContext,
   pStyleId: string | null = null,
+  tblStyleId: string | null = null,
+  inheritedBgFill: string | null = null,
 ): DocxRun[] {
   const out: DocxRun[] = [];
   for (const node of descendants(p)) {
     if (!isW(node, 'r')) continue;
-    const fmt = resolveRunFormatting(node, pStyleId, styleCtx);
+    const fmt = resolveRunFormatting(node, pStyleId, styleCtx, tblStyleId, inheritedBgFill);
     out.push({
       element: node,
       text: runText(node),
@@ -551,10 +683,106 @@ export class DocxModel {
       'smartTagPr',
     ]);
 
+    const ALLOWED_RPR_TAGS = new Set([
+      'rStyle',
+      'rFonts',
+      'b',
+      'bCs',
+      'i',
+      'iCs',
+      'caps',
+      'smallCaps',
+      'strike',
+      'dstrike',
+      'outline',
+      'shadow',
+      'emboss',
+      'imprint',
+      'noProof',
+      'snapToGrid',
+      'vanish',
+      'webHidden',
+      'color',
+      'spacing',
+      'w',
+      'kern',
+      'position',
+      'sz',
+      'szCs',
+      'highlight',
+      'u',
+      'effect',
+      'bdr',
+      'shd',
+      'fitText',
+      'vertAlign',
+      'rtl',
+      'cs',
+      'em',
+      'lang',
+      'eastAsianLayout',
+      'specVanish',
+      'oMath',
+    ]);
+    const ALLOWED_RUN_CHILD_TAGS = new Set([
+      'rPr',
+      't',
+      'delText',
+      'tab',
+      'br',
+      'cr',
+      'noBreakHyphen',
+      'softHyphen',
+      'sym',
+      'lastRenderedPageBreak',
+      'commentReference',
+      'pgNum',
+      'ptab',
+      'drawing',
+      'pict',
+      'object',
+      'footnoteReference',
+      'endnoteReference',
+      'instrText',
+      'delInstrText',
+      'fldChar',
+      'separator',
+      'continuationSeparator',
+      'footnoteRef',
+      'endnoteRef',
+      'year',
+      'month',
+      'day',
+      'annotationRef',
+    ]);
+
     const styleCtx = parseStyleFormatting(pkg);
 
     const hasWTag = (el: Element, local: string): boolean =>
       el.namespaceURI === W_NS && el.localName === local;
+
+    const tblStyleOf = (tbl: Element): string | null => {
+      for (const c of children(tbl)) {
+        if (!hasWTag(c, 'tblPr')) continue;
+        for (const pr of children(c)) {
+          if (hasWTag(pr, 'tblStyle')) return attr(pr, 'val');
+        }
+      }
+      return styleCtx.defaultTableStyleId;
+    };
+
+    const shdFillOf = (el: Element, prTag: 'pPr' | 'tcPr'): string | null => {
+      for (const c of children(el)) {
+        if (!hasWTag(c, prTag)) continue;
+        for (const pr of children(c)) {
+          if (hasWTag(pr, 'shd')) {
+            const fill = normalizeColorVal(attr(pr, 'fill'));
+            if (fill !== undefined) return fill;
+          }
+        }
+      }
+      return null;
+    };
 
     const recordUnhandled = (el: Element, context: string): void => {
       const name = el.nodeName || el.localName || 'unknown';
@@ -563,6 +791,20 @@ export class DocxModel {
         return;
       }
       this.unhandledElements.push(`${context}: unhandled element <${name}> was not extracted`);
+    };
+
+    const scanRunUnhandledChildren = (r: Element, location: string): void => {
+      for (const c of children(r)) {
+        if (hasWTag(c, 'rPr')) {
+          for (const prop of children(c)) {
+            if (prop.namespaceURI !== W_NS || !ALLOWED_RPR_TAGS.has(prop.localName ?? '')) {
+              recordUnhandled(prop, `${location}/w:rPr`);
+            }
+          }
+        } else if (c.namespaceURI !== W_NS || !ALLOWED_RUN_CHILD_TAGS.has(c.localName ?? '')) {
+          recordUnhandled(c, `${location}/w:r`);
+        }
+      }
     };
 
     const rowChangeOf = (tr: Element): 'ins' | 'del' | null => {
@@ -592,7 +834,10 @@ export class DocxModel {
 
     const scanParagraphUnhandledChildren = (container: Element, location: string): void => {
       for (const c of children(container)) {
-        if (hasWTag(c, 'r')) continue;
+        if (hasWTag(c, 'r')) {
+          scanRunUnhandledChildren(c, location);
+          continue;
+        }
         if (hasWTag(c, 'sdt')) {
           walkSdtChildren(c, location, sdtContent => {
             scanParagraphUnhandledChildren(sdtContent, location);
@@ -638,17 +883,21 @@ export class DocxModel {
       cellIndexRef: { value: number },
       context: string,
       rowChange: 'ins' | 'del' | null,
+      tblStyleId: string | null,
     ): void => {
       for (const tc of children(container)) {
         if (hasWTag(tc, 'tc')) {
           const paras: number[] = [];
           const effectiveCellChange = cellChangeOf(tc, rowChange);
+          const cellBgFill = shdFillOf(tc, 'tcPr');
           walkBlocks(
             tc,
             { table: tableIndex, row: rowIndex, cell: cellIndexRef.value },
             paras,
             { value: 0 },
             effectiveCellChange,
+            tblStyleId,
+            cellBgFill,
           );
           row.push(paras);
           // python-docx numbers cells by GRID column: a cell spanning two
@@ -658,10 +907,10 @@ export class DocxModel {
           cellIndexRef.value += gridSpanOf(tc);
         } else if (hasWTag(tc, 'sdt')) {
           walkSdtChildren(tc, context, sdtContent => {
-            walkRowCells(sdtContent, tableIndex, rowIndex, row, cellIndexRef, `${context}/w:sdt`, rowChange);
+            walkRowCells(sdtContent, tableIndex, rowIndex, row, cellIndexRef, `${context}/w:sdt`, rowChange, tblStyleId);
           });
         } else if (hasWTag(tc, 'customXml')) {
-          walkRowCells(tc, tableIndex, rowIndex, row, cellIndexRef, `${context}/w:customXml`, rowChange);
+          walkRowCells(tc, tableIndex, rowIndex, row, cellIndexRef, `${context}/w:customXml`, rowChange, tblStyleId);
         } else if (
           tc.namespaceURI === W_NS &&
           (ROW_METADATA_TAGS.has(tc.localName ?? '') || tc.localName === 'customXmlPr')
@@ -678,6 +927,7 @@ export class DocxModel {
       table: DocxTable,
       rowIndexRef: { value: number },
       context: string,
+      tblStyleId: string | null,
     ): void => {
       for (const tr of children(container)) {
         if (hasWTag(tr, 'tr')) {
@@ -692,15 +942,16 @@ export class DocxModel {
             cellIndexRef,
             `table[${table.index}].row[${rowIndex}]`,
             rowChangeOf(tr),
+            tblStyleId,
           );
           table.rows.push(row);
           rowIndexRef.value += 1;
         } else if (hasWTag(tr, 'sdt')) {
           walkSdtChildren(tr, context, sdtContent => {
-            walkTableRows(sdtContent, table, rowIndexRef, `${context}/w:sdt`);
+            walkTableRows(sdtContent, table, rowIndexRef, `${context}/w:sdt`, tblStyleId);
           });
         } else if (hasWTag(tr, 'customXml')) {
-          walkTableRows(tr, table, rowIndexRef, `${context}/w:customXml`);
+          walkTableRows(tr, table, rowIndexRef, `${context}/w:customXml`, tblStyleId);
         } else if (
           tr.namespaceURI === W_NS &&
           (TABLE_METADATA_TAGS.has(tr.localName ?? '') || tr.localName === 'customXmlPr')
@@ -718,6 +969,8 @@ export class DocxModel {
       cellParas: number[] | null,
       cellPRef: { value: number } = { value: 0 },
       cellChange: 'ins' | 'del' | 'merge' | null = null,
+      tblStyleId: string | null = null,
+      cellBgFill: string | null = null,
     ): void => {
       const context =
         inCell === null ? 'body' : `table[${inCell.table}].row[${inCell.row}].cell[${inCell.cell}]`;
@@ -730,6 +983,7 @@ export class DocxModel {
               : `table[${inCell.table}].row[${inCell.row}].cell[${inCell.cell}].p[${cellPRef.value++}]`;
           const index = this.paragraphs.length;
           const pStyle = styleOf(child);
+          const pBgFill = shdFillOf(child, 'pPr') ?? cellBgFill;
           scanParagraphUnhandledChildren(child, location);
           this.paragraphs.push({
             element: child,
@@ -739,7 +993,7 @@ export class DocxModel {
             style: pStyle,
             numbering: numberingOf(child),
             numberLabel: null,
-            runs: runsOf(child, styleCtx, pStyle),
+            runs: runsOf(child, styleCtx, pStyle, tblStyleId, pBgFill),
             commentIds: commentIdsOf(child),
             cellChange,
           });
@@ -749,15 +1003,15 @@ export class DocxModel {
           const table: DocxTable = { index: tableIndex, element: child, rows: [] };
           this.tables.push(table);
           const rowIndexRef = { value: 0 };
-          walkTableRows(child, table, rowIndexRef, `table[${tableIndex}]`);
+          walkTableRows(child, table, rowIndexRef, `table[${tableIndex}]`, tblStyleOf(child));
         } else if (hasWTag(child, 'sdt')) {
           // A content control: its `w:sdtContent` holds ordinary blocks.
           walkSdtChildren(child, context, sdtContent => {
-            walkBlocks(sdtContent, inCell, cellParas, cellPRef, cellChange);
+            walkBlocks(sdtContent, inCell, cellParas, cellPRef, cellChange, tblStyleId, cellBgFill);
           });
         } else if (hasWTag(child, 'customXml')) {
           // A customXml wrapper around blocks (w:customXmlPr holds metadata).
-          walkBlocks(child, inCell, cellParas, cellPRef, cellChange);
+          walkBlocks(child, inCell, cellParas, cellPRef, cellChange, tblStyleId, cellBgFill);
         } else if (
           child.namespaceURI === W_NS &&
           (ignoredTags.has(child.localName ?? '') || child.localName === 'customXmlPr')

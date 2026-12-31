@@ -628,6 +628,68 @@ describe('CLI <-> Daemon Compiled Process parity (`counsel-os run` & `counsel-os
       expect(runs5[4]!.matrix.findings[0]!.status).toBe('fail');
       expect(runs5[5]!.matrix.findings[0]!.status).toBe('fail');
       expect(runs5[7]!.matrix.findings[0]!.status).toBe('fail');
+
+      // 6. QA sixth-review CLI checks: redline printed to PDF (drawn strike rect + underline), underline-only control,
+      //    HTML comments, <strike>, single-tilde ~...~, CriticMarkup in .txt, and 200 KB unclosed ~~ linear time
+      const makeRawStreamPdf = (stream: string) => {
+        const o = [
+          '<< /Type /Catalog /Pages 2 0 R >>',
+          '<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
+          '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>',
+          `<< /Length ${stream.length} >>\nstream\n${stream}\nendstream`,
+          '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>',
+        ];
+        let out = '%PDF-1.5\n';
+        const off: number[] = [];
+        o.forEach((b, i) => {
+          off.push(out.length);
+          out += `${i + 1} 0 obj\n${b}\nendobj\n`;
+        });
+        const x = out.length;
+        out += `xref\n0 ${o.length + 1}\n0000000000 65535 f \n${off
+          .map(n => `${String(n).padStart(10, '0')} 00000 n \n`)
+          .join('')}trailer\n<< /Size ${o.length + 1} /Root 1 0 R >>\nstartxref\n${x}\n%%EOF`;
+        return new TextEncoder().encode(out);
+      };
+      const pdfText = (s: string, y: number) => `BT /F1 12 Tf 72 ${y} Td (${s}) Tj ET\n`;
+      const pdfTail = pdfText(pdfLines[1]!, 680) + pdfText(pdfLines[2]!, 660);
+      const plainTail = `${pdfLines[1]}\n${pdfLines[2]}\n`;
+
+      seedCliFiles('m-cli-redline-pdf', {
+        'a.pdf': makeRawStreamPdf(
+          `1 0 0 rg ${pdfText(pdfLines[0]!, 720)}72 723.5 228 0.8 re f\n` +
+            `0 0 1 rg ${pdfText('Liability is not limited.', 700)}72 698 130 0.8 re f\n0 g ${pdfTail}`,
+        ),
+      });
+      seedCliFiles('m-cli-underline-pdf', {
+        'a.pdf': makeRawStreamPdf(`${pdfText(pdfLines[0]!, 720)}72 718 228 0.8 re f\n${pdfTail}`),
+      });
+      seedCliFiles('m-cli-html-cmt', { 'a.md': `<!-- ${pdfLines[0]} -->\n${plainTail}` });
+      seedCliFiles('m-cli-strike-tag', { 'a.md': `<strike>${pdfLines[0]}</strike>\n${plainTail}` });
+      seedCliFiles('m-cli-one-tilde', { 'a.md': `~${pdfLines[0]}~\n${plainTail}` });
+      seedCliFiles('m-cli-txt-critic', { 'a.txt': `{--${pdfLines[0]}--}\n${plainTail}` });
+
+      const batch6 = await Promise.all([
+        spawnCli('run', 'synthetic.compliance_review', '--matter', 'm-cli-underline-pdf'),
+        spawnCli('run', 'synthetic.compliance_review', '--matter', 'm-cli-redline-pdf'),
+        spawnCli('run', 'synthetic.compliance_review', '--matter', 'm-cli-html-cmt'),
+        spawnCli('run', 'synthetic.compliance_review', '--matter', 'm-cli-strike-tag'),
+        spawnCli('run', 'synthetic.compliance_review', '--matter', 'm-cli-one-tilde'),
+        spawnCli('run', 'synthetic.compliance_review', '--matter', 'm-cli-txt-critic'),
+      ]);
+      const runs6 = batch6.map(r => {
+        expect(r.code).toBe(0);
+        return (r.json as { run: { status: string; gate: { status: string; reason?: string }; matrix: { findings: Array<{ status: string }> } } }).run;
+      });
+      // Underline-only PDF control still auto-executes cleanly at L3
+      expect(runs6[0]!.status).toBe('completed');
+      expect(runs6[0]!.gate.status).toBe('auto_executed');
+      // Redline printed PDF, HTML comment, <strike>, single-tilde, and .txt CriticMarkup all pause & fail liability cap
+      for (const r of runs6.slice(1)) {
+        expect(r.status).toBe('awaiting_approval');
+        expect(r.gate.reason).toBe('incomplete_evidence');
+        expect(r.matrix.findings[0]!.status).toBe('fail');
+      }
     } finally {
       rmSync(l3VaultDir, { recursive: true, force: true });
     }

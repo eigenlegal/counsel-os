@@ -833,194 +833,573 @@ function isValidProductKernelJson(workspace: WorkspaceStore, relPath: string): b
   }
 }
 
-function collectReceiptPathsForMatter(workspace: WorkspaceStore, matterId: string): Set<string> {
-  const out = new Set<string>();
-  const provPath = `matters/${matterId}/provenance.json`;
-  try {
-    if (!workspace.exists(provPath)) return out;
-    const raw = JSON.parse(workspace.readText(provPath)) as unknown;
-    const parsed = MatterProvenanceFile.safeParse(raw);
-    if (!parsed.success) return out;
-    for (const r of parsed.data.receipts) {
-      out.add(r.artifactPath.normalize('NFKC').toLowerCase());
-    }
-  } catch {
-    /* ignore */
-  }
-  return out;
-}
-
-function collectNamedPathsForProcessRun(
-  workspace: WorkspaceStore,
-  matterId: string,
-  runJsonPath: string,
-  runFolderName: string,
-): Set<string> | null {
-  try {
-    if (!workspace.exists(runJsonPath)) return null;
-    const parsed = PersistedProcessRunFile.safeParse(JSON.parse(workspace.readText(runJsonPath)));
-    if (!parsed.success || parsed.data.run.runId !== runFolderName) return null;
-    const named = new Set<string>();
-    const addPath = (p: string | undefined) => {
-      if (p) named.add(p.normalize('NFKC').toLowerCase());
-    };
-    addPath(runJsonPath);
-    if (parsed.data.run.matrix) {
-      addPath(parsed.data.run.matrix.matrixArtifactPath);
-      addPath(parsed.data.run.matrix.matrixMarkdownPath);
-      for (const f of parsed.data.run.matrix.findings) {
-        for (const a of f.remediationActs) {
-          for (const ap of a.artifactPaths) addPath(ap);
-        }
-      }
-    }
-    const folderPrefix = `matters/${matterId}/processes/${runFolderName}/`.normalize('NFKC').toLowerCase();
-    for (const rp of collectReceiptPathsForMatter(workspace, matterId)) {
-      if (rp.startsWith(folderPrefix)) named.add(rp);
-    }
-    return named;
-  } catch {
-    return null;
-  }
-}
-
-interface MarkdownVerificationSanitization {
+interface TextMarkupVerificationSanitization {
   cleanText: string;
   criticDeletions: string[];
   criticInsertions: string[];
   criticSubstitutions: Array<{ deleted: string; inserted: string }>;
-  criticComments: string[];
+  comments: string[];
   struckSegments: string[];
+  rawHtmlTags: string[];
+  invisibleUnicodeCount: number;
 }
 
-function sanitizeMarkdownForVerification(raw: string): MarkdownVerificationSanitization {
+const BENIGN_HTML_VOID_TAGS = new Set(['br', 'hr']);
+const HTML_STRIKE_TAGS = new Set(['del', 's', 'strike']);
+const HTML_NONCONTENT_TAGS = new Set(['style', 'script', 'template']);
+const AUTOLINK_EMAIL_RE = /^[^<>\s@]+@[^<>\s@]+\.[^<>\s@]+$/;
+const HIDDEN_ATTR_RE =
+  /(?:^|[\s;])hidden(?=$|[\s=/>])|display\s*:\s*none|visibility\s*:\s*hidden|opacity\s*:\s*0(?:\.0+)?(?=$|[\s;"])|font-size\s*:\s*0(?:\.0+)?(?:px|pt|em|rem|%)?(?=$|[\s;"])|text-decoration[^;"]*line-through/i;
+
+function isAsciiLetter(code: number): boolean {
+  return (code >= 65 && code <= 90) || (code >= 97 && code <= 122);
+}
+
+function isTagNameChar(code: number): boolean {
+  return isAsciiLetter(code) || (code >= 48 && code <= 57) || code === 45;
+}
+
+function isWhitespaceCode(code: number): boolean {
+  return code === 32 || code === 9 || code === 10 || code === 13 || code === 12 || code === 11 || code === 160;
+}
+
+/**
+ * Linear-time O(N) fenced code block masking for Markdown (no backtracking regexes).
+ */
+function maskMarkdownFencesLinear(raw: string): { masked: string; fences: string[] } {
+  const fences: string[] = [];
+  const out: string[] = [];
+  const lines = raw.split(/\r?\n/);
+  let i = 0;
+  while (i < lines.length) {
+    const line = lines[i]!;
+    let indent = 0;
+    while (indent < line.length && (line[indent] === ' ' || line[indent] === '\t')) indent++;
+    const fenceChar = line[indent];
+    if (indent <= 3 && (fenceChar === '`' || fenceChar === '~')) {
+      let run = 0;
+      while (indent + run < line.length && line[indent + run] === fenceChar) run++;
+      // Backtick info strings cannot contain backticks in CommonMark
+      const rest = line.slice(indent + run);
+      if (run >= 3 && (fenceChar === '~' || !rest.includes('`'))) {
+        let closeIdx = -1;
+        for (let j = i + 1; j < lines.length; j++) {
+          const cl = lines[j]!;
+          let cIndent = 0;
+          while (cIndent < cl.length && (cl[cIndent] === ' ' || cl[cIndent] === '\t')) cIndent++;
+          if (cIndent <= 3 && cl[cIndent] === fenceChar) {
+            let cRun = 0;
+            while (cIndent + cRun < cl.length && cl[cIndent + cRun] === fenceChar) cRun++;
+            if (cRun >= run && cl.slice(cIndent + cRun).trim().length === 0) {
+              closeIdx = j;
+              break;
+            }
+          }
+        }
+        if (closeIdx !== -1) {
+          const idx = fences.length;
+          fences.push(lines.slice(i, closeIdx + 1).join('\n'));
+          out.push(`\u0000COUNSEL_FENCE_${idx}\u0000`);
+          i = closeIdx + 1;
+          continue;
+        }
+      }
+    }
+    out.push(line);
+    i++;
+  }
+  return { masked: out.join('\n'), fences };
+}
+
+/**
+ * Guaranteed O(N) linear-time markup & hidden-text sanitizer for `.md` and `.txt` files.
+ * Strips and records:
+ * - CriticMarkup deletions (`{--...--}`), comments (`{>>...<<}`), substitutions (`{~~old~>new~~}`), insertions (`{++...++}`),
+ * - HTML comments (`<!-- ... -->`),
+ * - HTML strikethrough/deletion tags (`<del>`, `<s>`, `<strike>`), non-content tags (`<style>`, `<script>`, `<template>`),
+ *   hidden-styled HTML elements, and any other raw HTML tags (allow-list: benign `<br>`, `<hr>`, and autolinks only),
+ * - GFM strikethrough (`~~...~~` and single-tilde `~...~`) using CommonMark/GFM flanking rules with monotonic fail-fast cursors,
+ * - Invisible Unicode bidi-override and tag characters.
+ */
+export function sanitizeTextMarkupForVerification(
+  raw: string,
+  ext: string,
+): TextMarkupVerificationSanitization {
   const criticDeletions: string[] = [];
   const criticInsertions: string[] = [];
   const criticSubstitutions: Array<{ deleted: string; inserted: string }> = [];
-  const criticComments: string[] = [];
+  const comments: string[] = [];
   const struckSegments: string[] = [];
+  const rawHtmlTags: string[] = [];
+  let invisibleUnicodeCount = 0;
 
-  // Temporarily mask fenced code blocks (``` or ~~~) so fence delimiters are never mistaken for ~~strikethrough~~.
-  const fences: string[] = [];
-  let working = raw.replace(/(^|\r?\n)([ \t]{0,3}(`{3,}|~{3,})[^\r\n]*\r?\n[\s\S]*?\r?\n[ \t]{0,3}\3[ \t]*(?=\r?\n|$))/g, (_m, lead: string, block: string) => {
-    const idx = fences.length;
-    fences.push(block);
-    return `${lead}\u0000COUNSEL_FENCE_${idx}\u0000`;
-  });
+  const { masked: s, fences } =
+    ext === '.md' ? maskMarkdownFencesLinear(raw) : { masked: raw, fences: [] as string[] };
+  const lower = s.toLowerCase();
+  const len = s.length;
+  const out: string[] = [];
+  let segStart = 0;
 
-  // 1. CriticMarkup substitutions: {~~old~>new~~} -> accept view keeps `new`
-  working = working.replace(/\{~~([\s\S]*?)~>([\s\S]*?)~~\}/g, (_m, del: string, ins: string) => {
-    criticSubstitutions.push({ deleted: del.trim().slice(0, 400), inserted: ins.trim().slice(0, 400) });
-    return ins;
-  });
+  const flushTo = (end: number) => {
+    if (end > segStart) out.push(s.slice(segStart, end));
+  };
 
-  // 2. CriticMarkup deletions: {--deleted--} -> removed from clean view
-  working = working.replace(/\{--([\s\S]*?)--\}/g, (_m, del: string) => {
-    if (del.trim().length > 0) criticDeletions.push(del.trim().slice(0, 400));
-    return '';
-  });
+  let noMoreSubstClose = false;
+  let noMoreDelClose = false;
+  let noMoreCommentClose = false;
+  let noMoreInsClose = false;
+  let noMoreHtmlCommentClose = false;
+  const noMoreCloseHtmlTag = new Set<string>();
+  let noDoubleTildeCloseUntil = -1;
+  let noSingleTildeCloseUntil = -1;
 
-  // 3. CriticMarkup comments: {>>comment<<} -> removed from clean view
-  working = working.replace(/\{>>([\s\S]*?)<<\}/g, (_m, cmt: string) => {
-    if (cmt.trim().length > 0) criticComments.push(cmt.trim().slice(0, 400));
-    return '';
-  });
+  let i = 0;
+  while (i < len) {
+    const ch = s.charCodeAt(i);
 
-  // 4. CriticMarkup insertions: {++inserted++} -> accept view keeps `inserted`
-  working = working.replace(/\{\+\+([\s\S]*?)\+\+\}/g, (_m, ins: string) => {
-    if (ins.trim().length > 0) criticInsertions.push(ins.trim().slice(0, 400));
-    return ins;
-  });
+    // 1. Invisible Unicode bidi overrides/isolates and Unicode Tag block (U+E0000-U+E007F)
+    if (
+      (ch >= 0x202a && ch <= 0x202e) ||
+      (ch >= 0x2066 && ch <= 0x2069) ||
+      (ch === 0xdb40 && i + 1 < len && s.charCodeAt(i + 1) >= 0xdc00 && s.charCodeAt(i + 1) <= 0xdc7f)
+    ) {
+      flushTo(i);
+      invisibleUnicodeCount += 1;
+      i += ch === 0xdb40 ? 2 : 1;
+      segStart = i;
+      continue;
+    }
 
-  // 5. GFM strikethrough: ~~struck~~ (excluding ~~~+ fences)
-  working = working.replace(/(?<!~)~~(?!~)([\s\S]*?\S[\s\S]*?)(?<!~)~~(?!~)/g, (_m, struck: string) => {
-    struckSegments.push(struck.trim().slice(0, 400));
-    return '';
-  });
+    // 2. CriticMarkup: {~~old~>new~~}, {--del--}, {>>comment<<}, {++ins++}
+    if (ch === 123 /* '{' */ && i + 2 < len) {
+      const c1 = s.charCodeAt(i + 1);
+      const c2 = s.charCodeAt(i + 2);
+      if (c1 === 126 && c2 === 126 && !noMoreSubstClose) {
+        const close = s.indexOf('~~}', i + 3);
+        if (close === -1) {
+          noMoreSubstClose = true;
+        } else {
+          const sep = s.indexOf('~>', i + 3);
+          if (sep !== -1 && sep < close) {
+            flushTo(i);
+            const del = s.slice(i + 3, sep);
+            const ins = s.slice(sep + 2, close);
+            criticSubstitutions.push({ deleted: del.trim().slice(0, 400), inserted: ins.trim().slice(0, 400) });
+            out.push(ins);
+            i = close + 3;
+            segStart = i;
+            continue;
+          }
+        }
+      } else if (c1 === 45 && c2 === 45 && !noMoreDelClose) {
+        const close = s.indexOf('--}', i + 3);
+        if (close === -1) {
+          noMoreDelClose = true;
+        } else {
+          flushTo(i);
+          const del = s.slice(i + 3, close).trim();
+          if (del.length > 0) criticDeletions.push(del.slice(0, 400));
+          i = close + 3;
+          segStart = i;
+          continue;
+        }
+      } else if (c1 === 62 && c2 === 62 && !noMoreCommentClose) {
+        const close = s.indexOf('<<}', i + 3);
+        if (close === -1) {
+          noMoreCommentClose = true;
+        } else {
+          flushTo(i);
+          const cmt = s.slice(i + 3, close).trim();
+          if (cmt.length > 0) comments.push(cmt.slice(0, 400));
+          i = close + 3;
+          segStart = i;
+          continue;
+        }
+      } else if (c1 === 43 && c2 === 43 && !noMoreInsClose) {
+        const close = s.indexOf('++}', i + 3);
+        if (close === -1) {
+          noMoreInsClose = true;
+        } else {
+          flushTo(i);
+          const ins = s.slice(i + 3, close);
+          if (ins.trim().length > 0) criticInsertions.push(ins.trim().slice(0, 400));
+          out.push(ins);
+          i = close + 3;
+          segStart = i;
+          continue;
+        }
+      }
+      i++;
+      continue;
+    }
 
-  // 6. HTML <del>...</del> and <s>...</s> strikethrough/deletion tags
-  working = working.replace(/<(del|s)\b[^>]*>([\s\S]*?)<\/\1>/gi, (_m, _tag: string, struck: string) => {
-    if (struck.trim().length > 0) struckSegments.push(struck.trim().slice(0, 400));
-    return '';
-  });
+    // 3. HTML comments (<!-- ... -->) and HTML tags (<del>, <s>, <strike>, raw HTML allow-list)
+    if (ch === 60 /* '<' */ && i + 1 < len) {
+      // 3a. HTML comment: <!-- ... -->
+      if (
+        !noMoreHtmlCommentClose &&
+        i + 3 < len &&
+        s.charCodeAt(i + 1) === 33 &&
+        s.charCodeAt(i + 2) === 45 &&
+        s.charCodeAt(i + 3) === 45
+      ) {
+        const close = s.indexOf('-->', i + 4);
+        if (close === -1) {
+          noMoreHtmlCommentClose = true;
+        } else {
+          flushTo(i);
+          const cmt = s.slice(i + 4, close).trim();
+          comments.push((cmt || '(empty HTML comment)').slice(0, 400));
+          i = close + 3;
+          segStart = i;
+          continue;
+        }
+      }
 
-  // Restore fenced code blocks verbatim
-  const cleanText = working.replace(/\u0000COUNSEL_FENCE_(\d+)\u0000/g, (_m, idx: string) => fences[Number(idx)] ?? '');
+      // 3b. Autolink check: <https://...>, <http://...>, <mailto:...>, <user@domain.tld>
+      const maxTagScan = Math.min(len, i + 512);
+      let tagEnd = -1;
+      for (let k = i + 1; k < maxTagScan; k++) {
+        const kc = s.charCodeAt(k);
+        if (kc === 62 /* '>' */) {
+          tagEnd = k;
+          break;
+        }
+        if (kc === 60 /* '<' */ || kc === 10 || kc === 13) break;
+      }
+
+      if (tagEnd !== -1) {
+        const inside = s.slice(i + 1, tagEnd);
+        const insideLower = inside.toLowerCase();
+        if (
+          !/\s/.test(inside) &&
+          (insideLower.startsWith('http://') ||
+            insideLower.startsWith('https://') ||
+            insideLower.startsWith('mailto:') ||
+            AUTOLINK_EMAIL_RE.test(inside))
+        ) {
+          i = tagEnd + 1;
+          continue;
+        }
+
+        // Parse opening/closing tag name
+        const isClosing = inside.startsWith('/');
+        const nameStart = isClosing ? 1 : 0;
+        if (nameStart < inside.length && isAsciiLetter(inside.charCodeAt(nameStart))) {
+          let nameEnd = nameStart + 1;
+          while (nameEnd < inside.length && isTagNameChar(inside.charCodeAt(nameEnd))) nameEnd++;
+          const boundaryOk =
+            nameEnd === inside.length ||
+            isWhitespaceCode(inside.charCodeAt(nameEnd)) ||
+            inside.charCodeAt(nameEnd) === 47 /* '/' */;
+
+          if (boundaryOk) {
+            const tagName = inside.slice(nameStart, nameEnd).toLowerCase();
+            if (BENIGN_HTML_VOID_TAGS.has(tagName)) {
+              i = tagEnd + 1;
+              continue;
+            }
+
+            const attrs = inside.slice(nameEnd);
+            const selfClosing = inside.trimEnd().endsWith('/');
+
+            if (!isClosing && !selfClosing && (HTML_STRIKE_TAGS.has(tagName) || HTML_NONCONTENT_TAGS.has(tagName))) {
+              if (!noMoreCloseHtmlTag.has(tagName)) {
+                const closeNeedle = `</${tagName}>`;
+                const closeIdx = lower.indexOf(closeNeedle, tagEnd + 1);
+                if (closeIdx === -1) {
+                  noMoreCloseHtmlTag.add(tagName);
+                } else {
+                  flushTo(i);
+                  const inner = s.slice(tagEnd + 1, closeIdx).trim();
+                  if (inner.length > 0) struckSegments.push(inner.slice(0, 400));
+                  if (HTML_NONCONTENT_TAGS.has(tagName)) rawHtmlTags.push(tagName);
+                  i = closeIdx + closeNeedle.length;
+                  segStart = i;
+                  continue;
+                }
+              }
+            }
+
+            // Hidden-styled raw HTML tag (e.g., <span style="display:none">...</span> or <div hidden>...</div>)
+            if (!isClosing && !selfClosing && HIDDEN_ATTR_RE.test(attrs)) {
+              if (!noMoreCloseHtmlTag.has(tagName)) {
+                const closeNeedle = `</${tagName}>`;
+                const closeIdx = lower.indexOf(closeNeedle, tagEnd + 1);
+                if (closeIdx === -1) {
+                  noMoreCloseHtmlTag.add(tagName);
+                } else {
+                  flushTo(i);
+                  const inner = s.slice(tagEnd + 1, closeIdx).trim();
+                  if (inner.length > 0) struckSegments.push(inner.slice(0, 400));
+                  rawHtmlTags.push(tagName);
+                  i = closeIdx + closeNeedle.length;
+                  segStart = i;
+                  continue;
+                }
+              }
+            }
+
+            // Any other raw HTML tag is recorded under the allow-list (forces L2 review)
+            if (!isClosing) {
+              rawHtmlTags.push(tagName);
+            }
+            i = tagEnd + 1;
+            continue;
+          }
+        }
+      }
+      i++;
+      continue;
+    }
+
+    // 4. GFM strikethrough: ~~...~~ and single-tilde ~...~ (strict O(N) with per-paragraph fail-fast cursors)
+    if (ch === 126 /* '~' */) {
+      let runLen = 1;
+      while (i + runLen < len && s.charCodeAt(i + runLen) === 126) runLen++;
+      if (runLen >= 3) {
+        i += runLen;
+        continue;
+      }
+      const nextIdx = i + runLen;
+      const leftFlanking = nextIdx < len && !isWhitespaceCode(s.charCodeAt(nextIdx));
+      const noCloseUntil = runLen === 2 ? noDoubleTildeCloseUntil : noSingleTildeCloseUntil;
+      if (leftFlanking && i >= noCloseUntil) {
+        let j = nextIdx;
+        let matchedClose = -1;
+        let paraEnd = len;
+        while (j < len) {
+          const jc = s.charCodeAt(j);
+          if (jc === 10 /* '\n' */) {
+            if (j + 1 < len && (s.charCodeAt(j + 1) === 10 || (s.charCodeAt(j + 1) === 13 && j + 2 < len && s.charCodeAt(j + 2) === 10))) {
+              paraEnd = j;
+              break;
+            }
+          } else if (jc === 126 /* '~' */) {
+            let cRun = 1;
+            while (j + cRun < len && s.charCodeAt(j + cRun) === 126) cRun++;
+            if (cRun === runLen && j > nextIdx && !isWhitespaceCode(s.charCodeAt(j - 1))) {
+              matchedClose = j;
+              break;
+            }
+            j += cRun;
+            continue;
+          }
+          j++;
+        }
+
+        if (matchedClose !== -1) {
+          const inner = s.slice(nextIdx, matchedClose);
+          if (inner.trim().length > 0) {
+            flushTo(i);
+            struckSegments.push(inner.trim().slice(0, 400));
+            i = matchedClose + runLen;
+            segStart = i;
+            continue;
+          }
+        } else {
+          if (runLen === 2) noDoubleTildeCloseUntil = paraEnd;
+          else noSingleTildeCloseUntil = paraEnd;
+        }
+      }
+      i += runLen;
+      continue;
+    }
+
+    i++;
+  }
+
+  flushTo(len);
+  const assembled = out.join('');
+  const cleanText =
+    fences.length === 0
+      ? assembled
+      : assembled.replace(/\u0000COUNSEL_FENCE_(\d+)\u0000/g, (_m, idx: string) => fences[Number(idx)] ?? '');
+
   return {
     cleanText,
     criticDeletions,
     criticInsertions,
     criticSubstitutions,
-    criticComments,
+    comments,
     struckSegments,
+    rawHtmlTags: [...new Set(rawHtmlTags)],
+    invisibleUnicodeCount,
   };
 }
 
-function isProductWrittenMatterPath(
-  workspace: WorkspaceStore,
-  relPath: string,
-  matterId: string,
-  activeRunId?: string,
-): boolean {
-  const matterPrefix = `matters/${matterId}/`;
-  const lower = relPath.toLowerCase();
-  const lowerPrefix = matterPrefix.toLowerCase();
-  const flatMatterLower = `matters/${matterId}.md`.toLowerCase();
-  if (lower === `matters/${matterId}`.toLowerCase() || lower === flatMatterLower) return false;
-  if (!lower.startsWith(lowerPrefix)) return true;
+/**
+ * Per-walk cached filter for product-written matter paths (`provenance.json`, `obligations.json`,
+ * `kernel/*.json`, stored partner authority snapshots, and named artifacts of valid process runs).
+ * Parses `provenance.json` and each `processes/<runId>/run.json` AT MOST ONCE per walk so
+ * runtime stays O(1) w.r.t. the number of historical runs in a matter.
+ */
+class MatterProductPathFilter {
+  private readonly matterPrefix: string;
+  private readonly lowerPrefix: string;
+  private readonly matterLower: string;
+  private readonly flatMatterLower: string;
+  private readonly processesPrefixLower: string;
+  private receiptsLoaded = false;
+  private readonly receiptPathsByRunFolder = new Map<string, Set<string>>();
+  private readonly namedPathsByRunFolder = new Map<string, Set<string> | null>();
+  private readonly validLedgerCache = new Map<string, boolean>();
+  private readonly validProvCache = new Map<string, boolean>();
+  private readonly validKernelCache = new Map<string, boolean>();
 
-  const sub = relPath.slice(matterPrefix.length);
-  const parts = sub.split('/');
-
-  // 1. Exact top-level product ledgers — ONLY skip when content strictly matches the product schema.
-  if (parts.length === 1 && sub === 'provenance.json') {
-    return isValidProductProvenanceFile(workspace, relPath);
-  }
-  if (parts.length === 1 && sub === 'obligations.json') {
-    return isValidProductLedgerFile(workspace, relPath);
-  }
-
-  // 2. Exact product kernel collections (`matters/<id>/kernel/<collection>.json|md`)
-  if (parts.length === 2 && parts[0]!.toLowerCase() === 'kernel' && PRODUCT_KERNEL_FILES.has(parts[1]!)) {
-    if (parts[1]!.endsWith('.json')) {
-      return isValidProductKernelJson(workspace, relPath);
-    }
-    return true;
-  }
-
-  // 3. Stored partner authority snapshots (`matters/<id>/authorities/partner-<slug>-<12hex>.json`)
-  if (
-    parts.length === 2 &&
-    parts[0]!.toLowerCase() === 'authorities' &&
-    PARTNER_AUTHORITY_FILE_RE.test(parts[1]!)
+  constructor(
+    private readonly workspace: WorkspaceStore,
+    private readonly matterId: string,
+    private readonly activeRunId?: string,
   ) {
-    return true;
+    this.matterPrefix = `matters/${matterId}/`;
+    this.lowerPrefix = this.matterPrefix.toLowerCase();
+    this.matterLower = `matters/${matterId}`.toLowerCase();
+    this.flatMatterLower = `matters/${matterId}.md`.toLowerCase();
+    this.processesPrefixLower = `matters/${matterId}/processes/`.normalize('NFKC').toLowerCase();
   }
 
-  // 4. Product-written compiled process run files (`matters/<id>/processes/<runId>/<named-product-file>`)
-  //    Skip ONLY `run.json` and paths explicitly named in that run's `run.json` or `provenance.json` receipts.
-  //    Arbitrary user files like `Processes/side-letter.md` or `processes/<oldRunId>/side-letter.md` are NEVER skipped.
-  if (parts.length >= 2 && parts[0]!.toLowerCase() === 'processes') {
-    const runFolderName = parts[1]!;
-    const runJsonPath = `${matterPrefix}${parts[0]}/${runFolderName}/run.json`;
-    if (parts.length === 2) {
-      // Directory entry directly under `processes/` (never skip regular files like `Processes/side-letter.md`).
-      const named = collectNamedPathsForProcessRun(workspace, matterId, runJsonPath, runFolderName);
-      return named !== null;
+  private ensureReceiptsLoaded(): void {
+    if (this.receiptsLoaded) return;
+    this.receiptsLoaded = true;
+    const provPath = `matters/${this.matterId}/provenance.json`;
+    try {
+      if (!this.workspace.exists(provPath)) return;
+      const raw = JSON.parse(this.workspace.readText(provPath)) as unknown;
+      const parsed = MatterProvenanceFile.safeParse(raw);
+      if (!parsed.success) return;
+      for (const r of parsed.data.receipts) {
+        const norm = r.artifactPath.normalize('NFKC').toLowerCase();
+        if (!norm.startsWith(this.processesPrefixLower)) continue;
+        const rest = norm.slice(this.processesPrefixLower.length);
+        const slash = rest.indexOf('/');
+        if (slash <= 0) continue;
+        const folderKey = rest.slice(0, slash);
+        let set = this.receiptPathsByRunFolder.get(folderKey);
+        if (!set) {
+          set = new Set<string>();
+          this.receiptPathsByRunFolder.set(folderKey, set);
+        }
+        set.add(norm);
+      }
+    } catch {
+      /* ignore malformed provenance */
+    }
+  }
+
+  private getNamedPathsForRunFolder(processesDirSegment: string, runFolderName: string): Set<string> | null {
+    const folderKey = runFolderName.normalize('NFKC').toLowerCase();
+    if (this.namedPathsByRunFolder.has(folderKey)) {
+      return this.namedPathsByRunFolder.get(folderKey) ?? null;
     }
 
-    const normalizedRel = relPath.normalize('NFKC').toLowerCase();
-    const normalizedRunJson = runJsonPath.normalize('NFKC').toLowerCase();
-    if (activeRunId && runFolderName === activeRunId && normalizedRel === normalizedRunJson) {
+    const runJsonPath = `${this.matterPrefix}${processesDirSegment}/${runFolderName}/run.json`;
+    let named: Set<string> | null = null;
+    try {
+      if (this.workspace.exists(runJsonPath)) {
+        const parsed = PersistedProcessRunFile.safeParse(JSON.parse(this.workspace.readText(runJsonPath)));
+        if (parsed.success && parsed.data.run.runId === runFolderName) {
+          named = new Set<string>();
+          const addPath = (p: string | undefined) => {
+            if (p) named!.add(p.normalize('NFKC').toLowerCase());
+          };
+          addPath(runJsonPath);
+          if (parsed.data.run.matrix) {
+            addPath(parsed.data.run.matrix.matrixArtifactPath);
+            addPath(parsed.data.run.matrix.matrixMarkdownPath);
+            for (const f of parsed.data.run.matrix.findings) {
+              for (const a of f.remediationActs) {
+                for (const ap of a.artifactPaths) addPath(ap);
+              }
+            }
+          }
+          this.ensureReceiptsLoaded();
+          const folderReceipts = this.receiptPathsByRunFolder.get(folderKey);
+          if (folderReceipts) {
+            for (const rp of folderReceipts) named.add(rp);
+          }
+        }
+      }
+    } catch {
+      named = null;
+    }
+
+    this.namedPathsByRunFolder.set(folderKey, named);
+    return named;
+  }
+
+  isProductWritten(relPath: string): boolean {
+    const lower = relPath.toLowerCase();
+    if (lower === this.matterLower || lower === this.flatMatterLower) return false;
+    if (!lower.startsWith(this.lowerPrefix)) return true;
+
+    const sub = relPath.slice(this.matterPrefix.length);
+    const parts = sub.split('/');
+
+    // 1. Exact top-level product ledgers — ONLY skip when content strictly matches the product schema.
+    if (parts.length === 1 && sub === 'provenance.json') {
+      let cached = this.validProvCache.get(relPath);
+      if (cached === undefined) {
+        cached = isValidProductProvenanceFile(this.workspace, relPath);
+        this.validProvCache.set(relPath, cached);
+      }
+      return cached;
+    }
+    if (parts.length === 1 && sub === 'obligations.json') {
+      let cached = this.validLedgerCache.get(relPath);
+      if (cached === undefined) {
+        cached = isValidProductLedgerFile(this.workspace, relPath);
+        this.validLedgerCache.set(relPath, cached);
+      }
+      return cached;
+    }
+
+    // 2. Exact product kernel collections (`matters/<id>/kernel/<collection>.json|md`)
+    if (parts.length === 2 && parts[0]!.toLowerCase() === 'kernel' && PRODUCT_KERNEL_FILES.has(parts[1]!)) {
+      if (parts[1]!.endsWith('.json')) {
+        let cached = this.validKernelCache.get(relPath);
+        if (cached === undefined) {
+          cached = isValidProductKernelJson(this.workspace, relPath);
+          this.validKernelCache.set(relPath, cached);
+        }
+        return cached;
+      }
       return true;
     }
 
-    const named = collectNamedPathsForProcessRun(workspace, matterId, runJsonPath, runFolderName);
-    if (named === null) return false;
-    return named.has(normalizedRel);
-  }
+    // 3. Stored partner authority snapshots (`matters/<id>/authorities/partner-<slug>-<12hex>.json`)
+    if (
+      parts.length === 2 &&
+      parts[0]!.toLowerCase() === 'authorities' &&
+      PARTNER_AUTHORITY_FILE_RE.test(parts[1]!)
+    ) {
+      return true;
+    }
 
-  return false;
+    // 4. Product-written compiled process run files (`matters/<id>/processes/<runId>/<named-product-file>`)
+    //    Skip ONLY `run.json` and paths explicitly named in that run's `run.json` or `provenance.json` receipts.
+    if (parts.length >= 2 && parts[0]!.toLowerCase() === 'processes') {
+      const processesSeg = parts[0]!;
+      const runFolderName = parts[1]!;
+      if (parts.length === 2) {
+        return this.getNamedPathsForRunFolder(processesSeg, runFolderName) !== null;
+      }
+
+      const normalizedRel = relPath.normalize('NFKC').toLowerCase();
+      const normalizedRunJson = `${this.matterPrefix}${processesSeg}/${runFolderName}/run.json`
+        .normalize('NFKC')
+        .toLowerCase();
+      if (this.activeRunId && runFolderName === this.activeRunId && normalizedRel === normalizedRunJson) {
+        return true;
+      }
+
+      const named = this.getNamedPathsForRunFolder(processesSeg, runFolderName);
+      if (named === null) return false;
+      return named.has(normalizedRel);
+    }
+
+    return false;
+  }
 }
 
 /**
@@ -1292,14 +1671,15 @@ export class ProcessRunner {
     const expectedFiles = run.sourceFileDigests ?? {};
     const recordedIssuePaths = new Set((run.ingestionIssues ?? []).map(i => i.path));
     const currentFiles = new Map<string, string>();
+    const productFilter = new MatterProductPathFilter(this.workspace, run.matterId, run.runId);
     const walked = this.listMatterSourceEntries(run.matterId, (badPath) => {
-      if (isProductWrittenMatterPath(this.workspace, badPath, run.matterId, run.runId)) return;
+      if (productFilter.isProductWritten(badPath)) return;
       if (!recordedIssuePaths.has(badPath)) {
         drifted.push(`entry_skipped:${badPath}`);
       }
     });
     for (const f of walked) {
-      if (isProductWrittenMatterPath(this.workspace, f.path, run.matterId, run.runId)) continue;
+      if (productFilter.isProductWritten(f.path)) continue;
       try {
         const hash = this.workspace.version(f.path);
         if (hash) currentFiles.set(f.path, hash);
@@ -1351,18 +1731,58 @@ export class ProcessRunner {
 
   private verifyDraftArtifactIntegrity(run: ProcessRunRecord, targetActs: readonly Act[]): string[] {
     const tampered: string[] = [];
-    const prov = verifyMatterProvenance(this.workspace, run.matterId);
-    if (prov.parseError) {
-      tampered.push(`provenance_corrupt:${prov.parseError}`);
-      return tampered;
+    const targetPaths = new Set<string>();
+    const addTargetPath = (p: string | undefined) => {
+      if (!p) return;
+      try {
+        targetPaths.add(this.workspace.resolveSafe(p).normalized);
+      } catch {
+        targetPaths.add(p);
+      }
+    };
+    if (run.matrix) {
+      addTargetPath(run.matrix.matrixMarkdownPath);
+      addTargetPath(run.matrix.matrixArtifactPath);
+    }
+    let needsFullScan = false;
+    for (const act of targetActs) {
+      if (act.receiptHash && act.artifactPaths.length === 0) {
+        needsFullScan = true;
+      }
+      for (const artPath of act.artifactPaths) {
+        addTargetPath(artPath);
+      }
     }
 
-    const byReceiptHash = new Map(prov.receipts.map(r => [r.receipt.receiptHash, r]));
-    const latestByPath = new Map<string, (typeof prov.receipts)[number]>();
-    for (const r of prov.receipts) {
-      const norm = r.receipt.artifactPath.normalize('NFKC').toLowerCase();
-      if (!latestByPath.has(norm)) {
-        latestByPath.set(norm, r);
+    const byReceiptHash = new Map<string, ReturnType<typeof verifyMatterProvenance>['receipts'][number]>();
+    const latestByPath = new Map<string, ReturnType<typeof verifyMatterProvenance>['receipts'][number]>();
+
+    const collectFromResult = (prov: ReturnType<typeof verifyMatterProvenance>): boolean => {
+      if (prov.parseError) {
+        tampered.push(`provenance_corrupt:${prov.parseError}`);
+        return false;
+      }
+      for (const r of prov.receipts) {
+        if (!byReceiptHash.has(r.receipt.receiptHash)) {
+          byReceiptHash.set(r.receipt.receiptHash, r);
+        }
+        const norm = r.receipt.artifactPath.normalize('NFKC').toLowerCase();
+        if (!latestByPath.has(norm)) {
+          latestByPath.set(norm, r);
+        }
+      }
+      return true;
+    };
+
+    if (needsFullScan || targetPaths.size === 0) {
+      if (!collectFromResult(verifyMatterProvenance(this.workspace, run.matterId))) {
+        return tampered;
+      }
+    } else {
+      for (const tp of targetPaths) {
+        if (!collectFromResult(verifyMatterProvenance(this.workspace, run.matterId, tp))) {
+          return tampered;
+        }
       }
     }
 
@@ -1465,8 +1885,9 @@ export class ProcessRunner {
     const sourceFileDigests: Record<string, string> = {};
     const issues: IngestionIssue[] = [];
     const ingestedFilePrefixes: string[] = [];
+    const productFilter = new MatterProductPathFilter(this.workspace, matterId, activeRunId);
     const files = this.listMatterSourceEntries(matterId, (badPath, reason) => {
-      if (isProductWrittenMatterPath(this.workspace, badPath, matterId, activeRunId)) return;
+      if (productFilter.isProductWritten(badPath)) return;
       const badExt = extname(badPath).toLowerCase();
       const kind = /EACCES|EPERM|permission denied/i.test(reason) ? 'unreadable_file' : 'skipped_entry';
       issues.push(
@@ -1485,7 +1906,7 @@ export class ProcessRunner {
     const utf8Decoder = new TextDecoder('utf-8', { fatal: true });
 
     for (const f of files) {
-      if (isProductWrittenMatterPath(this.workspace, f.path, matterId, activeRunId)) continue;
+      if (productFilter.isProductWritten(f.path)) continue;
 
       const ext = extname(f.path).toLowerCase();
       let rawBytes: Uint8Array;
@@ -1525,55 +1946,74 @@ export class ProcessRunner {
           );
           continue;
         }
-        if (ext === '.md' && text) {
-          const mdSanitized = sanitizeMarkdownForVerification(text);
+        if ((ext === '.md' || ext === '.txt') && text) {
+          const sanitized = sanitizeTextMarkupForVerification(text, ext);
           const hasCriticChanges =
-            mdSanitized.criticDeletions.length > 0 ||
-            mdSanitized.criticInsertions.length > 0 ||
-            mdSanitized.criticSubstitutions.length > 0;
+            sanitized.criticDeletions.length > 0 ||
+            sanitized.criticInsertions.length > 0 ||
+            sanitized.criticSubstitutions.length > 0;
           if (hasCriticChanges) {
             issues.push(
               IngestionIssue.parse({
                 path: f.path,
                 kind: 'unresolved_changes',
-                message: `Markdown file contains unresolved CriticMarkup tracked changes (${mdSanitized.criticDeletions.length} deletion(s), ${mdSanitized.criticInsertions.length} insertion(s), ${mdSanitized.criticSubstitutions.length} substitution(s)); deleted text was removed from the clean verification view and requires Actor review at L2 gate.`,
+                message: `Text/Markdown file contains unresolved CriticMarkup tracked changes (${sanitized.criticDeletions.length} deletion(s), ${sanitized.criticInsertions.length} insertion(s), ${sanitized.criticSubstitutions.length} substitution(s)); deleted text was removed from the clean verification view and requires Actor review at L2 gate.`,
                 extension: ext,
                 byteLength: rawByteLength,
               }),
             );
           }
-          if (mdSanitized.struckSegments.length > 0) {
+          if (sanitized.struckSegments.length > 0 || sanitized.invisibleUnicodeCount > 0) {
             issues.push(
               IngestionIssue.parse({
                 path: f.path,
                 kind: 'struck_or_hidden_text',
-                message: `Markdown file contains ${mdSanitized.struckSegments.length} struck-out text segment(s) (~~...~~ or <del>/<s>); struck text was excluded from the clean verification view and requires Actor review at L2 gate.`,
+                message: `Text/Markdown file contains ${sanitized.struckSegments.length} struck/hidden text segment(s) (~~...~~, ~...~, <del>/<s>/<strike>, or hidden HTML) and ${sanitized.invisibleUnicodeCount} invisible Unicode control/tag character(s); struck/hidden text was excluded from the clean verification view and requires Actor review at L2 gate.`,
                 extension: ext,
                 byteLength: rawByteLength,
               }),
             );
           }
-          if (mdSanitized.criticComments.length > 0) {
+          if (sanitized.comments.length > 0) {
             issues.push(
               IngestionIssue.parse({
                 path: f.path,
                 kind: 'unresolved_comments',
-                message: `Markdown file contains ${mdSanitized.criticComments.length} CriticMarkup comment(s); comments were excluded from contract body text and require Actor review at L2 gate.`,
+                message: `Text/Markdown file contains ${sanitized.comments.length} comment(s) (CriticMarkup or HTML <!-- -->); comments were excluded from contract body text and require Actor review at L2 gate.`,
                 extension: ext,
                 byteLength: rawByteLength,
               }),
             );
           }
-          if (hasCriticChanges || mdSanitized.struckSegments.length > 0 || mdSanitized.criticComments.length > 0) {
+          if (sanitized.rawHtmlTags.length > 0) {
+            issues.push(
+              IngestionIssue.parse({
+                path: f.path,
+                kind: 'partial_extraction',
+                message: `Text/Markdown file contains raw HTML markup (${sanitized.rawHtmlTags.slice(0, 10).map(t => `<${t}>`).join(', ')}) outside the plain-text verification allow-list; requires Actor review at L2 gate.`,
+                extension: ext,
+                byteLength: rawByteLength,
+              }),
+            );
+          }
+          if (
+            hasCriticChanges ||
+            sanitized.struckSegments.length > 0 ||
+            sanitized.comments.length > 0 ||
+            sanitized.rawHtmlTags.length > 0 ||
+            sanitized.invisibleUnicodeCount > 0
+          ) {
             extraFactData = {
               markdownView: 'clean_no_struck_or_deleted',
-              ...(mdSanitized.criticDeletions.length > 0 ? { markdownCriticDeletions: mdSanitized.criticDeletions.slice(0, 50) } : {}),
-              ...(mdSanitized.criticInsertions.length > 0 ? { markdownCriticInsertions: mdSanitized.criticInsertions.slice(0, 50) } : {}),
-              ...(mdSanitized.criticSubstitutions.length > 0 ? { markdownCriticSubstitutions: mdSanitized.criticSubstitutions.slice(0, 50) } : {}),
-              ...(mdSanitized.struckSegments.length > 0 ? { markdownStruckSegments: mdSanitized.struckSegments.slice(0, 50) } : {}),
-              ...(mdSanitized.criticComments.length > 0 ? { markdownCriticComments: mdSanitized.criticComments.slice(0, 50) } : {}),
+              ...(sanitized.criticDeletions.length > 0 ? { markdownCriticDeletions: sanitized.criticDeletions.slice(0, 50) } : {}),
+              ...(sanitized.criticInsertions.length > 0 ? { markdownCriticInsertions: sanitized.criticInsertions.slice(0, 50) } : {}),
+              ...(sanitized.criticSubstitutions.length > 0 ? { markdownCriticSubstitutions: sanitized.criticSubstitutions.slice(0, 50) } : {}),
+              ...(sanitized.struckSegments.length > 0 ? { markdownStruckSegments: sanitized.struckSegments.slice(0, 50) } : {}),
+              ...(sanitized.comments.length > 0 ? { markdownCriticComments: sanitized.comments.slice(0, 50) } : {}),
+              ...(sanitized.rawHtmlTags.length > 0 ? { rawHtmlTags: sanitized.rawHtmlTags.slice(0, 50) } : {}),
+              ...(sanitized.invisibleUnicodeCount > 0 ? { invisibleUnicodeCount: sanitized.invisibleUnicodeCount } : {}),
             };
-            text = mdSanitized.cleanText.trim();
+            text = sanitized.cleanText.trim();
           }
         }
         if (!text) {
@@ -1611,7 +2051,7 @@ export class ProcessRunner {
               IngestionIssue.parse({
                 path: f.path,
                 kind: 'struck_or_hidden_text',
-                message: `Word document contains ${verified.struckRunCount} manually struck run(s) (w:strike/w:dstrike) and ${verified.hiddenRunCount} hidden run(s) (w:vanish/w:webHidden); struck and hidden text was excluded from the clean verification view and requires Actor review at L2 gate.`,
+                message: `Word document contains ${verified.struckRunCount} manually struck run(s) (w:strike/w:dstrike) and ${verified.hiddenRunCount} hidden run(s) (w:vanish/w:webHidden/w:specVanish/white/micro text); struck and hidden text was excluded from the clean verification view and requires Actor review at L2 gate.`,
                 extension: ext,
                 byteLength: rawByteLength,
               }),
@@ -1719,11 +2159,12 @@ export class ProcessRunner {
           text = (verified.cleanText ?? '').trim();
 
           if (verified.struckOrRedactedItems.length > 0) {
+            const kinds = [...new Set(verified.struckOrRedactedItems.map(item => item.subtype))].join(', ');
             issues.push(
               IngestionIssue.parse({
                 path: f.path,
                 kind: 'struck_or_hidden_text',
-                message: `PDF contains ${verified.struckOrRedactedItems.length} text segment(s) covered by StrikeOut or Redact annotations; struck/redacted text was excluded from the clean verification view and requires Actor review at L2 gate.`,
+                message: `PDF contains ${verified.struckOrRedactedItems.length} struck, redacted, or hidden text segment(s) (${kinds}); affected text was excluded from the clean verification view and requires Actor review at L2 gate.`,
                 extension: ext,
                 byteLength: rawByteLength,
               }),

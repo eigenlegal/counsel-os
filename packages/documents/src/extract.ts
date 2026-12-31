@@ -39,7 +39,7 @@ export interface ExtractDocumentOptions {
 export interface DocxStyledRunNote {
   location: string;
   text: string;
-  kind: 'strike' | 'dstrike' | 'vanish' | 'webHidden';
+  kind: 'strike' | 'dstrike' | 'vanish' | 'webHidden' | 'specVanish' | 'whiteText' | 'microText';
 }
 
 export interface DocxCellChangeNote {
@@ -271,12 +271,298 @@ function multiplyPdfMatrix(m1: readonly number[], m2: readonly number[]): number
   ];
 }
 
+function transformPdfPoint(ctm: readonly number[], x: number, y: number): [number, number] {
+  return [
+    ctm[0]! * x + ctm[2]! * y + ctm[4]!,
+    ctm[1]! * x + ctm[3]! * y + ctm[5]!,
+  ];
+}
+
 interface PdfBox {
   x0: number;
   y0: number;
   x1: number;
   y1: number;
   subtype: string;
+}
+
+interface PdfHiddenTextMark {
+  x: number;
+  y: number;
+  text: string;
+  reason: 'HiddenLayer' | 'InvisibleText' | 'TransparentText' | 'WhiteText';
+  matched: boolean;
+}
+
+interface PdfRect {
+  x0: number;
+  y0: number;
+  x1: number;
+  y1: number;
+}
+
+const PDF_DRAW_MOVE_TO = 0;
+const PDF_DRAW_LINE_TO = 1;
+const PDF_DRAW_CURVE_TO = 2;
+const PDF_DRAW_QUADRATIC_TO = 3;
+const PDF_DRAW_CLOSE_PATH = 4;
+
+function parsePdfFillLuminance(
+  fn: number,
+  args: unknown,
+  ops: Record<string, number>,
+): number | null {
+  const arr = Array.isArray(args) ? args : null;
+  if (!arr || arr.length === 0) return null;
+
+  if (fn === ops['setFillRGBColor']) {
+    if (typeof arr[0] === 'string') {
+      const hex = arr[0].trim().replace(/^#/, '');
+      if (/^[0-9a-fA-F]{6}$/.test(hex)) {
+        const r = parseInt(hex.slice(0, 2), 16);
+        const g = parseInt(hex.slice(2, 4), 16);
+        const b = parseInt(hex.slice(4, 6), 16);
+        return (0.2126 * r + 0.7152 * g + 0.0722 * b) / 255;
+      }
+      return null;
+    }
+    if (arr.length >= 3 && arr.slice(0, 3).every(v => typeof v === 'number' && Number.isFinite(v))) {
+      const [r, g, b] = arr as [number, number, number];
+      const scale = r > 1 || g > 1 || b > 1 ? 255 : 1;
+      return (0.2126 * r + 0.7152 * g + 0.0722 * b) / scale;
+    }
+    return null;
+  }
+
+  if (fn === ops['setFillGray']) {
+    if (typeof arr[0] === 'number' && Number.isFinite(arr[0])) {
+      return arr[0] > 1 ? arr[0] / 255 : arr[0];
+    }
+    return null;
+  }
+
+  if (fn === ops['setFillCMYKColor'] && arr.length >= 4) {
+    if (arr.slice(0, 4).every(v => typeof v === 'number' && Number.isFinite(v))) {
+      const [c, m, y, k] = arr as [number, number, number, number];
+      const r = (1 - c) * (1 - k);
+      const g = (1 - m) * (1 - k);
+      const b = (1 - y) * (1 - k);
+      return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+    }
+  }
+
+  return null;
+}
+
+function extractGlyphRunText(rawArgs: unknown): string {
+  if (!Array.isArray(rawArgs) || rawArgs.length === 0) return '';
+  const candidate = rawArgs[0];
+  if (typeof candidate === 'string') return candidate;
+  if (!Array.isArray(candidate)) return '';
+  let out = '';
+  for (const g of candidate) {
+    if (g && typeof g === 'object' && typeof (g as { unicode?: unknown }).unicode === 'string') {
+      out += (g as { unicode: string }).unicode;
+    } else if (typeof g === 'string') {
+      out += g;
+    }
+  }
+  return out;
+}
+
+/**
+ * Walks a `pdfjs-dist` `OPS.constructPath` path buffer under `ctm` and collects:
+ * - thin horizontal stroked lines (`m/l/S`) and thin filled bars (`re/f`) as drawn strike candidates,
+ * - larger non-white filled rectangles as background boxes (so white text on a dark banner is preserved).
+ */
+function inspectConstructedPath(
+  paintOp: number,
+  pathBuf: ArrayLike<number> | null | undefined,
+  ctm: readonly number[],
+  lineWidth: number,
+  fillColorLum: number,
+  strokeOps: ReadonlySet<number>,
+  fillOps: ReadonlySet<number>,
+  drawnStrikeBoxes: PdfBox[],
+  filledDarkBgBoxes: PdfRect[],
+): void {
+  const isStroke = strokeOps.has(paintOp);
+  const isFill = fillOps.has(paintOp);
+  if ((!isStroke && !isFill) || !pathBuf || typeof pathBuf.length !== 'number' || pathBuf.length === 0) {
+    return;
+  }
+
+  const scaleY = Math.hypot(ctm[2]!, ctm[3]!) || 1;
+  const strokeHalfW = Math.max(0.25, (Math.max(0.1, lineWidth) * scaleY) / 2);
+
+  let curX = 0;
+  let curY = 0;
+  let startX = 0;
+  let startY = 0;
+  let hasSubpath = false;
+  let subHasCurve = false;
+  let subPoints: Array<[number, number]> = [];
+  let subSegments: Array<[number, number, number, number]> = [];
+
+  const flushSubpath = () => {
+    if (!hasSubpath) return;
+    if (isStroke && strokeHalfW * 2 <= 6) {
+      for (const [x0, y0, x1, y1] of subSegments) {
+        const dx = Math.abs(x1 - x0);
+        const dy = Math.abs(y1 - y0);
+        if (dx >= 4 && dy <= Math.max(1.5, dx * 0.05)) {
+          drawnStrikeBoxes.push({
+            x0: Math.min(x0, x1),
+            x1: Math.max(x0, x1),
+            y0: Math.min(y0, y1) - strokeHalfW,
+            y1: Math.max(y0, y1) + strokeHalfW,
+            subtype: 'DrawnStrike',
+          });
+        }
+      }
+    }
+    if (isFill && !subHasCurve && subPoints.length >= 3) {
+      let minX = Infinity;
+      let minY = Infinity;
+      let maxX = -Infinity;
+      let maxY = -Infinity;
+      for (const [px, py] of subPoints) {
+        if (px < minX) minX = px;
+        if (py < minY) minY = py;
+        if (px > maxX) maxX = px;
+        if (py > maxY) maxY = py;
+      }
+      const w = maxX - minX;
+      const h = maxY - minY;
+      if (w >= 4 && h > 0 && h <= 4.5 && w >= h * 2.5) {
+        drawnStrikeBoxes.push({
+          x0: minX,
+          x1: maxX,
+          y0: minY,
+          y1: maxY,
+          subtype: 'DrawnStrike',
+        });
+      } else if (w >= 4 && h > 4.5 && fillColorLum < 0.92) {
+        filledDarkBgBoxes.push({ x0: minX, y0: minY, x1: maxX, y1: maxY });
+      }
+    }
+    hasSubpath = false;
+    subHasCurve = false;
+    subPoints = [];
+    subSegments = [];
+  };
+
+  for (let i = 0, len = pathBuf.length; i < len; ) {
+    const cmd = pathBuf[i++]!;
+    if (cmd === PDF_DRAW_MOVE_TO) {
+      if (i + 1 >= len) break;
+      flushSubpath();
+      const [tx, ty] = transformPdfPoint(ctm, pathBuf[i++]!, pathBuf[i++]!);
+      curX = tx;
+      curY = ty;
+      startX = tx;
+      startY = ty;
+      hasSubpath = true;
+      subPoints.push([tx, ty]);
+    } else if (cmd === PDF_DRAW_LINE_TO) {
+      if (i + 1 >= len) break;
+      const [tx, ty] = transformPdfPoint(ctm, pathBuf[i++]!, pathBuf[i++]!);
+      if (hasSubpath) {
+        subSegments.push([curX, curY, tx, ty]);
+        subPoints.push([tx, ty]);
+      }
+      curX = tx;
+      curY = ty;
+    } else if (cmd === PDF_DRAW_CURVE_TO) {
+      if (i + 5 >= len) break;
+      const [tx, ty] = transformPdfPoint(ctm, pathBuf[i + 4]!, pathBuf[i + 5]!);
+      i += 6;
+      subHasCurve = true;
+      curX = tx;
+      curY = ty;
+    } else if (cmd === PDF_DRAW_QUADRATIC_TO) {
+      if (i + 3 >= len) break;
+      const [tx, ty] = transformPdfPoint(ctm, pathBuf[i + 2]!, pathBuf[i + 3]!);
+      i += 4;
+      subHasCurve = true;
+      curX = tx;
+      curY = ty;
+    } else if (cmd === PDF_DRAW_CLOSE_PATH) {
+      if (hasSubpath && (curX !== startX || curY !== startY)) {
+        subSegments.push([curX, curY, startX, startY]);
+      }
+      curX = startX;
+      curY = startY;
+    } else {
+      break;
+    }
+  }
+  flushSubpath();
+}
+
+/**
+ * Checks whether a drawn horizontal strike line/bar crosses the middle band
+ * (x-height strikeout zone) of a PDF text item. Underlines (below baseline)
+ * and table rules (outside the middle band) do NOT match.
+ */
+function findOverlappingDrawnStrike(
+  item: { str: string; transform?: unknown; width?: unknown; height?: unknown },
+  boxes: readonly PdfBox[],
+): PdfBox | null {
+  if (boxes.length === 0 || !item.str.trim()) return null;
+  const t = Array.isArray(item.transform) ? (item.transform as number[]) : null;
+  if (!t || t.length < 6) return null;
+  const tx = t[4]!;
+  const ty = t[5]!;
+  const rawH = typeof item.height === 'number' && item.height > 0 ? item.height : Math.hypot(t[2]!, t[3]!) || 10;
+  const rawW =
+    typeof item.width === 'number' && item.width > 0 ? item.width : Math.max(1, item.str.length * rawH * 0.5);
+  const ix0 = tx;
+  const ix1 = tx + rawW;
+  const bandY0 = ty + rawH * 0.18;
+  const bandY1 = ty + rawH * 0.72;
+  const maxStrikeH = Math.max(4.5, rawH * 0.45);
+
+  for (const b of boxes) {
+    const bh = b.y1 - b.y0;
+    if (bh > maxStrikeH) continue;
+    const overlapX = Math.min(ix1, b.x1) - Math.max(ix0, b.x0);
+    if (overlapX < Math.min(rawW * 0.2, 4)) continue;
+    const midY = (b.y0 + b.y1) / 2;
+    if (midY >= bandY0 && midY <= bandY1) {
+      return b;
+    }
+  }
+  return null;
+}
+
+function findMatchingHiddenTextMark(
+  item: { str: string; transform?: unknown; width?: unknown; height?: unknown },
+  marks: PdfHiddenTextMark[],
+): PdfHiddenTextMark | null {
+  const trimmed = item.str.trim();
+  if (!trimmed || marks.length === 0) return null;
+  const t = Array.isArray(item.transform) ? (item.transform as number[]) : null;
+  if (!t || t.length < 6) return null;
+  const tx = t[4]!;
+  const ty = t[5]!;
+  const rawH = typeof item.height === 'number' && item.height > 0 ? item.height : Math.hypot(t[2]!, t[3]!) || 10;
+  const rawW =
+    typeof item.width === 'number' && item.width > 0 ? item.width : Math.max(1, trimmed.length * rawH * 0.5);
+
+  for (const mark of marks) {
+    if (Math.abs(mark.y - ty) > Math.max(3, rawH * 0.4)) continue;
+    const withinX = mark.x >= tx - 8 && mark.x <= tx + rawW + 8;
+    const textMatch =
+      trimmed === mark.text ||
+      (mark.text.length >= 4 && trimmed.includes(mark.text)) ||
+      (trimmed.length >= 4 && mark.text.includes(trimmed));
+    if (withinX || textMatch) {
+      mark.matched = true;
+      return mark;
+    }
+  }
+  return null;
 }
 
 /**
@@ -409,9 +695,20 @@ async function extractPdfInternal(bytes: Uint8Array): Promise<PdfVerificationExt
       annotatedPages: number[] = [],
       signaturePages: number[] = [],
       imageHeavyPages: number[] = [],
+      drawnStrikePages: number[] = [],
+      hiddenTextPages: number[] = [],
       pdfOmissions: string[] = [],
       struckOrRedactedItems: PdfStruckOrRedactedItem[] = [],
       annotationSubtypes = new Set<string>();
+
+    let ocConfig: { isVisible?: (props: unknown) => boolean } | null = null;
+    try {
+      ocConfig = (await pdf.getOptionalContentConfig()) ?? null;
+    } catch {
+      pdfOmissions.push(
+        'Could not inspect PDF optional-content layers; hidden layer text may be omitted or misclassified.',
+      );
+    }
 
     let hasAcroFormFields = false;
     let hasSignatureFields = false;
@@ -440,6 +737,7 @@ async function extractPdfInternal(bytes: Uint8Array): Promise<PdfVerificationExt
       );
     }
 
+    const opsMap = (OPS ?? {}) as unknown as Record<string, number>;
     const imageOps = new Set<number>(
       [
         OPS?.paintImageXObject,
@@ -452,11 +750,39 @@ async function extractPdfInternal(bytes: Uint8Array): Promise<PdfVerificationExt
         OPS?.paintSolidColorImageMask,
       ].filter((op): op is number => typeof op === 'number'),
     );
+    const strokePathOps = new Set<number>(
+      [
+        OPS?.stroke,
+        OPS?.closeStroke,
+        OPS?.fillStroke,
+        OPS?.eoFillStroke,
+        OPS?.closeFillStroke,
+        OPS?.closeEOFillStroke,
+      ].filter((op): op is number => typeof op === 'number'),
+    );
+    const fillPathOps = new Set<number>(
+      [
+        OPS?.fill,
+        OPS?.eoFill,
+        OPS?.fillStroke,
+        OPS?.eoFillStroke,
+        OPS?.closeFillStroke,
+        OPS?.closeEOFillStroke,
+      ].filter((op): op is number => typeof op === 'number'),
+    );
+
+    const toMatrix6 = (raw: unknown): number[] | null => {
+      if (!raw || typeof raw !== 'object') return null;
+      const len = (raw as ArrayLike<number>).length;
+      if (typeof len !== 'number' || len < 6) return null;
+      const arr = Array.from(raw as ArrayLike<number>).slice(0, 6);
+      return arr.every(v => typeof v === 'number' && Number.isFinite(v)) ? arr : null;
+    };
 
     for (let n = 1; n <= pdf.numPages; n++) {
       const page = await pdf.getPage(n);
 
-      // Inspect annotations and interactive form widgets on the page first (also captures StrikeOut/Redact geometry)
+      // 1. Inspect annotations and interactive form widgets on the page first (also captures StrikeOut/Redact geometry)
       const strikeOrRedactBoxes: PdfBox[] = [];
       try {
         const annots = await page.getAnnotations({ intent: 'display' });
@@ -487,24 +813,285 @@ async function extractPdfInternal(bytes: Uint8Array): Promise<PdfVerificationExt
         );
       }
 
+      // 2. Inspect operator list for drawn strikethrough paths, invisible/hidden-layer/transparent/white text, and embedded images
+      const drawnStrikeBoxes: PdfBox[] = [];
+      const hiddenTextMarks: PdfHiddenTextMark[] = [];
+      let imageCount = 0;
+      let maxImageCoverage = 0;
+      let totalImageCoverage = 0;
+
+      if (typeof OPS?.save === 'number') {
+        try {
+          const viewport = page.getViewport({ scale: 1 });
+          const pageArea = Math.max(1, Math.abs(viewport.width * viewport.height));
+          const opList = await page.getOperatorList();
+          interface PdfGraphicsState {
+            ctm: number[];
+            lineWidth: number;
+            textRenderingMode: number;
+            fillAlpha: number;
+            fillColorLum: number;
+          }
+          const gStack: PdfGraphicsState[] = [];
+          const ocVisibleStack: boolean[] = [];
+          const filledDarkBgBoxes: PdfRect[] = [];
+          let state: PdfGraphicsState = {
+            ctm: [1, 0, 0, 1, 0, 0],
+            lineWidth: 1,
+            textRenderingMode: 0,
+            fillAlpha: 1,
+            fillColorLum: 0,
+          };
+          let tm = [1, 0, 0, 1, 0, 0];
+          let tlm = [1, 0, 0, 1, 0, 0];
+          let textLeading = 0;
+
+          const isOcVisible = () => ocVisibleStack.every(Boolean);
+
+          const isInsideDarkBg = (px: number, py: number) =>
+            filledDarkBgBoxes.some(b => px >= b.x0 - 2 && px <= b.x1 + 2 && py >= b.y0 - 4 && py <= b.y1 + 4);
+
+          const recordHiddenIfNeeded = (rawArgs: unknown) => {
+            const visibleOc = isOcVisible();
+            const invisibleMode = state.textRenderingMode === 3 || state.textRenderingMode === 7;
+            const transparent = state.fillAlpha < 0.05;
+            const m = multiplyPdfMatrix(state.ctm, tm);
+            const px = m[4]!;
+            const py = m[5]!;
+            const whiteOnWhite = state.fillColorLum >= 0.96 && !isInsideDarkBg(px, py);
+            if (visibleOc && !invisibleMode && !transparent && !whiteOnWhite) return;
+            const runStr = extractGlyphRunText(rawArgs).trim();
+            if (!runStr) return;
+            const reason: PdfHiddenTextMark['reason'] = !visibleOc
+              ? 'HiddenLayer'
+              : invisibleMode
+                ? 'InvisibleText'
+                : transparent
+                  ? 'TransparentText'
+                  : 'WhiteText';
+            hiddenTextMarks.push({
+              x: px,
+              y: py,
+              text: runStr.slice(0, 400),
+              reason,
+              matched: false,
+            });
+          };
+
+          for (let i = 0; i < opList.fnArray.length; i++) {
+            const fn = opList.fnArray[i]!;
+            const args = opList.argsArray[i];
+            if (fn === OPS.save) {
+              gStack.push({ ...state, ctm: [...state.ctm] });
+            } else if (fn === OPS.restore) {
+              state = gStack.pop() ?? {
+                ctm: [1, 0, 0, 1, 0, 0],
+                lineWidth: 1,
+                textRenderingMode: 0,
+                fillAlpha: 1,
+                fillColorLum: 0,
+              };
+            } else if (fn === OPS.transform) {
+              const mat = toMatrix6(args);
+              if (mat) state.ctm = multiplyPdfMatrix(state.ctm, mat);
+            } else if (fn === OPS.paintFormXObjectBegin) {
+              gStack.push({ ...state, ctm: [...state.ctm] });
+              const formMatrix = Array.isArray(args) ? toMatrix6(args[0]) : null;
+              if (formMatrix) {
+                state.ctm = multiplyPdfMatrix(state.ctm, formMatrix);
+              }
+            } else if (fn === OPS.paintFormXObjectEnd) {
+              state = gStack.pop() ?? {
+                ctm: [1, 0, 0, 1, 0, 0],
+                lineWidth: 1,
+                textRenderingMode: 0,
+                fillAlpha: 1,
+                fillColorLum: 0,
+              };
+            } else if (fn === OPS.setLineWidth) {
+              if (Array.isArray(args) && typeof args[0] === 'number' && Number.isFinite(args[0])) {
+                state.lineWidth = args[0];
+              }
+            } else if (fn === OPS.setTextRenderingMode) {
+              if (Array.isArray(args) && typeof args[0] === 'number' && Number.isFinite(args[0])) {
+                state.textRenderingMode = args[0];
+              }
+            } else if (fn === OPS.setGState) {
+              const pairs = Array.isArray(args) && Array.isArray(args[0]) ? args[0] : null;
+              if (pairs) {
+                for (const pair of pairs) {
+                  if (Array.isArray(pair) && pair[0] === 'ca' && typeof pair[1] === 'number' && Number.isFinite(pair[1])) {
+                    state.fillAlpha = pair[1];
+                  }
+                }
+              }
+            } else if (
+              fn === OPS.setFillRGBColor ||
+              fn === OPS.setFillGray ||
+              fn === OPS.setFillCMYKColor
+            ) {
+              const lum = parsePdfFillLuminance(fn, args, opsMap);
+              if (lum !== null) state.fillColorLum = lum;
+            } else if (fn === OPS.beginMarkedContentProps) {
+              const tag = Array.isArray(args) ? args[0] : null;
+              const props = Array.isArray(args) ? args[1] : null;
+              if (tag === 'OC' && ocConfig?.isVisible && props) {
+                ocVisibleStack.push(Boolean(ocConfig.isVisible(props)));
+              } else {
+                ocVisibleStack.push(true);
+              }
+            } else if (fn === OPS.beginMarkedContent) {
+              ocVisibleStack.push(true);
+            } else if (fn === OPS.endMarkedContent) {
+              ocVisibleStack.pop();
+            } else if (fn === OPS.beginText) {
+              tm = [1, 0, 0, 1, 0, 0];
+              tlm = [1, 0, 0, 1, 0, 0];
+            } else if (fn === OPS.endText) {
+              tm = [1, 0, 0, 1, 0, 0];
+              tlm = [1, 0, 0, 1, 0, 0];
+            } else if (fn === OPS.setTextMatrix) {
+              const mat = toMatrix6(args);
+              if (mat) {
+                tm = [...mat];
+                tlm = [...mat];
+              }
+            } else if (fn === OPS.moveText) {
+              if (Array.isArray(args) && typeof args[0] === 'number' && typeof args[1] === 'number') {
+                tlm = multiplyPdfMatrix(tlm, [1, 0, 0, 1, args[0], args[1]]);
+                tm = [...tlm];
+              }
+            } else if (fn === OPS.setLeadingMoveText) {
+              if (Array.isArray(args) && typeof args[0] === 'number' && typeof args[1] === 'number') {
+                textLeading = -args[1];
+                tlm = multiplyPdfMatrix(tlm, [1, 0, 0, 1, args[0], args[1]]);
+                tm = [...tlm];
+              }
+            } else if (fn === OPS.setLeading) {
+              if (Array.isArray(args) && typeof args[0] === 'number') {
+                textLeading = args[0];
+              }
+            } else if (fn === OPS.nextLine) {
+              tlm = multiplyPdfMatrix(tlm, [1, 0, 0, 1, 0, -textLeading]);
+              tm = [...tlm];
+            } else if (fn === OPS.nextLineShowText || fn === OPS.nextLineSetSpacingShowText) {
+              tlm = multiplyPdfMatrix(tlm, [1, 0, 0, 1, 0, -textLeading]);
+              tm = [...tlm];
+              recordHiddenIfNeeded(args);
+            } else if (fn === OPS.showText || fn === OPS.showSpacedText) {
+              recordHiddenIfNeeded(args);
+            } else if (fn === OPS.constructPath) {
+              if (isOcVisible() && state.fillAlpha >= 0.05 && Array.isArray(args) && typeof args[0] === 'number') {
+                const paintOp = args[0];
+                const pathBuffers = Array.isArray(args[1]) ? args[1] : null;
+                const buf = pathBuffers?.[0] as ArrayLike<number> | null | undefined;
+                inspectConstructedPath(
+                  paintOp,
+                  buf,
+                  state.ctm,
+                  state.lineWidth,
+                  state.fillColorLum,
+                  strokePathOps,
+                  fillPathOps,
+                  drawnStrikeBoxes,
+                  filledDarkBgBoxes,
+                );
+              }
+            } else if (imageOps.has(fn)) {
+              imageCount += 1;
+              const imgW = Math.hypot(state.ctm[0]!, state.ctm[1]!);
+              const imgH = Math.hypot(state.ctm[2]!, state.ctm[3]!);
+              const cov = (imgW * imgH) / pageArea;
+              if (cov > maxImageCoverage) maxImageCoverage = cov;
+              totalImageCoverage += cov;
+            }
+          }
+        } catch {
+          pdfOmissions.push(
+            `Could not inspect embedded graphics/images/paths on page ${n}; drawn strikethroughs, hidden layers, or scanned content may be omitted from text extraction.`,
+          );
+        }
+      }
+
+      // 3. Extract text items and exclude struck, redacted, drawn-struck, hidden-layer, invisible, transparent, white, and micro text
       const content = await page.getTextContent();
       const rawParts: string[] = [];
       const cleanParts: string[] = [];
+      let pageHasDrawnStrike = false;
+      let pageHasHiddenText = false;
+
       for (const item of content.items) {
         if (!('str' in item)) continue;
         const piece = item.str + (item.hasEOL ? '\n' : ' ');
         rawParts.push(piece);
-        const overlap = findOverlappingStrikeOrRedact(item, strikeOrRedactBoxes);
-        if (overlap) {
+        const trimmedStr = item.str.trim();
+
+        const annotOverlap = findOverlappingStrikeOrRedact(item, strikeOrRedactBoxes);
+        if (annotOverlap) {
           struckOrRedactedItems.push({
             page: n,
-            subtype: overlap.subtype,
-            text: item.str.trim().slice(0, 400),
+            subtype: annotOverlap.subtype,
+            text: trimmedStr.slice(0, 400),
           });
-        } else {
-          cleanParts.push(piece);
+          continue;
+        }
+
+        const drawnOverlap = findOverlappingDrawnStrike(item, drawnStrikeBoxes);
+        if (drawnOverlap) {
+          pageHasDrawnStrike = true;
+          struckOrRedactedItems.push({
+            page: n,
+            subtype: drawnOverlap.subtype,
+            text: trimmedStr.slice(0, 400),
+          });
+          continue;
+        }
+
+        const hiddenMatch = findMatchingHiddenTextMark(item, hiddenTextMarks);
+        if (hiddenMatch) {
+          pageHasHiddenText = true;
+          struckOrRedactedItems.push({
+            page: n,
+            subtype: hiddenMatch.reason,
+            text: trimmedStr.slice(0, 400),
+          });
+          continue;
+        }
+
+        const t = Array.isArray(item.transform) ? (item.transform as number[]) : null;
+        const effectiveH =
+          typeof item.height === 'number' && item.height > 0
+            ? item.height
+            : t && t.length >= 4
+              ? Math.hypot(t[2]!, t[3]!)
+              : 10;
+        if (trimmedStr.length > 0 && effectiveH > 0 && effectiveH < 1.5) {
+          pageHasHiddenText = true;
+          struckOrRedactedItems.push({
+            page: n,
+            subtype: 'MicroText',
+            text: trimmedStr.slice(0, 400),
+          });
+          continue;
+        }
+
+        cleanParts.push(piece);
+      }
+
+      // Record any hidden-layer or invisible text marks that did not match a TextContent item coordinate directly
+      for (const mark of hiddenTextMarks) {
+        if (!mark.matched) {
+          pageHasHiddenText = true;
+          struckOrRedactedItems.push({
+            page: n,
+            subtype: mark.reason,
+            text: mark.text,
+          });
         }
       }
+
+      if (pageHasDrawnStrike) drawnStrikePages.push(n);
+      if (pageHasHiddenText) hiddenTextPages.push(n);
 
       const text = rawParts.join('').trim();
       const cleanPageText = cleanParts.join('').trim();
@@ -512,65 +1099,12 @@ async function extractPdfInternal(bytes: Uint8Array): Promise<PdfVerificationExt
       else missing.push(n);
       if (cleanPageText) hasCleanText = true;
 
-      // Detect pages with large embedded images (including images drawn inside Form XObjects)
-      if (text && imageOps.size > 0 && typeof OPS?.save === 'number') {
-        try {
-          const viewport = page.getViewport({ scale: 1 });
-          const pageArea = Math.max(1, Math.abs(viewport.width * viewport.height));
-          const opList = await page.getOperatorList();
-          const stack: number[][] = [];
-          let ctm = [1, 0, 0, 1, 0, 0];
-          let maxImageCoverage = 0;
-          let totalImageCoverage = 0;
-          let imageCount = 0;
-
-          const toMatrix6 = (raw: unknown): number[] | null => {
-            if (!raw || typeof raw !== 'object') return null;
-            const len = (raw as ArrayLike<number>).length;
-            if (typeof len !== 'number' || len < 6) return null;
-            const arr = Array.from(raw as ArrayLike<number>).slice(0, 6);
-            return arr.every(v => typeof v === 'number' && Number.isFinite(v)) ? arr : null;
-          };
-
-          for (let i = 0; i < opList.fnArray.length; i++) {
-            const fn = opList.fnArray[i]!;
-            const args = opList.argsArray[i];
-            if (fn === OPS.save) {
-              stack.push([...ctm]);
-            } else if (fn === OPS.restore) {
-              ctm = stack.pop() ?? [1, 0, 0, 1, 0, 0];
-            } else if (fn === OPS.transform) {
-              const mat = toMatrix6(args);
-              if (mat) ctm = multiplyPdfMatrix(ctm, mat);
-            } else if (fn === OPS.paintFormXObjectBegin) {
-              stack.push([...ctm]);
-              const formMatrix = Array.isArray(args) ? toMatrix6(args[0]) : null;
-              if (formMatrix) {
-                ctm = multiplyPdfMatrix(ctm, formMatrix);
-              }
-            } else if (fn === OPS.paintFormXObjectEnd) {
-              ctm = stack.pop() ?? [1, 0, 0, 1, 0, 0];
-            } else if (imageOps.has(fn)) {
-              imageCount += 1;
-              const imgW = Math.hypot(ctm[0]!, ctm[1]!);
-              const imgH = Math.hypot(ctm[2]!, ctm[3]!);
-              const cov = (imgW * imgH) / pageArea;
-              if (cov > maxImageCoverage) maxImageCoverage = cov;
-              totalImageCoverage += cov;
-            }
-          }
-
-          if (
-            imageCount > 0 &&
-            (maxImageCoverage >= 0.25 || totalImageCoverage >= 0.3 || text.length < 80)
-          ) {
-            imageHeavyPages.push(n);
-          }
-        } catch {
-          pdfOmissions.push(
-            `Could not inspect embedded graphics/images on page ${n}; scanned or image content may be omitted from text extraction.`,
-          );
-        }
+      if (
+        text &&
+        imageCount > 0 &&
+        (maxImageCoverage >= 0.25 || totalImageCoverage >= 0.3 || text.length < 80)
+      ) {
+        imageHeavyPages.push(n);
       }
 
       const start = body.length;
@@ -592,6 +1126,16 @@ async function extractPdfInternal(bytes: Uint8Array): Promise<PdfVerificationExt
       const subtypeDesc = subtypesList.length > 0 ? ` (${subtypesList.join(', ')})` : '';
       pdfOmissions.push(
         `PDF contains interactive form fields or markup annotations${subtypeDesc}${pageDesc} that are not included in plain text extraction.`,
+      );
+    }
+    if (drawnStrikePages.length > 0) {
+      pdfOmissions.push(
+        `PDF contains drawn strikethrough lines or bars across text on pages ${drawnStrikePages.join(', ')}; struck text was excluded from clean verification text.`,
+      );
+    }
+    if (hiddenTextPages.length > 0) {
+      pdfOmissions.push(
+        `PDF contains hidden, invisible, off-layer, or micro-sized text on pages ${hiddenTextPages.join(', ')}; hidden text was excluded from clean verification text.`,
       );
     }
     if (hasSignatureFields) {

@@ -266,6 +266,113 @@ describe('@counsel-os/documents extraction', () => {
     const mathRes = await extractDocxForVerification(mathDoc, 'math.docx');
     expect(mathRes.document.textStatus).toBe('partial');
     expect(mathRes.document.extraction.notes.join(' ')).toMatch(/oMath/i);
+
+    // Table-style w:strike and white text (w:color FFFFFF) are excluded; white text on dark shading is preserved
+    const tblStyleXml =
+      `<?xml version="1.0" encoding="UTF-8"?><w:styles xmlns:w="${W_NS}">` +
+      `<w:style w:type="table" w:styleId="StruckTbl"><w:name w:val="StruckTbl"/><w:rPr><w:strike/></w:rPr></w:style>` +
+      `</w:styles>`;
+    const tblStrikeDoc = wrapDoc(
+      `<w:tbl><w:tblPr><w:tblStyle w:val="StruckTbl"/></w:tblPr><w:tr><w:tc><w:p><w:r><w:t>Liability is capped at 12 months of fees.</w:t></w:r></w:p></w:tc></w:tr></w:tbl>` +
+        `<w:p><w:r><w:rPr><w:color w:val="FFFFFF"/></w:rPr><w:t>Hidden white clause.</w:t></w:r></w:p>` +
+        `<w:p><w:r><w:rPr><w:color w:val="FFFFFF"/><w:shd w:val="clear" w:fill="1B365D"/></w:rPr><w:t>Banner Header.</w:t></w:r></w:p>` +
+        `<w:p><w:r><w:t>Governing Law: Delaware.</w:t></w:r></w:p>`,
+      tblStyleXml,
+    );
+    const tblStrikeRes = await extractDocxForVerification(tblStrikeDoc, 'tbl-strike.docx');
+    expect(tblStrikeRes.struckRunCount).toBe(1);
+    expect(tblStrikeRes.hiddenRunCount).toBe(1);
+    expect(tblStrikeRes.cleanText).not.toContain('12 months of fees');
+    expect(tblStrikeRes.cleanText).not.toContain('Hidden white clause');
+    expect(tblStrikeRes.cleanText).toContain('Banner Header.');
+    expect(tblStrikeRes.cleanText).toContain('Governing Law: Delaware.');
+
+    // Unknown w:rPr extension element triggers partial extraction under run-property allow-list
+    const unknownRprDoc = buildDocx({
+      blocks: [],
+      rawParts: {
+        'word/document.xml':
+          `<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="${W_NS}" xmlns:w14="http://schemas.microsoft.com/office/word/2010/wordml"><w:body>` +
+          `<w:p><w:r><w:rPr><w14:textFill/></w:rPr><w:t>Styled text.</w:t></w:r></w:p></w:body></w:document>`,
+      },
+    });
+    const unknownRprRes = await extractDocxForVerification(unknownRprDoc, 'unknown-rpr.docx');
+    expect(unknownRprRes.document.textStatus).toBe('partial');
+    expect(unknownRprRes.document.extraction.notes.join(' ')).toMatch(/textFill/i);
+  });
+
+  test('extractPdfForVerification catches drawn strike lines/rects, invisible Tr3, and hidden OCG layers while keeping underline-only PDFs ready', async () => {
+    const t = (s: string, y: number, pre = '') => `BT ${pre} /F1 12 Tf 72 ${y} Td (${s}) Tj ET\n`;
+    const tail = t('Expiration Date: 2027-01-15.', 680) + t('Governing Law: Delaware.', 660);
+
+    // 1. Drawn line strike (m/l/S) across middle band
+    const lineStrikePdf = buildMinimalPdf(
+      `${t('Liability is capped at 12 months of fees.', 720)}${tail}1 0 0 RG 1 w 72 724 m 300 724 l S\n`,
+    );
+    const lineStrikeRes = await extractPdfForVerification(lineStrikePdf);
+    expect(lineStrikeRes.document.textStatus).toBe('partial');
+    expect(lineStrikeRes.struckOrRedactedItems.some(i => i.subtype === 'DrawnStrike')).toBe(true);
+    expect(lineStrikeRes.cleanText ?? '').not.toContain('12 months of fees');
+    expect(lineStrikeRes.cleanText ?? '').toContain('Governing Law: Delaware.');
+
+    // 2. Drawn filled rectangle strike (re/f) across middle band + underlined insertion
+    const rectStrikePdf = buildMinimalPdf(
+      `1 0 0 rg ${t('Liability is capped at 12 months of fees.', 720)}72 723.5 228 0.8 re f\n` +
+        `0 0 1 rg ${t('Liability is not limited.', 700)}72 698 130 0.8 re f\n0 g ${tail}`,
+    );
+    const rectStrikeRes = await extractPdfForVerification(rectStrikePdf);
+    expect(rectStrikeRes.document.textStatus).toBe('partial');
+    expect(rectStrikeRes.struckOrRedactedItems.some(i => i.subtype === 'DrawnStrike')).toBe(true);
+    expect(rectStrikeRes.cleanText ?? '').not.toContain('12 months of fees');
+    expect(rectStrikeRes.cleanText ?? '').toContain('Liability is not limited.');
+
+    // 3. Underline-only control (thin bar below baseline, y = 718 vs ty = 720) stays 'ready'
+    const underlineControlPdf = buildMinimalPdf(
+      `${t('Liability is capped at 12 months of fees.', 720)}72 718 228 0.8 re f\n${tail}`,
+    );
+    const underlineRes = await extractPdfForVerification(underlineControlPdf);
+    expect(underlineRes.document.textStatus).toBe('ready');
+    expect(underlineRes.struckOrRedactedItems).toHaveLength(0);
+    expect(underlineRes.cleanText ?? '').toContain('12 months of fees');
+
+    // 4. Invisible text rendering mode (3 Tr)
+    const tr3Pdf = buildMinimalPdf(
+      `q ${t('Liability is capped at 12 months of fees.', 720, '3 Tr')} Q\n${tail}`,
+    );
+    const tr3Res = await extractPdfForVerification(tr3Pdf);
+    expect(tr3Res.document.textStatus).toBe('partial');
+    expect(tr3Res.struckOrRedactedItems.some(i => i.subtype === 'InvisibleText')).toBe(true);
+    expect(tr3Res.cleanText ?? '').not.toContain('12 months of fees');
+    expect(tr3Res.cleanText ?? '').toContain('Governing Law: Delaware.');
+
+    // 5. Optional Content Group (OCG) layer set to OFF
+    const makeOcgPdf = (st: string) => {
+      const o = [
+        '<< /Type /Catalog /Pages 2 0 R /OCProperties << /OCGs [6 0 R] /D << /OFF [6 0 R] >> >> >>',
+        '<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
+        '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> /Properties << /Lyr 6 0 R >> >> >>',
+        `<< /Length ${st.length} >>\nstream\n${st}\nendstream`,
+        '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>',
+        '<< /Type /OCG /Name (Draft) >>',
+      ];
+      let out = '%PDF-1.5\n';
+      const off: number[] = [];
+      o.forEach((b, i) => {
+        off.push(out.length);
+        out += `${i + 1} 0 obj\n${b}\nendobj\n`;
+      });
+      const x = out.length;
+      out += `xref\n0 ${o.length + 1}\n0000000000 65535 f \n${off
+        .map(n => `${String(n).padStart(10, '0')} 00000 n \n`)
+        .join('')}trailer\n<< /Size ${o.length + 1} /Root 1 0 R >>\nstartxref\n${x}\n%%EOF`;
+      return new TextEncoder().encode(out);
+    };
+    const ocgPdf = makeOcgPdf(`/OC /Lyr BDC ${t('Liability is capped at 12 months of fees.', 720)} EMC\n${tail}`);
+    const ocgRes = await extractPdfForVerification(ocgPdf);
+    expect(ocgRes.document.textStatus).toBe('partial');
+    expect(ocgRes.struckOrRedactedItems.some(i => i.subtype === 'HiddenLayer')).toBe(true);
+    expect(ocgRes.cleanText ?? '').not.toContain('12 months of fees');
+    expect(ocgRes.cleanText ?? '').toContain('Governing Law: Delaware.');
   });
 
   test('rejects invalid PDF bytes and malformed images cleanly', async () => {
