@@ -3,6 +3,7 @@ import { chmodSync, mkdirSync, mkdtempSync, rmSync, unlinkSync, writeFileSync } 
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { startDaemon, WorkspaceStore } from '@counsel-os/daemon';
+import { buildDocx } from '@counsel-os/documents/testing';
 import { KernelStore } from '@counsel-os/kernel';
 import { createVault } from '@counsel-os/platform';
 import { runCli } from './index';
@@ -476,6 +477,73 @@ describe('CLI <-> Daemon Compiled Process parity (`counsel-os run` & `counsel-os
           expect(run.gate.reason).toBe('verifier_policy_failed');
         }
       }
+
+      // 4. CLI L3 gate checks: .docx tracked changes/comments, dotfiles, Processes/Authorities/node_modules
+      const mark = { author: 'Opposing Counsel', date: '2026-12-01T00:00:00Z' };
+      const p = (...runs: any[]) => ({ runs });
+      const tail = [p('Expiration Date: 2027-01-15.'), p('Governing Law: Delaware.')];
+      const seedCliFiles = (id: string, files: Record<string, string | Uint8Array>) => {
+        ws.writeText(`matters/${id}/matter.md`, `---\ntitle: ${id}\nlocality: standard\ninteraction_mode: working\n---\n`);
+        for (const [rel, content] of Object.entries(files)) {
+          const abs = join(l3VaultDir, 'matters', id, rel);
+          mkdirSync(join(abs, '..'), { recursive: true });
+          writeFileSync(abs, content);
+        }
+      };
+
+      seedCliFiles('m-cli-docx-clean', {
+        'a.docx': buildDocx({ blocks: [p('Liability is capped at 12 months of fees.'), ...tail] }),
+      });
+      seedCliFiles('m-cli-docx-del', {
+        'a.docx': buildDocx({ blocks: [p({ text: 'Liability is capped at 12 months of fees.', del: mark }), ...tail] }),
+      });
+      seedCliFiles('m-cli-docx-ins', {
+        'a.docx': buildDocx({
+          blocks: [
+            p('Liability is capped at 12 months of fees.'),
+            p('Vendor accepts ', { text: 'limited', del: mark }, { text: 'unlimited', ins: mark }, ' liability for data loss.'),
+            ...tail,
+          ],
+        }),
+      });
+      seedCliFiles('m-cli-docx-comment', {
+        'a.docx': buildDocx({
+          blocks: [{ runs: ['Liability is as agreed by the parties.'], comment: '1' }, ...tail],
+          comments: [{ id: '1', author: 'Opposing Counsel', date: mark.date, text: 'We reject any cap at 12 months of fees.' }],
+        }),
+      });
+      seedCliFiles('m-cli-dot', { 'a.md': good, '.Amendment 1.md': 'Vendor accepts unlimited liability.' });
+      seedCliFiles('m-cli-procdir', { 'a.md': good, 'Processes/side-letter.md': 'Vendor accepts unlimited liability.' });
+      seedCliFiles('m-cli-authdir', { 'a.md': good, 'Authorities/side-letter.md': 'Vendor accepts unlimited liability.' });
+      seedCliFiles('m-cli-nm', { 'a.md': good, 'node_modules/side-letter.md': 'Vendor accepts unlimited liability.' });
+
+      const cliChecks = await Promise.all([
+        spawnCli('run', 'synthetic.compliance_review', '--matter', 'm-cli-docx-clean'),
+        spawnCli('run', 'synthetic.compliance_review', '--matter', 'm-cli-docx-del'),
+        spawnCli('run', 'synthetic.compliance_review', '--matter', 'm-cli-docx-ins'),
+        spawnCli('run', 'synthetic.compliance_review', '--matter', 'm-cli-docx-comment'),
+        spawnCli('run', 'synthetic.compliance_review', '--matter', 'm-cli-dot'),
+        spawnCli('run', 'synthetic.compliance_review', '--matter', 'm-cli-procdir'),
+        spawnCli('run', 'synthetic.compliance_review', '--matter', 'm-cli-authdir'),
+        spawnCli('run', 'synthetic.compliance_review', '--matter', 'm-cli-nm'),
+      ]);
+      const parsedRuns = cliChecks.map(r => {
+        expect(r.code).toBe(0);
+        return (r.json as { run: { status: string; gate: { status: string; reason?: string }; ingestionIssues: Array<{ kind: string }> } }).run;
+      });
+      expect(parsedRuns[0]!.status).toBe('completed');
+      expect(parsedRuns[0]!.gate.status).toBe('auto_executed');
+      expect(parsedRuns[1]!.status).toBe('awaiting_approval');
+      expect(parsedRuns[1]!.ingestionIssues.some(i => i.kind === 'unresolved_changes')).toBe(true);
+      expect(parsedRuns[2]!.status).toBe('awaiting_approval');
+      expect(parsedRuns[2]!.ingestionIssues.some(i => i.kind === 'unresolved_changes')).toBe(true);
+      expect(parsedRuns[3]!.status).toBe('awaiting_approval');
+      expect(parsedRuns[3]!.ingestionIssues.some(i => i.kind === 'unresolved_comments')).toBe(true);
+      expect(parsedRuns[4]!.status).toBe('awaiting_approval');
+      expect(parsedRuns[5]!.status).toBe('awaiting_approval');
+      expect(parsedRuns[6]!.status).toBe('awaiting_approval');
+      expect(parsedRuns[7]!.status).toBe('awaiting_approval');
+      expect(parsedRuns[7]!.ingestionIssues.some(i => i.kind === 'skipped_entry')).toBe(true);
     } finally {
       rmSync(l3VaultDir, { recursive: true, force: true });
     }

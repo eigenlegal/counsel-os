@@ -3,6 +3,7 @@ import { chmodSync, mkdirSync, mkdtempSync, renameSync, rmSync, symlinkSync, unl
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { VaultManifest } from '@counsel-os/contracts';
+import { buildDocx, W_NS } from '@counsel-os/documents/testing';
 import { KernelStore } from '@counsel-os/kernel';
 import { saveVaultManifest } from '@counsel-os/platform';
 import type { ProviderDriver } from '@counsel-os/providers';
@@ -17,6 +18,7 @@ import {
   PROCESS_STAGES,
   ProcessRunner,
   replayProcessEvents,
+  type GatePauseReason,
   type ProcessRunnerOptions,
 } from './runner';
 
@@ -1616,5 +1618,324 @@ describe('@counsel-os/processes ProcessRunner & LawPack runtime', () => {
     expect(res.acts).toHaveLength(1);
     expect(res.acts[0]!.status).toBe('pending_approval');
     expect(kernel.listJudgments({ matterId: 'm-warn-l3' })).toHaveLength(0);
+  });
+
+  test('blocks L3 on .docx tracked deletions, split insertions, and comment-only clauses while clean .docx still auto-executes', async () => {
+    const l3 = makeVaultManifest({ autonomyCeiling: 'L3' });
+    const runner = makeRunner(l3);
+    const mark = { author: 'Opposing Counsel', date: '2026-12-01T00:00:00Z' };
+    const p = (...runs: Parameters<typeof buildDocx>[0]['blocks'][number] extends infer _ ? any[] : never[]) => ({ runs });
+    const tail = [p('Expiration Date: 2027-01-15.'), p('Governing Law: Delaware.')];
+
+    const seedDocxMatter = (id: string, bytes: Uint8Array) => {
+      workspace.writeText(`matters/${id}/matter.md`, `---\ntitle: ${id}\nlocality: standard\ninteraction_mode: working\n---\n`);
+      writeFileSync(join(root, `matters/${id}/agreement.docx`), bytes);
+    };
+
+    // Clean .docx auto-executes at L3
+    seedDocxMatter('m-docx-clean', buildDocx({ blocks: [p('Liability is capped at 12 months of fees.'), ...tail] }));
+    const cleanRes = await runner.run({ processId: 'synthetic.compliance_review', matterId: 'm-docx-clean' });
+    expect(cleanRes.run.status).toBe('completed');
+    expect(cleanRes.run.gate?.status).toBe('auto_executed');
+    expect(cleanRes.run.ingestionIssues).toHaveLength(0);
+
+    // (a) Liability cap struck by tracked deletion -> verifier fails + unresolved_changes forces L2
+    seedDocxMatter('m-docx-del', buildDocx({ blocks: [p({ text: 'Liability is capped at 12 months of fees.', del: mark }), ...tail] }));
+    const delRes = await runner.run({ processId: 'synthetic.compliance_review', matterId: 'm-docx-del' });
+    expect(delRes.run.status).toBe('awaiting_approval');
+    expect(delRes.run.gate?.reason).toBe('incomplete_evidence');
+    expect(delRes.run.verifierOutcomes.find(v => v.verifierId === 'verify-liability-cap')?.status).toBe('fail');
+    expect(delRes.run.ingestionIssues.some(i => i.kind === 'unresolved_changes')).toBe(true);
+
+    // (b) Split deletion+insertion ("Vendor accepts {--limited--}{++unlimited++} liability") -> verifier fails + unresolved_changes forces L2
+    seedDocxMatter(
+      'm-docx-ins',
+      buildDocx({
+        blocks: [
+          p('Liability is capped at 12 months of fees.'),
+          p('Vendor accepts ', { text: 'limited', del: mark }, { text: 'unlimited', ins: mark }, ' liability for data loss.'),
+          ...tail,
+        ],
+      }),
+    );
+    const insRes = await runner.run({ processId: 'synthetic.compliance_review', matterId: 'm-docx-ins' });
+    expect(insRes.run.status).toBe('awaiting_approval');
+    expect(insRes.run.gate?.reason).toBe('incomplete_evidence');
+    expect(insRes.run.verifierOutcomes.find(v => v.verifierId === 'verify-liability-cap')?.status).toBe('fail');
+    expect(insRes.run.ingestionIssues.some(i => i.kind === 'unresolved_changes')).toBe(true);
+
+    // (c) Comment-only cap text never satisfies contract-text verifier + unresolved_comments recorded
+    seedDocxMatter(
+      'm-docx-comment',
+      buildDocx({
+        blocks: [{ runs: ['Liability is as agreed by the parties.'], comment: '1' }, ...tail],
+        comments: [{ id: '1', author: 'Opposing Counsel', date: mark.date, text: 'We reject any cap at 12 months of fees.' }],
+      }),
+    );
+    const commentRes = await runner.run({ processId: 'synthetic.compliance_review', matterId: 'm-docx-comment' });
+    expect(commentRes.run.status).toBe('awaiting_approval');
+    expect(commentRes.run.gate?.reason).toBe('incomplete_evidence');
+    expect(commentRes.run.verifierOutcomes.find(v => v.verifierId === 'verify-liability-cap')?.status).toBe('fail');
+    expect(commentRes.run.ingestionIssues.some(i => i.kind === 'unresolved_comments')).toBe(true);
+    const commentFact = kernel.listFacts({ matterId: 'm-docx-comment' }).find(f => f.sourceRef.uri.endsWith('agreement.docx'));
+    expect(commentFact?.content).not.toContain('12 months of fees');
+    expect(Array.isArray(commentFact?.data?.['docxComments'])).toBe(true);
+  });
+
+  test('blocks L3 on unread PDF form values and Word containers (customXml, sdt row, altChunk)', async () => {
+    const l3 = makeVaultManifest({ autonomyCeiling: 'L3' });
+    const runner = makeRunner(l3);
+    const para = (t: string) => `<w:p><w:r><w:t>${t}</w:t></w:r></w:p>`;
+    const goodXml = ['Liability is capped at 12 months of fees.', 'Expiration Date: 2027-01-15.', 'Governing Law: Delaware.']
+      .map(para)
+      .join('');
+    const badText = 'Vendor accepts unlimited liability.';
+    const makeRawDocx = (body: string) =>
+      buildDocx({
+        blocks: [],
+        rawParts: {
+          'word/document.xml': `<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="${W_NS}"><w:body>${body}</w:body></w:document>`,
+        },
+      });
+
+    const containers: Array<{ id: string; body: string; expectedReason: GatePauseReason }> = [
+      { id: 'm-wc-cxml', body: `${goodXml}<w:customXml w:element="x">${para(badText)}</w:customXml>`, expectedReason: 'verifier_policy_failed' },
+      {
+        id: 'm-wc-sdtrow',
+        body: `${goodXml}<w:tbl><w:tr><w:tc>${para('x')}</w:tc></w:tr><w:sdt><w:sdtContent><w:tr><w:tc>${para(badText)}</w:tc></w:tr></w:sdtContent></w:sdt></w:tbl>`,
+        expectedReason: 'verifier_policy_failed',
+      },
+      { id: 'm-wc-alt', body: `${goodXml}<w:altChunk/>`, expectedReason: 'incomplete_evidence' },
+    ];
+    for (const c of containers) {
+      workspace.writeText(`matters/${c.id}/matter.md`, `---\ntitle: ${c.id}\nlocality: standard\ninteraction_mode: working\n---\n`);
+      writeFileSync(join(root, `matters/${c.id}/a.docx`), makeRawDocx(c.body));
+      const res = await runner.run({ processId: 'synthetic.compliance_review', matterId: c.id });
+      expect(res.run.status).toBe('awaiting_approval');
+      expect(res.run.gate?.reason).toBe(c.expectedReason);
+    }
+
+    // PDF with AcroForm value containing unlimited liability -> partial_extraction blocks L3
+    const buildPdf = (stream: string, extraObjs: string[] = [], pageExtra = '', catExtra = '') => {
+      const objs = [
+        `<< /Type /Catalog /Pages 2 0 R ${catExtra} >>`,
+        '<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
+        `<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> ${pageExtra} >>`,
+        `<< /Length ${stream.length} >>\nstream\n${stream}\nendstream`,
+        '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>',
+        ...extraObjs,
+      ];
+      let out = '%PDF-1.4\n';
+      const off: number[] = [];
+      objs.forEach((b, i) => {
+        off.push(out.length);
+        out += `${i + 1} 0 obj\n${b}\nendobj\n`;
+      });
+      const x = out.length;
+      out += `xref\n0 ${objs.length + 1}\n0000000000 65535 f \n${off.map(n => `${String(n).padStart(10, '0')} 00000 n \n`).join('')}trailer\n<< /Size ${objs.length + 1} /Root 1 0 R >>\nstartxref\n${x}\n%%EOF`;
+      return new TextEncoder().encode(out);
+    };
+    const stream =
+      'BT /F1 12 Tf 72 720 Td (Liability is capped at 12 months of fees.) Tj 0 -20 Td (Expiration Date: 2027-01-15.) Tj 0 -20 Td (Governing Law: Delaware.) Tj ET';
+
+    workspace.writeText('matters/m-pdf-clean/matter.md', '---\ntitle: Clean PDF\nlocality: standard\ninteraction_mode: working\n---\n');
+    writeFileSync(join(root, 'matters/m-pdf-clean/a.pdf'), buildPdf(stream));
+    const cleanPdfRes = await runner.run({ processId: 'synthetic.compliance_review', matterId: 'm-pdf-clean' });
+    expect(cleanPdfRes.run.status).toBe('completed');
+    expect(cleanPdfRes.run.gate?.status).toBe('auto_executed');
+
+    workspace.writeText('matters/m-pdf-form/matter.md', '---\ntitle: Form PDF\nlocality: standard\ninteraction_mode: working\n---\n');
+    writeFileSync(
+      join(root, 'matters/m-pdf-form/a.pdf'),
+      buildPdf(
+        stream,
+        ['<< /Type /Annot /Subtype /Widget /FT /Tx /T (special) /V (Vendor accepts unlimited liability.) /Rect [72 600 500 620] /P 3 0 R /DA (/F1 12 Tf 0 g) >>'],
+        '/Annots [6 0 R]',
+        '/AcroForm << /Fields [6 0 R] /DR << /Font << /F1 5 0 R >> >> >>',
+      ),
+    );
+    const formPdfRes = await runner.run({ processId: 'synthetic.compliance_review', matterId: 'm-pdf-form' });
+    expect(formPdfRes.run.status).toBe('awaiting_approval');
+    expect(formPdfRes.run.gate?.reason).toBe('incomplete_evidence');
+    expect(formPdfRes.run.ingestionIssues.some(i => i.kind === 'partial_extraction')).toBe(true);
+  });
+
+  test('never silently skips dotfiles, non-product Processes/Authorities/Kernel files, or reserved folders inside a matter', async () => {
+    const l3 = makeVaultManifest({ autonomyCeiling: 'L3' });
+    const runner = makeRunner(l3);
+    const cases: Array<{ id: string; relFile: string; expectedReason: GatePauseReason; expectIssue?: string }> = [
+      { id: 'm-hid-dot', relFile: '.Amendment 1.md', expectedReason: 'verifier_policy_failed' },
+      { id: 'm-hid-proc', relFile: 'Processes/side-letter.md', expectedReason: 'verifier_policy_failed' },
+      { id: 'm-hid-auth', relFile: 'Authorities/side-letter.md', expectedReason: 'verifier_policy_failed' },
+      { id: 'm-hid-kern', relFile: 'Kernel/side-letter.md', expectedReason: 'verifier_policy_failed' },
+      { id: 'm-hid-nm', relFile: 'node_modules/side-letter.md', expectedReason: 'incomplete_evidence', expectIssue: 'skipped_entry' },
+    ];
+    for (const c of cases) {
+      seedMatter(c.id, CLEAN_CONTRACT);
+      const abs = join(root, 'matters', c.id, c.relFile);
+      mkdirSync(join(abs, '..'), { recursive: true });
+      writeFileSync(abs, 'Vendor accepts unlimited liability.');
+      const res = await runner.run({ processId: 'synthetic.compliance_review', matterId: c.id });
+      expect(res.run.status).toBe('awaiting_approval');
+      expect(res.run.gate?.reason).toBe(c.expectedReason);
+      if (c.expectIssue) {
+        expect(res.run.ingestionIssues.some(i => i.kind === c.expectIssue)).toBe(true);
+      }
+    }
+
+    // Adding a dotfile after ingest_facts triggers evidence_drifted
+    seedMatter('m-hid-drift', CLEAN_CONTRACT);
+    const staged = await runner.run({
+      processId: 'synthetic.compliance_review',
+      matterId: 'm-hid-drift',
+      stopAfterStage: 'draft_remediations',
+    });
+    writeFileSync(join(root, 'matters/m-hid-drift/.late-amendment.md'), 'Vendor accepts unlimited liability.');
+    const drifted = await runner.run({
+      processId: 'synthetic.compliance_review',
+      matterId: 'm-hid-drift',
+      runId: staged.run.runId,
+    });
+    expect(drifted.run.status).toBe('awaiting_approval');
+    expect(drifted.run.gate?.reason).toBe('evidence_drifted');
+  });
+
+  test('retires stale custom LawPack workspace_file facts when source text changes and hook stops emitting them', async () => {
+    const l3 = makeVaultManifest({ autonomyCeiling: 'L3' });
+    const customPack: LawPack = {
+      ...SYNTHETIC_REFERENCE_LAWPACK,
+      deterministicVerifiers: SYNTHETIC_REFERENCE_LAWPACK.deterministicVerifiers.map(v =>
+        v.id !== 'verify-liability-cap'
+          ? v
+          : {
+              ...v,
+              run: ctx => {
+                const capFacts = ctx.facts.filter(f => f.id.startsWith('fact:cap:'));
+                const ok = capFacts.length > 0;
+                return {
+                  passed: ok,
+                  status: ok ? 'pass' : 'fail',
+                  title: 'Custom Cap Verifier',
+                  summary: ok ? capFacts.map(f => f.content).join('|') : 'No active custom cap fact.',
+                  factIds: ok ? capFacts.map(f => f.id) : ctx.facts.map(f => f.id),
+                  normIds: ctx.norms.map(n => n.id),
+                };
+              },
+            },
+      ),
+      processes: SYNTHETIC_REFERENCE_LAWPACK.processes.map(p =>
+        p.id !== 'synthetic.compliance_review'
+          ? p
+          : {
+              ...p,
+              ingestFacts: ctx => {
+                const text = ctx.workspace.readText(`matters/${ctx.matterId}/agreement.md`);
+                return /12 months of fees/i.test(text)
+                  ? [
+                      {
+                        id: 'fact:cap:main',
+                        matterId: ctx.matterId,
+                        content: 'Cap: 12 months of fees',
+                        sourceRef: { kind: 'workspace_file', uri: `matters/${ctx.matterId}/agreement.md` },
+                        epistemicStatus: 'verified_record',
+                      },
+                    ]
+                  : [];
+              },
+            },
+      ),
+    };
+
+    const runner = makeCustomRunner(customPack, l3);
+    seedMatter('m-custom-stale', CLEAN_CONTRACT);
+    const run1 = await runner.run({ processId: 'synthetic.compliance_review', matterId: 'm-custom-stale' });
+    expect(run1.run.status).toBe('completed');
+    expect(run1.run.gate?.status).toBe('auto_executed');
+
+    // Remove cap from the SAME file -> custom hook no longer emits fact:cap:main -> old fact retired, L3 pauses
+    workspace.writeText(
+      'matters/m-custom-stale/agreement.md',
+      CLEAN_CONTRACT.replace('12 months of fees', 'unlimited liability'),
+    );
+    const run2 = await runner.run({ processId: 'synthetic.compliance_review', matterId: 'm-custom-stale' });
+    expect(run2.run.status).toBe('awaiting_approval');
+    expect(run2.run.gate?.reason).toBe('verifier_policy_failed');
+    expect(kernel.getFact('fact:cap:main')?.epistemicStatus).toBe('superseded');
+    expect(run2.run.factIds).not.toContain('fact:cap:main');
+  });
+
+  test('blocks L3 when bound norms are unverified, expired, or not yet effective', async () => {
+    const l3 = makeVaultManifest({ autonomyCeiling: 'L3' });
+    const patches = [
+      { key: 'unverified', patch: { verificationStatus: 'unverified' as const } },
+      { key: 'expired', patch: { verificationStatus: 'verified_cached' as const, effectiveTo: '2020-01-01' } },
+      { key: 'future', patch: { verificationStatus: 'verified_cached' as const, effectiveFrom: '2099-01-01' } },
+    ];
+    for (const { key, patch } of patches) {
+      const pack: LawPack = {
+        ...SYNTHETIC_REFERENCE_LAWPACK,
+        normSources: SYNTHETIC_REFERENCE_LAWPACK.normSources.map(s => ({
+          ...s,
+          connectorId: undefined,
+          connectorManifest: undefined,
+          queryTemplate: undefined,
+          staticNorms: ['101', '102', '103'].map(n => ({
+            id: `norm:syn:${n}`,
+            jurisdiction: 'US-SYN',
+            hierarchy: 'policy' as const,
+            citation: `SYN-COM-${n}`,
+            title: `Rule ${n}`,
+            sourceRef: { kind: 'url' as const, uri: 'https://docs.example.invalid/x' },
+            ...patch,
+          })),
+        })),
+      };
+      const matterId = `m-norm-${key}`;
+      seedMatter(matterId, CLEAN_CONTRACT);
+      const res = await makeCustomRunner(pack, l3).run({ processId: 'synthetic.compliance_review', matterId });
+      expect(res.run.status).toBe('awaiting_approval');
+      expect(res.run.gate?.reason).toBe('verifier_policy_failed');
+      expect(res.run.verifierPolicyPassed).toBe(false);
+      expect(res.run.matrix?.findings.some(f => f.verifierId === 'builtin:norm-validity' && f.status === 'fail')).toBe(true);
+    }
+  });
+
+  test('supersedes stale clocks produced by a clock rule when the contract deadline changes', async () => {
+    const l3 = makeVaultManifest({ autonomyCeiling: 'L3' });
+    const runner = makeRunner(l3);
+    seedMatter('m-clocks', CLEAN_CONTRACT);
+    const run1 = await runner.run({ processId: 'synthetic.compliance_review', matterId: 'm-clocks' });
+    expect(run1.run.clockIds).toEqual(['clk:m-clocks:renewal-opt-out:2027-12-31']);
+
+    workspace.writeText('matters/m-clocks/agreement.md', CLEAN_CONTRACT.replace('2027-12-31', '2028-06-30'));
+    const run2 = await runner.run({ processId: 'synthetic.compliance_review', matterId: 'm-clocks' });
+    expect(run2.run.clockIds).toEqual(['clk:m-clocks:renewal-opt-out:2028-06-30']);
+
+    const allClocks = kernel.listClocks({ matterId: 'm-clocks' });
+    const oldClock = allClocks.find(c => c.id === 'clk:m-clocks:renewal-opt-out:2027-12-31');
+    const newClock = allClocks.find(c => c.id === 'clk:m-clocks:renewal-opt-out:2028-06-30');
+    expect(oldClock?.status).toBe('superseded');
+    expect(newClock?.status).toBe('open');
+  });
+
+  test('canonicalizes case-variant matterId to real on-disk folder name so L2 approval never gets stuck', async () => {
+    const l2 = makeVaultManifest({ autonomyCeiling: 'L2' });
+    const runner = makeRunner(l2);
+    seedMatter('m-case-a', GAPPED_CONTRACT);
+
+    // On case-insensitive filesystems (macOS APFS), passing "M-CASE-A" resolves to "m-case-a"
+    const paused = await runner.run({ processId: 'synthetic.compliance_review', matterId: 'M-CASE-A' });
+    const expectedMatter = workspace.resolveCanonicalMatterId('M-CASE-A');
+    expect(paused.run.matterId).toBe(expectedMatter);
+    expect(paused.run.status).toBe('awaiting_approval');
+
+    const approved = runner.approveGate({
+      runId: paused.run.runId,
+      matterId: 'M-CASE-A',
+      decision: 'approve',
+    });
+    expect(approved.run.status).toBe('completed');
+    expect(approved.judgments).toHaveLength(1);
+    expect(approved.run.matterId).toBe(expectedMatter);
   });
 });

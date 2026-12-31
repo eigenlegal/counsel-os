@@ -118,7 +118,7 @@ export function docxToMarkdown(pkg: DocxPackage, opts: MarkdownOptions = {}): Ma
   const withComments = opts.comments ?? true;
   const model = modelOf(pkg);
   const comments = new Map(commentsOf(pkg).map(c => [c.id, c]));
-  const warnings: string[] = [];
+  const warnings: string[] = [...model.unhandledElements];
   const blocks: string[] = [];
   const renderedTables = new Set<number>();
   const hasTitle = model.paragraphs.some(p => p.style !== null && /^title$/i.test(p.style));

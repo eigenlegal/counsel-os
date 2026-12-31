@@ -205,6 +205,7 @@ export const ClockStatus = z.enum([
   'satisfied',
   'waived',
   'expired',
+  'superseded',
 ]);
 export type ClockStatus = z.infer<typeof ClockStatus>;
 
@@ -219,6 +220,7 @@ export const Clock = z.object({
   status: ClockStatus.default('open'),
   description: z.string().max(1000).optional(),
   sourceRef: SourceRef.optional(),
+  metadata: z.record(z.string(), z.unknown()).optional(),
   createdAt: z.string().min(1),
   updatedAt: z.string().min(1),
 });

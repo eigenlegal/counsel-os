@@ -315,17 +315,155 @@ function renderLabel(levels: Level[], counters: number[], level: number): string
 export class DocxModel {
   readonly paragraphs: DocxParagraph[] = [];
   readonly tables: DocxTable[] = [];
+  /** Non-metadata XML elements encountered in body/tables/rows/cells that the model does not walk. */
+  readonly unhandledElements: string[] = [];
   readonly pkg: DocxPackage;
 
   constructor(pkg: DocxPackage) {
     this.pkg = pkg;
     const body = this.bodyElement();
     let bodyIndex = 0;
-    const walkBlocks = (container: Element, inCell: { table: number; row: number; cell: number } | null, cellParas: number[] | null): void => {
-      let cellP = 0;
+
+    const COMMON_METADATA_TAGS = new Set([
+      'bookmarkStart',
+      'bookmarkEnd',
+      'proofErr',
+      'permStart',
+      'permEnd',
+      'commentRangeStart',
+      'commentRangeEnd',
+      'moveFromRangeStart',
+      'moveFromRangeEnd',
+      'customXmlInsRangeStart',
+      'customXmlInsRangeEnd',
+      'customXmlDelRangeStart',
+      'customXmlDelRangeEnd',
+      'customXmlMoveFromRangeStart',
+      'customXmlMoveFromRangeEnd',
+      'customXmlMoveToRangeStart',
+      'customXmlMoveToRangeEnd',
+    ]);
+    const BLOCK_METADATA_TAGS = new Set([...COMMON_METADATA_TAGS, 'sectPr']);
+    const TABLE_METADATA_TAGS = new Set([...COMMON_METADATA_TAGS, 'tblPr', 'tblGrid']);
+    const ROW_METADATA_TAGS = new Set([...COMMON_METADATA_TAGS, 'trPr', 'tblPrEx']);
+    const CELL_METADATA_TAGS = new Set([...COMMON_METADATA_TAGS, 'tcPr']);
+
+    const hasWTag = (el: Element, local: string): boolean =>
+      el.namespaceURI === W_NS && el.localName === local;
+
+    const recordUnhandled = (el: Element, context: string): void => {
+      const name = el.nodeName || el.localName || 'unknown';
+      if (hasWTag(el, 'altChunk')) {
+        this.unhandledElements.push(`${context}: w:altChunk embedded document chunk was not extracted`);
+        return;
+      }
+      this.unhandledElements.push(`${context}: unhandled element <${name}> was not extracted`);
+    };
+
+    const walkSdtChildren = (
+      sdt: Element,
+      context: string,
+      onContent: (sdtContent: Element) => void,
+    ): void => {
+      let sawContent = false;
+      for (const c of children(sdt)) {
+        if (hasWTag(c, 'sdtContent')) {
+          sawContent = true;
+          onContent(c);
+        } else if (hasWTag(c, 'sdtPr') || hasWTag(c, 'sdtEndPr')) {
+          continue;
+        } else if (c.namespaceURI === W_NS && COMMON_METADATA_TAGS.has(c.localName ?? '')) {
+          continue;
+        } else {
+          recordUnhandled(c, `${context}/w:sdt`);
+        }
+      }
+      if (!sawContent) {
+        this.unhandledElements.push(`${context}: w:sdt without w:sdtContent was not extracted`);
+      }
+    };
+
+    const walkRowCells = (
+      container: Element,
+      tableIndex: number,
+      rowIndex: number,
+      row: number[][],
+      cellIndexRef: { value: number },
+      context: string,
+    ): void => {
+      for (const tc of children(container)) {
+        if (hasWTag(tc, 'tc')) {
+          const paras: number[] = [];
+          walkBlocks(tc, { table: tableIndex, row: rowIndex, cell: cellIndexRef.value }, paras, { value: 0 });
+          row.push(paras);
+          // python-docx numbers cells by GRID column: a cell spanning two
+          // columns occupies two indices, so the cell after it is
+          // `cell[2]`. The location grammar follows that, or a
+          // `match.location` written for the Python script would miss.
+          cellIndexRef.value += gridSpanOf(tc);
+        } else if (hasWTag(tc, 'sdt')) {
+          walkSdtChildren(tc, context, sdtContent => {
+            walkRowCells(sdtContent, tableIndex, rowIndex, row, cellIndexRef, `${context}/w:sdt`);
+          });
+        } else if (hasWTag(tc, 'customXml')) {
+          walkRowCells(tc, tableIndex, rowIndex, row, cellIndexRef, `${context}/w:customXml`);
+        } else if (
+          tc.namespaceURI === W_NS &&
+          (ROW_METADATA_TAGS.has(tc.localName ?? '') || tc.localName === 'customXmlPr')
+        ) {
+          continue;
+        } else {
+          recordUnhandled(tc, context);
+        }
+      }
+    };
+
+    const walkTableRows = (
+      container: Element,
+      table: DocxTable,
+      rowIndexRef: { value: number },
+      context: string,
+    ): void => {
+      for (const tr of children(container)) {
+        if (hasWTag(tr, 'tr')) {
+          const rowIndex = rowIndexRef.value;
+          const row: number[][] = [];
+          const cellIndexRef = { value: 0 };
+          walkRowCells(tr, table.index, rowIndex, row, cellIndexRef, `table[${table.index}].row[${rowIndex}]`);
+          table.rows.push(row);
+          rowIndexRef.value += 1;
+        } else if (hasWTag(tr, 'sdt')) {
+          walkSdtChildren(tr, context, sdtContent => {
+            walkTableRows(sdtContent, table, rowIndexRef, `${context}/w:sdt`);
+          });
+        } else if (hasWTag(tr, 'customXml')) {
+          walkTableRows(tr, table, rowIndexRef, `${context}/w:customXml`);
+        } else if (
+          tr.namespaceURI === W_NS &&
+          (TABLE_METADATA_TAGS.has(tr.localName ?? '') || tr.localName === 'customXmlPr')
+        ) {
+          continue;
+        } else {
+          recordUnhandled(tr, context);
+        }
+      }
+    };
+
+    const walkBlocks = (
+      container: Element,
+      inCell: { table: number; row: number; cell: number } | null,
+      cellParas: number[] | null,
+      cellPRef: { value: number } = { value: 0 },
+    ): void => {
+      const context =
+        inCell === null ? 'body' : `table[${inCell.table}].row[${inCell.row}].cell[${inCell.cell}]`;
+      const ignoredTags = inCell === null ? BLOCK_METADATA_TAGS : CELL_METADATA_TAGS;
       for (const child of children(container)) {
-        if (isW(child, 'p')) {
-          const location = inCell === null ? `body[${bodyIndex++}]` : `table[${inCell.table}].row[${inCell.row}].cell[${inCell.cell}].p[${cellP++}]`;
+        if (hasWTag(child, 'p')) {
+          const location =
+            inCell === null
+              ? `body[${bodyIndex++}]`
+              : `table[${inCell.table}].row[${inCell.row}].cell[${inCell.cell}].p[${cellPRef.value++}]`;
           const index = this.paragraphs.length;
           this.paragraphs.push({
             element: child,
@@ -339,32 +477,27 @@ export class DocxModel {
             commentIds: commentIdsOf(child),
           });
           cellParas?.push(index);
-        } else if (isW(child, 'tbl')) {
+        } else if (hasWTag(child, 'tbl')) {
           const tableIndex = this.tables.length;
           const table: DocxTable = { index: tableIndex, element: child, rows: [] };
           this.tables.push(table);
-          let rowIndex = 0;
-          for (const tr of children(child)) {
-            if (!isW(tr, 'tr')) continue;
-            const row: number[][] = [];
-            let cellIndex = 0;
-            for (const tc of children(tr)) {
-              if (!isW(tc, 'tc')) continue;
-              const paras: number[] = [];
-              walkBlocks(tc, { table: tableIndex, row: rowIndex, cell: cellIndex }, paras);
-              row.push(paras);
-              // python-docx numbers cells by GRID column: a cell spanning two
-              // columns occupies two indices, so the cell after it is
-              // `cell[2]`. The location grammar follows that, or a
-              // `match.location` written for the Python script would miss.
-              cellIndex += gridSpanOf(tc);
-            }
-            table.rows.push(row);
-            rowIndex += 1;
-          }
-        } else if (isW(child, 'sdt')) {
+          const rowIndexRef = { value: 0 };
+          walkTableRows(child, table, rowIndexRef, `table[${tableIndex}]`);
+        } else if (hasWTag(child, 'sdt')) {
           // A content control: its `w:sdtContent` holds ordinary blocks.
-          for (const c of children(child)) if (isW(c, 'sdtContent')) walkBlocks(c, inCell, cellParas);
+          walkSdtChildren(child, context, sdtContent => {
+            walkBlocks(sdtContent, inCell, cellParas, cellPRef);
+          });
+        } else if (hasWTag(child, 'customXml')) {
+          // A customXml wrapper around blocks (w:customXmlPr holds metadata).
+          walkBlocks(child, inCell, cellParas, cellPRef);
+        } else if (
+          child.namespaceURI === W_NS &&
+          (ignoredTags.has(child.localName ?? '') || child.localName === 'customXmlPr')
+        ) {
+          continue;
+        } else {
+          recordUnhandled(child, context);
         }
       }
     };

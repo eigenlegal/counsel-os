@@ -17,7 +17,7 @@ import {
   MatterLocality,
   type VaultManifest,
 } from '@counsel-os/contracts';
-import { extractDocument } from '@counsel-os/documents';
+import { extractDocument, extractDocxForVerification } from '@counsel-os/documents';
 import {
   actorRefFromVaultManifest,
   computeFactSha256,
@@ -108,6 +108,7 @@ export interface EvidenceCompletenessReport {
   ingestionIssues: IngestionIssue[];
   driftedEvidence: string[];
   tamperedDrafts: string[];
+  invalidNorms: string[];
   verifierPolicyPassed: boolean;
 }
 
@@ -332,6 +333,54 @@ export function scopeNormIdForMatter(rawNormId: string, matterId: string): strin
 }
 
 const SHA256_HEX_RE = /^[0-9a-f]{64}$/;
+const ISO_DATE_ONLY_RE = /^\d{4}-\d{2}-\d{2}$/;
+
+function parseNormBoundMs(raw: string, boundary: 'start' | 'end'): number | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  if (ISO_DATE_ONLY_RE.test(trimmed)) {
+    const suffix = boundary === 'start' ? 'T00:00:00.000Z' : 'T23:59:59.999Z';
+    const ms = Date.parse(`${trimmed}${suffix}`);
+    return Number.isFinite(ms) ? ms : null;
+  }
+  const ms = Date.parse(trimmed);
+  return Number.isFinite(ms) ? ms : null;
+}
+
+/**
+ * Checks whether a bound Norm is verified and currently effective at `now`.
+ * Returns `null` when valid, or an explanatory reason string blocking L3 auto-execution.
+ */
+function checkNormValidity(norm: Norm, now: Date): string | null {
+  if (norm.verificationStatus !== 'verified_live' && norm.verificationStatus !== 'verified_cached') {
+    return `verificationStatus is "${norm.verificationStatus}" (must be verified_live or verified_cached)`;
+  }
+  const nowMs = now.getTime();
+  let fromMs: number | null = null;
+  let toMs: number | null = null;
+  if (norm.effectiveFrom !== undefined && norm.effectiveFrom.trim() !== '') {
+    fromMs = parseNormBoundMs(norm.effectiveFrom, 'start');
+    if (fromMs === null) {
+      return `malformed effectiveFrom "${norm.effectiveFrom}"`;
+    }
+    if (nowMs < fromMs) {
+      return `not yet effective (effectiveFrom ${norm.effectiveFrom})`;
+    }
+  }
+  if (norm.effectiveTo !== undefined && norm.effectiveTo.trim() !== '') {
+    toMs = parseNormBoundMs(norm.effectiveTo, 'end');
+    if (toMs === null) {
+      return `malformed effectiveTo "${norm.effectiveTo}"`;
+    }
+    if (nowMs > toMs) {
+      return `expired (effectiveTo ${norm.effectiveTo})`;
+    }
+  }
+  if (fromMs !== null && toMs !== null && fromMs > toMs) {
+    return `invalid effective window (${norm.effectiveFrom} > ${norm.effectiveTo})`;
+  }
+  return null;
+}
 
 function computeNormSha256(norm: Norm): string {
   return createHash('sha256')
@@ -720,25 +769,89 @@ export function replayProcessEvents(events: readonly ProcessEvent[]): {
   return { status, completedStages: completed, currentStage, lastSeq };
 }
 
-function isSkippableMatterIngestPath(relPath: string, matterId: string): boolean {
-  const matterRoot = `matters/${matterId}`.toLowerCase();
+const PRODUCT_KERNEL_FILES = new Set([
+  'actors.json',
+  'facts.json',
+  'norms.json',
+  'positions.json',
+  'clocks.json',
+  'acts.json',
+  'judgments.json',
+  'actors.md',
+  'disengagements.md',
+]);
+
+const PARTNER_AUTHORITY_FILE_RE = /^partner-[a-z0-9._-]+-[0-9a-f]{12}\.json$/;
+
+function isProductWrittenMatterPath(
+  workspace: WorkspaceStore,
+  relPath: string,
+  matterId: string,
+  activeRunId?: string,
+): boolean {
+  const matterPrefix = `matters/${matterId}/`;
   const lower = relPath.toLowerCase();
-  if (lower === matterRoot) return false;
-  const prefix = `${matterRoot}/`;
-  if (!lower.startsWith(prefix)) return true;
-  const sub = lower.slice(prefix.length);
+  const lowerPrefix = matterPrefix.toLowerCase();
+  if (lower === `matters/${matterId}`.toLowerCase()) return false;
+  if (!lower.startsWith(lowerPrefix)) return true;
+
+  const sub = relPath.slice(matterPrefix.length);
+  const parts = sub.split('/');
+
+  // 1. Exact top-level product ledgers (case-sensitive filename check)
+  if (parts.length === 1 && (sub === 'provenance.json' || sub === 'obligations.json')) {
+    return true;
+  }
+
+  // 2. Exact product kernel collections (`matters/<id>/kernel/<collection>.json|md`)
+  if (parts.length === 2 && parts[0]!.toLowerCase() === 'kernel' && PRODUCT_KERNEL_FILES.has(parts[1]!)) {
+    return true;
+  }
+
+  // 3. Stored partner authority snapshots (`matters/<id>/authorities/partner-<slug>-<12hex>.json`)
+  //    Match directory segment case-insensitively because on macOS APFS a pre-existing `Authorities/`
+  //    folder receives product-written `partner-*.json` snapshots, while arbitrary files like
+  //    `Authorities/side-letter.md` NEVER match PARTNER_AUTHORITY_FILE_RE and are NOT skipped.
   if (
-    sub === 'provenance.json' ||
-    sub === 'obligations.json' ||
-    sub === 'kernel' ||
-    sub.startsWith('kernel/') ||
-    sub === 'processes' ||
-    sub.startsWith('processes/') ||
-    sub === 'authorities' ||
-    sub.startsWith('authorities/')
+    parts.length === 2 &&
+    parts[0]!.toLowerCase() === 'authorities' &&
+    PARTNER_AUTHORITY_FILE_RE.test(parts[1]!)
   ) {
     return true;
   }
+
+  // 4. Product-written compiled process run folders (`matters/<id>/processes/<runId>/...`)
+  //    Only skip entries inside a `<runId>/` folder that actually holds a valid product `run.json`
+  //    (matching its folder name or activeRunId). Arbitrary files like `Processes/side-letter.md`
+  //    are NEVER skipped.
+  if (parts.length >= 2 && parts[0]!.toLowerCase() === 'processes') {
+    const runFolderName = parts[1]!;
+    if (parts.length === 2) {
+      // Top-level entry directly under `processes/` (e.g. `Processes/side-letter.md` or a directory itself)
+      if (activeRunId && runFolderName === activeRunId) return true;
+      const runJsonCandidate = `${matterPrefix}${parts[0]}/${runFolderName}/run.json`;
+      try {
+        if (workspace.exists(runJsonCandidate)) {
+          const parsed = PersistedProcessRunFile.safeParse(JSON.parse(workspace.readText(runJsonCandidate)));
+          if (parsed.success && parsed.data.run.runId === runFolderName) return true;
+        }
+      } catch {
+        return false;
+      }
+      return false;
+    }
+    if (activeRunId && runFolderName === activeRunId) return true;
+    const runJsonPath = `${matterPrefix}${parts[0]}/${runFolderName}/run.json`;
+    try {
+      if (workspace.exists(runJsonPath)) {
+        const parsed = PersistedProcessRunFile.safeParse(JSON.parse(workspace.readText(runJsonPath)));
+        if (parsed.success && parsed.data.run.runId === runFolderName) return true;
+      }
+    } catch {
+      return false;
+    }
+  }
+
   return false;
 }
 
@@ -823,11 +936,18 @@ export class ProcessRunner {
     return ev;
   }
 
+  private resolveMatterId(matterId: string): string {
+    const parsed = KernelMatterId.parse(matterId);
+    const canonical = this.workspace.resolveCanonicalMatterId(parsed);
+    return KernelMatterId.parse(canonical);
+  }
+
   /** Loads a persisted event-sourced process run by `runId` (and optional `matterId`). */
   loadRun(runId: string, matterId?: string): PersistedProcessRunFile | null {
     const safeRunId = KernelEntityId.parse(runId);
     if (matterId) {
-      const p = processRunFilePath(matterId, safeRunId);
+      const canonicalMatterId = this.resolveMatterId(matterId);
+      const p = processRunFilePath(canonicalMatterId, safeRunId);
       if (!this.workspace.exists(p)) return null;
       return PersistedProcessRunFile.parse(JSON.parse(this.workspace.readText(p)));
     }
@@ -870,7 +990,7 @@ export class ProcessRunner {
     if (!this.workspace.exists('matters')) return [];
     const mattersToScan: string[] = [];
     if (filter.matterId) {
-      mattersToScan.push(KernelMatterId.parse(filter.matterId));
+      mattersToScan.push(this.resolveMatterId(filter.matterId));
     } else {
       for (const entry of this.workspace.list('matters')) {
         if (entry.kind === 'dir') {
@@ -974,14 +1094,13 @@ export class ProcessRunner {
     const matterDir = `matters/${run.matterId}`;
     if (this.workspace.exists(matterDir)) {
       const walked = this.workspace.walkFiles(matterDir, (badPath) => {
-        if (isSkippableMatterIngestPath(badPath, run.matterId)) return;
+        if (isProductWrittenMatterPath(this.workspace, badPath, run.matterId, run.runId)) return;
         if (!recordedIssuePaths.has(badPath)) {
           drifted.push(`entry_skipped:${badPath}`);
         }
       });
       for (const f of walked) {
-        if (isSkippableMatterIngestPath(f.path, run.matterId)) continue;
-        if (basename(f.path).startsWith('.')) continue;
+        if (isProductWrittenMatterPath(this.workspace, f.path, run.matterId, run.runId)) continue;
         try {
           const hash = this.workspace.version(f.path);
           if (hash) currentFiles.set(f.path, hash);
@@ -1104,17 +1223,32 @@ export class ProcessRunner {
     const ingestionIssues = [...(run.ingestionIssues ?? [])];
     const driftedEvidence = this.detectEvidenceDrift(run);
     const tamperedDrafts = this.verifyDraftArtifactIntegrity(run, targetActs);
-    const verifierPolicyPassed = run.verifierPolicyPassed === true;
+    const now = this.clockNow();
+    const invalidNorms: string[] = [];
+    for (const normId of run.normIds) {
+      const norm = this.kernel.getNorm(normId);
+      if (!norm) {
+        invalidNorms.push(`${normId}:missing`);
+        continue;
+      }
+      const reason = checkNormValidity(norm, now);
+      if (reason) {
+        invalidNorms.push(`${norm.citation}(${norm.id}):${reason}`);
+      }
+    }
+    const verifierPolicyPassed = run.verifierPolicyPassed === true && invalidNorms.length === 0;
     const complete =
       ingestionIssues.length === 0 &&
       driftedEvidence.length === 0 &&
       tamperedDrafts.length === 0 &&
+      invalidNorms.length === 0 &&
       verifierPolicyPassed;
     return {
       complete,
       ingestionIssues,
       driftedEvidence,
       tamperedDrafts,
+      invalidNorms,
       verifierPolicyPassed,
     };
   }
@@ -1122,6 +1256,7 @@ export class ProcessRunner {
   private async defaultIngestWorkspaceFacts(
     matterId: string,
     matterPolicy: MatterKernelPolicy,
+    activeRunId: string,
   ): Promise<{
     facts: UpsertFactInput[];
     sourceFileDigests: Record<string, string>;
@@ -1137,7 +1272,7 @@ export class ProcessRunner {
       return { facts, sourceFileDigests, issues, ingestedFilePrefixes };
     }
     const files = this.workspace.walkFiles(matterDir, (badPath, reason) => {
-      if (isSkippableMatterIngestPath(badPath, matterId)) return;
+      if (isProductWrittenMatterPath(this.workspace, badPath, matterId, activeRunId)) return;
       const badExt = extname(badPath).toLowerCase();
       const kind = /EACCES|EPERM|permission denied/i.test(reason) ? 'unreadable_file' : 'skipped_entry';
       issues.push(
@@ -1153,8 +1288,7 @@ export class ProcessRunner {
     const utf8Decoder = new TextDecoder('utf-8', { fatal: true });
 
     for (const f of files) {
-      if (isSkippableMatterIngestPath(f.path, matterId)) continue;
-      if (basename(f.path).startsWith('.')) continue;
+      if (isProductWrittenMatterPath(this.workspace, f.path, matterId, activeRunId)) continue;
 
       const ext = extname(f.path).toLowerCase();
       let rawBytes: Uint8Array;
@@ -1174,9 +1308,11 @@ export class ProcessRunner {
 
       // Hash the exact bytes being ingested (eliminates TOCTOU drift during async hooks).
       const rawByteLength = rawBytes.byteLength;
-      sourceFileDigests[f.path] = sha256Bytes(rawBytes);
+      const rawFileSha256 = sha256Bytes(rawBytes);
+      sourceFileDigests[f.path] = rawFileSha256;
 
       let text = '';
+      let extraFactData: Record<string, unknown> = {};
       if (INGESTABLE_TEXT_EXTS.has(ext)) {
         try {
           text = utf8Decoder.decode(rawBytes).trim();
@@ -1204,9 +1340,104 @@ export class ProcessRunner {
           );
           continue;
         }
-      } else if (INGESTABLE_DOC_EXTS.has(ext)) {
+      } else if (ext === '.docx') {
         try {
-          const extracted = await extractDocument(rawBytes.slice(), ext.slice(1));
+          const verified = await extractDocxForVerification(rawBytes.slice(), f.path);
+          const extracted = verified.document;
+          text = (verified.cleanText ?? '').trim();
+
+          if (verified.hasUnresolvedChanges) {
+            issues.push(
+              IngestionIssue.parse({
+                path: f.path,
+                kind: 'unresolved_changes',
+                message: `Word document contains ${verified.unresolvedChangeElementCount} unresolved tracked change element(s) (${verified.redlines.summary.changed_paragraphs} changed paragraph(s), ${verified.redlines.summary.inserted_fragments} insertion(s), ${verified.redlines.summary.deleted_fragments} deletion(s), ${verified.redlines.summary.non_body_insertions + verified.redlines.summary.non_body_deletions} non-body change(s)); manual Actor review required at L2 gate.`,
+                extension: ext,
+                byteLength: rawByteLength,
+              }),
+            );
+          }
+
+          if (verified.commentCount > 0) {
+            issues.push(
+              IngestionIssue.parse({
+                path: f.path,
+                kind: 'unresolved_comments',
+                message: `Word document contains ${verified.commentCount} review comment(s); comments are excluded from contract body text and require Actor review at L2 gate.`,
+                extension: ext,
+                byteLength: rawByteLength,
+              }),
+            );
+          }
+
+          if (extracted.textStatus === 'unavailable' || !text) {
+            const detail =
+              extracted.extraction.notes.join(' ').trim() ||
+              'Word document yielded zero readable body text in accept-all view.';
+            issues.push(
+              IngestionIssue.parse({
+                path: f.path,
+                kind: 'empty_file',
+                message: detail.slice(0, 600),
+                extension: ext,
+                byteLength: rawByteLength,
+              }),
+            );
+            continue;
+          }
+          if (extracted.textStatus === 'partial') {
+            const detail =
+              extracted.extraction.notes.join(' ').trim() ||
+              'Word document extraction was partial; some sections or containers could not be read.';
+            issues.push(
+              IngestionIssue.parse({
+                path: f.path,
+                kind: 'partial_extraction',
+                message: detail.slice(0, 600),
+                extension: ext,
+                byteLength: rawByteLength,
+              }),
+            );
+          }
+
+          extraFactData = {
+            docxView: 'accept_clean_no_comments',
+            hasUnresolvedChanges: verified.hasUnresolvedChanges,
+            unresolvedChangeElementCount: verified.unresolvedChangeElementCount,
+            commentCount: verified.commentCount,
+            ...(verified.redlines.changes.length > 0
+              ? {
+                  docxTrackedChanges: verified.redlines.changes.slice(0, 50).map(c => ({
+                    location: c.location,
+                    paragraphIndex: c.paragraph_index,
+                    kind: c.kind,
+                    inserted: c.inserted,
+                    deleted: c.deleted,
+                    authors: c.authors,
+                  })),
+                }
+              : {}),
+            ...(verified.redlines.comments.length > 0
+              ? {
+                  docxComments: verified.redlines.comments.slice(0, 50),
+                }
+              : {}),
+          };
+        } catch (err) {
+          issues.push(
+            IngestionIssue.parse({
+              path: f.path,
+              kind: 'unreadable_file',
+              message: `Document extraction failed: ${err instanceof Error ? err.message : String(err)}`,
+              extension: ext,
+              byteLength: rawByteLength,
+            }),
+          );
+          continue;
+        }
+      } else if (ext === '.pdf') {
+        try {
+          const extracted = await extractDocument(rawBytes.slice(), 'pdf');
           text = (extracted.body ?? '').trim();
           if (extracted.textStatus === 'unavailable' || !text) {
             const detail =
@@ -1297,6 +1528,7 @@ export class ProcessRunner {
         };
         const data = {
           sourcePath: f.path,
+          __sourceFileSha256: rawFileSha256,
           byteLength: rawByteLength,
           extension: ext,
           chunkIndex: i,
@@ -1305,6 +1537,7 @@ export class ProcessRunner {
           charStart: chunk.charStart,
           charEnd: chunk.charEnd,
           truncated,
+          ...extraFactData,
         };
         facts.push({
           id: factId,
@@ -1333,7 +1566,7 @@ export class ProcessRunner {
       throw new Error(`Unknown compiled process "${input.processId}".`);
     }
     const { pack, process: processDef } = resolved;
-    const matterId = KernelMatterId.parse(input.matterId);
+    const matterId = this.resolveMatterId(input.matterId);
     const runId = input.runId ? KernelEntityId.parse(input.runId) : `proc-${randomUUID().slice(0, 12)}`;
     const lockKey = `${this.workspace.root}:${runId}`;
 
@@ -1489,11 +1722,24 @@ export class ProcessRunner {
     matterPolicy: MatterKernelPolicy,
   ): Promise<void> {
     const existingFacts = this.kernel.listFacts({ matterId: run.matterId });
-    const discovered = await this.defaultIngestWorkspaceFacts(run.matterId, matterPolicy);
+    const discovered = await this.defaultIngestWorkspaceFacts(run.matterId, matterPolicy, run.runId);
     const freshDocFactIds = new Set(discovered.facts.map(f => f.id));
     const retiredFactIds: string[] = [];
     const activeExistingFacts: Fact[] = [];
+    const staleCustomFacts: Fact[] = [];
     const factMap = new Map<string, Fact>();
+
+    const lookupWorkspaceFileSha = (uri: string): string | null => {
+      try {
+        const normalized = this.workspace.resolveSafe(uri).normalized;
+        if (normalized in discovered.sourceFileDigests) {
+          return discovered.sourceFileDigests[normalized]!;
+        }
+        return this.workspace.exists(normalized) ? this.workspace.version(normalized) : null;
+      } catch {
+        return null;
+      }
+    };
 
     for (const f of existingFacts) {
       if (f.epistemicStatus === 'superseded') continue;
@@ -1511,18 +1757,21 @@ export class ProcessRunner {
       }
 
       if (f.sourceRef.kind === 'workspace_file') {
-        let sourceAvailable = false;
-        try {
-          sourceAvailable = this.workspace.exists(f.sourceRef.uri) && this.workspace.version(f.sourceRef.uri) !== null;
-        } catch {
-          sourceAvailable = false;
-        }
-        if (!sourceAvailable) {
+        const currentSha = lookupWorkspaceFileSha(f.sourceRef.uri);
+        if (!currentSha) {
           this.kernel.upsertFact({
             ...f,
             epistemicStatus: 'superseded',
           });
           retiredFactIds.push(f.id);
+          continue;
+        }
+        const recordedSha =
+          typeof f.data?.['__sourceFileSha256'] === 'string' ? f.data['__sourceFileSha256'] : null;
+        if (recordedSha !== null && recordedSha !== currentSha) {
+          // Source file content changed since this custom fact was emitted; hold out of active facts
+          // and retire unless the LawPack's ingestFacts hook re-emits it on the updated file.
+          staleCustomFacts.push(f);
           continue;
         }
       }
@@ -1543,15 +1792,63 @@ export class ProcessRunner {
         })
       : [];
 
+    const reEmittedCustomIds = new Set(custom.map(c => c.id).filter((id): id is string => typeof id === 'string'));
+    for (const stale of staleCustomFacts) {
+      if (!reEmittedCustomIds.has(stale.id)) {
+        this.kernel.upsertFact({
+          ...stale,
+          epistemicStatus: 'superseded',
+        });
+        retiredFactIds.push(stale.id);
+      }
+    }
+
     const ingestionIssues: IngestionIssue[] = [...discovered.issues];
     for (const item of [...discovered.facts, ...custom]) {
+      let enrichedData = item.data;
+      let recomputedSha = item.sha256;
+      if (item.sourceRef.kind === 'workspace_file') {
+        const currentSha = lookupWorkspaceFileSha(item.sourceRef.uri);
+        if (currentSha && item.data?.['__sourceFileSha256'] !== currentSha) {
+          enrichedData = { ...(item.data ?? {}), __sourceFileSha256: currentSha };
+          if (!item.sha256) {
+            recomputedSha = computeFactSha256({
+              content: item.content,
+              data: enrichedData,
+              sourceRef: item.sourceRef,
+            });
+          }
+        }
+      }
       const upserted = this.kernel.upsertFact({
         ...item,
+        ...(enrichedData !== undefined ? { data: enrichedData } : {}),
+        ...(recomputedSha ? { sha256: recomputedSha } : {}),
         matterId: run.matterId,
         privilegeTags: [...new Set([...(item.privilegeTags ?? []), ...matterPolicy.privilegeTags])],
         legalHold: Boolean(item.legalHold || matterPolicy.legalHold),
       });
       factMap.set(upserted.id, upserted);
+    }
+
+    // Stamp source file SHA-256 onto any manually pre-seeded workspace_file facts so future edits retire them too.
+    for (const existing of activeExistingFacts) {
+      if (existing.sourceRef.kind !== 'workspace_file') continue;
+      if (typeof existing.data?.['__sourceFileSha256'] === 'string') continue;
+      if (reEmittedCustomIds.has(existing.id)) continue;
+      const currentSha = lookupWorkspaceFileSha(existing.sourceRef.uri);
+      if (!currentSha) continue;
+      const enrichedData = { ...(existing.data ?? {}), __sourceFileSha256: currentSha };
+      const stamped = this.kernel.upsertFact({
+        ...existing,
+        data: enrichedData,
+        sha256: computeFactSha256({
+          content: existing.content,
+          data: enrichedData,
+          sourceRef: existing.sourceRef,
+        }),
+      });
+      factMap.set(stamped.id, stamped);
     }
 
     for (const item of custom) {
@@ -1568,9 +1865,11 @@ export class ProcessRunner {
 
     const facts = [...factMap.values()].sort((a, b) => a.id.localeCompare(b.id));
     const existingNorms = this.kernel.listNorms({ matterId: run.matterId });
+    const existingClocks = this.kernel.listClocks({ matterId: run.matterId });
 
-    // Evaluate LawPack clock rules deterministically on ingested facts
-    const clockIds = new Set<string>(run.clockIds);
+    // Evaluate LawPack clock rules deterministically on ingested facts and supersede stale clocks
+    const clockIds = new Set<string>();
+    const retiredClockIds: string[] = [];
     for (const ruleId of processDef.clockRuleIds) {
       const rule = pack.clockRules.find(r => r.id === ruleId);
       if (!rule) continue;
@@ -1581,6 +1880,7 @@ export class ProcessRunner {
         matterPolicy,
         now: this.clockNow(),
       });
+      const ruleProducedIds = new Set<string>();
       for (const clkInput of produced) {
         const rawGoverningNormId = clkInput.governingNormId ?? rule.governingNormId;
         let scopedGoverningNormId: string | undefined;
@@ -1597,8 +1897,30 @@ export class ProcessRunner {
           jurisdiction: clkInput.jurisdiction ?? rule.jurisdiction,
           consequenceSeverity: clkInput.consequenceSeverity ?? rule.consequenceSeverity,
           ...(scopedGoverningNormId ? { governingNormId: scopedGoverningNormId } : {}),
+          metadata: {
+            ...(clkInput.metadata ?? {}),
+            clockRuleId: rule.id,
+            lawPackId: pack.id,
+            processId: processDef.id,
+          },
         });
+        ruleProducedIds.add(clk.id);
         clockIds.add(clk.id);
+      }
+
+      // Supersede any previously active clock produced by this rule that was NOT produced in this run.
+      for (const prior of existingClocks) {
+        if (ruleProducedIds.has(prior.id)) continue;
+        if (prior.status !== 'open' && prior.status !== 'overdue' && prior.status !== 'due_soon') continue;
+        const producedByRule =
+          prior.metadata?.['clockRuleId'] === rule.id &&
+          prior.metadata?.['lawPackId'] === pack.id;
+        if (!producedByRule) continue;
+        this.kernel.upsertClock({
+          ...prior,
+          status: 'superseded',
+        });
+        retiredClockIds.push(prior.id);
       }
     }
 
@@ -1649,6 +1971,7 @@ export class ProcessRunner {
       ...(retiredFactIds.length > 0 ? { retiredFactIds } : {}),
       clockCount: run.clockIds.length,
       clockIds: run.clockIds,
+      ...(retiredClockIds.length > 0 ? { retiredClockIds } : {}),
       skippedFileCount: ingestionIssues.length,
       ...(ingestionIssues.length > 0 ? { ingestionIssues } : {}),
     });
@@ -1873,9 +2196,18 @@ export class ProcessRunner {
     const applicableOutcomes = outcomes.filter(o => o.status !== 'not_applicable');
     const unboundFactVerifierIds: string[] = [];
     const unboundNormVerifierIds: string[] = [];
+    const invalidNorms: Array<{ normId: string; citation: string; reason: string }> = [];
+    const now = this.clockNow();
 
-    // Require at least one applicable deterministic verifier for L3 auto-execution.
-    let verifierPolicyPassed = applicableOutcomes.length > 0;
+    for (const norm of norms) {
+      const reason = checkNormValidity(norm, now);
+      if (reason) {
+        invalidNorms.push({ normId: norm.id, citation: norm.citation, reason });
+      }
+    }
+
+    // Require at least one applicable deterministic verifier and all bound norms verified & currently effective for L3 auto-execution.
+    let verifierPolicyPassed = applicableOutcomes.length > 0 && invalidNorms.length === 0;
     for (const o of applicableOutcomes) {
       if (o.blocking && o.status === 'fail') {
         verifierPolicyPassed = false;
@@ -1916,6 +2248,7 @@ export class ProcessRunner {
       verifierPolicyPassed,
       ...(unboundFactVerifierIds.length > 0 ? { unboundFactVerifierIds } : {}),
       ...(unboundNormVerifierIds.length > 0 ? { unboundNormVerifierIds } : {}),
+      ...(invalidNorms.length > 0 ? { invalidNorms } : {}),
       positionIds,
     });
   }
@@ -2007,10 +2340,41 @@ export class ProcessRunner {
       },
     }));
 
-    const allRawFindings = [...rawFindings, ...ingestionFindings];
+    const nowDate = this.clockNow();
+    const normValidityFindings = [...normsById.values()]
+      .map(norm => ({ norm, reason: checkNormValidity(norm, nowDate) }))
+      .filter((entry): entry is { norm: Norm; reason: string } => entry.reason !== null)
+      .map((entry, idx) => ({
+        id: `finding:${run.runId}:norm-validity-${idx + 1}`,
+        verifierId: 'builtin:norm-validity',
+        verifierName: 'Bound Norm Verification & Currency Check',
+        title: `Norm Validity Gap: ${entry.norm.citation}`,
+        summary: `Bound norm "${entry.norm.citation}" (${entry.norm.id}) cannot clear L3 automation: ${entry.reason}.`,
+        status: 'fail' as const,
+        passed: false,
+        severity: 'high' as const,
+        blocking: true,
+        factIds: [] as string[],
+        normIds: [entry.norm.id],
+        clockIds: [] as string[],
+        positionId: undefined as string | undefined,
+        remediationActs: [] as ReturnType<typeof actToRemediationLink>[],
+        evidence: {
+          normId: entry.norm.id,
+          citation: entry.norm.citation,
+          verificationStatus: entry.norm.verificationStatus,
+          ...(entry.norm.effectiveFrom ? { effectiveFrom: entry.norm.effectiveFrom } : {}),
+          ...(entry.norm.effectiveTo ? { effectiveTo: entry.norm.effectiveTo } : {}),
+          reason: entry.reason,
+        },
+      }));
+
+    const allRawFindings = [...rawFindings, ...ingestionFindings, ...normValidityFindings];
 
     const matrixReadyToSign =
-      run.verifierPolicyPassed === true && (run.ingestionIssues?.length ?? 0) === 0;
+      run.verifierPolicyPassed === true &&
+      (run.ingestionIssues?.length ?? 0) === 0 &&
+      normValidityFindings.length === 0;
 
     const mdContent = renderProofGapMatrixMarkdown({
       runId: run.runId,
@@ -2356,6 +2720,9 @@ export class ProcessRunner {
       pauseReason = 'autonomy_ceiling_below_L3';
     } else if (!verifierPolicyPassed) {
       pauseReason = 'verifier_policy_failed';
+      if (evidence.invalidNorms.length > 0) {
+        pauseRationale = `Bound norm(s) failed verification or currency check (${evidence.invalidNorms.join(', ')}); L3 auto-execution blocked.`;
+      }
     } else if (matterPolicy.interactionMode !== 'working') {
       pauseReason = 'matter_interaction_mode';
     }
@@ -2516,7 +2883,8 @@ export class ProcessRunner {
       // always observe each other's latest gate decisions and act statuses.
       this.syncKernelSafely();
 
-      const loaded = this.loadRun(safeRunId, input.matterId);
+      const canonicalMatterId = input.matterId ? this.resolveMatterId(input.matterId) : undefined;
+      const loaded = this.loadRun(safeRunId, canonicalMatterId);
       if (!loaded) {
         throw new Error(`Process run "${input.runId}" not found.`);
       }

@@ -318,6 +318,7 @@ export interface UpsertClockInput {
   status?: ClockStatus;
   description?: string;
   sourceRef?: SourceRef;
+  metadata?: Record<string, unknown>;
 }
 
 export interface UpsertActInput {
@@ -1127,6 +1128,11 @@ export class KernelStore {
       status: input.status ?? existing?.status ?? 'open',
       ...(input.description ? { description: input.description } : {}),
       ...(input.sourceRef ? { sourceRef: input.sourceRef } : {}),
+      ...(input.metadata !== undefined
+        ? { metadata: input.metadata }
+        : existing?.metadata !== undefined
+          ? { metadata: existing.metadata }
+          : {}),
       createdAt: existing?.createdAt ?? now,
       updatedAt: now,
     });
