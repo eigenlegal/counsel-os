@@ -92,6 +92,9 @@ export function createCounselMcpServer(engine: CounselEngine, opts: CounselMcpOp
     activeMatterId: opts.matterId ?? null,
     threadId: opts.readOnly ? 'mcp-readonly' : ensureThreadId(),
     runId: 'mcp-session',
+    // External MCP tool calls are not persisted as thread events on the MCP session thread.
+    // Omit threadId from redline snapshots and fail closed on Review Slip provenance (P1-J).
+    untrackedThread: true,
   });
 
   for (const t of tools) {

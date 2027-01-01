@@ -8,7 +8,13 @@ import { buildDocx } from '@counsel-os/documents/testing';
 import { createDirectDriver, FakeDriver, type ProviderDriver, type TurnRequest } from '@counsel-os/providers';
 import { sha256Bytes, StateDb, WorkspaceStore } from '@counsel-os/storage';
 import { CounselEngine } from './engine';
-import { acknowledgeWordEditSnapshot, getRedlineSnapshot, recordGeneratedRedlineSnapshot } from './rounds';
+import {
+  acknowledgeWordEditSnapshot,
+  addCustomEvalCase,
+  analyzeSentDocDelta,
+  getRedlineSnapshot,
+  recordGeneratedRedlineSnapshot,
+} from './rounds';
 import {
   deleteEvalCase,
   EVAL_LAST_RUN_PATH,
@@ -105,6 +111,7 @@ describe('usage-derived evals', () => {
   ): UsageJudgment => {
     const base = workspace.exists(targetPath) ? workspace.readText(targetPath) : null;
     const thread = db.createThread({ ...(matterId ? { matterId } : {}) });
+    db.appendEvent(thread.id, 'user', { content: 'Propose a Practice update based on this review.' });
     const approval = db.createApproval({
       threadId: thread.id,
       kind: 'practice_update',
@@ -1198,5 +1205,251 @@ describe('usage-derived evals', () => {
     } finally {
       rmSync(legacyDir, { recursive: true, force: true });
     }
+  });
+
+  test('PRIVACY (P1-J): zero-event threads fail closed to local_only for Review Slips and legacy MCP redline snapshots', async () => {
+    addMatter('alpha');
+    const emptyThread = db.createThread({ matterId: 'alpha' });
+
+    // 1. Review Slip attached to a thread with zero events fails closed to local_only.
+    const approval = db.createApproval({
+      threadId: emptyThread.id,
+      kind: 'practice_update',
+      targetPath: 'practice/library/caps.md',
+      rationale: 'Unlogged session slip',
+      proposedContent: DRAFT,
+      expectedVersion: null,
+    });
+    db.decideApproval(approval.id, 'approve', workspace, { editedContent: FINAL });
+    const slipJudgment = judge({ proposalId: approval.id, matterId: 'alpha', taskClass: 'review_slip' });
+
+    // 2. Redline snapshot pointing to a thread with zero events (e.g. pre-fix MCP snapshot) fails closed.
+    const origPath = 'matters/alpha/originals/msa.docx';
+    const redlinePath = 'matters/alpha/msa-redline-empty-thread.docx';
+    const origBytes = buildDocx({
+      blocks: [{ runs: ['2. Liability Cap. Aggregate liability is capped at three (3) months of Fees under this Agreement.'] }],
+    });
+    workspace.writeBytesExclusive(origPath, origBytes);
+    const pkg = openDocx(origBytes);
+    applyRedlines(pkg, [{ current: 'three (3) months', proposed: 'nine (9) months' }], { track: true, defaultAuthor: 'Counsel OS' });
+    const aiBytes = pkg.save();
+    workspace.writeBytesExclusive(redlinePath, aiBytes);
+    recordGeneratedRedlineSnapshot(workspace, redlinePath, aiBytes, {
+      matterId: 'alpha',
+      basePath: origPath,
+      threadId: emptyThread.id,
+    });
+    const editedPkg = openDocx(aiBytes);
+    applyRedlines(editedPkg, [{ current: 'nine (9) months', proposed: 'twelve (12) months' }], { track: false, defaultAuthor: 'Jordan Lee' });
+    const editedBytes = editedPkg.save();
+    await Bun.write(workspace.resolveSafe(redlinePath).abs, editedBytes);
+    const redlineJudgment = judge({
+      id: `jdg:redline:empty:${sha256Bytes(editedBytes).slice(0, 16)}`,
+      proposalId: 'redline:empty',
+      matterId: 'alpha',
+      taskClass: 'redline',
+      outcome: 'edited',
+      artifactPath: redlinePath,
+    });
+
+    const delta = analyzeSentDocDelta({ workspace, db, lawyerFinalPath: redlinePath });
+    expect(delta.benchmarkLocality).toBe('local_only');
+    expect(delta.goldenEvalCase?.locality).toBe('local_only');
+
+    await sync({ judgmentIds: [slipJudgment.id, redlineJudgment.id] });
+    const cases = usageCases();
+    expect(cases).toHaveLength(2);
+    expect(cases.every(c => c.locality === 'local_only')).toBe(true);
+
+    const cloud = new SpyDriver('openai/gpt-5', 'cloud');
+    await bench([cloud]);
+    expect(cloud.recordedRequests).toHaveLength(0);
+  });
+
+  test('PRIVACY (P1-K): two-thread chained redline merges ancestor thread sources for both disengagement and golden custom cases', async () => {
+    const CANARY = 'SYNTHETIC-CHAIN-BETA-SUPERCAP';
+    const e2eRoot = mkdtempSync(join(tmpdir(), 'counsel-chain-e2e-'));
+    const steps: Array<{ toolCalls?: Array<{ id: string; name: string; input: Record<string, unknown> }>; finalText?: string }> = [];
+    const driver = new FakeDriver(steps, { id: 'openai/gpt-5', capabilities: { locality: 'cloud', auth: 'apikey' } });
+    const engine = new CounselEngine({ workspaceRoot: e2eRoot, drivers: [driver] });
+    try {
+      const ws = engine.workspace;
+      const alpha = engine.createMatter({ title: 'Alpha Chain', locality: 'standard' });
+      const beta = engine.createMatter({ title: 'Beta Chain', locality: 'standard' });
+      const orig = `matters/${alpha.id}/originals/msa.docx`;
+      const betaDoc = `matters/${beta.id}/originals/b.md`;
+      ws.writeBytesExclusive(
+        orig,
+        buildDocx({
+          blocks: [
+            { runs: ['2. Liability Cap. Capped at three (3) months of Fees.'] },
+            { runs: ['3. Payment. Invoices are due in thirty (30) days.'] },
+          ],
+        }),
+      );
+      ws.writeText(betaDoc, `Liability is capped at nine (9) months of Fees with the ${CANARY} supercap.`);
+
+      // Thread 1 in alpha reads beta and produces redline 1 containing beta's text.
+      steps.push({
+        toolCalls: [
+          { id: 'c1', name: 'document_read', input: { path: betaDoc } },
+          {
+            id: 'c2',
+            name: 'docx_apply_redlines',
+            input: {
+              original: orig,
+              items: [{ current: 'three (3) months of Fees', proposed: `nine (9) months of Fees with the ${CANARY} supercap` }],
+              track: true,
+              author: 'Counsel OS',
+            },
+          },
+        ],
+        finalText: 'Created first redline.',
+      });
+      const t1 = engine.createThread({ title: 'Round 1', matterId: alpha.id });
+      let out1 = '';
+      for await (const ev of engine.runTurn({ threadId: t1.id, message: 'Apply beta liability cap to alpha MSA.', task: 'redline' })) {
+        if (ev.type === 'tool_result') {
+          expect(ev.isError ?? false).toBe(false);
+          const out = (ev.output as { output?: string } | undefined)?.output;
+          if (out) out1 = out;
+        }
+      }
+      expect(out1).toBeTruthy();
+
+      // Thread 2 in alpha produces redline 2 on top of redline 1, changing only the payment clause.
+      steps.push({
+        toolCalls: [
+          {
+            id: 'd1',
+            name: 'docx_apply_redlines',
+            input: {
+              original: out1,
+              items: [{ current: 'thirty (30) days', proposed: 'forty-five (45) days' }],
+              track: true,
+              author: 'Counsel OS',
+            },
+          },
+        ],
+        finalText: 'Created second redline.',
+      });
+      const t2 = engine.createThread({ title: 'Round 2', matterId: alpha.id });
+      let out2 = '';
+      for await (const ev of engine.runTurn({ threadId: t2.id, message: 'Extend payment term to 45 days on redline 1.', task: 'redline' })) {
+        if (ev.type === 'tool_result') {
+          expect(ev.isError ?? false).toBe(false);
+          const out = (ev.output as { output?: string } | undefined)?.output;
+          if (out) out2 = out;
+        }
+      }
+      expect(out2).toBeTruthy();
+
+      // Lawyer edits beta's clause in redline 2.
+      const pkg = openDocx(ws.readBytes(out2));
+      applyRedlines(pkg, [{ current: 'nine (9) months', proposed: 'twelve (12) months' }], { track: false, defaultAuthor: 'Jordan Lee' });
+      const finalBytes = pkg.save();
+      await Bun.write(ws.resolveSafe(out2).abs, finalBytes);
+
+      // Verify golden custom case from analyzeSentDocDelta carries BOTH alpha and beta.
+      const delta = analyzeSentDocDelta({ workspace: ws, db: engine.db, lawyerFinalPath: out2 });
+      expect(delta.snapshotThreadIds).toEqual([t2.id, t1.id]);
+      expect(delta.sourceMatterIds.sort()).toEqual([alpha.id, beta.id].sort());
+      expect(delta.goldenEvalCase).not.toBeNull();
+      expect(delta.goldenEvalCase!.sourceMatterIds?.sort()).toEqual([alpha.id, beta.id].sort());
+      await addCustomEvalCase({ workspace: ws, db: engine.db, evalCase: delta.goldenEvalCase! });
+
+      // Verify disengagement case from syncUsageEvals also carries BOTH alpha and beta.
+      const j: UsageJudgment = {
+        id: `jdg:redline:chain:${sha256Bytes(finalBytes).slice(0, 16)}`,
+        proposalId: 'redline:chain',
+        matterId: alpha.id,
+        taskClass: 'redline',
+        outcome: 'edited',
+        artifactPath: out2,
+        createdAt: new Date().toISOString(),
+      };
+      const fakeK: UsageKernelSource = { listJudgments: () => [j], getJudgment: () => j, listActs: () => [] };
+      await syncUsageEvals({ workspace: ws, db: engine.db, kernel: fakeK });
+
+      const suite = loadEvalSuite(ws).suite!;
+      const disCase = suite.cases.find(c => c.source === 'disengagement')!;
+      const goldenCase = suite.cases.find(c => c.id === delta.goldenEvalCase!.id)!;
+      expect(disCase.sourceMatterIds?.sort()).toEqual([alpha.id, beta.id].sort());
+      expect(goldenCase.sourceMatterIds?.sort()).toEqual([alpha.id, beta.id].sort());
+
+      // Lock beta -> NEITHER the disengagement case NOR the golden custom case may leak to cloud.
+      engine.db.updateMatterPolicy(beta.id, { locality: 'local_only' });
+      const cloud = new SpyDriver('openai/gpt-5', 'cloud');
+      const report = await runEvalSuite({
+        suite: loadEvalSuite(ws).suite!,
+        drivers: [cloud],
+        workspace: ws,
+        db: engine.db,
+        caseIds: [disCase.id, goldenCase.id],
+      });
+      expect(cloud.recordedRequests).toHaveLength(0);
+      expect(cloud.sent()).not.toContain(CANARY);
+      expect(report.results.map(r => r.status)).toEqual(['skipped_privacy', 'skipped_privacy']);
+    } finally {
+      engine.close();
+      rmSync(e2eRoot, { recursive: true, force: true });
+    }
+  });
+
+  test('PRIVACY (P1-K): chained redline with untracked ancestor or cyclic snapshot manifest fails closed to local_only', async () => {
+    addMatter('alpha');
+    const orig = 'matters/alpha/originals/msa.docx';
+    const r1 = 'matters/alpha/msa-redline-1.docx';
+    const r2 = 'matters/alpha/msa-redline-2.docx';
+    const origBytes = buildDocx({
+      blocks: [
+        { runs: ['2. Liability Cap. Aggregate liability is capped at three (3) months of Fees under this Agreement.'] },
+        { runs: ['3. Payment. Invoices are due in thirty (30) days after receipt.'] },
+      ],
+    });
+    workspace.writeBytesExclusive(orig, origBytes);
+
+    const p1 = openDocx(origBytes);
+    applyRedlines(p1, [{ current: 'three (3) months', proposed: 'nine (9) months' }], { track: true, defaultAuthor: 'Counsel OS' });
+    const r1Bytes = p1.save();
+    workspace.writeBytesExclusive(r1, r1Bytes);
+    // Ancestor r1 has NO threadId (e.g. MCP or direct RPC redline).
+    recordGeneratedRedlineSnapshot(workspace, r1, r1Bytes, { matterId: 'alpha', basePath: orig });
+
+    const p2 = openDocx(r1Bytes);
+    applyRedlines(p2, [{ current: 'thirty (30) days', proposed: 'forty-five (45) days' }], { track: true, defaultAuthor: 'Counsel OS' });
+    const r2Bytes = p2.save();
+    workspace.writeBytesExclusive(r2, r2Bytes);
+    const t2 = db.createThread({ matterId: 'alpha' });
+    db.appendEvent(t2.id, 'user', { content: 'Revise payment term on r1.' });
+    recordGeneratedRedlineSnapshot(workspace, r2, r2Bytes, { matterId: 'alpha', basePath: r1, threadId: t2.id });
+
+    const finalPkg = openDocx(r2Bytes);
+    applyRedlines(finalPkg, [{ current: 'nine (9) months', proposed: 'twelve (12) months' }], { track: false, defaultAuthor: 'Jordan Lee' });
+    const finalBytes = finalPkg.save();
+    await Bun.write(workspace.resolveSafe(r2).abs, finalBytes);
+
+    // 1. Ancestor missing threadId -> both golden custom case and disengagement case fail closed to local_only.
+    const delta = analyzeSentDocDelta({ workspace, db, lawyerFinalPath: r2 });
+    expect(delta.benchmarkLocality).toBe('local_only');
+    expect(delta.goldenEvalCase?.locality).toBe('local_only');
+    const j = judge({
+      id: `jdg:redline:untracked-anc:${sha256Bytes(finalBytes).slice(0, 16)}`,
+      proposalId: 'redline:untracked-anc',
+      matterId: 'alpha',
+      taskClass: 'redline',
+      outcome: 'edited',
+      artifactPath: r2,
+    });
+    await sync({ judgmentIds: [j.id] });
+    expect(usageCases()[0]!.locality).toBe('local_only');
+
+    // 2. Cyclic snapshot manifest (r1.basePath = r2, r2.basePath = r1) -> terminates cleanly and fails closed.
+    const t1 = db.createThread({ matterId: 'alpha' });
+    db.appendEvent(t1.id, 'user', { content: 'Cycle thread 1.' });
+    recordGeneratedRedlineSnapshot(workspace, r1, r1Bytes, { matterId: 'alpha', basePath: r2, threadId: t1.id });
+    const cyclicDelta = analyzeSentDocDelta({ workspace, db, lawyerFinalPath: r2 });
+    expect(cyclicDelta.benchmarkLocality).toBe('local_only');
+    expect(cyclicDelta.goldenEvalCase?.locality).toBe('local_only');
   });
 });

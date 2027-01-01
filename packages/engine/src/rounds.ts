@@ -171,11 +171,13 @@ export function recordGeneratedRedlineSnapshot(
   if (!existsSync(absSnap)) {
     writeFileSync(absSnap, bytes, { mode: 0o600 });
   }
+  const normalizedBasePath = opts.basePath ? workspace.resolveSafe(opts.basePath).normalized : null;
+  const normalizedThreadId = opts.threadId?.trim() || null;
   const entry: DraftSnapshotEntry = {
     path: normalized,
     matterId: opts.matterId,
-    basePath: opts.basePath ?? null,
-    ...(opts.threadId ? { threadId: opts.threadId } : {}),
+    basePath: normalizedBasePath,
+    ...(normalizedThreadId ? { threadId: normalizedThreadId } : {}),
     originalSha256: sha,
     dismissedSha256: null,
     snapshotFile,
@@ -558,6 +560,8 @@ export interface SentDocLearningReport {
   sourceMatterIds: string[];
   sourcePaths?: string[];
   snapshotThreadId?: string | null;
+  /** All thread IDs along the redline snapshot ancestry chain (leaf first, deduplicated). */
+  snapshotThreadIds?: string[];
   locality: MatterLocality;
   /**
    * Fail-closed locality for benchmark cases and Review Slip provenance derived from this report.
@@ -622,6 +626,126 @@ function extractDistinctiveTerms(text: string): string[] {
  * - C2: Blocks proposing `practice.md` updates when the source locality is stricter than `practice.md`,
  *   and strips client names / matter titles from generic Practice suggestions.
  */
+interface SnapshotChainInfo {
+  threadIds: string[];
+  paths: string[];
+  matterIds: string[];
+  /**
+   * True when provenance along the redline chain is incomplete: starting doc has no snapshot,
+   * any ancestor snapshot lacks a `threadId`, a cycle exists, or a `basePath` is invalid.
+   */
+  incomplete: boolean;
+}
+
+function findSnapshotEntry(manifest: SnapshotManifest, normalizedPath: string): DraftSnapshotEntry | null {
+  const direct = manifest.entries[normalizedPath];
+  if (direct) return direct;
+  const folded = normalizedPath.normalize('NFKC').toLowerCase();
+  for (const entry of Object.values(manifest.entries)) {
+    if (entry.path.normalize('NFKC').toLowerCase() === folded) return entry;
+  }
+  return null;
+}
+
+/**
+ * Walks a redline snapshot's `basePath` chain back to its root document (with a cycle guard),
+ * collecting every ancestor snapshot's `threadId`, paths, and `matterId` (P1-K).
+ * Any link missing a `threadId`, any cycle, or any unparseable `basePath` marks the chain
+ * incomplete so downstream benchmark cases fail closed to `local_only`.
+ */
+function collectSnapshotChain(
+  workspace: WorkspaceStore,
+  manifest: SnapshotManifest,
+  startPath: string,
+  extraBasePath?: string | null,
+): SnapshotChainInfo {
+  const threadIds: string[] = [];
+  const seenThreads = new Set<string>();
+  const paths = new Set<string>();
+  const matterIds = new Set<string>();
+  const allVisited = new Set<string>();
+  let incomplete = false;
+
+  const walkFrom = (rawPath: string, requireEntry: boolean): void => {
+    let curPath: string;
+    try {
+      curPath = workspace.resolveSafe(rawPath).normalized;
+    } catch {
+      incomplete = true;
+      return;
+    }
+    paths.add(curPath);
+    const chainVisited = new Set<string>();
+    let isFirst = true;
+    while (true) {
+      const key = curPath.normalize('NFKC').toLowerCase();
+      if (chainVisited.has(key)) {
+        // Cycle in snapshot manifest -> fail closed.
+        incomplete = true;
+        return;
+      }
+      if (allVisited.has(key)) {
+        return;
+      }
+      const entry = findSnapshotEntry(manifest, curPath);
+      if (!entry) {
+        if (isFirst && requireEntry) incomplete = true;
+        return;
+      }
+      chainVisited.add(key);
+      allVisited.add(key);
+      isFirst = false;
+      paths.add(entry.path);
+      if (entry.matterId) {
+        try {
+          matterIds.add(assertCanonicalMatterId(workspace, entry.matterId));
+        } catch {
+          incomplete = true;
+        }
+      }
+      const tid = entry.threadId?.trim() || '';
+      if (!tid) {
+        incomplete = true;
+      } else if (!seenThreads.has(tid)) {
+        seenThreads.add(tid);
+        threadIds.push(tid);
+      }
+      if (!entry.basePath) return;
+      try {
+        curPath = workspace.resolveSafe(entry.basePath).normalized;
+      } catch {
+        incomplete = true;
+        return;
+      }
+      paths.add(curPath);
+    }
+  };
+
+  walkFrom(startPath, true);
+  if (extraBasePath) {
+    let normExtra: string | null = null;
+    try {
+      normExtra = workspace.resolveSafe(extraBasePath).normalized;
+    } catch {
+      incomplete = true;
+    }
+    if (normExtra) {
+      paths.add(normExtra);
+      const extraKey = normExtra.normalize('NFKC').toLowerCase();
+      if (!allVisited.has(extraKey)) {
+        walkFrom(normExtra, false);
+      }
+    }
+  }
+
+  return {
+    threadIds,
+    paths: [...paths],
+    matterIds: [...matterIds],
+    incomplete,
+  };
+}
+
 export function analyzeSentDocDelta(opts: {
   workspace: WorkspaceStore;
   db: StateDb;
@@ -643,24 +767,19 @@ export function analyzeSentDocDelta(opts: {
   let aiBytes: Uint8Array | null = null;
   let aiLabel = '';
   let resolvedBasePath: string | null = opts.basePath ? workspace.resolveSafe(opts.basePath).normalized : null;
-  let snapshotThreadId: string | null = null;
 
   if (aiNorm) {
     aiBytes = workspace.readBytes(aiNorm);
     aiLabel = basename(aiNorm);
     const aiSnap = getRedlineSnapshot(workspace, aiNorm);
-    if (aiSnap) {
-      snapshotThreadId = aiSnap.entry.threadId ?? null;
-      if (!resolvedBasePath && aiSnap.entry.basePath) {
-        resolvedBasePath = workspace.resolveSafe(aiSnap.entry.basePath).normalized;
-      }
+    if (aiSnap && !resolvedBasePath && aiSnap.entry.basePath) {
+      resolvedBasePath = workspace.resolveSafe(aiSnap.entry.basePath).normalized;
     }
   } else {
     const snap = getRedlineSnapshot(workspace, finalNorm);
     if (snap) {
       aiBytes = snap.bytes;
       aiLabel = `${basename(finalNorm)} (AI draft snapshot)`;
-      snapshotThreadId = snap.entry.threadId ?? null;
       if (!resolvedBasePath && snap.entry.basePath) {
         resolvedBasePath = workspace.resolveSafe(snap.entry.basePath).normalized;
       }
@@ -673,9 +792,23 @@ export function analyzeSentDocDelta(opts: {
     );
   }
 
+  // P1-K: Walk the entire snapshot chain (redline -> ancestor redline -> ... -> original) so
+  // chained redlines inherit every ancestor thread's source matters/files and fail closed on untracked links.
+  const manifest = loadSnapshotManifest(workspace);
+  const chain = collectSnapshotChain(workspace, manifest, aiNorm ?? finalNorm, resolvedBasePath);
+  const snapshotThreadIds = chain.threadIds;
+  const snapshotThreadId = snapshotThreadIds[0] ?? null;
+
   // C3: Derive source matter IDs from ALL involved file paths — never trust caller-supplied matterId alone!
-  const involvedPaths = [finalNorm, ...(aiNorm ? [aiNorm] : []), ...(resolvedBasePath ? [resolvedBasePath] : [])];
-  const sourceMatterSet = new Set<string>();
+  const involvedPaths = [
+    ...new Set([
+      finalNorm,
+      ...(aiNorm ? [aiNorm] : []),
+      ...(resolvedBasePath ? [resolvedBasePath] : []),
+      ...chain.paths,
+    ]),
+  ];
+  const sourceMatterSet = new Set<string>(chain.matterIds);
   const sourcePathSet = new Set<string>();
   for (const p of involvedPaths) {
     const info = workspace.classifyPath(p);
@@ -694,12 +827,12 @@ export function analyzeSentDocDelta(opts: {
 
   // Compute strictest live locality across ALL source matters (fail closed to local_only if no source matter!)
   let strictest: MatterLocality = sourceMatterIds.length === 0 ? 'local_only' : wsLocality;
-  if (snapshotThreadId) {
+  if (snapshotThreadIds.length > 0) {
     const threadSources = resolveCaseSources({
       db,
       workspace,
       wsLocality,
-      threadId: snapshotThreadId,
+      threadIds: snapshotThreadIds,
       requireThread: true,
       matterIds: sourceMatterIds,
       paths: involvedPaths,
@@ -716,10 +849,11 @@ export function analyzeSentDocDelta(opts: {
   for (const p of sourcePaths) {
     strictest = stricterLocality(strictest, resolveSourcePathLocality(workspace, db, p, wsLocality));
   }
-  // Without a snapshot threadId (older snapshots, direct RPC/UI redlines, or un-tracked aiDraftPath),
-  // we cannot prove which other matters or dossiers contributed -> benchmark cases fail closed to local_only,
-  // while `locality` / `canProposePracticeUpdate` stays based on the known files.
-  const benchmarkLocality: MatterLocality = snapshotThreadId ? strictest : 'local_only';
+  // Without complete thread provenance across the entire snapshot chain (older snapshots, MCP redlines,
+  // direct RPC/UI redlines, un-tracked aiDraftPath, or cyclic/corrupt chain), we cannot prove which other
+  // matters or dossiers contributed -> benchmark cases fail closed to local_only, while `locality` /
+  // `canProposePracticeUpdate` stays based on the known files.
+  const benchmarkLocality: MatterLocality = !chain.incomplete && snapshotThreadIds.length > 0 ? strictest : 'local_only';
 
   // C2: Never allow a stricter-locality matter to propose edits into a weaker-locality `practice/practice.md`!
   const practiceLocality = resolvePracticeLocality(workspace, wsLocality);
@@ -848,6 +982,7 @@ export function analyzeSentDocDelta(opts: {
     sourceMatterIds,
     ...(sourcePaths.length > 0 ? { sourcePaths } : {}),
     snapshotThreadId,
+    ...(snapshotThreadIds.length > 0 ? { snapshotThreadIds } : {}),
     locality: strictest,
     benchmarkLocality,
     canProposePracticeUpdate,

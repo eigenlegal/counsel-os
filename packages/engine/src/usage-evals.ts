@@ -434,8 +434,10 @@ function readCorrection(
       db,
       workspace,
       wsLocality,
-      threadId: report.snapshotThreadId ?? null,
-      // Older snapshots or UI/RPC redlines without a thread record cannot prove no other matter was read -> fail closed.
+      ...(report.snapshotThreadIds && report.snapshotThreadIds.length > 0
+        ? { threadIds: report.snapshotThreadIds }
+        : { threadId: report.snapshotThreadId ?? null }),
+      // Older snapshots, MCP redlines, or UI/RPC redlines without complete thread records fail closed.
       requireThread: true,
       matterIds: [...report.sourceMatterIds, ...judgmentMatters],
       paths: [judgment.artifactPath, ...(report.basePath ? [report.basePath] : []), ...(report.sourcePaths ?? [])],
