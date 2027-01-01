@@ -10,6 +10,7 @@ import { loadEvalSuite, resolvePracticeLocality } from './evals';
 import {
   addUploadedDocxToSession,
   addWorkspaceDocxToSession,
+  buildPlaybookLibraryMarkdown,
   cleanupExpiredPlaybookImports,
   cleanupPlaybookImportForApproval,
   createPlaybookImportSession,
@@ -616,6 +617,123 @@ describe('playbook import from past .docx redlines', () => {
     });
     expect(bulletMerged).not.toContain('New York only.');
     expect(bulletMerged).toContain('## Standard Positions & Deal-Breakers\n\n### Governing Law');
+  });
+
+  test('mergePositionsIntoPracticeMarkdown and buildPlaybookLibraryMarkdown preserve strictest policy when existing frontmatter has duplicate privacy keys', () => {
+    const mergedDupLocality = mergePositionsIntoPracticeMarkdown({
+      existingMarkdown: [
+        '---',
+        "title: Globex's Playbook",
+        'locality: local_only',
+        'locality: standard',
+        '---',
+        '',
+        '# Your Practice',
+        '',
+      ].join('\n'),
+      candidates: [],
+    });
+    expect(mergedDupLocality).toContain('locality: local_only');
+    expect(mergedDupLocality).toContain('stays_local: true');
+    expect(mergedDupLocality).not.toContain('locality: standard');
+
+    const mergedDupStaysLocal = mergePositionsIntoPracticeMarkdown({
+      existingMarkdown: [
+        '---',
+        "title: Globex's Playbook",
+        'stays_local: true',
+        'stays_local: false',
+        'interaction_mode: advisory',
+        'interaction_mode: working',
+        '---',
+        '',
+        '# Your Practice',
+        '',
+      ].join('\n'),
+      candidates: [],
+    });
+    expect(mergedDupStaysLocal).toContain('locality: local_only');
+    expect(mergedDupStaysLocal).toContain('stays_local: true');
+    expect(mergedDupStaysLocal).toContain('interaction_mode: advisory');
+    expect(mergedDupStaysLocal).not.toContain('stays_local: false');
+    expect(mergedDupStaysLocal).not.toContain('interaction_mode: working');
+
+    const mergedDupEnterprise = mergePositionsIntoPracticeMarkdown({
+      existingMarkdown: [
+        '---',
+        'locality: enterprise_only',
+        'locality: standard',
+        '---',
+        '',
+        '# Your Practice',
+        '',
+      ].join('\n'),
+      candidates: [],
+    });
+    expect(mergedDupEnterprise).toContain('locality: enterprise_only');
+    expect(mergedDupEnterprise).not.toContain('locality: standard');
+
+    const libraryMerged = buildPlaybookLibraryMarkdown({
+      title: 'Commercial Playbook',
+      candidates: [],
+      staysLocal: false,
+      existingMarkdown: [
+        '---',
+        "title: Globex's Library",
+        'locality: local_only',
+        'locality: standard',
+        'interaction_mode: advisory',
+        'interaction_mode: working',
+        '---',
+        '',
+        '# Commercial Playbook',
+        '',
+      ].join('\n'),
+    });
+    expect(libraryMerged).toContain('locality: local_only');
+    expect(libraryMerged).toContain('stays_local: true');
+    expect(libraryMerged).toContain('interaction_mode: advisory');
+    expect(libraryMerged).not.toContain('locality: standard');
+    expect(libraryMerged).not.toContain('interaction_mode: working');
+  });
+
+  test('createPlaybookImportSlip does not downgrade practice.md when existing frontmatter has duplicate locality keys', async () => {
+    engine.workspace.writeText(
+      'practice/practice.md',
+      [
+        '---',
+        "title: Globex's Practice",
+        'locality: local_only',
+        'locality: standard',
+        '---',
+        '',
+        '# Your Practice',
+        '',
+      ].join('\n'),
+    );
+    const session = createPlaybookImportSession({ workspace: engine.workspace, db: engine.db });
+    loadSampleRedlinesIntoSession({ workspace: engine.workspace, db: engine.db, sessionId: session.sessionId });
+    const slip = await createPlaybookImportSlip({
+      workspace: engine.workspace,
+      db: engine.db,
+      sessionId: session.sessionId,
+      targetMode: 'practice',
+      localityResolution: 'standard',
+      candidates: [
+        {
+          id: 'c1',
+          topic: 'limitation_of_liability',
+          title: 'Limitation of Liability',
+          action: 'add',
+          green: '12-month fee cap.',
+          yellow: '18-month fee cap.',
+          red: 'Uncapped.',
+        },
+      ],
+    });
+    expect(slip.approval.proposedContent).toContain('locality: local_only');
+    expect(slip.approval.proposedContent).toContain('stays_local: true');
+    expect(slip.approval.proposedContent).not.toContain('locality: standard');
   });
 
   test('F2, F3, F4, F5 regressions: voice-note leak gate, safe discard mid-run, author attribution enforcement, and library merge', async () => {

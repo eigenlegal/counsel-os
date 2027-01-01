@@ -564,6 +564,16 @@ describe('@counsel-os/kernel — 8 Universal Primitives, Disengagement Ledger & 
     expect(policy.legalHold).toBe(true);
   });
 
+  test('matterPolicy bridge enforces strictest locality and records warnings for duplicate privacy keys', () => {
+    workspace.writeText(
+      'matters/dup-matter/matter.md',
+      '---\ntitle: Dup Matter\nlocality: local_only\nlocality: standard\n---\n# Dup Matter\n',
+    );
+    const policy = kernel.matterPolicy('dup-matter');
+    expect(policy.locality).toBe('local_only');
+    expect(policy.policyWarnings.join(' ')).toContain('Duplicate locality');
+  });
+
   test('tracks malformedFiles during syncFromWorkspace and clears them once repaired', () => {
     workspace.writeText('kernel/judgments.json', '{ bad json');
     const report = kernel.syncFromWorkspace();

@@ -21,8 +21,10 @@ import {
 import {
   StateDb,
   WorkspaceStore,
+  parseDocumentPrivacyPolicy,
   parseFrontmatter,
   stricterLocality,
+  stricterMode,
   sweepDocket,
   withoutPolicyKeys,
   type DocketReport,
@@ -41,9 +43,9 @@ import {
   LOCALITY_RANK,
   counterpartyDossierPath,
   localityLabel,
-  resolveCounterpartyLocality,
+  resolveCounterpartyPolicy,
   resolveMatterPolicyLive,
-  resolvePracticePathLocality,
+  resolvePracticePathPolicy,
 } from './locality';
 
 export interface EngineNotification {
@@ -100,19 +102,20 @@ interface ActiveRunEntry {
   matterId: string | null;
 }
 
-/** Updates (or inserts) YAML frontmatter keys in a matter markdown file cleanly. */
+/** Updates (or inserts) YAML frontmatter keys in a matter markdown file cleanly without losing stricter policy keys. */
 function upsertMatterFrontmatter(
   text: string,
   updates: Record<string, string>,
 ): string {
   const { frontmatter, body } = parseFrontmatter(text);
-  const kept = withoutPolicyKeys(
-    frontmatter,
-    ...(updates['locality'] ? (['locality', 'stays_local'] as const) : []),
-    ...(updates['interaction_mode'] ? (['interaction_mode'] as const) : []),
-  );
+  const existingPolicy = parseDocumentPrivacyPolicy(text);
+  const kept = withoutPolicyKeys(frontmatter, 'locality', 'stays_local', 'interaction_mode');
+  const effectiveLocality = updates['locality'] ?? existingPolicy.locality;
+  const effectiveMode = updates['interaction_mode'] ?? existingPolicy.interactionMode;
   const merged: Record<string, unknown> = { ...kept, ...updates };
-  if (updates['locality'] === 'local_only') merged['stays_local'] = true;
+  if (effectiveLocality) merged['locality'] = effectiveLocality;
+  if (effectiveLocality === 'local_only') merged['stays_local'] = true;
+  if (effectiveMode) merged['interaction_mode'] = effectiveMode;
   const yaml = Bun.YAML.stringify(merged).trimEnd();
   return `---\n${yaml}\n---\n${body.startsWith('\n') ? body : `\n${body}`}`;
 }
@@ -290,28 +293,41 @@ export class CounselEngine {
     const existingText = this.workspace.exists(matterMdPath)
       ? this.workspace.readText(matterMdPath)
       : `# ${updated.title}\n`;
+    const diskPolicy = parseDocumentPrivacyPolicy(existingText);
+    // If the caller did not explicitly change locality or interactionMode (e.g. only updated stage),
+    // preserve any stricter on-disk policy (including duplicate keys) rather than overwriting with stale DB state.
+    const nextLocality = patch.locality
+      ? updated.locality
+      : stricterLocality(updated.locality, diskPolicy.locality ?? 'standard');
+    const nextMode = patch.interactionMode
+      ? updated.interactionMode
+      : stricterMode(updated.interactionMode, diskPolicy.interactionMode ?? 'working');
+    const finalRecord =
+      nextLocality !== updated.locality || nextMode !== updated.interactionMode
+        ? this.db.updateMatterPolicy(matterId, { locality: nextLocality, interactionMode: nextMode })
+        : updated;
     const nextText = upsertMatterFrontmatter(existingText, {
-      title: updated.title,
-      stage: updated.stage,
-      locality: updated.locality,
-      interaction_mode: updated.interactionMode,
+      title: finalRecord.title,
+      stage: finalRecord.stage,
+      locality: finalRecord.locality,
+      interaction_mode: finalRecord.interactionMode,
     });
     this.workspace.writeText(matterMdPath, nextText);
 
     // Abort in-flight runs on this matter when policy tightens (M4).
     const tightened =
-      (patch.locality && patch.locality !== before.locality) ||
-      (patch.interactionMode && patch.interactionMode !== before.interactionMode);
+      (finalRecord.locality !== before.locality) ||
+      (finalRecord.interactionMode !== before.interactionMode);
     if (tightened) {
       for (const entry of this.activeRuns.values()) {
         if (entry.matterId === matterId) {
-          entry.ac.abort(new Error(`matter policy updated to ${updated.locality} / ${updated.interactionMode}`));
+          entry.ac.abort(new Error(`matter policy updated to ${finalRecord.locality} / ${finalRecord.interactionMode}`));
         }
       }
     }
 
-    this.emit('matter.updated', updated);
-    return updated;
+    this.emit('matter.updated', finalRecord);
+    return finalRecord;
   }
 
   docket(windowDays = 60): DocketReport {
@@ -489,15 +505,31 @@ export class CounselEngine {
 
       const history = this.buildTurnMessages(thread.id, input.images, routed.driver);
 
+      const emittedWarnings = new Set<string>();
+      const recordWarning = (message: string): RunEvent | null => {
+        if (emittedWarnings.has(message)) return null;
+        emittedWarnings.add(message);
+        const ev: RunEvent = { type: 'warning', message };
+        this.db.appendRunEvent(thread.id, runId, ev);
+        this.emit('run.event', { threadId: thread.id, runId, event: ev });
+        return ev;
+      };
+
       // Enforce practice/practice.md frontmatter locality before loading into the system prompt (F1).
-      const practiceLoc = resolvePracticePathLocality(
+      const practicePolicy = resolvePracticePathPolicy(
         this.workspace,
         'practice/practice.md',
         this.workspaceLocality,
       );
+      const practiceLoc = practicePolicy.locality;
       const practiceAllowedForDriver = isProviderAllowedByLocality(routed.driver, practiceLoc);
       let practiceText: string | null = null;
       const extraSections: Array<{ heading: string; body: string }> = [];
+
+      for (const message of practicePolicy.warnings) {
+        const ev = recordWarning(message);
+        if (ev) yield { ...ev, runId };
+      }
 
       if (practiceAllowedForDriver) {
         if (this.workspace.exists('practice/practice.md')) {
@@ -513,25 +545,20 @@ export class CounselEngine {
         }
       } else if (this.workspace.exists('practice/practice.md')) {
         const locLabel = practiceLoc === 'local_only' ? 'Local Only' : 'Enterprise Cloud Only';
-        const warningEv: RunEvent = {
-          type: 'warning',
-          message: `Your Practice (practice/practice.md) is marked ${locLabel} and was omitted from this ${routed.driver.capabilities.locality} turn. Switch to a ${practiceLoc === 'local_only' ? 'local' : 'local or enterprise'} model to apply your Practice standards (once loaded, this thread stays ${locLabel}).`,
-        };
-        this.db.appendRunEvent(thread.id, runId, warningEv);
-        this.emit('run.event', { threadId: thread.id, runId, event: warningEv });
-        yield { ...warningEv, runId };
+        const ev = recordWarning(
+          `Your Practice (practice/practice.md) is marked ${locLabel} and was omitted from this ${routed.driver.capabilities.locality} turn. Switch to a ${practiceLoc === 'local_only' ? 'local' : 'local or enterprise'} model to apply your Practice standards (once loaded, this thread stays ${locLabel}).`,
+        );
+        if (ev) yield { ...ev, runId };
         extraSections.push({
           heading: 'Your Practice (Withheld for Privacy)',
           body: `\`practice/practice.md\` is marked \`${practiceLoc}\` and was intentionally omitted from this ${routed.driver.capabilities.locality} model turn. Do not claim to have read Your Practice; tell the lawyer they can switch to a ${practiceLoc === 'local_only' ? 'local' : 'local or enterprise'} model to apply their Practice standards.`,
         });
       }
 
-      // A policy value that is not valid fails closed. Tell the lawyer, so the lock has a visible cause (H3).
+      // A policy value that is not valid, duplicated, or conflicting fails closed. Tell the lawyer (H3).
       for (const message of policy.warnings ?? []) {
-        const ev: RunEvent = { type: 'warning', message };
-        this.db.appendRunEvent(thread.id, runId, ev);
-        this.emit('run.event', { threadId: thread.id, runId, event: ev });
-        yield { ...ev, runId };
+        const ev = recordWarning(message);
+        if (ev) yield { ...ev, runId };
       }
 
       let matterText: string | null = null;
@@ -544,7 +571,12 @@ export class CounselEngine {
           const cpPath = counterpartyDossierPath(matter.counterparty);
           if (this.workspace.exists(cpPath)) {
             // A dossier can hold facts from a stricter matter with the same counterparty (H2).
-            const cpLoc = resolveCounterpartyLocality(this.workspace, this.db, cpPath, this.workspaceLocality);
+            const cpPolicy = resolveCounterpartyPolicy(this.workspace, this.db, cpPath, this.workspaceLocality);
+            const cpLoc = cpPolicy.locality;
+            for (const message of cpPolicy.warnings) {
+              const ev = recordWarning(message);
+              if (ev) yield { ...ev, runId };
+            }
             if (isProviderAllowedByLocality(routed.driver, cpLoc)) {
               counterpartyText = this.workspace.readText(cpPath);
               const tightenedLoc = stricterLocality(effectivePolicy.locality, cpLoc);
@@ -554,13 +586,10 @@ export class CounselEngine {
               }
             } else {
               const allowedModel = cpLoc === 'local_only' ? 'local' : 'local or enterprise';
-              const ev: RunEvent = {
-                type: 'warning',
-                message: `The counterparty file (${cpPath}) is ${localityLabel(cpLoc)} and was omitted from this ${routed.driver.capabilities.locality} turn. Switch to a ${allowedModel} model to use it (once loaded, this thread stays ${localityLabel(cpLoc)}).`,
-              };
-              this.db.appendRunEvent(thread.id, runId, ev);
-              this.emit('run.event', { threadId: thread.id, runId, event: ev });
-              yield { ...ev, runId };
+              const ev = recordWarning(
+                `The counterparty file (${cpPath}) is ${localityLabel(cpLoc)} and was omitted from this ${routed.driver.capabilities.locality} turn. Switch to a ${allowedModel} model to use it (once loaded, this thread stays ${localityLabel(cpLoc)}).`,
+              );
+              if (ev) yield { ...ev, runId };
               extraSections.push({
                 heading: 'Counterparty File (Withheld for Privacy)',
                 body: `The dossier for this counterparty is \`${cpLoc}\` and was intentionally omitted from this ${routed.driver.capabilities.locality} model turn. Do not claim to have read it, and do not say that no dossier exists. Tell the lawyer to switch to a ${allowedModel} model to use it.`,
@@ -601,6 +630,8 @@ export class CounselEngine {
           this.emit('ledger.updated', info);
         },
         onWarning: message => {
+          if (emittedWarnings.has(message)) return;
+          emittedWarnings.add(message);
           synthesizedEvents.push({ type: 'warning', message });
         },
         onLocalityTightened: newLocality => {

@@ -310,7 +310,8 @@ describe('CLI <-> Daemon Compiled Process parity (`counsel-os run` & `counsel-os
           `matters/${matter.id}/matter.md`,
           matterMd
             .replace(/interaction_mode:\s*\S+/, 'interaction_mode: working')
-            .replace(/locality:\s*\S+/, 'locality: standard'),
+            .replace(/locality:\s*\S+/, 'locality: standard')
+            .replace(/^stays_local:.*\r?\n?/m, ''),
         );
 
         // 1. Daemon pauses because StateDb interaction_mode=supervised wins over relaxed matter.md
