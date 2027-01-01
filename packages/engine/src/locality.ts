@@ -288,3 +288,27 @@ export function resolveCounterpartyLocality(
 ): MatterLocality {
   return resolveCounterpartyPolicy(workspace, db, relPath, workspaceLocality).locality;
 }
+
+/**
+ * Resolves the live locality of one source file referenced by a benchmark case.
+ * A deleted or renamed practice/counterparty file, or any path outside known folders,
+ * fails closed to `local_only`, just as a deleted matter does.
+ */
+export function resolveSourcePathLocality(
+  workspace: WorkspaceStore,
+  db: StateDb,
+  path: string,
+  wsLocality: MatterLocality,
+): MatterLocality {
+  try {
+    const { normalized } = workspace.resolveSafe(path);
+    const { kind, matterId } = workspace.classifyPath(normalized);
+    if (kind === 'matter' && matterId) return resolveMatterPolicyLive(db, workspace, matterId, wsLocality).locality;
+    if (!workspace.exists(normalized)) return 'local_only';
+    if (kind === 'practice') return resolvePracticePathLocality(workspace, normalized, wsLocality);
+    if (kind === 'counterparty') return resolveCounterpartyLocality(workspace, db, normalized, wsLocality);
+  } catch {
+    /* fail closed below */
+  }
+  return 'local_only';
+}

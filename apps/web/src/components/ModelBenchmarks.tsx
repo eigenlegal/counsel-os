@@ -2,17 +2,43 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Check,
   CheckCircle2,
+  Cloud,
+  Lock,
   Play,
+  Plus,
   RefreshCw,
   Shield,
   Sparkles,
   Square,
+  Trash2,
+  X,
   XCircle,
 } from 'lucide-react';
-import type { EvalCaseRunResult, EvalRunReport, EvalSuite } from '@counsel-os/contracts';
+import type {
+  EvalCase,
+  EvalCaseRunResult,
+  EvalRunReport,
+  EvalRunTarget,
+  EvalSettings,
+  EvalSuite,
+  LiveModelsResult,
+  RpcMethod,
+} from '@counsel-os/contracts';
 import type { CounselClient } from '../client';
 import { MarkdownContent } from './RichText';
-import { Badge, Button, Card, Disclosure } from './ui/primitives';
+import { Badge, Button, Card, ConfirmDialog, Disclosure, SelectField, Switch } from './ui/primitives';
+import {
+  addTarget,
+  CASE_FILTERS,
+  connectedIdOf,
+  filterCases,
+  privacyBadge,
+  targetKeyOf,
+  sharedCaseScores,
+  topTargetKeys,
+  caseGroup,
+  type CaseFilter,
+} from './benchmarkView';
 
 export interface BenchmarkProviderItem {
   id: string;
@@ -60,6 +86,14 @@ export function ModelBenchmarks({
   const [practiceOutdated, setPracticeOutdated] = useState(false);
   const [report, setReport] = useState<EvalRunReport | null>(null);
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
+  /** Models that are not connected providers. They use the endpoint and key of a connected one. */
+  const [extraTargets, setExtraTargets] = useState<EvalRunTarget[]>([]);
+  const [settings, setSettings] = useState<EvalSettings | null>(null);
+  const [filter, setFilter] = useState<CaseFilter>('all');
+  const [pendingDelete, setPendingDelete] = useState<EvalCase | null>(null);
+  const [modelSource, setModelSource] = useState('');
+  const [modelDraft, setModelDraft] = useState('');
+  const [liveModels, setLiveModels] = useState<Record<string, LiveModelsResult>>({});
   const [loading, setLoading] = useState(true);
   const [generating, setGenerating] = useState(false);
   const [activeRunId, setActiveRunId] = useState<string | null>(null);
@@ -80,10 +114,10 @@ export function ModelBenchmarks({
     return map;
   }, [providers]);
 
-  const labelForProvider = (providerId: string, fallbackLocality: string): string => {
-    const live = providerCapsById.get(providerId);
+  const labelForTarget = (t: { providerId: string; modelId?: string }, fallbackLocality: string): string => {
+    const live = providerCapsById.get(t.providerId);
     return friendlyLabel({
-      id: providerId,
+      id: connectedIdOf(t),
       locality: live?.locality ?? fallbackLocality,
       capabilities: live?.capabilities,
     });
@@ -95,7 +129,29 @@ export function ModelBenchmarks({
       if (valid.length > 0) return valid;
       return providers.map(p => p.id);
     });
+    setExtraTargets(prev =>
+      prev.filter(t => providers.some(p => p.id === t.providerId) && !providers.some(p => p.id === connectedIdOf(t))),
+    );
+    setModelSource(prev => (providers.some(p => p.id === prev) ? prev : (providers[0]?.id ?? '')));
   }, [providers]);
+
+  // Load the model list of the selected connection one time.
+  useEffect(() => {
+    const source = providers.find(p => p.id === modelSource);
+    if (!source || liveModels[modelSource]) return;
+    let cancelled = false;
+    client
+      .call<LiveModelsResult>('providers.listModels', { vendor: source.vendor, fromProviderId: source.id })
+      .then(res => {
+        if (!cancelled) setLiveModels(prev => ({ ...prev, [source.id]: res }));
+      })
+      .catch(() => {
+        /* the user can still type a model id */
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [client, modelSource, providers]);
 
   useEffect(() => {
     let cancelled = false;
@@ -122,11 +178,12 @@ export function ModelBenchmarks({
       setError(null);
       try {
         const [suiteRes, lastRes] = await Promise.all([
-          client.call<{ suite: EvalSuite; practiceOutdated: boolean }>('evals.suite'),
+          client.call<{ suite: EvalSuite; practiceOutdated: boolean; settings: EvalSettings }>('evals.suite'),
           client.call<{ report: EvalRunReport | null; activeRunId: string | null }>('evals.lastRun'),
         ]);
         if (cancelled) return;
         setSuite(suiteRes.suite);
+        setSettings(suiteRes.settings);
         setPracticeOutdated(suiteRes.practiceOutdated);
         setReport(lastRes.report);
         if (lastRes.activeRunId && !finishedRunsRef.current.has(lastRes.activeRunId)) {
@@ -149,10 +206,10 @@ export function ModelBenchmarks({
 
     const off = client.onNotification(notif => {
       if (notif.event === 'eval.suite.updated') {
-        const payload = notif.payload as { suite?: EvalSuite };
+        const payload = notif.payload as { suite?: EvalSuite; practiceOutdated?: boolean };
         if (payload?.suite) {
           setSuite(payload.suite);
-          setPracticeOutdated(false);
+          setPracticeOutdated(payload.practiceOutdated ?? false);
         }
       } else if (notif.event === 'eval.progress') {
         const p = notif.payload as {
@@ -171,7 +228,7 @@ export function ModelBenchmarks({
         setProgress({
           completed: p.completedSteps,
           total: p.totalSteps,
-          latestLabel: p.latest ? `${p.latest.providerId} · ${p.latest.caseTitle}` : undefined,
+          latestLabel: p.latest ? `${connectedIdOf(p.latest)} · ${p.latest.caseTitle}` : undefined,
         });
       } else if (notif.event === 'eval.finished') {
         const p = notif.payload as { report?: EvalRunReport; runId?: string; error?: string };
@@ -202,35 +259,19 @@ export function ModelBenchmarks({
   }, [client]);
 
   const sourceCounts = useMemo(() => {
-    const counts = { builtin: 0, practice: 0, counterparty: 0, model: 0 };
+    const counts = { builtin: 0, practice: 0, counterparty: 0, model: 0, usage: 0 };
     for (const c of suite?.cases ?? []) {
       if (c.source === 'builtin') counts.builtin += 1;
       else if (c.source === 'practice') counts.practice += 1;
       else if (c.source === 'counterparty') counts.counterparty += 1;
-      else counts.model += 1;
+      else if (c.source === 'model_generated') counts.model += 1;
+      else counts.usage += 1;
     }
     return counts;
   }, [suite]);
 
-  // Rank fairly: award Top Score to ALL tied leaders that have >= 1 completed case
-  // and evaluated at least as many cases as any other comparable provider (H5, L5).
-  const topProviderIds = useMemo(() => {
-    const winners = new Set<string>();
-    if (!report || report.summaries.length <= 1) return winners;
-    const eligible = report.summaries.filter(s => s.overallScore !== null && s.completedCases > 0);
-    if (eligible.length === 0) return winners;
-    const maxAttempted = Math.max(...eligible.map(s => s.completedCases + s.failedCases));
-    const comparable = eligible.filter(s => s.completedCases + s.failedCases === maxAttempted);
-    if (comparable.length === 0) return winners;
-    const maxScore = Math.max(...comparable.map(s => s.overallScore ?? -1));
-    if (maxScore <= 0) return winners;
-    for (const s of comparable) {
-      if (Math.abs((s.overallScore ?? 0) - maxScore) < 1e-6) {
-        winners.add(s.providerId);
-      }
-    }
-    return winners;
-  }, [report]);
+  const shared = useMemo(() => sharedCaseScores(report?.results ?? []), [report]);
+  const topKeys = useMemo(() => topTargetKeys(report?.summaries ?? [], shared), [report, shared]);
 
   // Dynamic task columns present in this report (keeps core order + supports extra tasks — L6)
   const taskColumns = useMemo(() => {
@@ -290,13 +331,95 @@ export function ModelBenchmarks({
     }
   }
 
+  /** Runs a suite change and shows its result. */
+  async function changeSuite(method: RpcMethod, params: Record<string, unknown>, done?: string) {
+    setError(null);
+    setNotice(null);
+    try {
+      const res = await client.call<{ suite: EvalSuite }>(method, params);
+      setSuite(res.suite);
+      if (done) setNotice(done);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  async function handleSyncFromUsage() {
+    setGenerating(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const res = await client.call<{
+        suite: EvalSuite;
+        practiceOutdated: boolean;
+        added: number;
+        skippedNoEvidence: number;
+      }>('evals.syncFromUsage');
+      setSuite(res.suite);
+      setPracticeOutdated(res.practiceOutdated);
+      const added =
+        res.added > 0
+          ? `Added ${res.added} ${res.added === 1 ? 'case' : 'cases'} from your work.`
+          : 'No new cases. The suite already has your recent work.';
+      const skipped =
+        res.skippedNoEvidence > 0
+          ? ` ${res.skippedNoEvidence} ${res.skippedNoEvidence === 1 ? 'correction has' : 'corrections have'} no usable before and after text, so no case was made.`
+          : '';
+      setNotice(added + skipped);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setGenerating(false);
+    }
+  }
+
+  async function handleRestoreDeleted() {
+    setError(null);
+    setNotice(null);
+    try {
+      const res = await client.call<{ suite: EvalSuite; restoredCount?: number }>('evals.generate', {
+        restoreDeleted: true,
+      });
+      setSuite(res.suite);
+      const count = res.restoredCount ?? 0;
+      setNotice(
+        count > 0
+          ? `Restored ${count} deleted ${count === 1 ? 'case' : 'cases'}.`
+          : 'No deleted cases were available to restore.',
+      );
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  async function handleAutoCapture(autoCapture: boolean) {
+    setError(null);
+    try {
+      const res = await client.call<{ settings: EvalSettings }>('evals.settings', { autoCapture });
+      setSettings(res.settings);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  function handleAddModel() {
+    const next = { providerId: modelSource, modelId: modelDraft };
+    const connected = providers.find(p => p.id === connectedIdOf({ ...next, modelId: modelDraft.trim() }));
+    if (connected) {
+      setSelectedIds(prev => (prev.includes(connected.id) ? prev : [...prev, connected.id]));
+    } else {
+      setExtraTargets(prev => addTarget(prev, next));
+    }
+    setModelDraft('');
+  }
+
   async function handleRunBenchmark() {
-    if (selectedIds.length === 0) return;
+    if (targetCount === 0) return;
     setError(null);
     setNotice(null);
     try {
       const res = await client.call<{ runId: string; totalSteps: number }>('evals.run', {
-        providerIds: selectedIds,
+        targets: [...selectedIds.map(providerId => ({ providerId })), ...extraTargets],
       });
       if (!finishedRunsRef.current.has(res.runId)) {
         setActiveRunId(res.runId);
@@ -325,12 +448,21 @@ export function ModelBenchmarks({
     }
   }
 
-  async function handleSetDefault(providerId: string) {
+  async function handleSetDefault(target: EvalRunTarget) {
+    const providerId = connectedIdOf(target);
     setSwitchingId(providerId);
     setError(null);
     try {
-      await client.call('providers.setDefault', { id: providerId });
-      setNotice(`Switched default AI model to ${labelForProvider(providerId, 'cloud')}.`);
+      if (providers.some(p => p.id === providerId)) {
+        await client.call('providers.setDefault', { id: providerId });
+      } else {
+        await client.call('providers.configure', {
+          id: providerId,
+          fromProviderId: target.providerId,
+          makeDefault: true,
+        });
+      }
+      setNotice(`Switched default AI model to ${labelForTarget({ providerId }, 'cloud')}.`);
       try {
         await onDefaultChanged(providerId);
       } catch {
@@ -346,6 +478,9 @@ export function ModelBenchmarks({
   function toggleProviderSelection(id: string) {
     setSelectedIds(prev => (prev.includes(id) ? prev.filter(x => x !== id) : [...prev, id]));
   }
+
+  const targetCount = selectedIds.length + extraTargets.length;
+  const visibleCases = filterCases(suite?.cases ?? [], filter);
 
   if (loading) {
     return <div className="muted">Loading your legal benchmark suite…</div>;
@@ -374,6 +509,7 @@ export function ModelBenchmarks({
               <strong>
                 {sourceCounts.builtin} core legal {sourceCounts.builtin === 1 ? 'case' : 'cases'}
               </strong>
+              {sourceCounts.usage > 0 ? ` · ${sourceCounts.usage} from your usage` : ''}
               {sourceCounts.practice > 0
                 ? ` · ${sourceCounts.practice} ${sourceCounts.practice === 1 ? 'rule' : 'rules'} from Your Practice`
                 : ''}
@@ -387,6 +523,15 @@ export function ModelBenchmarks({
             </div>
           </div>
           <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+            <Button
+              size="sm"
+              variant="primary"
+              disabled={generating || Boolean(activeRunId)}
+              onClick={() => void handleSyncFromUsage()}
+            >
+              <RefreshCw size={13} />
+              Refresh from Usage
+            </Button>
             <Button
               size="sm"
               variant="secondary"
@@ -410,16 +555,65 @@ export function ModelBenchmarks({
           </div>
         </div>
 
+        {settings && (
+          <label className="eval-setting" htmlFor="eval-auto-capture">
+            <Switch
+              id="eval-auto-capture"
+              aria-label="Save benchmark cases from my work"
+              checked={settings.autoCapture}
+              onCheckedChange={next => void handleAutoCapture(next)}
+            />
+            <span>
+              <strong>Save benchmark cases from my work</strong>
+              <span className="muted">
+                {' '}
+                — your edits, rejections, and completed tasks become private test cases on this computer.
+              </span>
+            </span>
+          </label>
+        )}
+
         {suite && suite.cases.length > 0 && (
           <Disclosure
             title={`Inspect all ${suite.cases.length} test cases & grading rubrics`}
             subtitle="Every score comes from transparent, inspectable checks — never an opaque rating"
           >
             <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-              {suite.cases.map(c => (
+              <div className="eval-filters" role="group" aria-label="Filter cases by source">
+                {CASE_FILTERS.map(f => (
+                  <Button
+                    key={f.id}
+                    size="sm"
+                    variant={filter === f.id ? 'primary' : 'secondary'}
+                    aria-pressed={filter === f.id}
+                    onClick={() => setFilter(f.id)}
+                  >
+                    {f.label} ({filterCases(suite.cases, f.id).length})
+                  </Button>
+                ))}
+                {(suite.dismissedIds?.length ?? 0) > 0 && (
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    disabled={Boolean(activeRunId)}
+                    onClick={() => void handleRestoreDeleted()}
+                  >
+                    Restore deleted cases
+                  </Button>
+                )}
+              </div>
+              {visibleCases.length === 0 && (
+                <div className="muted">
+                  {filter === 'usage'
+                    ? 'No cases from your usage yet. Edit or reject an AI draft, or complete a review, and a case appears here.'
+                    : 'No cases from this source.'}
+                </div>
+              )}
+              {visibleCases.map(c => (
                 <div
                   key={c.id}
                   style={{
+                    opacity: c.enabled ? 1 : 0.6,
                     padding: '10px 12px',
                     background: 'var(--surface)',
                     border: '1px solid var(--border)',
@@ -432,13 +626,31 @@ export function ModelBenchmarks({
                   <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
                     <strong style={{ fontSize: 13.5 }}>{c.title}</strong>
                     <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
+                      {caseGroup(c) === 'usage' && <Badge tone="local">From Your Usage</Badge>}
                       <Badge tone="neutral">{c.task}</Badge>
                       <Badge tone={c.source === 'practice' ? 'local' : 'neutral'}>{c.sourceLabel}</Badge>
-                      {c.locality !== 'standard' && (
-                        <Badge tone={c.locality === 'local_only' ? 'local' : 'enterprise'}>
-                          {c.locality === 'local_only' ? 'Local Only' : 'Enterprise'}
-                        </Badge>
+                      {c.capturedAt && (
+                        <span className="muted">{new Date(c.capturedAt).toLocaleDateString()}</span>
                       )}
+                      <Badge tone={privacyBadge(c.locality).tone}>
+                        {c.locality === 'standard' ? <Cloud size={11} /> : <Lock size={11} />}{' '}
+                        {privacyBadge(c.locality).label}
+                      </Badge>
+                      <Switch
+                        aria-label={`Include "${c.title}" in benchmarks`}
+                        checked={c.enabled}
+                        disabled={Boolean(activeRunId)}
+                        onCheckedChange={enabled => void changeSuite('evals.updateCase', { caseId: c.id, enabled })}
+                      />
+                      <button
+                        type="button"
+                        className="ui-icon-btn"
+                        aria-label={`Delete "${c.title}"`}
+                        disabled={Boolean(activeRunId)}
+                        onClick={() => setPendingDelete(c)}
+                      >
+                        <Trash2 size={14} />
+                      </button>
                     </div>
                   </div>
                   <div className="muted">{c.prompt}</div>
@@ -483,11 +695,10 @@ export function ModelBenchmarks({
             <Button
               size="sm"
               variant="primary"
-              disabled={selectedIds.length === 0 || providers.length === 0}
+              disabled={targetCount === 0 || providers.length === 0}
               onClick={() => void handleRunBenchmark()}
             >
-              <Play size={12} /> Run Benchmark ({selectedIds.length}{' '}
-              {selectedIds.length === 1 ? 'model' : 'models'})
+              <Play size={12} /> Run Benchmark ({targetCount} {targetCount === 1 ? 'model' : 'models'})
             </Button>
           )}
         </div>
@@ -528,20 +739,71 @@ export function ModelBenchmarks({
                 </label>
               );
             })}
+            {extraTargets.map(t => (
+              <span key={targetKeyOf(t)} className="eval-extra-target">
+                <span>{labelForTarget(t, 'cloud')}</span>
+                <button
+                  type="button"
+                  className="ui-icon-btn"
+                  aria-label={`Remove ${t.modelId} from the comparison`}
+                  disabled={Boolean(activeRunId)}
+                  onClick={() => setExtraTargets(prev => prev.filter(x => x !== t))}
+                >
+                  <X size={12} />
+                </button>
+              </span>
+            ))}
           </div>
+        )}
+
+        {providers.length > 0 && (
+          <form
+            className="eval-add-model"
+            onSubmit={e => {
+              e.preventDefault();
+              handleAddModel();
+            }}
+          >
+            <span className="muted">Add a model from</span>
+            <SelectField
+              aria-label="Connection for the added model"
+              value={modelSource}
+              onValueChange={setModelSource}
+              options={providers.map(p => ({ value: p.id, label: friendlyLabel(p) }))}
+            />
+            <input
+              type="text"
+              className="eval-model-input"
+              aria-label="Model id"
+              placeholder="Model id"
+              list="eval-model-options"
+              value={modelDraft}
+              onChange={e => setModelDraft(e.target.value)}
+            />
+            <datalist id="eval-model-options">
+              {(liveModels[modelSource]?.models ?? []).map(m => (
+                <option key={m.id} value={m.id}>
+                  {m.label}
+                </option>
+              ))}
+            </datalist>
+            <Button size="sm" variant="secondary" type="submit" disabled={!modelDraft.trim() || Boolean(activeRunId)}>
+              <Plus size={13} /> Add Model
+            </Button>
+          </form>
         )}
 
         {providers.length === 1 && (
           <div className="muted">
-            Tip: Connect a second model (for example, a cloud model alongside local Ollama) in{' '}
-            <strong>Models &amp; Setup</strong> to compare quality, speed, and cost side-by-side.
+            Tip: Add a second model above, or connect another provider (for example, local Ollama) in{' '}
+            <strong>Models &amp; Setup</strong>, to compare quality, speed, and cost side-by-side.
           </div>
         )}
 
         <div className="muted" style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
           <Shield size={13} style={{ color: 'var(--forest)', flexShrink: 0 }} />
           <span>
-            Privacy boundary enforced automatically: any Local Only case (including counterparties linked to Local Only matters) is skipped on cloud models.
+            Privacy boundary enforced automatically: the matter&apos;s current privacy setting is checked before each test. Any Local Only case is skipped on cloud models.
           </span>
         </div>
 
@@ -575,6 +837,12 @@ export function ModelBenchmarks({
                 Last run {new Date(report.finishedAt ?? report.startedAt).toLocaleString()} ·{' '}
                 {report.completedSteps} of {report.totalSteps} test runs
               </div>
+              {shared?.partial && (
+                <div className="muted" style={{ marginTop: 2 }}>
+                  Some models did not run every case. Top Score uses the {shared.cases}{' '}
+                  {shared.cases === 1 ? 'case' : 'cases'} that all models ran.
+                </div>
+              )}
             </div>
             <Badge tone={report.status === 'completed' ? 'local' : 'warning'}>
               {report.status === 'completed' ? 'Completed' : report.status}
@@ -587,32 +855,34 @@ export function ModelBenchmarks({
                 <tr>
                   <th>Model</th>
                   <th>Overall</th>
+                  <th title="Cases from your edits, rejections, and completed work">Your Usage</th>
+                  <th title="Cases from your edits and rejections only">Your Corrections</th>
+                  <th>Median Speed</th>
+                  <th>Total Cost</th>
+                  <th>Privacy Skips</th>
                   {taskColumns.map(t => (
                     <th key={t}>{t.charAt(0).toUpperCase() + t.slice(1)}</th>
                   ))}
-                  <th>Speed &amp; Cost</th>
                   <th style={{ textAlign: 'right' }}>Action</th>
                 </tr>
               </thead>
               <tbody>
                 {report.summaries.map(row => {
-                  const isDefault = row.providerId === defaultProviderId;
-                  const isTop = topProviderIds.has(row.providerId);
+                  const connectedId = connectedIdOf(row);
+                  const isDefault = connectedId === defaultProviderId;
+                  const isTop = topKeys.has(targetKeyOf(row));
                   const isConnected = providers.some(p => p.id === row.providerId);
                   const attempted = row.completedCases + row.failedCases;
                   return (
-                    <tr key={row.providerId}>
+                    <tr key={targetKeyOf(row)}>
                       <td>
                         <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
-                          <strong>{labelForProvider(row.providerId, row.locality)}</strong>
+                          <strong>{labelForTarget(row, row.locality)}</strong>
                           {isTop && <Badge tone="local">Top Score</Badge>}
                           {row.failedCases > 0 && (
                             <Badge tone="danger">
                               {row.failedCases}/{attempted} failed
                             </Badge>
-                          )}
-                          {row.skippedPrivacyCases > 0 && (
-                            <Badge tone="neutral">{row.skippedPrivacyCases} privacy-skipped</Badge>
                           )}
                         </div>
                       </td>
@@ -628,13 +898,20 @@ export function ModelBenchmarks({
                             </div>
                           )}
                         </div>
+                        {shared?.partial && shared.scores.has(targetKeyOf(row)) && (
+                          <div className="muted" style={{ whiteSpace: 'nowrap' }}>
+                            {pct(shared.scores.get(targetKeyOf(row))!)} on shared cases
+                          </div>
+                        )}
                       </td>
+                      <td>{pct(row.usageScore ?? null)}</td>
+                      <td>{pct(row.disengagementScore ?? null)}</td>
+                      <td>{formatDuration(row.medianMs)}</td>
+                      <td>{formatCost(row.totalCostUsd, row.locality)}</td>
+                      <td>{row.skippedPrivacyCases}</td>
                       {taskColumns.map(t => (
                         <td key={t}>{pct(row.byTask[t]?.meanScore ?? null)}</td>
                       ))}
-                      <td>
-                        {formatDuration(row.medianMs)} · {formatCost(row.totalCostUsd, row.locality)}
-                      </td>
                       <td style={{ textAlign: 'right' }}>
                         {isDefault ? (
                           <span className="muted" style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
@@ -644,10 +921,10 @@ export function ModelBenchmarks({
                           <Button
                             size="sm"
                             variant={isTop ? 'primary' : 'secondary'}
-                            disabled={switchingId === row.providerId}
-                            onClick={() => void handleSetDefault(row.providerId)}
+                            disabled={switchingId === connectedId}
+                            onClick={() => void handleSetDefault(row)}
                           >
-                            {switchingId === row.providerId ? 'Switching…' : 'Set Default'}
+                            {switchingId === connectedId ? 'Switching…' : 'Set Default'}
                           </Button>
                         ) : (
                           <span className="muted">Not connected</span>
@@ -666,7 +943,7 @@ export function ModelBenchmarks({
               <strong style={{ fontSize: 13.5 }}>Per-Case Grading Breakdown</strong>
               {resultsByCase.map(group => {
                 const summaryLine = group.rows
-                  .map(r => `${r.providerId.split('/').pop()}: ${r.status === 'completed' ? pct(r.score) : r.status}`)
+                  .map(r => `${connectedIdOf(r).split('/').pop()}: ${r.status === 'completed' ? pct(r.score) : r.status}`)
                   .join(' · ');
                 return (
                   <Disclosure
@@ -676,12 +953,12 @@ export function ModelBenchmarks({
                   >
                     <div className="eval-case-grid">
                       {group.rows.map(r => (
-                        <div key={`${group.caseId}-${r.providerId}`} className="eval-case-col">
+                        <div key={`${group.caseId}-${targetKeyOf(r)}`} className="eval-case-col">
                           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
                             <strong style={{ fontSize: 13 }}>
-                              {labelForProvider(
-                                r.providerId,
-                                report.summaries.find(s => s.providerId === r.providerId)?.locality ?? 'cloud',
+                              {labelForTarget(
+                                r,
+                                report.summaries.find(s => targetKeyOf(s) === targetKeyOf(r))?.locality ?? 'cloud',
                               )}
                             </strong>
                             <Badge
@@ -742,6 +1019,32 @@ export function ModelBenchmarks({
           )}
         </Card>
       )}
+
+      <ConfirmDialog
+        open={pendingDelete !== null}
+        onOpenChange={open => {
+          if (!open) setPendingDelete(null);
+        }}
+        title="Delete this benchmark case?"
+        description={
+          pendingDelete && (pendingDelete.source === 'custom' || pendingDelete.source === 'model_generated') ? (
+            <>
+              &ldquo;{pendingDelete.title}&rdquo; will be permanently removed from the suite. To keep the case but not
+              run it, turn it off instead.
+            </>
+          ) : (
+            <>
+              &ldquo;{pendingDelete?.title}&rdquo; leaves the suite, and a refresh does not add it again. To keep the
+              case but not run it, turn it off.
+            </>
+          )
+        }
+        confirmLabel="Delete Case"
+        confirmVariant="danger"
+        onConfirm={async () => {
+          if (pendingDelete) await changeSuite('evals.deleteCase', { caseId: pendingDelete.id });
+        }}
+      />
     </div>
   );
 }

@@ -491,9 +491,18 @@ export async function runCli(argv: string[]): Promise<number> {
       connectors: persisted.connectors,
       workspaceLocality: vaultState.manifest.defaultLocality,
     });
+    // Reads the Disengagement Ledger only for the time of one suite build.
+    const withKernel = async <T>(build: (kernel: KernelStore) => Promise<T>): Promise<T> => {
+      const kernel = KernelStore.forWorkspace(workspaceRoot, { sync: true });
+      try {
+        return await build(kernel);
+      } finally {
+        kernel.close();
+      }
+    };
     try {
       if (sub === 'generate') {
-        let generatorDriver;
+        let generatorDriver: ReturnType<typeof engine.router.get>;
         if (values['use-model']) {
           generatorDriver = engine.router.get(engine.router.getDefaultId() ?? '') ?? engine.router.list()[0];
           if (!generatorDriver) {
@@ -501,12 +510,15 @@ export async function runCli(argv: string[]): Promise<number> {
             return 1;
           }
         }
-        const suite = await generateEvalSuite({
-          workspace: engine.workspace,
-          db: engine.db,
-          workspaceLocality: engine.getWorkspaceLocality(),
-          ...(generatorDriver ? { generatorDriver } : {}),
-        });
+        const suite = await withKernel(kernel =>
+          generateEvalSuite({
+            workspace: engine.workspace,
+            db: engine.db,
+            workspaceLocality: engine.getWorkspaceLocality(),
+            kernel,
+            ...(generatorDriver ? { generatorDriver } : {}),
+          }),
+        );
         if (values.json) {
           console.log(JSON.stringify(suite, null, 2));
         } else {
@@ -521,11 +533,14 @@ export async function runCli(argv: string[]): Promise<number> {
       if (sub === 'run') {
         let suite = loadEvalSuite(engine.workspace).suite;
         if (!suite) {
-          suite = await generateEvalSuite({
-            workspace: engine.workspace,
-            db: engine.db,
-            workspaceLocality: engine.getWorkspaceLocality(),
-          });
+          suite = await withKernel(kernel =>
+            generateEvalSuite({
+              workspace: engine.workspace,
+              db: engine.db,
+              workspaceLocality: engine.getWorkspaceLocality(),
+              kernel,
+            }),
+          );
         }
         const wantedIds = values.providers
           ? [...new Set(values.providers.split(',').map(s => s.trim()).filter(Boolean))]
@@ -558,9 +573,10 @@ export async function runCli(argv: string[]): Promise<number> {
           for (const s of report.summaries) {
             const pct = s.overallScore !== null ? `${Math.round(s.overallScore * 100)}%` : 'n/a';
             const speed = s.medianMs !== null ? `${Math.round(s.medianMs)}ms` : 'n/a';
+            const usage = typeof s.usageScore === 'number' ? ` · your work ${Math.round(s.usageScore * 100)}%` : '';
             const cost = s.totalCostUsd !== null ? `$${s.totalCostUsd.toFixed(4)}` : 'local/n/a';
             console.log(
-              `  ${s.providerId} [${s.locality}] — ${pct} · ${speed} · ${cost} (${s.completedCases} completed, ${s.skippedPrivacyCases} skipped privacy, ${s.failedCases} failed)`,
+              `  ${s.providerId} [${s.locality}] — ${pct}${usage} · ${speed} · ${cost} (${s.completedCases} completed, ${s.skippedPrivacyCases} skipped privacy, ${s.failedCases} failed)`,
             );
           }
         }

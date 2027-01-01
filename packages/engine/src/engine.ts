@@ -563,6 +563,7 @@ export class CounselEngine {
 
       let matterText: string | null = null;
       let counterpartyText: string | null = null;
+      let injectedCounterpartyPath: string | null = null;
       if (thread.matterId) {
         const matterPath = `matters/${thread.matterId}/matter.md`;
         if (this.workspace.exists(matterPath)) matterText = this.workspace.readText(matterPath);
@@ -579,6 +580,7 @@ export class CounselEngine {
             }
             if (isProviderAllowedByLocality(routed.driver, cpLoc)) {
               counterpartyText = this.workspace.readText(cpPath);
+              injectedCounterpartyPath = cpPath;
               const tightenedLoc = stricterLocality(effectivePolicy.locality, cpLoc);
               if (tightenedLoc !== effectivePolicy.locality) {
                 effectivePolicy = { ...effectivePolicy, locality: tightenedLoc };
@@ -598,6 +600,13 @@ export class CounselEngine {
           }
         }
       }
+
+      // Record exact files injected into the system prompt so usage evals track policy changes on them.
+      const injectedPaths: string[] = [];
+      if (practiceText !== null) injectedPaths.push('practice/practice.md');
+      if (matterText !== null && thread.matterId) injectedPaths.push(`matters/${thread.matterId}/matter.md`);
+      if (counterpartyText !== null && injectedCounterpartyPath) injectedPaths.push(injectedCounterpartyPath);
+      this.db.appendEvent(thread.id, 'prompt_context', { paths: injectedPaths }, runId);
 
       const synthesizedEvents: RunEvent[] = [];
       const tools = buildEngineTools({

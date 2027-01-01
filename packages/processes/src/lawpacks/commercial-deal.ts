@@ -1885,7 +1885,11 @@ export const COMMERCIAL_DEAL_LAWPACK: LawPack = {
             envelope.status === 'ok'
               ? `Semantic extraction completed for deal.commercial via ${envelope.providerId ?? 'extractor'} across ${documents.length} document chunk(s) (${envelope.groundingIssues.length} grounding warning(s)).`
               : `Semantic extraction ${envelope.status} for deal.commercial: ${envelope.reason ?? 'no provider available'}.`,
-          data: { semanticExtraction: envelope },
+          data: {
+            semanticExtraction: envelope,
+            requestLocality: practice.requestLocality,
+            sourcePaths: practice.text !== null ? ['practice/practice.md'] : [],
+          },
           sourceRef: {
             kind: 'manual',
             uri: `semantic://commercial.deal/${matterId}`,

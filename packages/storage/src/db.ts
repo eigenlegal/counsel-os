@@ -96,6 +96,60 @@ export interface AuthorityReceiptRecord {
   notes: string[];
 }
 
+/** Extra source provenance stored on a Review Slip when derived from another artifact (e.g. a Word redline). */
+export interface ApprovalSourceContext {
+  matterIds?: string[];
+  paths?: string[];
+  floor?: MatterLocality;
+}
+
+/** The three texts of a decided file proposal: the file before, what was proposed, and what the lawyer kept. */
+export interface ApprovalEvidence {
+  approval: ApprovalRequest;
+  /** Text of the target file before the decision. `null` when it was not recorded or did not exist. */
+  baseContent: string | null;
+  proposedContent: string | null;
+  /** `null` when the proposal was rejected. */
+  finalContent: string | null;
+  /**
+   * Extra source provenance recorded when a Review Slip was derived from another artifact (such as a Word redline
+   * whose generating thread differs from the thread the slip is filed under). Fails closed on corrupt JSON.
+   */
+  sourceContext: ApprovalSourceContext | null;
+}
+
+function parseApprovalSourceContext(raw: string | null): ApprovalSourceContext | null {
+  if (raw === null) return null;
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return { floor: 'local_only' };
+    }
+    const obj = parsed as Record<string, unknown>;
+    const out: ApprovalSourceContext = {};
+    if (obj.matterIds !== undefined) {
+      if (!Array.isArray(obj.matterIds) || obj.matterIds.some(v => typeof v !== 'string')) {
+        return { floor: 'local_only' };
+      }
+      out.matterIds = obj.matterIds.filter(v => v.trim().length > 0);
+    }
+    if (obj.paths !== undefined) {
+      if (!Array.isArray(obj.paths) || obj.paths.some(v => typeof v !== 'string')) {
+        return { floor: 'local_only' };
+      }
+      out.paths = obj.paths.filter(v => v.trim().length > 0);
+    }
+    if (obj.floor !== undefined) {
+      const loc = MatterLocality.safeParse(obj.floor);
+      if (!loc.success) return { floor: 'local_only' };
+      out.floor = loc.data;
+    }
+    return out;
+  } catch {
+    return { floor: 'local_only' };
+  }
+}
+
 export interface EvalScoreRow {
   providerId: string;
   task: TaskId;
@@ -333,6 +387,12 @@ export class StateDb {
     const eventCols = this.db.query(`PRAGMA table_info(thread_events)`).all() as Array<{ name: string }>;
     if (!eventCols.some(c => c.name === 'policy_locality')) {
       this.db.exec(`ALTER TABLE thread_events ADD COLUMN policy_locality TEXT`);
+    }
+    const approvalCols = this.db.query(`PRAGMA table_info(approvals)`).all() as Array<{ name: string }>;
+    for (const col of ['original_content', 'base_content', 'source_context_json']) {
+      if (!approvalCols.some(c => c.name === col)) {
+        this.db.exec(`ALTER TABLE approvals ADD COLUMN ${col} TEXT`);
+      }
     }
     // Older versions indexed PDF text that a reader cannot see. Remove those rows; the next index run adds clean ones.
     // Read first: each CLI process opens this database, and an unneeded write here would make them contend for its lock.
@@ -873,13 +933,14 @@ export class StateDb {
     rationale: string;
     proposedContent?: string;
     expectedVersion?: string | null;
+    sourceContext?: ApprovalSourceContext | null;
   }): ApprovalRequest {
     const id = randomUUID();
     const now = nowIso();
     this.db
       .query(
-        `INSERT INTO approvals (id, thread_id, run_id, kind, status, target_path, rationale, proposed_content, expected_version, created_at)
-         VALUES (?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?)`,
+        `INSERT INTO approvals (id, thread_id, run_id, kind, status, target_path, rationale, proposed_content, expected_version, source_context_json, created_at)
+         VALUES (?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         id,
@@ -890,6 +951,7 @@ export class StateDb {
         input.rationale,
         input.proposedContent ?? null,
         input.expectedVersion === undefined ? null : input.expectedVersion,
+        input.sourceContext ? JSON.stringify(input.sourceContext) : null,
         now,
       );
     return this.getApproval(id)!;
@@ -910,6 +972,26 @@ export class StateDb {
       expectedVersion: (r.expected_version as string | null) ?? null,
       createdAt: String(r.created_at),
       ...(r.decided_at ? { decidedAt: String(r.decided_at) } : {}),
+    };
+  }
+
+  /** Returns the before/after texts of a decided file proposal, or `null` while it has no decision. */
+  getApprovalEvidence(id: string): ApprovalEvidence | null {
+    const approval = this.getApproval(id);
+    if (!approval || (approval.status !== 'approved' && approval.status !== 'rejected')) return null;
+    const row = this.db
+      .query(`SELECT original_content, base_content, source_context_json FROM approvals WHERE id = ?`)
+      .get(id) as {
+      original_content: string | null;
+      base_content: string | null;
+      source_context_json: string | null;
+    };
+    return {
+      approval,
+      baseContent: row.base_content,
+      proposedContent: row.original_content ?? approval.proposedContent ?? null,
+      finalContent: approval.status === 'approved' ? (approval.proposedContent ?? null) : null,
+      sourceContext: parseApprovalSourceContext(row.source_context_json),
     };
   }
 
@@ -944,10 +1026,22 @@ export class StateDb {
       }
     }
 
+    // Keep the file text from before the decision, so the lawyer's correction can be read later.
+    const readBase = (targetPath: string | undefined): string | null => {
+      if (!workspace || !targetPath) return null;
+      try {
+        return workspace.exists(targetPath) ? workspace.readText(targetPath) : null;
+      } catch {
+        return null;
+      }
+    };
+
     if (decision === 'reject') {
       const claimed = this.db
-        .query(`UPDATE approvals SET status = 'rejected', decided_at = ? WHERE id = ? AND status = 'pending'`)
-        .run(now, id);
+        .query(
+          `UPDATE approvals SET status = 'rejected', decided_at = ?, base_content = ? WHERE id = ? AND status = 'pending'`,
+        )
+        .run(now, readBase(this.getApproval(id)?.targetPath), id);
       if (Number(claimed.changes) === 0) {
         const cur = this.getApproval(id);
         if (!cur) throw new Error(`unknown approval: ${id}`);
@@ -973,13 +1067,16 @@ export class StateDb {
         this.db.query(`UPDATE approvals SET status = 'pending' WHERE id = ?`).run(id);
         throw new Error('workspace is required to apply file approval');
       }
+      const baseContent = readBase(existing.targetPath);
       try {
         const version = workspace.writeText(existing.targetPath, finalContent, {
           expectedVersion: existing.expectedVersion ?? null,
         });
         this.db
-          .query(`UPDATE approvals SET status = 'approved', proposed_content = ?, decided_at = ? WHERE id = ?`)
-          .run(finalContent, now, id);
+          .query(
+            `UPDATE approvals SET status = 'approved', proposed_content = ?, original_content = ?, base_content = ?, decided_at = ? WHERE id = ?`,
+          )
+          .run(finalContent, existing.proposedContent ?? null, baseContent, now, id);
         return { approval: this.getApproval(id)!, version };
       } catch (err) {
         if (err instanceof WorkspaceConflictError) {

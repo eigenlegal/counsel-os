@@ -12,9 +12,16 @@ import {
   type RestraintReport,
   type RoundsResult,
 } from '@counsel-os/documents';
-import { foldSegment, sha256Bytes, type StateDb, type WorkspaceStore } from '@counsel-os/storage';
+import {
+  foldSegment,
+  sha256Bytes,
+  type ApprovalSourceContext,
+  type StateDb,
+  type WorkspaceStore,
+} from '@counsel-os/storage';
+import { resolveCaseSources } from './case-sources';
 import { EVAL_SUITE_PATH, generateEvalSuite, loadEvalSuite, resolvePracticeLocality } from './evals';
-import { resolveMatterPolicyLive } from './locality';
+import { resolveMatterPolicyLive, resolveSourcePathLocality } from './locality';
 
 export type RoundDocRole =
   | 'original'
@@ -71,6 +78,8 @@ export interface DraftSnapshotEntry {
   path: string;
   matterId: string;
   basePath: string | null;
+  /** Thread whose tool call created this redline, when generated inside a chat turn. */
+  threadId?: string | null;
   originalSha256: string;
   /** Last Word-edited hash that the lawyer explicitly dismissed (preserves originalSha256 baseline — M2). */
   dismissedSha256?: string | null;
@@ -151,7 +160,7 @@ export function recordGeneratedRedlineSnapshot(
   workspace: WorkspaceStore,
   relPath: string,
   bytes: Uint8Array,
-  opts: { matterId: string; basePath?: string | null },
+  opts: { matterId: string; basePath?: string | null; threadId?: string | null },
 ): DraftSnapshotEntry {
   const { normalized } = workspace.resolveSafe(relPath);
   const sha = sha256Bytes(bytes);
@@ -166,6 +175,7 @@ export function recordGeneratedRedlineSnapshot(
     path: normalized,
     matterId: opts.matterId,
     basePath: opts.basePath ?? null,
+    ...(opts.threadId ? { threadId: opts.threadId } : {}),
     originalSha256: sha,
     dismissedSha256: null,
     snapshotFile,
@@ -216,6 +226,7 @@ export function acknowledgeWordEditSnapshot(workspace: WorkspaceStore, relPath: 
   recordGeneratedRedlineSnapshot(workspace, normalized, bytes, {
     matterId: entry.matterId,
     basePath: entry.basePath,
+    ...(entry.threadId ? { threadId: entry.threadId } : {}),
   });
 }
 
@@ -545,7 +556,16 @@ export interface LawyerOverrideItem {
 export interface SentDocLearningReport {
   matterId: string;
   sourceMatterIds: string[];
+  sourcePaths?: string[];
+  snapshotThreadId?: string | null;
   locality: MatterLocality;
+  /**
+   * Fail-closed locality for benchmark cases and Review Slip provenance derived from this report.
+   * When the AI draft has no snapshot `threadId` (older snapshots, direct RPC redlines, or un-tracked `aiDraftPath`),
+   * this is `'local_only'` so benchmark cases never leak untracked source matters, while `locality` /
+   * `canProposePracticeUpdate` stays based on the known files.
+   */
+  benchmarkLocality: MatterLocality;
   /** False when the source matter is stricter than Practice (e.g. local_only -> standard practice.md) (C2). */
   canProposePracticeUpdate: boolean;
   practiceBlockedReason?: string;
@@ -557,6 +577,19 @@ export interface SentDocLearningReport {
   practiceBulletSuggestion: string;
   goldenEvalCase: EvalCase | null;
   restraint: RestraintReport;
+}
+
+/** Builds the approval source context to persist on a Review Slip created from a Word edit report. */
+export function sentDocApprovalSourceContext(report: SentDocLearningReport): ApprovalSourceContext {
+  return {
+    matterIds: report.sourceMatterIds,
+    paths: [
+      report.lawyerFinalPath,
+      ...(report.basePath ? [report.basePath] : []),
+      ...(report.sourcePaths ?? []),
+    ],
+    floor: report.benchmarkLocality,
+  };
 }
 
 function extractDistinctiveTerms(text: string): string[] {
@@ -597,8 +630,11 @@ export function analyzeSentDocDelta(opts: {
   aiDraftPath?: string;
   basePath?: string | null;
   workspaceLocality?: MatterLocality;
+  /** Longest paragraph text in each override. The default fits the review UI. */
+  maxOverrideChars?: number;
 }): SentDocLearningReport {
   const { workspace, db } = opts;
+  const maxChars = opts.maxOverrideChars ?? 320;
   const wsLocality = opts.workspaceLocality ?? 'standard';
 
   const finalNorm = workspace.resolveSafe(opts.lawyerFinalPath).normalized;
@@ -607,15 +643,24 @@ export function analyzeSentDocDelta(opts: {
   let aiBytes: Uint8Array | null = null;
   let aiLabel = '';
   let resolvedBasePath: string | null = opts.basePath ? workspace.resolveSafe(opts.basePath).normalized : null;
+  let snapshotThreadId: string | null = null;
 
   if (aiNorm) {
     aiBytes = workspace.readBytes(aiNorm);
     aiLabel = basename(aiNorm);
+    const aiSnap = getRedlineSnapshot(workspace, aiNorm);
+    if (aiSnap) {
+      snapshotThreadId = aiSnap.entry.threadId ?? null;
+      if (!resolvedBasePath && aiSnap.entry.basePath) {
+        resolvedBasePath = workspace.resolveSafe(aiSnap.entry.basePath).normalized;
+      }
+    }
   } else {
     const snap = getRedlineSnapshot(workspace, finalNorm);
     if (snap) {
       aiBytes = snap.bytes;
       aiLabel = `${basename(finalNorm)} (AI draft snapshot)`;
+      snapshotThreadId = snap.entry.threadId ?? null;
       if (!resolvedBasePath && snap.entry.basePath) {
         resolvedBasePath = workspace.resolveSafe(snap.entry.basePath).normalized;
       }
@@ -631,24 +676,50 @@ export function analyzeSentDocDelta(opts: {
   // C3: Derive source matter IDs from ALL involved file paths — never trust caller-supplied matterId alone!
   const involvedPaths = [finalNorm, ...(aiNorm ? [aiNorm] : []), ...(resolvedBasePath ? [resolvedBasePath] : [])];
   const sourceMatterSet = new Set<string>();
+  const sourcePathSet = new Set<string>();
   for (const p of involvedPaths) {
     const info = workspace.classifyPath(p);
     if (info.kind === 'matter' && info.matterId) {
       sourceMatterSet.add(assertCanonicalMatterId(workspace, info.matterId));
+    } else {
+      sourcePathSet.add(p);
     }
   }
   if (sourceMatterSet.size === 0 && opts.matterId) {
     sourceMatterSet.add(assertCanonicalMatterId(workspace, opts.matterId));
   }
-  const sourceMatterIds = [...sourceMatterSet];
+  let sourceMatterIds = [...sourceMatterSet];
+  let sourcePaths = [...sourcePathSet];
   const primaryMatterId = sourceMatterIds[0] ?? '';
 
   // Compute strictest live locality across ALL source matters (fail closed to local_only if no source matter!)
   let strictest: MatterLocality = sourceMatterIds.length === 0 ? 'local_only' : wsLocality;
+  if (snapshotThreadId) {
+    const threadSources = resolveCaseSources({
+      db,
+      workspace,
+      wsLocality,
+      threadId: snapshotThreadId,
+      requireThread: true,
+      matterIds: sourceMatterIds,
+      paths: involvedPaths,
+      floor: strictest,
+    });
+    sourceMatterIds = threadSources.matterIds;
+    sourcePaths = threadSources.paths;
+    strictest = stricterLocality(strictest, threadSources.floor);
+  }
   for (const mid of sourceMatterIds) {
     const live = resolveMatterPolicyLive(db, workspace, mid, wsLocality);
     strictest = stricterLocality(strictest, live.locality);
   }
+  for (const p of sourcePaths) {
+    strictest = stricterLocality(strictest, resolveSourcePathLocality(workspace, db, p, wsLocality));
+  }
+  // Without a snapshot threadId (older snapshots, direct RPC/UI redlines, or un-tracked aiDraftPath),
+  // we cannot prove which other matters or dossiers contributed -> benchmark cases fail closed to local_only,
+  // while `locality` / `canProposePracticeUpdate` stays based on the known files.
+  const benchmarkLocality: MatterLocality = snapshotThreadId ? strictest : 'local_only';
 
   // C2: Never allow a stricter-locality matter to propose edits into a weaker-locality `practice/practice.md`!
   const practiceLocality = resolvePracticeLocality(workspace, wsLocality);
@@ -684,8 +755,8 @@ export function analyzeSentDocDelta(opts: {
       overrides.push({
         classification: revertedToBase ? 'REVERTED' : 'MODIFIED',
         section: finP.section_context || aiP.section_context || `Paragraph ${i + 1}`,
-        aiProposed: aiText.slice(0, 320),
-        lawyerFinal: finText.slice(0, 320),
+        aiProposed: aiText.slice(0, maxChars),
+        lawyerFinal: finText.slice(0, maxChars),
         detail: revertedToBase
           ? 'Lawyer kept original wording instead of AI edit'
           : 'Lawyer revised AI proposed language',
@@ -695,14 +766,14 @@ export function analyzeSentDocDelta(opts: {
         classification: 'NEW',
         section: finP.section_context || `Paragraph ${i + 1}`,
         aiProposed: '',
-        lawyerFinal: finText.slice(0, 320),
+        lawyerFinal: finText.slice(0, maxChars),
         detail: 'Lawyer added a new paragraph',
       });
     } else if (aiP && !finP) {
       overrides.push({
         classification: 'DELETED',
         section: aiP.section_context || `Paragraph ${i + 1}`,
-        aiProposed: aiText.slice(0, 320),
+        aiProposed: aiText.slice(0, maxChars),
         lawyerFinal: '',
         detail: 'Lawyer removed an AI-drafted paragraph',
       });
@@ -747,7 +818,8 @@ export function analyzeSentDocDelta(opts: {
         source: 'custom',
         sourceLabel: 'Learned from Sent Doc',
         sourceMatterIds,
-        locality: strictest,
+        ...(sourcePaths.length > 0 ? { sourcePaths } : {}),
+        locality: benchmarkLocality,
         prompt: `Propose surgical counter-language for ${topOverride.section} aligned with our negotiation posture on this type of agreement. Focus on commercial precision without over-redlining.`,
         contextDocument: (topOverride.aiProposed || topOverride.lawyerFinal).slice(0, 1200),
         checks: [
@@ -774,7 +846,10 @@ export function analyzeSentDocDelta(opts: {
   return {
     matterId: primaryMatterId,
     sourceMatterIds,
+    ...(sourcePaths.length > 0 ? { sourcePaths } : {}),
+    snapshotThreadId,
     locality: strictest,
+    benchmarkLocality,
     canProposePracticeUpdate,
     ...(practiceBlockedReason ? { practiceBlockedReason } : {}),
     aiDraftLabel: aiLabel,
@@ -801,13 +876,19 @@ export async function addCustomEvalCase(opts: {
   const wsLocality = opts.workspaceLocality ?? 'standard';
   const parsed = EvalCase.parse({ ...opts.evalCase, source: 'custom' });
 
-  // Enforce strictest locality across wsLocality + declared locality + every sourceMatterId (C3, L3)
+  // Enforce strictest locality across wsLocality + declared locality + every sourceMatterId and sourcePath (C3, L3)
   let enforcedLocality = stricterLocality(parsed.locality, wsLocality);
   if (parsed.sourceMatterIds && parsed.sourceMatterIds.length > 0) {
     for (const mid of parsed.sourceMatterIds) {
       const live = resolveMatterPolicyLive(opts.db, opts.workspace, mid, wsLocality);
       enforcedLocality = stricterLocality(enforcedLocality, live.locality);
     }
+  }
+  for (const sp of parsed.sourcePaths ?? []) {
+    enforcedLocality = stricterLocality(
+      enforcedLocality,
+      resolveSourcePathLocality(opts.workspace, opts.db, sp, wsLocality),
+    );
   }
   const validated: EvalCase = { ...parsed, locality: enforcedLocality };
 
@@ -818,7 +899,7 @@ export async function addCustomEvalCase(opts: {
       db: opts.db,
       workspaceLocality: wsLocality,
     });
-    const { modelCasesAdded: _, ...clean } = generated;
+    const { modelCasesAdded: _m, restoredCount: _r, ...clean } = generated;
     suite = clean;
   }
   const nextCases = suite.cases.filter(c => c.id !== validated.id);

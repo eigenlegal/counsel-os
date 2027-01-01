@@ -258,6 +258,10 @@ export const ProcessRunRecord = z.object({
   actorId: KernelEntityId.optional(),
   factIds: z.array(KernelEntityId).default([]),
   sourceFileDigests: z.record(z.string(), z.string()).default({}),
+  /** Non-matter knowledge files (e.g. practice/practice.md) actually sent to a model during this run. */
+  sourcePaths: z.array(z.string()).optional(),
+  /** Strictest effective locality observed during this run (including any stricter practice rules sent). */
+  effectiveLocality: MatterLocality.optional(),
   factDigests: z.record(z.string(), z.string()).default({}),
   normDigests: z.record(z.string(), z.string()).default({}),
   ingestionIssues: z.array(IngestionIssue).default([]),
@@ -3277,9 +3281,33 @@ export class ProcessRunner {
       }
     }
 
+    let runEffectiveLocality: MatterLocality = stricterLocality(
+      run.effectiveLocality ?? effectiveLocality,
+      effectiveLocality,
+    );
+    const runSourcePaths = new Set<string>(run.sourcePaths ?? []);
+    for (const fact of facts) {
+      const reqLoc = fact.data?.['requestLocality'];
+      if (reqLoc !== undefined) {
+        const parsedLoc = MatterLocality.safeParse(reqLoc);
+        runEffectiveLocality = stricterLocality(
+          runEffectiveLocality,
+          parsedLoc.success ? parsedLoc.data : 'local_only',
+        );
+      }
+      const sp = fact.data?.['sourcePaths'];
+      if (Array.isArray(sp)) {
+        for (const p of sp) {
+          if (typeof p === 'string' && p.trim()) runSourcePaths.add(p.trim());
+        }
+      }
+    }
+
     run.semanticExtraction = summarizeSemanticExtraction(facts);
     run.factIds = facts.map(f => f.id);
     run.sourceFileDigests = sourceFileDigests;
+    run.sourcePaths = [...runSourcePaths];
+    run.effectiveLocality = runEffectiveLocality;
     run.factDigests = factDigests;
     run.ingestionIssues = ingestionIssues;
     run.clockIds = [...clockIds].sort();
@@ -3903,9 +3931,10 @@ export class ProcessRunner {
     semanticExtractor: SemanticExtractor | undefined,
   ): Promise<void> {
     const effectiveLocality: MatterLocality = stricterLocality(
-      matterPolicy.locality,
-      vaultManifest.defaultLocality,
+      run.effectiveLocality ?? 'standard',
+      stricterLocality(matterPolicy.locality, vaultManifest.defaultLocality),
     );
+    run.effectiveLocality = effectiveLocality;
     const allowedProvider = this.resolveAllowedProvider(effectiveLocality, run.requestedProviderId);
     const modelLocality: 'local' | 'cloud' = allowedProvider
       ? allowedProvider.capabilities.locality
@@ -4487,7 +4516,9 @@ export class ProcessRunner {
         throw new Error(`Process run "${input.runId}" not found.`);
       }
       const { run, events } = loaded;
-      const { actor, effectiveLocality } = this.authorizeDecision(run.matterId, input.actor);
+      const { actor, effectiveLocality: baseEffectiveLocality } = this.authorizeDecision(run.matterId, input.actor);
+      const effectiveLocality = stricterLocality(run.effectiveLocality ?? 'standard', baseEffectiveLocality);
+      run.effectiveLocality = effectiveLocality;
       if (run.status !== 'awaiting_approval' || !run.gate) {
         throw new Error(
           `Process run "${run.runId}" is in status "${run.status}" and cannot be decided at an L2 approval gate.`,

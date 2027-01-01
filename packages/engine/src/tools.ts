@@ -95,6 +95,7 @@ import {
   analyzeSentDocDelta,
   assertCanonicalMatterId,
   recordGeneratedRedlineSnapshot,
+  sentDocApprovalSourceContext,
 } from './rounds';
 
 export interface PolicyScopedTool extends ToolDef {
@@ -928,6 +929,7 @@ export function buildEngineTools(ctx: ToolAssemblyContext): ToolDef[] {
             recordGeneratedRedlineSnapshot(ctx.workspace, finalPath, bytes, {
               matterId: targetMatterId,
               basePath: normalizedOrig,
+              threadId: ctx.threadId,
             });
           } catch {
             /* redline file is already saved; never report failure due to snapshot write */
@@ -1153,6 +1155,7 @@ export function buildEngineTools(ctx: ToolAssemblyContext): ToolDef[] {
             rationale: `Learn ${report.overrideCount} manual override${report.overrideCount === 1 ? '' : 's'} into Your Practice.`,
             proposedContent,
             expectedVersion,
+            sourceContext: sentDocApprovalSourceContext(report),
           });
           approvalId = approval.id;
           ctx.onApprovalRequested?.(approval);
@@ -1204,6 +1207,9 @@ export function buildEngineTools(ctx: ToolAssemblyContext): ToolDef[] {
           approvalId,
           benchmarkSaved,
           locality: report.locality,
+          benchmarkLocality: report.benchmarkLocality,
+          sourceMatterIds: report.sourceMatterIds,
+          ...(report.sourcePaths?.length ? { sourcePaths: report.sourcePaths } : {}),
           canProposePracticeUpdate: report.canProposePracticeUpdate,
           ...(report.practiceBlockedReason ? { practiceBlockedReason: report.practiceBlockedReason } : {}),
         };
@@ -1459,6 +1465,7 @@ export function buildEngineTools(ctx: ToolAssemblyContext): ToolDef[] {
           recordGeneratedRedlineSnapshot(ctx.workspace, finalRedlinePath, pkgResult.redlineBytes, {
             matterId,
             basePath: normalizedOrig,
+            threadId: ctx.threadId,
           });
         } catch {
           /* non-fatal */
