@@ -294,6 +294,63 @@ describe('H3: privacy frontmatter fails closed', () => {
     }
   });
 
+  test('JSON-style flow-map frontmatter with quoted keys, no space after colon, and trailing # comments is enforced (and duplicates warn)', () => {
+    for (const [label, fm, expectedLocality, expectedMode] of [
+      ['"locality":"local_only" # private', '{\n  "title":"NDA",\n  "locality":"local_only" # private\n}', 'local_only', null],
+      ['"stays_local":true # x', '{\n  "title":"NDA",\n  "stays_local":true # x\n}', 'local_only', null],
+      ['"locality":"enterprise_only" # x', '{\n  "title":"NDA",\n  "locality":"enterprise_only" # x\n}', 'enterprise_only', null],
+      ['"interaction_mode":"advisory" # x', '{\n  "title":"NDA",\n  "interaction_mode":"advisory" # x\n}', null, 'advisory'],
+    ] as const) {
+      const policy = parseDocumentPrivacyPolicy(`---\n${fm}\n---\nBody`);
+      expect([label, policy.locality, policy.interactionMode, policy.warnings]).toEqual([
+        label,
+        expectedLocality,
+        expectedMode,
+        [],
+      ]);
+    }
+
+    for (const [label, fm] of [
+      [
+        'duplicate quoted flow-map + comment (local first)',
+        '{\n  "title":"NDA",\n  "locality":"local_only" # private\n  ,\n  "locality":"standard" # override\n}',
+      ],
+      [
+        'duplicate quoted flow-map + comment (standard first)',
+        '{\n  "title":"NDA",\n  "locality":"standard" # override\n  ,\n  "locality":"local_only" # private\n}',
+      ],
+    ] as const) {
+      const policy = parseDocumentPrivacyPolicy(`---\n${fm}\n---\nBody`);
+      expect([label, policy.locality]).toEqual([label, 'local_only']);
+      expect(policy.warnings.join(' ')).toContain('Duplicate locality');
+    }
+
+    // Whole-document backstop / anomaly guard for exotic JSON-style flow-map aliases without spaces after colons.
+    const aliasLoc = parseDocumentPrivacyPolicy('---\n{"a":&x "local_only", "locality":*x}\n---\nBody');
+    expect(aliasLoc.locality).toBe('local_only');
+    expect(aliasLoc.warnings.length).toBeGreaterThanOrEqual(1);
+
+    const aliasMode = parseDocumentPrivacyPolicy('---\n{"a":&x "advisory", "interaction_mode":*x}\n---\nBody');
+    expect(aliasMode.interactionMode).toBe('advisory');
+    expect(aliasMode.warnings.length).toBeGreaterThanOrEqual(1);
+  });
+
+  test('malformed frontmatter with a 2,000-space line does not trigger catastrophic regex backtracking', () => {
+    const inputs = [
+      `---\n${' '.repeat(2000)}\nlocality:local_only\n---\nBody`,
+      `---\n${' '.repeat(2000)}: x\nlocality:local_only\n---\nBody`,
+      `---\na${' '.repeat(2000)}\nlocality:local_only\n---\nBody`,
+    ];
+    const start = performance.now();
+    for (const doc of inputs) {
+      const policy = parseDocumentPrivacyPolicy(doc);
+      expect(policy.locality).toBe('local_only');
+      expect(policy.warnings.length).toBeGreaterThanOrEqual(1);
+    }
+    const elapsedMs = performance.now() - start;
+    expect(elapsedMs).toBeLessThan(250);
+  });
+
   test('single-key files with apostrophes, inch marks, brackets, tags/anchors, explicit keys, or clean merges emit no warnings', () => {
     for (const [frontmatter, expected] of [
       ["title: Globex's NDA\nlocality: standard", 'standard'],

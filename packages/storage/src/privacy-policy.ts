@@ -237,7 +237,8 @@ function countRawBaseIndentPolicyKeys(raw: string): Record<PolicyKey, number> {
 /** Detects which policy key families appear anywhere in raw frontmatter (used only when an entry anomaly occurred). */
 function findAnyPolicyKeysInRaw(raw: string): Set<PolicyKey> {
   const found = new Set<PolicyKey>();
-  const re = /(?:^|[{,\n])[ \t]*(?:\?[ \t]+)?(?:(?:&[^\s,[\]{}]+|!(?:<[^>]+>|[^\s,[\]{}]*))[ \t]+)*(?:"([^"\\]*(?:\\.[^"\\]*)*)"|'([^']*(?:''[^']*)*)'|([A-Za-z][A-Za-z0-9_ \t-]*?))[ \t]*(?::(?=[ \t\r\n,}\]]|$)|(?=[ \t]*(?:#|$|\r|\n)))/g;
+  const re =
+    /(?:^|[{,\n])[ \t]*(?:\?[ \t]+)?(?:(?:&[^\s,[\]{}]+|!(?:<[^>]+>|[^\s,[\]{}]*))[ \t]+)*(?:(?:"([^"\\]*(?:\\.[^"\\]*)*)"|'([^']*(?:''[^']*)*)')[ \t]*(?::|(?=[ \t]*(?:#|$|\r|\n)))|([A-Za-z][A-Za-z0-9_ \t-]*?)[ \t]*(?::(?=[ \t\r\n,}\]]|$)|(?=[ \t]*(?:#|$|\r|\n))))/g;
   for (const m of raw.matchAll(re)) {
     const name = (
       m[1] !== undefined ? decodeDoubleQuotedInner(m[1]) : (m[2]?.replace(/''/g, "'") ?? m[3] ?? '')
@@ -302,13 +303,46 @@ export function parseDocumentPrivacyPolicy(text: string): DocumentPrivacyPolicy 
         );
       }
 
+      // Fail-closed backstop 2b: when Bun.YAML.parse succeeded, never resolve looser than the
+      // whole-block parsed frontmatter object.
+      if (!parsed.yamlFallback) {
+        const whole = readPrivacyPolicy(parsed.frontmatter);
+        let tightened = false;
+        if (
+          whole.locality !== null &&
+          (policy.locality === null || LOCALITY_RANK[whole.locality] > LOCALITY_RANK[policy.locality])
+        ) {
+          policy.locality = whole.locality;
+          tightened = true;
+        }
+        if (
+          whole.interactionMode !== null &&
+          (policy.interactionMode === null || MODE_RANK[whole.interactionMode] > MODE_RANK[policy.interactionMode])
+        ) {
+          policy.interactionMode = whole.interactionMode;
+          tightened = true;
+        }
+        if (tightened) {
+          const warningsBefore = policy.warnings.length;
+          for (const w of whole.warnings) {
+            if (!policy.warnings.includes(w)) policy.warnings.push(w);
+          }
+          if (policy.warnings.length === warningsBefore) {
+            policy.warnings.push(
+              'Frontmatter privacy settings differed between entry-level and whole-document YAML parsing; applied the strictest setting.',
+            );
+          }
+        }
+      }
+
       // Fail-closed backstop 3: when Bun.YAML.parse did not return a mapping (e.g. missing space
       // after `:`, malformed YAML, or multi-document `...`), scan every raw line with the
       // permissive key:value fallback so malformed frontmatter is never looser than line scanning.
       if (parsed.yamlFallback) {
         const fallbackEntries: Array<[string, string]> = [];
         for (const line of raw.split('\n')) {
-          const m = /^\s*["']?([A-Za-z0-9_ -]+?)["']?\s*:\s*(.*)$/.exec(line);
+          if (!line.includes(':')) continue;
+          const m = /^\s*["']?([A-Za-z0-9_-][A-Za-z0-9_ -]*?)["']?\s*:\s*(.*)$/.exec(line);
           if (m) {
             const k = m[1]!.trim();
             if (k) fallbackEntries.push([k, m[2]!.trim().replace(/^["']|["']$/g, '')]);
