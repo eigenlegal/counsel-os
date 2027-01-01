@@ -3,9 +3,12 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { EvalSuite, type EvalCase, type MatterLocality } from '@counsel-os/contracts';
+import { applyRedlines, openDocx } from '@counsel-os/documents';
+import { buildDocx } from '@counsel-os/documents/testing';
 import { createDirectDriver, FakeDriver, type ProviderDriver, type TurnRequest } from '@counsel-os/providers';
-import { StateDb, WorkspaceStore } from '@counsel-os/storage';
+import { sha256Bytes, StateDb, WorkspaceStore } from '@counsel-os/storage';
 import { CounselEngine } from './engine';
+import { acknowledgeWordEditSnapshot, getRedlineSnapshot, recordGeneratedRedlineSnapshot } from './rounds';
 import {
   deleteEvalCase,
   EVAL_LAST_RUN_PATH,
@@ -431,15 +434,28 @@ describe('usage-derived evals', () => {
     expect(cloud.recordedRequests).toHaveLength(1);
     expect(report.results.map(r => r.status)).toEqual(['completed', 'skipped_privacy']);
 
-    // The cases stay open to cloud, but Your Practice is now locked between two dispatches.
+    // Locking Your Practice mid-benchmark skips any subsequent usage case whose thread read Your Practice.
     class PracticeLockDriver extends SpyDriver {
       override async *runTurn(req: TurnRequest) {
         workspace.writeText('practice/practice.md', '---\nstays_local: true\n---\n- SYNTHETIC-PRACTICE-MARKER rule.\n');
         yield* super.runTurn(req);
       }
     }
+    const lockUsage = new PracticeLockDriver('openai/gpt-5', 'cloud');
+    const lockReport = await bench([lockUsage]);
+    expect(lockUsage.recordedRequests).toHaveLength(1);
+    expect(lockReport.results.map(r => r.status)).toEqual(['completed', 'skipped_privacy']);
+
+    // For cases that do not source Your Practice (built-ins), locking it mid-benchmark removes it from the next prompt.
+    workspace.writeText('practice/practice.md', '# Your Practice\n- SYNTHETIC-PRACTICE-MARKER rule.\n');
     const second = new PracticeLockDriver('openai/gpt-5', 'cloud');
-    await bench([second]);
+    await runEvalSuite({
+      suite: loadEvalSuite(workspace).suite!,
+      drivers: [second],
+      workspace,
+      db,
+      caseIds: ['builtin-nda-issue-spot', 'builtin-dpa-draft'],
+    });
     expect(second.recordedRequests).toHaveLength(2);
     expect(second.recordedRequests[0]!.system).toContain('SYNTHETIC-PRACTICE-MARKER');
     expect(second.recordedRequests[1]!.system).not.toContain('SYNTHETIC-PRACTICE-MARKER');
@@ -816,5 +832,337 @@ describe('usage-derived evals', () => {
     const afterDelete = deleteEvalCase(workspace, 'custom-one')!;
     expect(afterDelete.cases.some(c => c.id === 'custom-one')).toBe(false);
     expect(afterDelete.dismissedIds).toBeUndefined();
+  });
+
+  // ── Round-2 privacy matrix across all 5 capture branches ──────────────────
+
+  const CANARY = 'MATRIXCANARY';
+
+  for (const branch of ['slip_edit', 'slip_reject', 'slip_accept', 'run', 'redline', 'exec_pkg'] as const) {
+    for (const sourceKind of ['second_matter', 'injected_practice', 'injected_dossier', 'dossier_new_matter'] as const) {
+      test(`PRIVACY MATRIX [${branch}] locks cloud dispatch when ${sourceKind} becomes Local Only`, async () => {
+        const e2eRoot = mkdtempSync(join(tmpdir(), `counsel-matrix-${branch}-`));
+        const steps: Array<{ toolCalls?: Array<{ id: string; name: string; input: Record<string, unknown> }>; finalText?: string; text?: string }> = [];
+        const driver = new FakeDriver(steps, { id: 'openai/gpt-5', capabilities: { locality: 'cloud', auth: 'apikey' } });
+        const engine = new CounselEngine({ workspaceRoot: e2eRoot, drivers: [driver] });
+        try {
+          const ws = engine.workspace;
+          const a = engine.createMatter({ title: 'alpha', counterparty: 'Globex', locality: 'standard' });
+          const b = engine.createMatter({ title: 'beta', locality: 'standard' });
+
+          const betaPath = `matters/${b.id}/originals/beta.md`;
+          const practicePath = 'practice/practice.md';
+          const dossierPath = 'counterparties/globex.md';
+          const origDocx = `matters/${a.id}/originals/msa.docx`;
+
+          ws.writeText(betaPath, `Section 9. Liability is capped at nine (9) months of Fees under ${CANARY} supercap ($250,000).`);
+          ws.writeText(practicePath, `# Your Practice\n\nAccepts nine (9) months of Fees with the ${CANARY} supercap ($250,000).\n`);
+          ws.writeText(dossierPath, `# Globex\n\nPrefers nine (9) months of Fees with the ${CANARY} supercap ($250,000).\n`);
+          ws.writeBytesExclusive(
+            origDocx,
+            buildDocx({ blocks: [{ runs: ['2. Liability Cap. Capped at three (3) months of Fees.'] }] }),
+          );
+
+          const extraRead =
+            sourceKind === 'second_matter'
+              ? [{ id: 'read-beta', name: 'document_read', input: { path: betaPath } }]
+              : [];
+
+          let createdRedlinePath = '';
+          const slipTarget = sourceKind === 'injected_practice' ? 'counterparties/initech.md' : 'practice/library/caps.md';
+          const slipDraft = `# Caps\n\n- Vendor liability is capped at nine (9) months of Fees with the ${CANARY} supercap and Delaware venue.\n`;
+          const slipEdit = '# Caps\n\n- Vendor liability is capped at twelve (12) months of Fees with a confidentiality carveout.\n';
+
+          if (branch === 'slip_edit' || branch === 'slip_reject' || branch === 'slip_accept') {
+            steps.push({
+              toolCalls: [
+                ...extraRead,
+                { id: 'c1', name: 'propose_update', input: { path: slipTarget, content: slipDraft, rationale: 'Synthetic', expectedVersion: null } },
+              ],
+              finalText: 'Proposed update.',
+            });
+          } else if (branch === 'redline') {
+            steps.push({
+              toolCalls: [
+                ...extraRead,
+                {
+                  id: 'c1',
+                  name: 'docx_apply_redlines',
+                  input: {
+                    original: origDocx,
+                    items: [{ current: 'three (3) months of Fees', proposed: `nine (9) months of Fees with the ${CANARY} supercap` }],
+                    track: true,
+                    author: 'Counsel OS',
+                  },
+                },
+              ],
+              finalText: 'Redline saved.',
+            });
+          } else if (branch === 'exec_pkg') {
+            steps.push({
+              toolCalls: [
+                ...extraRead,
+                {
+                  id: 'c1',
+                  name: 'docx_create_execution_package',
+                  input: {
+                    original: origDocx,
+                    items: [{ current: 'three (3) months of Fees', proposed: `nine (9) months of Fees with the ${CANARY} supercap` }],
+                    author: 'Counsel OS',
+                  },
+                },
+              ],
+              finalText: 'Execution package saved.',
+            });
+          } else {
+            steps.push({
+              toolCalls: extraRead,
+              finalText:
+                `Section 9 limits ${CANARY} liability to 9 months of Fees and $250,000 in total. ` +
+                'Section 2 governs the liability cap in the MSA. Counter with a twelve-month liability cap and a mutual confidentiality carve-out before signature.',
+            });
+          }
+
+          const thread = engine.createThread({ title: 'Matrix Thread', matterId: a.id });
+          const message =
+            branch === 'run'
+              ? `Review Section 9 and Section 2 for the ${CANARY} 9 months / $250,000 cap and summarize the material risks.`
+              : 'Apply the applicable liability cap standard.';
+          for await (const ev of engine.runTurn({ threadId: thread.id, message, task: branch === 'run' ? 'review' : 'redline' })) {
+            if (ev.type === 'tool_result') {
+              expect(ev.isError ?? false).toBe(false);
+              const out = ev.output as { output?: string; redlinePath?: string } | undefined;
+              if (out?.output) createdRedlinePath = out.output;
+              if (out?.redlinePath) createdRedlinePath = out.redlinePath;
+            }
+          }
+
+          const localKernel = new FakeKernel();
+          if (branch === 'slip_edit' || branch === 'slip_reject' || branch === 'slip_accept') {
+            const ap = engine.db.listApprovals()[0]!;
+            engine.db.decideApproval(
+              ap.id,
+              branch === 'slip_reject' ? 'reject' : 'approve',
+              ws,
+              branch === 'slip_edit' ? { editedContent: slipEdit } : undefined,
+            );
+            localKernel.judgments.push({
+              id: `jdg:matrix:${branch}`,
+              proposalId: ap.id,
+              matterId: a.id,
+              taskClass: 'review_slip',
+              outcome: branch === 'slip_edit' ? 'edited' : branch === 'slip_reject' ? 'rejected' : 'accepted_as_is',
+              createdAt: new Date().toISOString(),
+            });
+          } else if (branch === 'redline' || branch === 'exec_pkg') {
+            expect(createdRedlinePath).toBeTruthy();
+            expect(getRedlineSnapshot(ws, createdRedlinePath)?.entry.threadId).toBe(thread.id);
+            const pkg = openDocx(ws.readBytes(createdRedlinePath));
+            applyRedlines(pkg, [{ current: 'nine (9) months', proposed: 'twelve (12) months' }], { track: false, defaultAuthor: 'Jordan Lee' });
+            const editedBytes = pkg.save();
+            await Bun.write(ws.resolveSafe(createdRedlinePath).abs, editedBytes);
+            localKernel.judgments.push({
+              id: `jdg:redline:matrix:${sha256Bytes(editedBytes).slice(0, 16)}`,
+              proposalId: 'redline:matrix',
+              matterId: a.id,
+              taskClass: 'redline',
+              outcome: 'edited',
+              artifactPath: createdRedlinePath,
+              createdAt: new Date().toISOString(),
+            });
+          }
+
+          await syncUsageEvals({ workspace: ws, db: engine.db, kernel: localKernel });
+          const captured = loadEvalSuite(ws).suite!.cases.find(c =>
+            branch === 'run' || branch === 'slip_accept' ? c.source === 'usage_run' : c.source === 'disengagement',
+          );
+          expect(captured).toBeDefined();
+
+          // Before tightening: cloud benchmark can dispatch.
+          const beforeCloud = new SpyDriver('openai/gpt-5', 'cloud');
+          await runEvalSuite({
+            suite: loadEvalSuite(ws).suite!,
+            drivers: [beforeCloud],
+            workspace: ws,
+            db: engine.db,
+            caseIds: [captured!.id],
+          });
+          expect(beforeCloud.recordedRequests).toHaveLength(1);
+
+          // Tighten the tested source.
+          if (sourceKind === 'second_matter') {
+            engine.db.updateMatterPolicy(b.id, { locality: 'local_only' });
+          } else if (sourceKind === 'injected_practice') {
+            ws.writeText(practicePath, `---\nstays_local: true\n---\n# Your Practice\n${CANARY}\n`);
+          } else if (sourceKind === 'injected_dossier') {
+            ws.writeText(dossierPath, `---\nstays_local: true\n---\n# Globex\n${CANARY}\n`);
+          } else {
+            engine.createMatter({ title: 'gamma', counterparty: 'Globex', locality: 'local_only' });
+          }
+
+          const afterCloud = new SpyDriver('openai/gpt-5', 'cloud');
+          const afterReport = await runEvalSuite({
+            suite: loadEvalSuite(ws).suite!,
+            drivers: [afterCloud],
+            workspace: ws,
+            db: engine.db,
+            caseIds: [captured!.id],
+          });
+          expect(afterCloud.recordedRequests).toHaveLength(0);
+          expect(afterCloud.sent()).not.toContain(CANARY);
+          expect(afterReport.results[0]?.status).toBe('skipped_privacy');
+        } finally {
+          engine.close();
+          rmSync(e2eRoot, { recursive: true, force: true });
+        }
+      });
+    }
+  }
+
+  test('PRIVACY: legacy/UI redline snapshots without threadId fail closed to local_only, and acknowledgeWordEditSnapshot preserves threadId', async () => {
+    addMatter('alpha');
+    const origPath = 'matters/alpha/originals/msa.docx';
+    const redlinePath = 'matters/alpha/msa-redline-legacy.docx';
+    const origBytes = buildDocx({ blocks: [{ runs: ['2. Cap. Three (3) months of Fees.'] }] });
+    workspace.writeBytesExclusive(origPath, origBytes);
+    const pkg = openDocx(origBytes);
+    applyRedlines(pkg, [{ current: 'Three (3) months', proposed: 'Six (6) months' }], { track: true, defaultAuthor: 'Counsel OS' });
+    const aiBytes = pkg.save();
+    workspace.writeBytesExclusive(redlinePath, aiBytes);
+    // Legacy or direct UI/RPC snapshot with NO threadId.
+    recordGeneratedRedlineSnapshot(workspace, redlinePath, aiBytes, { matterId: 'alpha', basePath: origPath });
+
+    const editedPkg = openDocx(aiBytes);
+    applyRedlines(editedPkg, [{ current: 'Six (6) months', proposed: 'Twelve (12) months' }], { track: false, defaultAuthor: 'Jordan Lee' });
+    const editedBytes = editedPkg.save();
+    await Bun.write(workspace.resolveSafe(redlinePath).abs, editedBytes);
+    judge({
+      id: `jdg:redline:legacy:${sha256Bytes(editedBytes).slice(0, 16)}`,
+      proposalId: 'redline:legacy',
+      matterId: 'alpha',
+      taskClass: 'redline',
+      outcome: 'edited',
+      artifactPath: redlinePath,
+    });
+
+    await sync();
+    const [legacyCase] = usageCases();
+    expect(legacyCase!.locality).toBe('local_only');
+    const cloud = new SpyDriver('openai/gpt-5', 'cloud');
+    await bench([cloud]);
+    expect(cloud.recordedRequests).toHaveLength(0);
+
+    // Acknowledging a thread-linked snapshot preserves its threadId.
+    const thread = db.createThread({ matterId: 'alpha' });
+    const trackedPath = 'matters/alpha/msa-redline-tracked.docx';
+    workspace.writeBytesExclusive(trackedPath, aiBytes);
+    recordGeneratedRedlineSnapshot(workspace, trackedPath, aiBytes, {
+      matterId: 'alpha',
+      basePath: origPath,
+      threadId: thread.id,
+    });
+    acknowledgeWordEditSnapshot(workspace, trackedPath);
+    expect(getRedlineSnapshot(workspace, trackedPath)?.entry.threadId).toBe(thread.id);
+  });
+
+  test('PRIVACY: legacy threads without prompt_context events fall back to tracking practice.md and matter counterparty dossier', async () => {
+    db.createMatter({ id: 'alpha', title: 'Alpha', counterparty: 'Globex', locality: 'standard' });
+    workspace.writeText('matters/alpha/matter.md', '---\nlocality: standard\ncounterparty: Globex\n---\n# Alpha\n');
+    workspace.writeText('practice/practice.md', '# Your Practice\n- Legacy standard.\n');
+    workspace.writeText('counterparties/globex.md', '# Globex\n- Prefers 9-month cap.\n');
+
+    // Legacy thread created directly in SQLite (no prompt_context event).
+    completeRun('alpha', 'legacy-run');
+    await sync();
+    const [c] = usageCases();
+    expect(c!.sourcePaths).toContain('practice/practice.md');
+    expect(c!.sourcePaths).toContain('counterparties/globex.md');
+
+    workspace.writeText('counterparties/globex.md', '---\nstays_local: true\n---\n# Globex\n- Prefers 9-month cap.\n');
+    const cloud = new SpyDriver('openai/gpt-5', 'cloud');
+    await bench([cloud]);
+    expect(cloud.recordedRequests).toHaveLength(0);
+  });
+
+  test('PRIVACY: process gate corrections track run.json sourcePaths, second matter digests, and effectiveLocality floor', async () => {
+    addMatter('alpha');
+    addMatter('beta');
+    workspace.writeText('practice/practice.md', '# Your Practice\n- Standard cap 12 months.\n');
+
+    // Case 1: Process run with practice.md in sourcePaths and beta in sourceFileDigests.
+    workspace.writeText('matters/alpha/processes/run-std/memo.md', DRAFT);
+    workspace.writeText('matters/alpha/processes/run-std/memo-edited.md', FINAL);
+    workspace.writeText(
+      'matters/alpha/processes/run-std/run.json',
+      JSON.stringify({
+        version: 1,
+        run: {
+          runId: 'run-std',
+          effectiveLocality: 'standard',
+          sourcePaths: ['practice/practice.md'],
+          sourceFileDigests: {
+            'matters/alpha/originals/a.md': 'a'.repeat(64),
+            'matters/beta/originals/b.md': 'b'.repeat(64),
+          },
+        },
+        events: [],
+      }),
+    );
+    const j1 = judge({
+      proposalId: 'run-std:act:1',
+      runId: 'run-std',
+      matterId: 'alpha',
+      taskClass: 'process.deal.commercial',
+      artifactPath: 'matters/alpha/processes/run-std/memo-edited.md',
+    });
+    kernel.acts.push({
+      artifactPaths: ['matters/alpha/processes/run-std/memo.md', 'matters/alpha/processes/run-std/memo-edited.md'],
+      disengagementRef: j1.id,
+    });
+
+    // Case 2: Process run whose effectiveLocality was tightened to local_only during execution.
+    workspace.writeText('matters/alpha/processes/run-locked/memo.md', DRAFT);
+    workspace.writeText(
+      'matters/alpha/processes/run-locked/run.json',
+      JSON.stringify({
+        version: 1,
+        run: {
+          runId: 'run-locked',
+          effectiveLocality: 'local_only',
+          sourcePaths: ['practice/practice.md'],
+          sourceFileDigests: { 'matters/alpha/originals/a.md': 'a'.repeat(64) },
+        },
+        events: [],
+      }),
+    );
+    judge({
+      proposalId: 'run-locked:act:1',
+      runId: 'run-locked',
+      matterId: 'alpha',
+      taskClass: 'process.deal.commercial',
+      outcome: 'rejected',
+      artifactPath: 'matters/alpha/processes/run-locked/memo.md',
+    });
+
+    await sync();
+    const cases = usageCases();
+    const c1 = cases.find(c => c.originId === judgmentOriginId(j1.id))!;
+    const c2 = cases.find(c => c.originId !== judgmentOriginId(j1.id))!;
+    expect(c1.sourceMatterIds!.sort()).toEqual(['alpha', 'beta']);
+    expect(c1.sourcePaths).toContain('practice/practice.md');
+    expect(c1.locality).toBe('standard');
+    expect(c2.locality).toBe('local_only');
+
+    // Locking beta blocks c1; loosening beta and locking practice.md ALSO blocks c1.
+    db.updateMatterPolicy('beta', { locality: 'local_only' });
+    const cloud1 = new SpyDriver('openai/gpt-5', 'cloud');
+    await runEvalSuite({ suite: loadEvalSuite(workspace).suite!, drivers: [cloud1], workspace, db, caseIds: [c1.id, c2.id] });
+    expect(cloud1.recordedRequests).toHaveLength(0);
+
+    db.updateMatterPolicy('beta', { locality: 'standard' });
+    workspace.writeText('practice/practice.md', '---\nstays_local: true\n---\n# Your Practice\n');
+    const cloud2 = new SpyDriver('openai/gpt-5', 'cloud');
+    await runEvalSuite({ suite: loadEvalSuite(workspace).suite!, drivers: [cloud2], workspace, db, caseIds: [c1.id, c2.id] });
+    expect(cloud2.recordedRequests).toHaveLength(0);
   });
 });

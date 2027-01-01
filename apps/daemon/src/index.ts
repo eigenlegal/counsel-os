@@ -1179,6 +1179,7 @@ export async function dispatchRpc(
           const targetMatter = report.matterId || input.matterId;
           const targetThreadId =
             input.threadId ??
+            report.snapshotThreadId ??
             engine.db.listThreads(targetMatter)[0]?.id ??
             engine.createThread({ matterId: targetMatter, title: 'Learned Word Edits' }).id;
           approval = engine.db.createApproval({

@@ -1,8 +1,6 @@
 import { extname } from 'node:path';
 import type { EvalCase, EvalCheck, MatterLocality, TaskId } from '@counsel-os/contracts';
 import {
-  foldSegment,
-  normalizeWorkspacePath,
   parseFrontmatter,
   sha256Bytes,
   sha256Text,
@@ -12,8 +10,14 @@ import {
   type StateDb,
   type StoredThreadEvent,
 } from '@counsel-os/storage';
+import { resolveCaseSources, type CaseSources } from './case-sources';
 import { termMatches } from './evals';
-import { resolveMatterPolicyLive, resolveSourcePathLocality } from './locality';
+import {
+  resolveCounterpartyLocality,
+  resolveMatterPolicyLive,
+  resolvePracticePathLocality,
+  resolveSourcePathLocality,
+} from './locality';
 import { analyzeSentDocDelta } from './rounds';
 
 /** Newest captured corrections that stay in the suite. Edited and disabled cases do not count. */
@@ -38,6 +42,7 @@ export interface UsageKernelSource {
 export interface UsageJudgment {
   id: string;
   proposalId: string;
+  runId?: string;
   matterId?: string;
   taskClass: string;
   outcome: 'accepted_as_is' | 'edited' | 'rejected';
@@ -282,155 +287,6 @@ function buildRejectionChecks(rejectedText: string): EvalCheck[] {
 
 // ── Sources and privacy ─────────────────────────────────────────────────────
 
-interface CaseSources {
-  matterIds: string[];
-  paths: string[];
-  /** Strictest locality recorded while the source work ran. The case is never weaker than this. */
-  floor: MatterLocality;
-}
-
-const KNOWLEDGE_PREFIXES = ['matters/', 'practice/', 'counterparties/'];
-const PATH_FIELD_KEYS = new Set([
-  'path',
-  'paths',
-  'targetPath',
-  'filePath',
-  'sourcePath',
-  'draftPath',
-  'lawyerFinalPath',
-  'artifactPath',
-  'artifactPaths',
-  'original',
-  'originalPath',
-  'revisedPath',
-  'outputPath',
-  'output',
-]);
-
-function walkPayload(
-  value: unknown,
-  onString: (key: string | null, str: string) => void,
-  parentKey: string | null = null,
-): void {
-  if (typeof value === 'string') {
-    onString(parentKey, value);
-    return;
-  }
-  if (Array.isArray(value)) {
-    for (const item of value) walkPayload(item, onString, parentKey);
-    return;
-  }
-  if (value && typeof value === 'object') {
-    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
-      walkPayload(v, onString, k);
-    }
-  }
-}
-
-function readPathField(obj: unknown): string | null {
-  if (!obj || typeof obj !== 'object') return null;
-  const path = (obj as { path?: unknown }).path;
-  return typeof path === 'string' && path.trim() ? path : null;
-}
-
-function normalizePathOrRaw(rawPath: string): string {
-  try {
-    return normalizeWorkspacePath(rawPath);
-  } catch {
-    return rawPath;
-  }
-}
-
-/**
- * Finds every matter and knowledge file that a thread touched, from its tool calls and results. A listing
- * gives file names only, so `workspace_list` results do not count.
- */
-function collectThreadSources(db: StateDb, workspace: WorkspaceStore, threadId: string): CaseSources {
-  const matterIds = new Set<string>();
-  const paths = new Set<string>();
-  let floor = db.strictestThreadLocality(threadId);
-  const thread = db.getThread(threadId);
-  if (thread?.matterId) matterIds.add(foldSegment(thread.matterId));
-
-  // Track read-tool calls in FIFO order per (runId, toolName, callId) so repeated or empty ids never drop a path.
-  const pendingReads = new Map<string, Array<string | null>>();
-
-  const recordReadPath = (rawPath: string): void => {
-    try {
-      const normalized = normalizeWorkspacePath(rawPath);
-      const info = workspace.classifyPath(normalized);
-      if (info.kind === 'matter' && info.matterId) matterIds.add(info.matterId);
-      else paths.add(normalized);
-    } catch {
-      // Unparseable or out-of-workspace path on a read tool -> fail closed.
-      floor = 'local_only';
-    }
-  };
-
-  for (const ev of db.listEvents(threadId)) {
-    if (ev.type !== 'tool_call' && ev.type !== 'tool_result') continue;
-    const payload = ev.payload as {
-      id?: string;
-      name?: string;
-      input?: unknown;
-      output?: unknown;
-      isError?: boolean;
-    } | null;
-    if (!payload || payload.name === 'workspace_list') continue;
-
-    if (payload.name && READ_TOOLS.has(payload.name)) {
-      const key = `${ev.runId ?? ''}\0${payload.name}\0${payload.id ?? ''}`;
-      if (ev.type === 'tool_call') {
-        const callPath = readPathField(payload.input);
-        if (callPath) recordReadPath(callPath);
-        const queue = pendingReads.get(key) ?? [];
-        queue.push(callPath);
-        pendingReads.set(key, queue);
-      } else {
-        const queue = pendingReads.get(key);
-        const callPath = queue && queue.length > 0 ? queue.shift()! : null;
-        const resultPath = readPathField(payload.output);
-        if (resultPath) recordReadPath(resultPath);
-        if (!payload.isError && !callPath && !resultPath) {
-          // A successful read with no known path cannot be tracked for policy changes -> fail closed.
-          floor = 'local_only';
-        }
-      }
-    }
-
-    walkPayload(payload, (key, str) => {
-      if (key === 'matterId') {
-        const trimmed = str.trim();
-        if (trimmed) matterIds.add(foldSegment(trimmed));
-        return;
-      }
-      if (!str || str.length > 2048 || str.includes('\n') || str.includes('\r')) return;
-      let normalized: string;
-      try {
-        normalized = normalizeWorkspacePath(str);
-      } catch {
-        return;
-      }
-      const folded = normalized.normalize('NFKC').toLowerCase();
-      if (!KNOWLEDGE_PREFIXES.some(prefix => folded.startsWith(prefix))) return;
-      try {
-        const info = workspace.classifyPath(normalized);
-        if (info.kind === 'matter' && info.matterId) {
-          matterIds.add(info.matterId);
-        } else if (
-          (info.kind === 'practice' || info.kind === 'counterparty') &&
-          ((key !== null && PATH_FIELD_KEYS.has(key)) || workspace.exists(normalized))
-        ) {
-          paths.add(normalized);
-        }
-      } catch {
-        /* string that only looks like a path */
-      }
-    });
-  }
-  return { matterIds: [...matterIds], paths: [...paths], floor };
-}
-
 function buildUsageCase(
   db: StateDb,
   workspace: WorkspaceStore,
@@ -519,11 +375,7 @@ function readCorrection(
   wsLocality: MatterLocality,
 ): Correction | null {
   const rejected = judgment.outcome === 'rejected';
-  const ownMatter: CaseSources = {
-    matterIds: judgment.matterId ? [foldSegment(judgment.matterId)] : [],
-    paths: [],
-    floor: wsLocality,
-  };
+  const judgmentMatters = judgment.matterId ? [judgment.matterId] : [];
 
   // 1. Review Slip on a Practice or counterparty file.
   const slip = db.getApprovalEvidence(judgment.proposalId);
@@ -534,22 +386,35 @@ function readCorrection(
     const change = rejected
       ? changedLines(bodyOf(approval.targetPath, baseContent ?? ''), proposed)
       : changedLines(proposed, bodyOf(approval.targetPath, finalContent ?? ''));
-    const sources = collectThreadSources(db, workspace, approval.threadId);
+    const targetInfo = workspace.classifyPath(approval.targetPath);
+    const rejectedNewFile = rejected && baseContent === null && !workspace.exists(approval.targetPath);
+    const targetFloor: MatterLocality = rejectedNewFile
+      ? targetInfo.kind === 'practice'
+        ? resolvePracticePathLocality(workspace, approval.targetPath, wsLocality)
+        : targetInfo.kind === 'counterparty'
+          ? resolveCounterpartyLocality(workspace, db, approval.targetPath, wsLocality)
+          : 'local_only'
+      : wsLocality;
+    const sources = resolveCaseSources({
+      db,
+      workspace,
+      wsLocality,
+      threadId: approval.threadId,
+      requireThread: true,
+      matterIds: judgmentMatters,
+      ...(rejectedNewFile ? { floor: targetFloor } : { paths: [approval.targetPath] }),
+    });
     return {
       rejectedText: rejected ? change.added : change.removed,
       correctedText: rejected ? null : change.added,
-      subject: workspace.classifyPath(approval.targetPath).kind === 'practice' ? 'a Your Practice entry' : 'a counterparty file entry',
-      sources: {
-        ...sources,
-        matterIds: [...new Set([...sources.matterIds, ...ownMatter.matterIds])],
-        paths: [...new Set([...sources.paths, normalizePathOrRaw(approval.targetPath)])],
-      },
+      subject: targetInfo.kind === 'practice' ? 'a Your Practice entry' : 'a counterparty file entry',
+      sources,
     };
   }
 
   if (!judgment.artifactPath || !workspace.exists(judgment.artifactPath)) return null;
 
-  // 2. Word redline that the lawyer changed. The snapshot holds the AI draft.
+  // 2. Word redline that the lawyer changed. The snapshot holds the AI draft and its source thread.
   if (judgment.taskClass === 'redline') {
     const fileHash = sha256Bytes(workspace.readBytes(judgment.artifactPath));
     // The judgment id ends with the file hash. A newer file has edits that this judgment did not record.
@@ -562,11 +427,22 @@ function readCorrection(
       maxOverrideChars: 8000,
     });
     if (report.overrides.length === 0) return null;
+    const sources = resolveCaseSources({
+      db,
+      workspace,
+      wsLocality,
+      threadId: report.snapshotThreadId ?? null,
+      // Older snapshots or UI/RPC redlines without a thread record cannot prove no other matter was read -> fail closed.
+      requireThread: true,
+      matterIds: [...report.sourceMatterIds, ...judgmentMatters],
+      paths: [judgment.artifactPath, ...(report.basePath ? [report.basePath] : []), ...(report.sourcePaths ?? [])],
+      floor: report.locality,
+    });
     return {
       rejectedText: report.overrides.map(o => o.aiProposed).filter(Boolean).join('\n'),
       correctedText: report.overrides.map(o => o.lawyerFinal).filter(Boolean).join('\n'),
       subject: `contract language (${[...new Set(report.overrides.map(o => o.section))].slice(0, 3).join(', ')})`,
-      sources: { matterIds: report.sourceMatterIds, paths: [], floor: report.locality },
+      sources,
     };
   }
 
@@ -575,12 +451,40 @@ function readCorrection(
   if (!isText(judgment.artifactPath)) return null;
   const artifactText = bodyOf(judgment.artifactPath, workspace.readText(judgment.artifactPath));
   const subject = 'a remediation draft';
-  if (rejected) return { rejectedText: artifactText, correctedText: null, subject, sources: ownMatter };
+  if (rejected) {
+    const sources = resolveCaseSources({
+      db,
+      workspace,
+      wsLocality,
+      matterIds: judgmentMatters,
+      paths: [judgment.artifactPath],
+      processRun: {
+        matterId: judgment.matterId,
+        runId: judgment.runId,
+        proposalId: judgment.proposalId,
+        artifactPaths: [judgment.artifactPath],
+      },
+    });
+    return { rejectedText: artifactText, correctedText: null, subject, sources };
+  }
   const act = kernel.listActs({ matterId: judgment.matterId }).find(a => a.disengagementRef === judgment.id);
   const draftPath = act?.artifactPaths[0];
   if (!draftPath || draftPath === judgment.artifactPath || !isText(draftPath)) return null;
   const change = changedLines(bodyOf(draftPath, workspace.readText(draftPath)), artifactText);
-  return { rejectedText: change.removed, correctedText: change.added, subject, sources: ownMatter };
+  const sources = resolveCaseSources({
+    db,
+    workspace,
+    wsLocality,
+    matterIds: judgmentMatters,
+    paths: [judgment.artifactPath, draftPath],
+    processRun: {
+      matterId: judgment.matterId,
+      runId: judgment.runId,
+      proposalId: judgment.proposalId,
+      artifactPaths: [judgment.artifactPath, draftPath],
+    },
+  });
+  return { rejectedText: change.removed, correctedText: change.added, subject, sources };
 }
 
 function buildDisengagementCase(
@@ -745,7 +649,14 @@ function buildRunCase(
   // One weak check cannot tell two models apart.
   if (checks.length < 2) return null;
 
-  const threadSources = collectThreadSources(db, workspace, run.threadId);
+  const sources = resolveCaseSources({
+    db,
+    workspace,
+    wsLocality,
+    threadId: run.threadId,
+    requireThread: true,
+    floor: run.policyLocality,
+  });
   const context = distillContext(
     readText,
     checks.flatMap(c => c.terms),
@@ -754,11 +665,7 @@ function buildRunCase(
     db,
     workspace,
     wsLocality,
-    {
-      matterIds: threadSources.matterIds,
-      paths: threadSources.paths,
-      floor: stricterLocality(run.policyLocality, threadSources.floor),
-    },
+    sources,
     {
       title: `Your work — ${request.replace(/\s+/g, ' ').slice(0, 80)}`,
       task: run.task,
@@ -791,12 +698,19 @@ function buildAcceptedSlipCase(
   if (added.length < 30) return null;
   const checks = buildGroundedChecks(added, added);
   if (checks.length < 2) return null;
-  const sources = collectThreadSources(db, workspace, slip.approval.threadId);
+  const sources = resolveCaseSources({
+    db,
+    workspace,
+    wsLocality,
+    threadId: slip.approval.threadId,
+    requireThread: true,
+    paths: [targetPath],
+  });
   return buildUsageCase(
     db,
     workspace,
     wsLocality,
-    { ...sources, paths: [...new Set([...sources.paths, normalizePathOrRaw(targetPath)])] },
+    sources,
     {
       title: `Accepted entry — ${targetPath}`,
       task: 'review',

@@ -916,6 +916,7 @@ export function buildEngineTools(ctx: ToolAssemblyContext): ToolDef[] {
             recordGeneratedRedlineSnapshot(ctx.workspace, finalPath, bytes, {
               matterId: targetMatterId,
               basePath: normalizedOrig,
+              threadId: ctx.threadId,
             });
           } catch {
             /* redline file is already saved; never report failure due to snapshot write */
@@ -1447,6 +1448,7 @@ export function buildEngineTools(ctx: ToolAssemblyContext): ToolDef[] {
           recordGeneratedRedlineSnapshot(ctx.workspace, finalRedlinePath, pkgResult.redlineBytes, {
             matterId,
             basePath: normalizedOrig,
+            threadId: ctx.threadId,
           });
         } catch {
           /* non-fatal */

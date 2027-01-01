@@ -5,10 +5,11 @@ import { join } from 'node:path';
 import type { VaultManifest } from '@counsel-os/contracts';
 import { openDocx, paragraphViews } from '@counsel-os/documents';
 import { buildDocx } from '@counsel-os/documents/testing';
+import { loadEvalSuite, runEvalSuite, syncUsageEvals } from '@counsel-os/engine';
 import { KernelStore } from '@counsel-os/kernel';
 import { saveVaultManifest } from '@counsel-os/platform';
 import { FakeDriver, ProviderRouter, type ProviderDriver } from '@counsel-os/providers';
-import { WorkspaceStore } from '@counsel-os/storage';
+import { StateDb, WorkspaceStore } from '@counsel-os/storage';
 import {
   BASELINE_GUARDRAILS,
   citeDocumentQuote,
@@ -374,5 +375,99 @@ describe('M7: a protective marker affects only its own clause', () => {
     const revised = paragraphViews(openDocx(vault.workspace.readBytes(act!.artifactPaths[0]!))).map(p => p.revised);
     expect(revised).toEqual([PROTECTIVE, 'Vendor shall indemnify Customer for direct losses.']);
     expect(JSON.stringify(intakeOf(view).evidence?.['groundingIssues'])).toContain('protective clause');
+  });
+});
+
+describe('Usage eval privacy: deal.commercial process gate records practice.md source and run effectiveLocality', () => {
+  test('post-capture practice.md lock blocks cloud benchmark, and run-time local_only practice floor persists if loosened', async () => {
+    // 1. Run deal.commercial while practice/practice.md is standard -> edit memo at L2 gate -> lock practice.md -> cloud skipped.
+    {
+      const cloud = driverOf('cloud', 'fakecloud');
+      const vault = createVault({ drivers: [cloud] });
+      const db = StateDb.forWorkspace(vault.workspace.root);
+      cleanups.push(() => db.close());
+      db.createMatter({ id: 'm', title: 'Synthetic Matter', locality: 'standard' });
+      vault.workspace.writeText('practice/practice.md', '# Your Practice\n- PRACTICECANARY cap is 12 months.\n');
+
+      const paused = await vault.run();
+      expect(paused.run.sourcePaths).toContain('practice/practice.md');
+      expect(paused.run.effectiveLocality).toBe('standard');
+
+      const memoAct = paused.acts.find(a => a.kind === 'commercial_deal_obligation_package');
+      expect(memoAct).toBeDefined();
+      const origDraft = vault.workspace.readText(memoAct!.artifactPaths[0]!);
+      vault.runner.approveGate({
+        runId: paused.run.runId,
+        matterId: 'm',
+        actId: memoAct!.id,
+        decision: 'edit',
+        editedContent: `${origDraft}\n- Lawyer override: liability cap is 12 months of fees under California law.\n`,
+      });
+
+      await syncUsageEvals({ workspace: vault.workspace, db, kernel: vault.kernel });
+      const captured = loadEvalSuite(vault.workspace).suite!.cases.find(c => c.source === 'disengagement');
+      expect(captured).toBeDefined();
+      expect(captured!.sourcePaths).toContain('practice/practice.md');
+      expect(captured!.locality).toBe('standard');
+
+      vault.workspace.writeText('practice/practice.md', '---\nstays_local: true\n---\n# Your Practice\n- PRACTICECANARY cap is 12 months.\n');
+      const evalCloud = new FakeDriver([{ text: 'Twelve months of fees under California law.' }], {
+        id: 'openai/gpt-5',
+        capabilities: { locality: 'cloud', auth: 'apikey' },
+      });
+      const report = await runEvalSuite({
+        suite: loadEvalSuite(vault.workspace).suite!,
+        drivers: [evalCloud],
+        workspace: vault.workspace,
+        db,
+        caseIds: [captured!.id],
+      });
+      expect(evalCloud.recordedRequests).toHaveLength(0);
+      expect(report.results[0]?.status).toBe('skipped_privacy');
+    }
+
+    // 2. Run deal.commercial with local model while practice/practice.md is local_only -> loosen practice.md -> case stays local_only.
+    {
+      const local = driverOf('local', 'ollama');
+      const vault = createVault({ drivers: [local] });
+      const db = StateDb.forWorkspace(vault.workspace.root);
+      cleanups.push(() => db.close());
+      db.createMatter({ id: 'm', title: 'Synthetic Matter', locality: 'standard' });
+      vault.workspace.writeText('practice/practice.md', '---\nstays_local: true\n---\n# Your Practice\n- PRACTICECANARY secret cap.\n');
+
+      const paused = await vault.run();
+      expect(paused.run.sourcePaths).toContain('practice/practice.md');
+      expect(paused.run.effectiveLocality).toBe('local_only');
+
+      const memoAct = paused.acts.find(a => a.kind === 'commercial_deal_obligation_package');
+      expect(memoAct).toBeDefined();
+      vault.runner.approveGate({
+        runId: paused.run.runId,
+        matterId: 'm',
+        actId: memoAct!.id,
+        decision: 'reject',
+        rationale: 'Incorrect posture.',
+      });
+
+      // Loosen practice.md BEFORE syncing usage evals -> run's effectiveLocality floor must still lock the case.
+      vault.workspace.writeText('practice/practice.md', '# Your Practice\n- Loosened.\n');
+      await syncUsageEvals({ workspace: vault.workspace, db, kernel: vault.kernel });
+      const captured = loadEvalSuite(vault.workspace).suite!.cases.find(c => c.source === 'disengagement');
+      expect(captured).toBeDefined();
+      expect(captured!.locality).toBe('local_only');
+
+      const evalCloud = new FakeDriver([{ text: 'Should not run.' }], {
+        id: 'openai/gpt-5',
+        capabilities: { locality: 'cloud', auth: 'apikey' },
+      });
+      await runEvalSuite({
+        suite: loadEvalSuite(vault.workspace).suite!,
+        drivers: [evalCloud],
+        workspace: vault.workspace,
+        db,
+        caseIds: [captured!.id],
+      });
+      expect(evalCloud.recordedRequests).toHaveLength(0);
+    }
   });
 });
