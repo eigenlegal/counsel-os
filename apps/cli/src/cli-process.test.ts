@@ -257,6 +257,14 @@ describe('CLI <-> Daemon Compiled Process parity (`counsel-os run` & `counsel-os
       decision: { targetKind: 'finding', targetId: findingId, outcome: 'rejected', disengagementCategory: 'factual_error' },
     });
 
+    // The `--actor-name` of a different person is refused, as it is for `process approve`.
+    await expect(
+      captureCli([
+        'process', 'decide', run.runId, '--finding', findingId, '--decision', 'approve',
+        '--actor-name', 'Someone Else', ...vaultArgs,
+      ]),
+    ).rejects.toThrow(/Only the vault operator "Taylor Kim"/);
+
     const noTarget = await captureCli(['process', 'decide', run.runId, '--decision', 'approve', ...vaultArgs]);
     expect(noTarget.code).not.toBe(0);
   });

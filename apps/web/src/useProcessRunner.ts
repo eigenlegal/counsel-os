@@ -72,7 +72,13 @@ export interface ProcessClockView {
 export interface ProcessPreflightView {
   matterId: string;
   effectiveLocality: MatterLocality;
-  code: 'ready' | 'no_provider' | 'no_allowed_provider' | 'requested_provider_blocked' | 'requested_provider_unknown';
+  code:
+    | 'ready'
+    | 'no_provider'
+    | 'no_allowed_provider'
+    | 'requested_provider_blocked'
+    | 'requested_provider_unknown'
+    | 'matter_not_permitted';
   selected?: { id: string; locality: 'local' | 'cloud' };
   reason?: string;
   providers: Array<{
@@ -201,6 +207,16 @@ export interface ProcessListResponse {
   runs: ProcessRunSnapshot[];
 }
 
+/** An out-of-date deadline in a pending Act. The daemon refuses to approve that Act. */
+export interface StaleDraftView {
+  actId: string;
+  clockId: string;
+  triggerEvent: string;
+  draftedDeadline: string;
+  /** Null when the date was rejected or replaced. */
+  currentDeadline: string | null;
+}
+
 export interface ProcessRunViewResponse {
   run: ProcessRunSnapshot;
   events: Array<{
@@ -231,6 +247,7 @@ export interface ProcessRunViewResponse {
     diffSummary?: string;
     createdAt?: string;
   }>;
+  staleDrafts: StaleDraftView[];
 }
 
 export interface DisengagementRateView {
@@ -463,7 +480,7 @@ export function useProcessRunner(
       setActiveRun(prev => {
         if (prev?.run.runId === updated.runId) return { ...prev, run: updated };
         // Show the live progress of a run that this window started.
-        return isNewRun ? { run: updated, events: [], acts: [], clocks: [], judgments: [] } : prev;
+        return isNewRun ? { run: updated, events: [], acts: [], clocks: [], judgments: [], staleDrafts: [] } : prev;
       });
       if (notif.event === 'process.updated') {
         void refreshDisengagementStats();

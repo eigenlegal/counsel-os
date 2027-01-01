@@ -1403,6 +1403,7 @@ export const COMPANY_AUDIT_LAWPACK: LawPack = {
           summary: 'Draft confirmatory present-tense IP assignment clause and signatory remediation checklist.',
           content,
           findingVerifierIds: ['verify-co-piia-ip-chain'],
+          clockIds: [],
           preconditions: [
             {
               id: 'pre:co-audit:ip_counsel_review',
@@ -1456,6 +1457,7 @@ export const COMPANY_AUDIT_LAWPACK: LawPack = {
           summary: 'Draft unanimous written consent to ratify governance actions and cure recordkeeping gaps.',
           content,
           findingVerifierIds: ['verify-co-governance-hygiene'],
+          clockIds: [],
           preconditions: [
             {
               id: 'pre:co-audit:board_approval',

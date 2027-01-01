@@ -118,6 +118,11 @@ export interface ModelNotice {
   needsSetup: boolean;
 }
 
+/** True only when the screen shows a complete model check, so a run never uses a model that it did not show. */
+export function canRunWithPreflight(p: Pick<ProcessPreflightView, 'code'> | null): boolean {
+  return p !== null && ['ready', 'no_provider', 'no_allowed_provider'].includes(p.code);
+}
+
 /** Explains which model will read the documents, or why no model can. */
 export function describePreflight(p: ProcessPreflightView): ModelNotice {
   const onlyMechanical =
@@ -151,6 +156,14 @@ export function describePreflight(p: ProcessPreflightView): ModelNotice {
       tone: 'warning',
       title: 'The selected model cannot read this matter',
       detail: `${p.reason ?? ''} Select a different model.`.trim(),
+      needsSetup: false,
+    };
+  }
+  if (p.code === 'matter_not_permitted') {
+    return {
+      tone: 'warning',
+      title: 'You cannot run a process on this matter',
+      detail: p.reason ?? 'The access policy of this matter blocks it.',
       needsSetup: false,
     };
   }

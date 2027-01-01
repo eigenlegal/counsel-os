@@ -12,13 +12,15 @@ import type { SemanticExtractor } from './semantic-extractor';
  * - `no_allowed_provider`: models are configured, but the privacy policy blocks all of them.
  * - `requested_provider_blocked`: the selected model is blocked by the privacy policy.
  * - `requested_provider_unknown`: the selected model is not configured.
+ * - `matter_not_permitted`: a conflict wall or the advisory mode blocks all work on the matter.
  */
 export type PreflightCode =
   | 'ready'
   | 'no_provider'
   | 'no_allowed_provider'
   | 'requested_provider_blocked'
-  | 'requested_provider_unknown';
+  | 'requested_provider_unknown'
+  | 'matter_not_permitted';
 
 export interface PreflightProvider {
   id: string;

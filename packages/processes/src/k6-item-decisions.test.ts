@@ -55,21 +55,22 @@ const cloud = (output: unknown = DEAL_OUTPUT) =>
     capabilities: { locality: 'cloud', auth: 'apikey' },
   });
 
+const MANIFEST: VaultManifest = {
+  version: 1,
+  id: 'k6-client',
+  name: 'Synthetic Client Vault',
+  kind: 'client',
+  principal: 'Synthetic Principal LLC',
+  defaultLocality: 'standard',
+  autonomyCeiling: 'L2',
+  defaultActor: { name: 'Alex Morgan', role: 'Counsel', jurisdiction: 'US-DE' },
+  credentialScope: 'isolated',
+  connectors: {},
+  mcpServers: [],
+};
+
 function createVault(drivers: ProviderDriver[], locality: MatterLocality = 'standard', defaultId?: string) {
   const root = mkdtempSync(join(tmpdir(), 'counsel-k6-'));
-  const manifest: VaultManifest = {
-    version: 1,
-    id: 'k6-client',
-    name: 'Synthetic Client Vault',
-    kind: 'client',
-    principal: 'Synthetic Principal LLC',
-    defaultLocality: 'standard',
-    autonomyCeiling: 'L2',
-    defaultActor: { name: 'Alex Morgan', role: 'Counsel', jurisdiction: 'US-DE' },
-    credentialScope: 'isolated',
-    connectors: {},
-    mcpServers: [],
-  };
   const workspace = new WorkspaceStore(root);
   workspace.ensureLayout();
   const kernel = new KernelStore(workspace);
@@ -79,7 +80,7 @@ function createVault(drivers: ProviderDriver[], locality: MatterLocality = 'stan
     kernel,
     lawPacks: registries.lawPacks,
     partnerConnectors: registries.partnerConnectors,
-    vaultManifest: manifest,
+    vaultManifest: MANIFEST,
     providerRouter: new ProviderRouter(drivers, defaultId),
     now: () => new Date('2027-01-01T12:00:00.000Z'),
   });
@@ -87,12 +88,11 @@ function createVault(drivers: ProviderDriver[], locality: MatterLocality = 'stan
     kernel.close();
     rmSync(root, { recursive: true, force: true });
   });
-  workspace.writeText(
-    'matters/m/matter.md',
-    `---\ntitle: Synthetic Matter\nlocality: ${locality}\ninteraction_mode: working\n---\n`,
-  );
+  const setMatter = (frontmatter: string) =>
+    workspace.writeText('matters/m/matter.md', `---\ntitle: Synthetic Matter\nlocality: ${locality}\n${frontmatter}\n---\n`);
+  setMatter('interaction_mode: working');
   workspace.writeText(MSA_PATH, MSA);
-  return { workspace, kernel, runner };
+  return { workspace, kernel, runner, setMatter };
 }
 
 const runDeal = (runner: ProcessRunner, providerId?: string) =>
@@ -146,6 +146,62 @@ describe('model preflight', () => {
   test('separates "no model" from "all models blocked"', () => {
     expect(createVault([]).runner.preflight({ matterId: 'm' }).code).toBe('no_provider');
     expect(createVault([cloud()], 'local_only').runner.preflight({ matterId: 'm' }).code).toBe('no_allowed_provider');
+  });
+
+  test('a walled or advisory matter is not ready, and names no model', () => {
+    const { runner, kernel, setMatter } = createVault([local()]);
+    const actor = kernel.ensureVaultActor(MANIFEST);
+    setMatter('interaction_mode: advisory');
+    const advisory = runner.preflight({ matterId: 'm' });
+    expect(advisory).toMatchObject({ code: 'matter_not_permitted', reason: expect.stringContaining('advisory') });
+    expect(advisory.selected).toBeUndefined();
+
+    kernel.upsertActor({ ...actor, conflictWalls: ['deal-team-b'] });
+    setMatter('interaction_mode: working\nconflict_walls: [deal-team-b]');
+    const walled = runner.preflight({ matterId: 'm' });
+    expect(walled).toMatchObject({ code: 'matter_not_permitted', reason: expect.stringContaining('Conflict wall') });
+    expect(walled.selected).toBeUndefined();
+  });
+});
+
+describe('access control on item decisions', () => {
+  async function withFinding() {
+    const vault = createVault([local()]);
+    const view = await runDeal(vault.runner);
+    const decide = (actor?: { id?: string; name: string }) =>
+      vault.runner.decideItem({
+        runId: view.run.runId,
+        targetKind: 'finding',
+        targetId: findingOf(view, 'verify-deal-governed-intake').id,
+        decision: 'approve',
+        ...(actor ? { actor } : {}),
+      });
+    const decisions = () => ({
+      judgments: vault.kernel.listJudgments({ matterId: 'm' }).length,
+      items: vault.runner.getRunStatus(view.run.runId)!.run.itemDecisions.length,
+    });
+    return { ...vault, decide, decisions };
+  }
+
+  test('a decision cannot name a person other than the vault operator', async () => {
+    const { kernel, decide, decisions } = await withFinding();
+    for (const actor of [{ name: 'Someone Else' }, { name: 'Alex Morgan', id: 'actor-other' }]) {
+      expect(() => decide(actor)).toThrow(/Only the vault operator "Alex Morgan"/);
+    }
+    expect(decisions()).toEqual({ judgments: 0, items: 0 });
+    expect(kernel.listActors().map(a => a.name)).toEqual(['Alex Morgan']);
+    expect(decide({ name: 'Alex Morgan' }).judgment.outcome).toBe('accepted_as_is');
+  });
+
+  test('a matter that becomes advisory or walled refuses decisions', async () => {
+    const { kernel, setMatter, decide, decisions } = await withFinding();
+    setMatter('interaction_mode: advisory');
+    expect(() => decide()).toThrow(/advisory/);
+
+    kernel.upsertActor({ ...kernel.ensureVaultActor(MANIFEST), conflictWalls: ['deal-team-b'] });
+    setMatter('interaction_mode: working\nconflict_walls: [deal-team-b]');
+    expect(() => decide()).toThrow(/Conflict wall violation/);
+    expect(decisions()).toEqual({ judgments: 0, items: 0 });
   });
 });
 
@@ -245,6 +301,134 @@ describe('Clock decisions', () => {
     expect(() => decide('approve')).toThrow(/drifted/);
     expect(kernel.listJudgments({ matterId: 'm' })).toHaveLength(0);
     expect(decide('approve', { acknowledgeDrift: true }).judgment.diffSummary).toContain('drift');
+  });
+});
+
+describe('a Clock decision after the Acts were drafted', () => {
+  async function withPackage() {
+    const vault = createVault([local()]);
+    const view = await runDeal(vault.runner);
+    const clock = view.clocks.find(c => c.metadata?.['clockRuleId'] === 'clk-deal-renewal-opt-out')!;
+    const act = view.acts.find(a => a.kind === 'commercial_deal_obligation_package')!;
+    const runId = view.run.runId;
+    const draft = vault.workspace.readText(act.artifactPaths[0]!);
+    expect(draft).toContain('2027-08-02');
+    const decideClock = (decision: 'approve' | 'edit' | 'reject', correctedDeadline?: string) =>
+      vault.runner.decideItem({
+        runId,
+        targetKind: 'clock',
+        targetId: clock.id,
+        decision,
+        ...(correctedDeadline ? { correctedDeadline } : {}),
+      });
+    const gate = (decision: 'approve' | 'edit' | 'reject', editedContent?: string) =>
+      vault.runner.approveGate({ runId, actId: act.id, decision, ...(editedContent ? { editedContent } : {}) });
+    return { ...vault, clock, act, runId, draft, decideClock, gate };
+  }
+
+  test('a corrected date blocks approval of the old draft, and a new run drafts the correct date', async () => {
+    const { runner, workspace, kernel, clock, act, runId, decideClock, gate } = await withPackage();
+    expect(runner.getRunStatus(runId)!.staleDrafts).toEqual([]);
+    decideClock('edit', '2027-07-30');
+
+    expect(runner.getRunStatus(runId)!.staleDrafts).toEqual([
+      {
+        actId: act.id,
+        clockId: clock.id,
+        triggerEvent: clock.triggerEvent,
+        draftedDeadline: '2027-08-02',
+        currentDeadline: '2027-07-30',
+      },
+    ]);
+    expect(() => gate('approve')).toThrow(/2027-08-02.*2027-07-30/s);
+    expect(() => runner.approveGate({ runId, decision: 'approve' })).toThrow(/2027-08-02/);
+    expect(kernel.getAct(act.id)?.status).toBe('pending_approval');
+
+    const again = await runDeal(runner);
+    expect(again.staleDrafts).toEqual([]);
+    const next = again.acts.find(a => a.kind === act.kind)!;
+    const text = workspace.readText(next.artifactPaths[0]!);
+    expect(text).toContain('2027-07-30');
+    expect(text).not.toContain('2027-08-02');
+    expect(runner.approveGate({ runId: again.run.runId, decision: 'approve' }).executedActs).toHaveLength(1);
+  });
+
+  test('a rejected date blocks the old draft, also after a later run opens the Clock again', async () => {
+    const { runner, runId, decideClock, gate } = await withPackage();
+    decideClock('reject');
+    expect(runner.getRunStatus(runId)!.staleDrafts).toMatchObject([
+      { draftedDeadline: '2027-08-02', currentDeadline: null },
+    ]);
+    expect(() => gate('approve')).toThrow(/2027-08-02.*rejected/s);
+
+    await runDeal(runner);
+    expect(() => gate('approve')).toThrow(/2027-08-02.*rejected/s);
+  });
+
+  test('an edit must remove the old date, and a reject is always possible', async () => {
+    const edited = await withPackage();
+    edited.decideClock('edit', '2027-07-30');
+    expect(() => edited.gate('edit', `${edited.draft}\nReviewed.`)).toThrow(/2027-08-02/);
+    const res = edited.gate('edit', edited.draft.replaceAll('2027-08-02', '2027-07-30'));
+    expect(res.executedActs).toHaveLength(1);
+
+    const rejected = await withPackage();
+    rejected.decideClock('reject');
+    expect(rejected.gate('reject').rejectedActs).toHaveLength(1);
+  });
+
+  test('a confirmed date does not block the draft, and a date set back to the drafted date unblocks it', async () => {
+    const { decideClock, gate } = await withPackage();
+    decideClock('approve');
+    decideClock('edit', '2027-07-30');
+    expect(() => gate('approve')).toThrow(/2027-08-02/);
+    decideClock('edit', '2027-08-02');
+    expect(gate('approve').executedActs).toHaveLength(1);
+  });
+
+  test('a date that changed on a different run also blocks the draft', async () => {
+    const { runner, clock, decideClock } = await withPackage();
+    const second = await runDeal(runner);
+    decideClock('edit', '2027-07-30');
+    expect(() => runner.approveGate({ runId: second.run.runId, decision: 'approve' })).toThrow(/2027-08-02.*2027-07-30/s);
+    expect(runner.getRunStatus(second.run.runId)!.staleDrafts).toMatchObject([{ clockId: clock.id }]);
+  });
+
+  test('a confirmation of a corrected date stays a Disengagement', async () => {
+    const { runner, kernel, clock, runId, decideClock } = await withPackage();
+    runner.decideItem({
+      runId,
+      targetKind: 'clock',
+      targetId: clock.id,
+      decision: 'edit',
+      correctedDeadline: '2027-07-30',
+      disengagementCategory: 'substantive_law',
+      rationale: 'The notice period has 63 days.',
+    });
+    const confirmed = decideClock('approve');
+    expect(confirmed.decision).toMatchObject({
+      decision: 'approve',
+      outcome: 'edited',
+      disengagementCategory: 'substantive_law',
+      rationale: 'The notice period has 63 days.',
+      correctedDeadline: '2027-07-30',
+    });
+    expect(confirmed.judgment.diffSummary).toContain('2027-07-30');
+    expect(kernel.disengagementRate()).toMatchObject({ edited: 1, acceptedAsIs: 0, per100Runs: 100 });
+
+    // Also after a reject, because the Clock still has the corrected date.
+    decideClock('reject');
+    expect(decideClock('approve').judgment.outcome).toBe('edited');
+
+    // The next run proposes the corrected date, so its confirmation is not a Disengagement.
+    const again = await runDeal(runner);
+    const next = runner.decideItem({
+      runId: again.run.runId,
+      targetKind: 'clock',
+      targetId: clock.id,
+      decision: 'approve',
+    });
+    expect(next.judgment.outcome).toBe('accepted_as_is');
   });
 });
 

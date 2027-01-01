@@ -126,15 +126,27 @@ export const GatePauseReason = z.enum([
   'evidence_drifted',
   'incomplete_evidence',
   'draft_integrity_failed',
+  'draft_dates_changed',
   'forced_gate',
 ]);
 export type GatePauseReason = z.infer<typeof GatePauseReason>;
+
+/** A deadline in a pending draft that is no longer the deadline of its Clock. */
+export interface StaleDraftDate {
+  actId: string;
+  clockId: string;
+  triggerEvent: string;
+  draftedDeadline: string;
+  /** Null when an Actor rejected the date, or when a later run replaced the Clock. */
+  currentDeadline: string | null;
+}
 
 export interface EvidenceCompletenessReport {
   complete: boolean;
   ingestionIssues: IngestionIssue[];
   driftedEvidence: string[];
   tamperedDrafts: string[];
+  staleDraftDates: StaleDraftDate[];
   invalidNorms: string[];
   verifierPolicyPassed: boolean;
 }
@@ -254,6 +266,10 @@ export const ProcessRunRecord = z.object({
   normIdAliases: z.record(z.string(), KernelEntityId).default({}),
   positionIds: z.array(KernelEntityId).default([]),
   remediationActIds: z.array(KernelEntityId).default([]),
+  /** Deadline of each Clock when the run drafted its Acts. These are the dates that the run proposed. */
+  draftedDeadlines: z.record(z.string(), z.string()).default({}),
+  /** Clocks whose dates are in each drafted Act. */
+  actClockIds: z.record(z.string(), z.array(KernelEntityId)).default({}),
   partnerReceiptHashes: z.array(z.string()).default([]),
   verifierOutcomes: z.array(StoredVerifierOutcome).default([]),
   verifierPolicyPassed: z.boolean().nullable().default(null),
@@ -372,6 +388,8 @@ export interface ProcessRunView {
   /** Live Kernel Clocks. The matrix is a snapshot, but a Clock can be confirmed after it. */
   clocks: Clock[];
   judgments: JudgmentRecord[];
+  /** Out-of-date deadlines in pending Acts. The gate refuses to approve these Acts. */
+  staleDrafts: StaleDraftDate[];
 }
 
 function safeFileSegment(raw: string, fallback = 'artifact.md'): string {
@@ -521,6 +539,12 @@ function canonicalJson(value: unknown): string {
     .filter(k => obj[k] !== undefined)
     .sort();
   return `{${keys.map(k => `${JSON.stringify(k)}:${canonicalJson(obj[k])}`).join(',')}}`;
+}
+
+function describeStaleDraftDate(s: StaleDraftDate): string {
+  return s.currentDeadline
+    ? `${s.draftedDeadline} is now ${s.currentDeadline}: ${s.triggerEvent}`
+    : `${s.draftedDeadline} was rejected or replaced: ${s.triggerEvent}`;
 }
 
 /** Clock metadata that records an Actor's decision on a date. */
@@ -1755,6 +1779,7 @@ export class ProcessRunner {
       acts,
       clocks,
       judgments,
+      staleDrafts: this.findStaleDraftDates(loaded.run, acts),
     };
   }
 
@@ -1805,9 +1830,16 @@ export class ProcessRunner {
     const matterId = this.resolveMatterId(input.matterId);
     const vaultManifest = this.resolveVaultManifest();
     const policy = this.resolveMatterPolicy(matterId, vaultManifest);
+    const effectiveLocality = stricterLocality(policy.locality, vaultManifest.defaultLocality);
+    try {
+      this.authorizeMatter(matterId);
+    } catch (err) {
+      const reason = err instanceof Error ? err.message : String(err);
+      return { matterId, effectiveLocality, code: 'matter_not_permitted', reason, providers: [] };
+    }
     return computeProcessPreflight({
       matterId,
-      effectiveLocality: stricterLocality(policy.locality, vaultManifest.defaultLocality),
+      effectiveLocality,
       requestedProviderId: input.providerId,
       router: this.providerRouter,
       provider: this.provider,
@@ -2126,11 +2158,13 @@ export class ProcessRunner {
         invalidNorms.push(`${norm.citation}(${norm.id}):${reason}`);
       }
     }
+    const staleDraftDates = this.findStaleDraftDates(run, targetActs);
     const verifierPolicyPassed = run.verifierPolicyPassed === true && invalidNorms.length === 0;
     const complete =
       ingestionIssues.length === 0 &&
       driftedEvidence.length === 0 &&
       tamperedDrafts.length === 0 &&
+      staleDraftDates.length === 0 &&
       invalidNorms.length === 0 &&
       verifierPolicyPassed;
     return {
@@ -2138,9 +2172,40 @@ export class ProcessRunner {
       ingestionIssues,
       driftedEvidence,
       tamperedDrafts,
+      staleDraftDates,
       invalidNorms,
       verifierPolicyPassed,
     };
+  }
+
+  /** The date that this run proposed for a Clock. An Actor can change the Clock after that. */
+  private proposedDeadline(run: ProcessRunRecord, clock: Clock): string {
+    const extracted = clock.metadata?.['extractedDeadline'];
+    return run.draftedDeadlines[clock.id] ?? (typeof extracted === 'string' ? extracted : clock.computedDeadline);
+  }
+
+  /** Finds the deadlines in pending drafts that an Actor or a later run changed after the draft. */
+  private findStaleDraftDates(run: ProcessRunRecord, acts: readonly Act[]): StaleDraftDate[] {
+    const stale: StaleDraftDate[] = [];
+    for (const act of acts) {
+      if (act.status !== 'pending_approval') continue;
+      for (const clockId of run.actClockIds[act.id] ?? run.clockIds) {
+        const clock = this.kernel.getClock(clockId);
+        if (!clock) continue;
+        const draftedDeadline = this.proposedDeadline(run, clock);
+        // A later run opens a rejected Clock again, but this run keeps its own decision.
+        const decided = run.itemDecisions.find(d => d.targetKind === 'clock' && d.targetId === clockId);
+        const removed = clock.status === 'superseded' || decided?.decision === 'reject';
+        const currentDeadline = removed
+          ? null
+          : clock.computedDeadline !== draftedDeadline
+            ? clock.computedDeadline
+            : (decided?.correctedDeadline ?? draftedDeadline);
+        if (currentDeadline === draftedDeadline) continue;
+        stale.push({ actId: act.id, clockId, triggerEvent: clock.triggerEvent, draftedDeadline, currentDeadline });
+      }
+    }
+    return stale;
   }
 
   private async defaultIngestWorkspaceFacts(
@@ -2685,6 +2750,23 @@ export class ProcessRunner {
   }
 
   /**
+   * Authorizes a decision on a run. The decider is always the authenticated vault operator, so a request
+   * that names a different person is refused.
+   */
+  private authorizeDecision(
+    matterId: string,
+    claimed: ApproveGateInput['actor'],
+  ): { actor: Actor; effectiveLocality: MatterLocality } {
+    const { actor, effectiveLocality } = this.authorizeMatter(matterId);
+    if (claimed && ((claimed.id !== undefined && claimed.id !== actor.id) || claimed.name !== actor.name)) {
+      throw new PrivacyViolationError(
+        `Only the vault operator "${actor.name}" can decide this run. The request names "${claimed.name}".`,
+      );
+    }
+    return { actor, effectiveLocality };
+  }
+
+  /**
    * Stops the runs in progress in this workspace, or only those of one matter. Returns a promise that
    * settles when the runs recorded their failure. A stopped run can resume under the new policy.
    */
@@ -2755,6 +2837,7 @@ export class ProcessRunner {
           if (check.code === 'requested_provider_blocked') {
             throw new PrivacyViolationError(`Model "${input.providerId}" cannot be used. ${check.reason}`);
           }
+          if (check.code === 'matter_not_permitted') throw new PrivacyViolationError(check.reason ?? check.code);
           if (check.code === 'requested_provider_unknown') throw new Error(check.reason);
         }
 
@@ -3869,6 +3952,8 @@ export class ProcessRunner {
     const baseDir = processRunDir(run.matterId, run.runId);
     const sourceInputs = this.collectMatterSourceInputs(run.matterId, facts);
     const draftedActs: Act[] = [];
+    run.draftedDeadlines = Object.fromEntries(clocks.map(c => [c.id, c.computedDeadline]));
+    run.actClockIds = {};
     const findingLinksByVerifier = new Map<string, ReturnType<typeof actToRemediationLink>[]>();
 
     for (const genId of processDef.artifactGeneratorIds) {
@@ -3927,6 +4012,7 @@ export class ProcessRunner {
         status: 'pending_approval',
       });
       draftedActs.push(act);
+      run.actClockIds[act.id] = generated.clockIds ?? run.clockIds;
 
       const link = actToRemediationLink(act);
       for (const verifierId of generated.findingVerifierIds) {
@@ -4021,6 +4107,9 @@ export class ProcessRunner {
     } else if (evidence.driftedEvidence.length > 0) {
       pauseReason = 'evidence_drifted';
       pauseRationale = `Source evidence changed after ingestion (${evidence.driftedEvidence.join(', ')}); L3 auto-execution blocked.`;
+    } else if (evidence.staleDraftDates.length > 0) {
+      pauseReason = 'draft_dates_changed';
+      pauseRationale = `A deadline changed after the draft (${evidence.staleDraftDates.map(describeStaleDraftDate).join('; ')}); L3 auto-execution blocked.`;
     } else if (evidence.ingestionIssues.length > 0) {
       pauseReason = 'incomplete_evidence';
       pauseRationale = `Incomplete source ingestion (${evidence.ingestionIssues.map(i => `${i.path}:${i.kind}`).join(', ')}); L3 auto-execution blocked.`;
@@ -4180,19 +4269,6 @@ export class ProcessRunner {
     return false;
   }
 
-  /** Uses the named Actor of a decision, or the default Actor of the vault. */
-  private resolveDecisionActor(actor: ApproveGateInput['actor'], vaultManifest: VaultManifest): Actor {
-    if (!actor) return this.kernel.ensureVaultActor(vaultManifest);
-    return this.kernel.upsertActor({
-      id: actor.id,
-      name: actor.name,
-      kind: actor.kind ?? 'counsel',
-      capacity: actor.capacity,
-      jurisdiction: actor.jurisdiction,
-      delegatedAuthority: ['approval_gate'],
-    });
-  }
-
   /**
    * Returns the date that an Actor confirmed on an earlier run. The confirmation applies only while
    * the source file and the extracted date are the same. Otherwise the date needs a new confirmation.
@@ -4228,6 +4304,7 @@ export class ProcessRunner {
       const loaded = this.loadRun(safeRunId, input.matterId ? this.resolveMatterId(input.matterId) : undefined);
       if (!loaded) throw new Error(`Process run "${input.runId}" not found.`);
       const { run, events } = loaded;
+      const { actor } = this.authorizeDecision(run.matterId, input.actor);
       if (!run.matrix || !['awaiting_approval', 'completed', 'rejected'].includes(run.status)) {
         throw new Error(`Process run "${run.runId}" is in status "${run.status}" and has no items to decide.`);
       }
@@ -4275,13 +4352,25 @@ export class ProcessRunner {
         );
       }
 
-      const actor = this.resolveDecisionActor(input.actor, this.resolveVaultManifest());
       const now = this.nowIso();
+      // To confirm a date that differs from the proposal of this run does not accept the proposal.
+      const keepsCorrection =
+        clock !== null && input.decision === 'approve' && clock.computedDeadline !== this.proposedDeadline(run, clock);
+      const replaced = keepsCorrection
+        ? run.itemDecisions.find(d => d.targetKind === 'clock' && d.targetId === clock.id)
+        : undefined;
+      if (keepsCorrection) correctedDeadline = clock.computedDeadline;
       const outcome: JudgmentOutcome =
-        input.decision === 'approve' ? 'accepted_as_is' : input.decision === 'edit' ? 'edited' : 'rejected';
+        input.decision === 'reject'
+          ? 'rejected'
+          : input.decision === 'edit' || keepsCorrection
+            ? 'edited'
+            : 'accepted_as_is';
       const disengagementCategory =
-        outcome === 'accepted_as_is' ? undefined : (input.disengagementCategory ?? 'factual_error');
-      const rationale = input.rationale?.trim() || undefined;
+        outcome === 'accepted_as_is'
+          ? undefined
+          : (input.disengagementCategory ?? replaced?.disengagementCategory ?? 'factual_error');
+      const rationale = input.rationale?.trim() || replaced?.rationale;
 
       const subject = finding
         ? `Finding "${finding.title}"`
@@ -4398,13 +4487,7 @@ export class ProcessRunner {
         throw new Error(`Process run "${input.runId}" not found.`);
       }
       const { run, events } = loaded;
-      const { actor, effectiveLocality } = this.authorizeMatter(run.matterId);
-      const claimed = input.actor;
-      if (claimed && ((claimed.id !== undefined && claimed.id !== actor.id) || claimed.name !== actor.name)) {
-        throw new PrivacyViolationError(
-          `Only the vault operator "${actor.name}" can decide this gate. The request names "${claimed.name}".`,
-        );
-      }
+      const { actor, effectiveLocality } = this.authorizeDecision(run.matterId, input.actor);
       if (run.status !== 'awaiting_approval' || !run.gate) {
         throw new Error(
           `Process run "${run.runId}" is in status "${run.status}" and cannot be decided at an L2 approval gate.`,
@@ -4508,6 +4591,17 @@ export class ProcessRunner {
         if (evidence.driftedEvidence.length > 0 && input.acknowledgeDrift !== true) {
           throw new Error(
             `Source evidence drifted since ingestion (${evidence.driftedEvidence.join(', ')}). Re-run the process on current evidence, reject the stale gate, or pass acknowledgeDrift: true to explicitly proceed.`,
+          );
+        }
+        // An edit can remove the old date. A decision that an interruption already recorded must finish.
+        const stale = evidence.staleDraftDates.filter(
+          s =>
+            !existingJudgmentsByActId.has(s.actId) &&
+            (input.editedContent === undefined || input.editedContent.includes(s.draftedDeadline)),
+        );
+        if (stale.length > 0) {
+          throw new Error(
+            `The draft has a deadline that changed after the draft (${stale.map(describeStaleDraftDate).join('; ')}). Run the process again for a new draft, edit the draft to remove the old date, or reject it.`,
           );
         }
       }

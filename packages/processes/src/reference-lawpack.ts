@@ -386,6 +386,7 @@ export const SYNTHETIC_REFERENCE_LAWPACK: LawPack = {
           summary: `Remediation draft addressing ${gaps.map(g => g.verifier.id).join(', ')}.`,
           content: `${lines.join('\n')}\n`,
           findingVerifierIds: gaps.map(g => g.verifier.id),
+          clockIds: [],
           preconditions: [
             {
               id: 'pre:actor_signoff',

@@ -1579,6 +1579,7 @@ export const COMMERCIAL_DEAL_LAWPACK: LawPack = {
             : `Applied ${applied.applied.length} tracked-change redline(s) with ${applied.stats.comments} margin comment(s) to ${basename(primaryPath)}.`,
           content: savedBytes,
           findingVerifierIds: ['verify-deal-governed-intake', 'verify-deal-brackets-and-qa'],
+          clockIds: [],
           preconditions: [
             {
               id: 'pre:deal:counsel_redline_review',

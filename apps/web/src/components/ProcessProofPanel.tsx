@@ -26,7 +26,7 @@ import { DISENGAGEMENT_CATEGORY_OPTIONS } from './disengagementCategories';
 import { ProcessClocks } from './ProcessClocks';
 import { ProcessFindingCard } from './ProcessFindingCard';
 import { ProcessModelCheck } from './ProcessModelCheck';
-import { clockDateState, countFindings, didNotRun } from './processView';
+import { canRunWithPreflight, clockDateState, countFindings, didNotRun } from './processView';
 import { Badge, Button, Card, SelectField, Separator, Switch } from './ui/primitives';
 
 export interface ProcessMatterOption {
@@ -100,6 +100,8 @@ export function formatGatePauseReason(reason?: string): string {
       return 'Incomplete or unresolved source evidence detected during ingestion';
     case 'draft_integrity_failed':
       return 'Drafted artifact failed provenance receipt verification';
+    case 'draft_dates_changed':
+      return 'A deadline changed after the run drafted its documents';
     case 'forced_gate':
       return 'Manual L2 safety-driver gate requested for this run';
     default:
@@ -492,9 +494,7 @@ export function ProcessProofPanel({
     !loading &&
     Boolean(selectedMatterId && selectedProcessId) &&
     selectedProcessSupported &&
-    (preflight !== null || preflightError !== null) &&
-    preflight?.code !== 'requested_provider_blocked' &&
-    preflight?.code !== 'requested_provider_unknown';
+    canRunWithPreflight(preflight);
   const matterTitleById = useMemo(
     () => new Map(matters.map(m => [m.id, m.title])),
     [matters],
@@ -680,7 +680,7 @@ export function ProcessProofPanel({
               onClick={() => void handleRunProcess()}
             >
               <Play size={13} />
-              {isRunning ? 'Running…' : preflight && !preflight.selected ? 'Run Without a Model' : 'Run Process'}
+              {isRunning ? 'Running…' : canRunWithPreflight(preflight) && !preflight?.selected ? 'Run Without a Model' : 'Run Process'}
             </Button>
           </div>
         </div>
@@ -958,6 +958,7 @@ export function ProcessProofPanel({
                     const draftText = editDraftByAct[act.id] ?? previewText;
                     const category = categoryByAct[act.id] ?? 'substantive_law';
                     const rationale = rationaleByAct[act.id] ?? '';
+                    const staleDates = activeRun.staleDrafts.filter(s => s.actId === act.id);
 
                     return (
                       <Card key={act.id} className="process-act-card">
@@ -990,7 +991,7 @@ export function ProcessProofPanel({
                             <Button
                               size="sm"
                               variant="primary"
-                              disabled={Boolean(decidingKey)}
+                              disabled={Boolean(decidingKey) || staleDates.length > 0}
                               aria-label={`Approve: ${act.title ?? act.id}`}
                               onClick={() =>
                                 void handleGateDecision({
@@ -1046,6 +1047,31 @@ export function ProcessProofPanel({
                             </Button>
                           </div>
                         </div>
+
+                        {staleDates.length > 0 && (
+                          <div className="process-model-check is-warning" role="alert" data-testid="stale-draft">
+                            <AlertTriangle size={15} aria-hidden="true" />
+                            <div className="process-grow">
+                              <strong>This draft has an old deadline</strong>
+                              {staleDates.map(s => (
+                                <div key={s.clockId}>
+                                  {s.triggerEvent}: the draft has <strong>{s.draftedDeadline}</strong>,{' '}
+                                  {s.currentDeadline ? (
+                                    <>
+                                      but the date is now <strong>{s.currentDeadline}</strong>.
+                                    </>
+                                  ) : (
+                                    'but that date was rejected or replaced.'
+                                  )}
+                                </div>
+                              ))}
+                              <div className="muted">
+                                Run the process again for a new draft. You can also edit this draft to remove the old
+                                date, or reject it.
+                              </div>
+                            </div>
+                          </div>
+                        )}
 
                         {!editable && primaryArtifact && (
                           <div className="muted" style={{ fontSize: 12.5 }}>

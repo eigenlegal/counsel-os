@@ -152,6 +152,26 @@ describe('K6 process RPCs', () => {
     expect(rate.result).toMatchObject({ totalJudgments: 2, judgedRuns: 1, disengagements: 1, per100Runs: 100 });
   });
 
+  test('an advisory matter is not ready, and process.decide refuses it', async () => {
+    const { daemon, matterId } = await boot([local()], 'standard');
+    const started = await rpc<RunView>(daemon, 'process.run', { processId: 'deal.commercial', matterId });
+    const { run } = started.result!;
+    const path = `matters/${matterId}/matter.md`;
+    const text = daemon.engine.workspace.readText(path);
+    daemon.engine.workspace.writeText(path, text.replace(/^interaction_mode:.*\n/m, '').replace('---\n', '---\ninteraction_mode: advisory\n'));
+
+    const check = await rpc(daemon, 'process.preflight', { matterId });
+    expect(check.result).toMatchObject({ code: 'matter_not_permitted', providers: [], localServerReachable: null });
+    const refused = await rpc(daemon, 'process.decide', {
+      runId: run.runId,
+      matterId,
+      targetKind: 'finding',
+      targetId: run.matrix.findings[0]!.id,
+      decision: 'reject',
+    });
+    expect(refused).toMatchObject({ ok: false, code: 'privacy_violation' });
+  });
+
   test('process.decide rejects an unknown target', async () => {
     const { daemon, matterId } = await boot([local()], 'standard');
     const started = await rpc<RunView>(daemon, 'process.run', { processId: 'deal.commercial', matterId });

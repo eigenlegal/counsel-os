@@ -1,6 +1,7 @@
 import { describe, expect, test } from 'bun:test';
 import type { ProcessPreflightView, ProofGapCitationView } from '../useProcessRunner';
 import {
+  canRunWithPreflight,
   citationsForClock,
   claimLabel,
   clockDateState,
@@ -115,5 +116,18 @@ describe('describePreflight', () => {
     expect(notice.needsSetup).toBe(true);
     expect(notice.detail).toMatch(/Ollama or LM Studio/);
     expect(notice.detail).toMatch(/Not Run/);
+  });
+
+  test('a matter that the operator cannot work on shows the reason and cannot run', () => {
+    const p = { ...base, code: 'matter_not_permitted', selected: undefined, reason: 'Advisory mode.' } as const;
+    expect(describePreflight(p)).toMatchObject({ tone: 'warning', detail: 'Advisory mode.', needsSetup: false });
+    expect(canRunWithPreflight(p)).toBe(false);
+  });
+
+  test('a run needs a complete model check', () => {
+    expect(canRunWithPreflight(null)).toBe(false);
+    expect(canRunWithPreflight({ code: 'requested_provider_blocked' })).toBe(false);
+    expect(canRunWithPreflight({ code: 'ready' })).toBe(true);
+    expect(canRunWithPreflight({ code: 'no_provider' })).toBe(true);
   });
 });

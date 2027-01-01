@@ -1595,6 +1595,7 @@ export const PERSONAL_AUDIT_LAWPACK: LawPack = {
           summary: `Fatal 30-day IRC § 83(b) election checklist (${deadlineLine}).`,
           content,
           findingVerifierIds: ['verify-pers-employment-equity'],
+          clockIds: electionClocks.map(c => c.id),
           preconditions: [
             {
               id: 'pre:pers:cpa_verify_83b',
