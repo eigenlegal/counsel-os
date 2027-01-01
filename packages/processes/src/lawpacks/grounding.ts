@@ -190,7 +190,8 @@ export function quantitiesInText(text: string): StatedQuantity[] {
     const isNet = previous === 'net';
     let value = first.value;
     let next = first.next;
-    let conflict = false;
+    // The second form of the number, when it disagrees with the first: "thirty (60) days".
+    let other: number | null = null;
     if (isCurrency && tokens[next] && CURRENCY_SCALES[tokens[next]!]) {
       value *= CURRENCY_SCALES[tokens[next]!]!;
       next += 1;
@@ -202,7 +203,7 @@ export function quantitiesInText(text: string): StatedQuantity[] {
       const inner = parseNumber(tokens, start);
       const close = inner && tokens[inner.next] === '%' ? inner.next + 1 : inner?.next;
       if (inner && close !== undefined && tokens[close] === ')') {
-        conflict = inner.value !== value;
+        if (inner.value !== value) other = inner.value;
         next = close + 1;
       }
     }
@@ -215,8 +216,12 @@ export function quantitiesInText(text: string): StatedQuantity[] {
     }
     const unit = UNIT_WORDS[tokens[unitAt] ?? ''];
 
-    const push = (u: QuantityUnit) =>
-      out.push({ value, unit: u, isBusinessDays: u === 'days' && isBusinessDays, conflict });
+    // Both forms of a disagreement are kept, so a deadline can use the earlier one.
+    const push = (u: QuantityUnit) => {
+      for (const v of other === null ? [value] : [value, other]) {
+        out.push({ value: v, unit: u, isBusinessDays: u === 'days' && isBusinessDays, conflict: other !== null });
+      }
+    };
     if (isCurrency) push('usd');
     else if (unit) push(unit);
     else if (first.grouped) push('grouped_number');

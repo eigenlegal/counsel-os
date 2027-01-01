@@ -240,9 +240,15 @@ function groundCommercialDealExtraction(
   });
 
   // A proposal can change only text that its own quote contains, in the primary agreement.
-  const redlineProposals = ledger
-    .citedItems('redlineProposal', raw.redlineProposals)
+  // A protective marker only prevents edits. It stays even when its quote is not grounded, and
+  // `planGroundedRedlines` then makes no text edit, because the protected clause is not known.
+  const redlineProposals = raw.redlineProposals
+    .flatMap(prop => {
+      const cited = ledger.citedItems('redlineProposal', [prop]);
+      return cited.length === 0 && prop.isProtectiveNegation ? [prop] : cited;
+    })
     .filter(prop => {
+      if (prop.isProtectiveNegation) return true;
       if (prop.citation.sourceUri !== primaryPath) {
         ledger.reject(
           'redlineProposal',
@@ -432,7 +438,7 @@ export interface GroundedRedlinePlan {
  *    exactly one clause, and `current` must be inside it. A missing or ambiguous clause is rejected.
  *    When `current` occurs more than once in the clause, the proposal becomes a margin comment.
  * 3. Any proposal marked `isProtectiveNegation: true` is NEVER mutated, and no other proposal can
- *    edit text in the clause that it cites.
+ *    edit text in the clause that it cites. If that clause cannot be located, no proposal edits text.
  * 4. Text mutations (`proposed !== current`) are ONLY permitted when `inputs.representedSide`
  *    is explicitly known AND the clause unilaterally exposes the represented side (or grants a
  *    unilateral right to the counterparty). Unknown or mutual clauses are deterministically
@@ -484,9 +490,19 @@ export function planGroundedRedlines(
   const ops: RedlineItem[] = [];
   const rejected: string[] = [];
   const seenKeys = new Set<string>();
-  const protectedSpans = proposals
-    .filter(p => p.isProtectiveNegation)
-    .flatMap(p => locateQuote(paragraphs, p.citation.quote).flat());
+  const protectedSpans: TextSpan[] = [];
+  let hasUnlocatedProtectedClause = false;
+  for (const p of proposals) {
+    if (!p.isProtectiveNegation) continue;
+    const spans = locateQuote(paragraphs, p.citation.quote).flat();
+    protectedSpans.push(...spans);
+    if (spans.length === 0) {
+      hasUnlocatedProtectedClause = true;
+      rejected.push(
+        `protective clause "${p.current.slice(0, 60)}" was not located in the .docx, so no text edit was made.`,
+      );
+    }
+  }
 
   for (const proposal of proposals) {
     // Hard invariant: never mutate or auto-edit protective negations
@@ -522,6 +538,7 @@ export function planGroundedRedlines(
 
     const allowTextEdit =
       located.kind === 'found' &&
+      !hasUnlocatedProtectedClause &&
       !overlapsProtectedClause &&
       proposal.mode === 'edit' &&
       proposal.proposed !== proposal.current &&

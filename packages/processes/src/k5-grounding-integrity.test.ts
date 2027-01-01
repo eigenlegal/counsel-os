@@ -267,6 +267,30 @@ describe('K5 grounding integrity 1: a redline edits only the clause that its cit
     if (revised) expect(revised).toEqual([PROTECTIVE, EXPOSING]);
   });
 
+  for (const [name, over] of [
+    ['text outside its quote', { current: 'Text that is not in the quote.' }],
+    ['a fabricated quote', { citation: { quote: 'A fabricated protective clause.' } }],
+  ] as const) {
+    test(`a protective marker with ${name} still prevents the text edit`, async () => {
+      const { revised, act, view } = await runDealDocx([PROTECTIVE, EXPOSING], doc => {
+        const marker = proposal(citeDocumentQuote(doc, EXPOSING), { isProtectiveNegation: true });
+        return [
+          {
+            ...marker,
+            ...over,
+            citation: { ...marker.citation, ...('citation' in over ? over.citation : {}) },
+          },
+          proposal(citeDocumentQuote(doc, EXPOSING)),
+        ];
+      });
+      expect(act?.title).toMatch(/Review Comments/);
+      expect(revised).toEqual([PROTECTIVE, EXPOSING]);
+      if ('citation' in over) {
+        expect(issuesOf(findingOf(view, 'verify-deal-governed-intake')).join(' ')).toMatch(/redlineProposal/);
+      }
+    });
+  }
+
   test('does not accept part of a word as the current text', async () => {
     const { act } = await runDealDocx([EXPOSING], doc => [
       proposal(citeDocumentQuote(doc, EXPOSING), { current: 'limited liability' }),
@@ -598,6 +622,65 @@ describe('K5 grounding integrity 3: extracted dates and numbers must be in their
     const f = findingOf(view, 'verify-pers-employment-equity');
     expect(f.evidence?.['timely83bGrants']).toEqual([]);
     expect(f.evidence?.['unconfirmed83b']).toBe(true);
+  });
+
+  /** Runs § 83(b) matching for grants and filings that are in one document. */
+  async function match83b(
+    text: string,
+    grantDates: string[],
+    filings: Array<{ quote: string; over: Partial<Filing>; refQuote?: string }>,
+  ) {
+    const { view } = await runPersonal({ 'equity.md': text }, docs => {
+      const doc = docOf(docs, 'equity.md');
+      return {
+        employmentEquity: {
+          equityGrants: grantDates.map((d, i) =>
+            grant(citeDocumentQuote(doc, `Grant ${i + 1}: ${d}.`), { label: `Grant ${i + 1}`, grantRawDate: d }),
+          ),
+          section83bFilings: filings.map(f =>
+            filing(citeDocumentQuote(doc, f.quote), {
+              ...f.over,
+              ...(f.refQuote ? { referencedGrantCitation: citeDocumentQuote(doc, f.refQuote) } : {}),
+            }),
+          ),
+        },
+      };
+    });
+    const found = findingOf(view, 'verify-pers-employment-equity');
+    return (found.evidence?.['timely83bGrants'] as Array<{ label: string }>).map(g => g.label);
+  }
+
+  test('audit.personal: a partial grant reference does not identify a grant', async () => {
+    const text = 'Grant 1: 2026-01-02. Grant 2: 2026-01-05. 2026 election mailed to the IRS on 2026-01-15.';
+    const quote = '2026 election mailed to the IRS on 2026-01-15.';
+    expect(
+      await match83b(text, ['2026-01-02', '2026-01-05'], [
+        { quote, over: { filingRawDate: '2026-01-15', referencedGrantRawDate: '2026' }, refQuote: quote },
+      ]),
+    ).toEqual([]);
+  });
+
+  test('audit.personal: one filing that is extracted twice does not clear two grants', async () => {
+    const text = 'Grant 1: 2026-01-02. Grant 2: 2026-01-05. Election mailed to the IRS on 2026-01-15 by certified mail.';
+    const over = { filingRawDate: '2026-01-15' };
+    expect(
+      await match83b(text, ['2026-01-02', '2026-01-05'], [
+        { quote: 'Election mailed to the IRS on 2026-01-15', over },
+        { quote: 'mailed to the IRS on 2026-01-15 by certified mail', over },
+      ]),
+    ).toEqual([]);
+  });
+
+  test('audit.personal: two filings do not clear a chain of three grants, and three filings do', async () => {
+    const text =
+      'Grant 1: 2026-01-02. Grant 2: 2026-01-20. Grant 3: 2026-02-10. ' +
+      'Mailed to the IRS on 2026-01-25. Mailed to the IRS on 2026-02-15. Mailed to the IRS on 2026-02-20.';
+    const dates = ['2026-01-02', '2026-01-20', '2026-02-10'];
+    const mailed = (d: string) => ({ quote: `Mailed to the IRS on ${d}.`, over: { filingRawDate: d } });
+    expect(await match83b(text, dates, [mailed('2026-01-25'), mailed('2026-02-15')])).toEqual([]);
+    expect(
+      await match83b(text, dates, [mailed('2026-01-25'), mailed('2026-02-15'), mailed('2026-02-20')]),
+    ).toEqual(['Grant 1', 'Grant 2', 'Grant 3']);
   });
 
   test('audit.personal: false lease, policy, vesting, and cliff dates make no Clock', async () => {

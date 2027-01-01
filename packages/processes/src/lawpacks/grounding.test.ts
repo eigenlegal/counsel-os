@@ -84,7 +84,7 @@ describe('GroundingLedger', () => {
     factId: 'fact:doc:1',
     sourceUri: 'matters/m/a.md',
     label: 'a.md',
-    content: 'Vendor accepts unlimited liability. Notice is 190 days or ten (10) business days. Cap: $1,100,000.',
+    content: 'Vendor accepts unlimited liability. Notice is 190 days or ten (10) business days. Opt out thirty (60) days before. Cap: $1,100,000.',
   };
   const cite = (quote: string) => ({ factId: doc.factId, sourceUri: doc.sourceUri, quote });
   const win = (over: Partial<ExtractedNoticeWindow>): ExtractedNoticeWindow => ({
@@ -121,6 +121,14 @@ describe('GroundingLedger', () => {
 
     const noPeriod = ledger.noticeWindows('w', [win({ citation: cite('Vendor accepts unlimited liability.') })]);
     expect(noPeriod).toEqual({ windows: [], unresolved: true });
+  });
+
+  test('keeps both periods when the words and the digits disagree', () => {
+    const ledger = new GroundingLedger([doc]);
+    const { windows } = ledger.noticeWindows('w', [win({ value: 60, citation: cite('thirty (60) days') })]);
+    expect(windows.map(w => w.value)).toEqual([30, 60]);
+    expect(windows.every(w => w.ambiguousOrConflicting)).toBe(true);
+    expect(ledger.issues.length).toBe(1);
   });
 
   test('bounds each issue and reports an uncited value and an uncited risk', () => {

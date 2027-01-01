@@ -359,7 +359,7 @@ interface NormalizedFiling {
   isDatelessReceipt: boolean;
   isStandaloneReceipt: boolean;
   referencedGrantDate: string | null;
-  /** True only when a grounded quote states the referenced grant date. */
+  /** True only when a grounded quote states the complete referenced grant date. */
   referencedGrantVerified: boolean;
   /** Every date that the filing quote states. */
   quotedDates: string[];
@@ -377,10 +377,32 @@ interface DatedGrant {
   windowEnd: string;
 }
 
+/** True when each grant can have its own filing (maximum bipartite matching). */
+function eachGrantHasOwnFiling(
+  grants: readonly DatedGrant[],
+  filings: readonly NormalizedFiling[],
+  fits: (f: NormalizedFiling, g: DatedGrant) => boolean,
+): boolean {
+  const grantOf = new Map<NormalizedFiling, DatedGrant>();
+  const assign = (g: DatedGrant, tried: Set<NormalizedFiling>): boolean => {
+    for (const f of filings) {
+      if (tried.has(f) || !fits(f, g)) continue;
+      tried.add(f);
+      const holder = grantOf.get(f);
+      if (!holder || assign(holder, tried)) {
+        grantOf.set(f, g);
+        return true;
+      }
+    }
+    return false;
+  };
+  return grants.every(g => assign(g, new Set()));
+}
+
 /**
  * Returns why a timely filing cannot clear `grant`, or null when it can. A filing clears a fatal
  * deadline only when its quote has no date after the window, and when it identifies one grant:
- * by a verified grant reference, or because enough filings exist for all the grants it fits.
+ * by a verified grant reference, or because each grant that it can fit has its own filing.
  */
 function filingClearanceBlocker(
   filing: NormalizedFiling,
@@ -392,8 +414,14 @@ function filingClearanceBlocker(
   if (laterDate) {
     return `the filing quote also states ${laterDate}, which is after the window — confirm which date is the IRS filing date`;
   }
-  if (filing.referencedGrantVerified) return null;
-  if (filing.isStandaloneReceipt && filing.referencedGrantDate) {
+  if (
+    filing.referencedGrantVerified &&
+    filing.referencedGrantDate === grant.grantDate &&
+    grants.filter(g => g.grantDate === grant.grantDate).length === 1
+  ) {
+    return null;
+  }
+  if (filing.isStandaloneReceipt && filing.referencedGrantDate && !filing.referencedGrantVerified) {
     return `the receipt ${filing.sourceLabel} does not state the grant date ${filing.referencedGrantDate} — confirm which grant was filed`;
   }
   const fits = (f: NormalizedFiling, g: DatedGrant) =>
@@ -402,11 +430,32 @@ function filingClearanceBlocker(
     f.filingDate <= g.windowEnd &&
     // An unverified reference cannot narrow the choice of grants.
     (!f.referencedGrantVerified || filingMatchesGrant(f, g.grantDate));
-  const candidateGrants = grants.filter(g => fits(filing, g));
-  const candidateFilings = filings.filter(f => candidateGrants.some(g => fits(f, g)));
-  return candidateGrants.length > candidateFilings.length
-    ? `the filing dated ${filing.filingDate} names no grant and matches ${candidateGrants.length} grants; one filing clears only one grant — confirm which grant was filed`
-    : null;
+
+  // The extractor can report one filing more than once, so one document and date is one filing.
+  // A filing that names its grant takes priority over a duplicate that does not.
+  const distinct: NormalizedFiling[] = [];
+  for (const f of [...filings].sort(
+    (a, b) => Number(b.referencedGrantVerified) - Number(a.referencedGrantVerified),
+  )) {
+    const isDuplicate = distinct.some(
+      d =>
+        d.sourceFactId === f.sourceFactId &&
+        d.filingDate === f.filingDate &&
+        (!f.referencedGrantVerified || d.referencedGrantDate === f.referencedGrantDate),
+    );
+    if (!isDuplicate) distinct.push(f);
+  }
+
+  // Collect every grant that shares a possible filing with this grant, directly or through others.
+  const linked = new Set<DatedGrant>(grants.filter(g => fits(filing, g)));
+  for (const g of linked) {
+    for (const f of distinct) {
+      if (fits(f, g)) grants.filter(other => fits(f, other)).forEach(other => linked.add(other));
+    }
+  }
+  return eachGrantHasOwnFiling([...linked], distinct, fits)
+    ? null
+    : `the filing dated ${filing.filingDate} can match ${linked.size} grants, and there is not one filing for each; one filing clears only one grant — confirm which grant was filed`;
 }
 
 /**
@@ -878,6 +927,9 @@ export const PERSONAL_AUDIT_LAWPACK: LawPack = {
           if (!f.filedDirectlyWithIrs || !f.isPastTenseActualFiling) continue;
           fIdx += 1;
           const sf = factById.get(f.citation.factId);
+          const referencedGrantDate = f.referencedGrantRawDate
+            ? parseDateToIso(f.referencedGrantRawDate)
+            : null;
           validFilings.push({
             id: `${f.citation.factId}:83b:${fIdx}`,
             sourceFactId: f.citation.factId,
@@ -885,10 +937,9 @@ export const PERSONAL_AUDIT_LAWPACK: LawPack = {
             filingDate: f.filingRawDate ? parseDateToIso(f.filingRawDate) : null,
             isDatelessReceipt: f.isDatelessReceipt || !f.filingRawDate,
             isStandaloneReceipt: f.isStandaloneReceipt,
-            referencedGrantDate: f.referencedGrantRawDate
-              ? parseDateToIso(f.referencedGrantRawDate)
-              : null,
-            referencedGrantVerified: f.referencedGrantVerified,
+            referencedGrantDate,
+            // A partial reference, such as a year, does not identify a grant.
+            referencedGrantVerified: f.referencedGrantVerified && referencedGrantDate !== null,
             quotedDates: datesInText(f.citation.quote),
             referencedGrantYear: f.referencedGrantYear?.trim() || null,
           });
