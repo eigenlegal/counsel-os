@@ -6,7 +6,12 @@ import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js'
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import { z } from 'zod';
 import { isAllowedBaseURL, isLoopbackURL, type Locality } from '@counsel-os/contracts';
-import type { ExternalMcpServerConfig, SecretStore } from '@counsel-os/platform';
+import {
+  mcpServerConfigHash,
+  type ExternalMcpServerConfig,
+  type McpApprovalGrant,
+  type SecretStore,
+} from '@counsel-os/platform';
 
 export interface ExternalMcpToolDescriptor {
   serverId: string;
@@ -27,7 +32,22 @@ export interface ExternalMcpServerStatus extends ExternalMcpServerConfig {
   connected: boolean;
   toolCount: number;
   hasCredentials: boolean;
+  /** True when the operator approved this exact configuration on this machine. */
+  approved: boolean;
+  /** Identity of the configuration. An approval request must send it back unchanged. */
+  configHash: string;
   lastError?: string;
+}
+
+/** Thrown when a server has no approval for its current configuration. Nothing was started. */
+export class McpApprovalRequiredError extends Error {
+  readonly code = 'mcp_approval_required' as const;
+  constructor(readonly serverId: string) {
+    super(
+      `MCP server "${serverId}" is not approved on this machine. Examine its command or URL, then approve it in Connectors or with "counsel-os mcp approve ${serverId}".`,
+    );
+    this.name = 'McpApprovalRequiredError';
+  }
 }
 
 interface ActiveConnection {
@@ -128,16 +148,16 @@ export function buildStdioMcpEnv(opts: {
 }
 
 /**
- * Computes the true privacy locality of an external MCP server.
- * Remote HTTP servers are ALWAYS `'cloud'` regardless of config claims;
- * loopback HTTP servers can be `'local'`; stdio servers honor their declared
- * locality (defaulting fail-closed to `'cloud'`).
+ * Computes the true privacy locality of an external MCP server. The configuration can come from a vault
+ * file that the operator did not write, so its `locality: 'local'` claim counts only when the approval on
+ * this machine says the same. Remote HTTP servers are ALWAYS `'cloud'`.
  */
-export function resolveMcpServerLocality(cfg: ExternalMcpServerConfig): Locality {
-  if (cfg.transport === 'http') {
-    if (!cfg.url || !isLoopbackURL(cfg.url)) return 'cloud';
-    return cfg.locality;
-  }
+export function resolveMcpServerLocality(
+  cfg: ExternalMcpServerConfig,
+  grant: McpApprovalGrant | null,
+): Locality {
+  if (grant?.locality !== 'local') return 'cloud';
+  if (cfg.transport === 'http' && (!cfg.url || !isLoopbackURL(cfg.url))) return 'cloud';
   return cfg.locality;
 }
 
@@ -171,6 +191,9 @@ export interface ExternalMcpManagerOptions {
   isolated?: boolean;
 }
 
+/** Finds the operator's approval of a configuration. Returns `null` when there is none. */
+export type McpApprovalLookup = (serverId: string, configHash: string) => McpApprovalGrant | null;
+
 export class ExternalMcpManager {
   private readonly configs = new Map<string, ExternalMcpServerConfig>();
   private readonly connections = new Map<string, ActiveConnection>();
@@ -179,6 +202,7 @@ export class ExternalMcpManager {
   private readonly secrets?: SecretStore;
   private baseEnv?: NodeJS.ProcessEnv;
   private isolated: boolean;
+  private readonly approvalLookup: McpApprovalLookup;
 
   private bumpGeneration(id: string): number {
     const next = (this.generations.get(id) ?? 0) + 1;
@@ -189,8 +213,10 @@ export class ExternalMcpManager {
   constructor(
     initial: ExternalMcpServerConfig[] = [],
     secrets?: SecretStore,
-    opts: ExternalMcpManagerOptions = {},
+    opts: ExternalMcpManagerOptions & { approvals?: McpApprovalLookup } = {},
   ) {
+    // Without a lookup nothing is approved, so nothing starts.
+    this.approvalLookup = opts.approvals ?? (() => null);
     this.secrets = secrets;
     this.baseEnv = opts.baseEnv;
     this.isolated = opts.isolated === true;
@@ -212,24 +238,37 @@ export class ExternalMcpManager {
     await this.connectAllEnabled();
   }
 
+  /** Identity of a server's current configuration, with the names of its stored environment variables. */
+  configHash(cfg: ExternalMcpServerConfig, env = readStoredCredentials(this.secrets, cfg.id).env): string {
+    return mcpServerConfigHash(cfg, Object.keys(env ?? {}));
+  }
+
+  private grantFor(cfg: ExternalMcpServerConfig): McpApprovalGrant | null {
+    return this.approvalLookup(cfg.id, this.configHash(cfg));
+  }
+
+  private statusOf(cfg: ExternalMcpServerConfig): ExternalMcpServerStatus {
+    const conn = this.connections.get(cfg.id);
+    const lastError = this.errors.get(cfg.id);
+    const grant = this.grantFor(cfg);
+    return {
+      ...cfg,
+      effectiveLocality: resolveMcpServerLocality(cfg, grant),
+      connected: Boolean(conn),
+      toolCount: conn?.tools.length ?? 0,
+      hasCredentials: Boolean(this.secrets?.get(`mcp_creds:${cfg.id}`)),
+      approved: grant !== null,
+      configHash: this.configHash(cfg),
+      ...(lastError ? { lastError } : {}),
+    };
+  }
+
   snapshot(): ExternalMcpServerConfig[] {
     return [...this.configs.values()];
   }
 
   listStatus(): ExternalMcpServerStatus[] {
-    return [...this.configs.values()].map(cfg => {
-      const conn = this.connections.get(cfg.id);
-      const lastError = this.errors.get(cfg.id);
-      const hasCredentials = Boolean(this.secrets?.get(`mcp_creds:${cfg.id}`));
-      return {
-        ...cfg,
-        effectiveLocality: resolveMcpServerLocality(cfg),
-        connected: Boolean(conn),
-        toolCount: conn?.tools.length ?? 0,
-        hasCredentials,
-        ...(lastError ? { lastError } : {}),
-      };
-    });
+    return [...this.configs.values()].map(cfg => this.statusOf(cfg));
   }
 
   setCredentials(serverId: string, creds: { headers?: Record<string, string>; env?: Record<string, string> }): void {
@@ -270,13 +309,7 @@ export class ExternalMcpManager {
     this.configs.set(cfg.id, cfg);
     this.errors.delete(cfg.id);
     await this.disconnect(cfg.id);
-    return this.listStatus().find(s => s.id === cfg.id) ?? {
-      ...cfg,
-      effectiveLocality: resolveMcpServerLocality(cfg),
-      connected: false,
-      toolCount: 0,
-      hasCredentials: Boolean(this.secrets?.get(`mcp_creds:${cfg.id}`)),
-    };
+    return this.statusOf(this.configs.get(cfg.id) ?? cfg);
   }
 
   async remove(id: string): Promise<boolean> {
@@ -299,7 +332,10 @@ export class ExternalMcpManager {
     return this.listStatus().find(s => s.id === id)!;
   }
 
-  /** Connects all enabled configured MCP servers in parallel (best-effort; errors recorded per server) (H3). */
+  /**
+   * Connects every enabled server that the operator approved, in parallel (best-effort; errors recorded per
+   * server) (H3). A server without an approval stays stopped and its status asks for one (C1).
+   */
   async connectAllEnabled(): Promise<void> {
     const enabledIds = [...this.configs.values()].filter(c => c.enabled).map(c => c.id);
     await Promise.allSettled(enabledIds.map(id => this.connect(id)));
@@ -317,19 +353,20 @@ export class ExternalMcpManager {
     await this.disconnect(id);
     // Re-check generation after awaiting disconnect so a superseded connect never reads a newly saved token for an old URL (M1).
     if (this.generations.get(id) !== myGen) {
-      return this.listStatus().find(s => s.id === id) ?? {
-        ...cfg,
-        effectiveLocality: resolveMcpServerLocality(cfg),
-        connected: false,
-        toolCount: 0,
-        hasCredentials: Boolean(this.secrets?.get(`mcp_creds:${id}`)),
-      };
+      return this.statusOf(this.configs.get(id) ?? cfg);
     }
     this.errors.delete(id);
 
     const stored = readStoredCredentials(this.secrets, id);
     const headers = overrideCreds?.headers ?? stored.headers;
     const envVars = overrideCreds?.env ?? stored.env;
+
+    // Check the exact values that are used below: the command and the variables that reach the process.
+    if (!this.approvalLookup(id, this.configHash(cfg, envVars))) {
+      const err = new McpApprovalRequiredError(id);
+      this.errors.set(id, err.message);
+      throw err;
+    }
 
     const client = new Client({ name: 'counsel-os-client', version: '2.0.0-alpha.0' }, { capabilities: {} });
     let closeTransport: () => Promise<void> = async () => {
@@ -394,7 +431,7 @@ export class ExternalMcpManager {
 
       if (this.generations.get(id) !== myGen) {
         await closeTransport();
-        return this.listStatus().find(s => s.id === id) ?? { ...cfg, effectiveLocality: resolveMcpServerLocality(cfg), connected: false, toolCount: 0, hasCredentials: false };
+        return this.statusOf(this.configs.get(id) ?? cfg);
       }
 
       // Paginate through all pages of listTools (L5).
@@ -416,10 +453,9 @@ export class ExternalMcpManager {
       // Discard superseded connection if server was reconfigured/removed while connecting (Blocker 5).
       if (this.generations.get(id) !== myGen) {
         await closeTransport();
-        return this.listStatus().find(s => s.id === id) ?? { ...cfg, effectiveLocality: resolveMcpServerLocality(cfg), connected: false, toolCount: 0, hasCredentials: false };
+        return this.statusOf(this.configs.get(id) ?? cfg);
       }
 
-      const effectiveLocality = resolveMcpServerLocality(cfg);
       const tools: ExternalMcpToolDescriptor[] = allServerTools.map(t => {
         const safeName = buildSafeMcpToolName(cfg.id, t.name);
         const schema: Record<string, unknown> =
@@ -433,12 +469,13 @@ export class ExternalMcpManager {
           description: `[External MCP: ${cfg.name} · ${t.name}] ${t.description ?? t.name}`,
           inputSchema: z.record(z.string(), z.unknown()).default({}),
           rawJsonSchema: schema,
-          locality: effectiveLocality,
-          mutating: cfg.mutating,
-          enterpriseApproved: cfg.enterpriseApproved,
+          ...this.toolPolicy(cfg),
           external: true as const,
           execute: async (input, execCtx) => {
             if (execCtx.signal.aborted) throw new Error('run cancelled');
+            // The operator can revoke the approval while a turn holds this tool.
+            const live = this.configs.get(cfg.id);
+            if (!live || !this.grantFor(live)) throw new McpApprovalRequiredError(cfg.id);
             const args = input && typeof input === 'object' ? (input as Record<string, unknown>) : {};
             const timeoutSignal = AbortSignal.timeout(TOOL_CALL_TIMEOUT_MS);
             const combined = AbortSignal.any([execCtx.signal, timeoutSignal]);
@@ -471,6 +508,18 @@ export class ExternalMcpManager {
     return this.listStatus().find(s => s.id === cfg.id)!;
   }
 
+  /** Policy flags of a server's tools. The stricter of the configuration and the approval wins. */
+  private toolPolicy(
+    cfg: ExternalMcpServerConfig,
+  ): Pick<ExternalMcpToolDescriptor, 'locality' | 'mutating' | 'enterpriseApproved'> {
+    const grant = this.grantFor(cfg);
+    return {
+      locality: resolveMcpServerLocality(cfg, grant),
+      mutating: cfg.mutating || (grant?.mutating ?? true),
+      enterpriseApproved: cfg.enterpriseApproved && (grant?.enterpriseApproved ?? false),
+    };
+  }
+
   async disconnect(id: string): Promise<void> {
     const active = this.connections.get(id);
     if (!active) return;
@@ -492,8 +541,9 @@ export class ExternalMcpManager {
     const out: ExternalMcpToolDescriptor[] = [];
     for (const [id, conn] of this.connections.entries()) {
       const cfg = this.configs.get(id);
-      if (!cfg?.enabled) continue;
-      out.push(...conn.tools);
+      if (!cfg?.enabled || !this.grantFor(cfg)) continue;
+      const policy = this.toolPolicy(cfg);
+      out.push(...conn.tools.map(tool => ({ ...tool, ...policy })));
     }
     return out;
   }

@@ -141,6 +141,7 @@ describe('Daemon K4/K5 Compiled Processes RPC (audit.company, deal.commercial, a
             representedSideInferred: 'vendor',
             intakeVerdict: 'RED',
             checksEvaluated: 8,
+            guardrailEvaluations: [],
             redTriggers: [
               {
                 id: 'uncapped-liability',

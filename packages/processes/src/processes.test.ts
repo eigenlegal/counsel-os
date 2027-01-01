@@ -3,6 +3,7 @@ import { chmodSync, mkdirSync, mkdtempSync, renameSync, rmSync, symlinkSync, unl
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { VaultManifest } from '@counsel-os/contracts';
+import { stripInvisibleFormatCharsForVerification } from '@counsel-os/documents';
 import { buildDocx, W_NS } from '@counsel-os/documents/testing';
 import { KernelStore } from '@counsel-os/kernel';
 import { saveVaultManifest } from '@counsel-os/platform';
@@ -19,7 +20,6 @@ import {
   ProcessRunner,
   replayProcessEvents,
   sanitizeTextMarkupForVerification,
-  stripInvisibleFormatCharsForVerification,
   type GatePauseReason,
   type ProcessRunnerOptions,
 } from './runner';

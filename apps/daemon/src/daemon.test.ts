@@ -1143,7 +1143,7 @@ describe('@counsel-os/daemon', () => {
     expect(s2a.abortedInFlight).toBe(true);
 
     // S2b: changing credentialScope (isolated -> shared_local_only) aborts in-flight call & prevents further cloud calls
-    const s2b = await runScenario({ initialIsolated: true, patch: { credentialScope: 'shared_local_only' } });
+    const s2b = await runScenario({ initialIsolated: true, patch: { credentialScope: 'shared_local_only', confirmPrivacyDowngrade: true } });
     expect(s2b.after).toBe(0);
     expect(s2b.abortedInFlight).toBe(true);
   });

@@ -3,12 +3,12 @@ import { statSync, unlinkSync } from 'node:fs';
 import { dirname, extname } from 'node:path';
 import { z } from 'zod';
 import {
-  MatterLocality,
   PrivacyViolationError,
   type ApprovalRequest,
   type ArtifactKind,
   type ArtifactSummary,
   type InlineCardKind,
+  type MatterLocality,
   type MatterPolicy,
 } from '@counsel-os/contracts';
 import {
@@ -42,6 +42,7 @@ import {
   diffRounds,
   docxToMarkdown,
   extractDocument,
+  extractPdfForModel,
   extractRedlines,
   openDocx,
   redlineOutputName,
@@ -71,8 +72,19 @@ import {
   stricterLocality,
   sweepDocket,
   verifyMatterProvenance,
+  withoutPolicyKeys,
 } from '@counsel-os/storage';
 import { evaluateClientIntake } from './intake';
+import {
+  LOCALITY_RANK,
+  createCounterpartyLocalityResolver,
+  isStricterLocality,
+  localityLabel,
+  parseDocLocalityFromFrontmatter,
+  resolveCounterpartyLocality,
+  resolveMatterPolicyLive,
+  resolvePracticePathLocality,
+} from './locality';
 import {
   addCustomEvalCase,
   analyzeMatterRounds,
@@ -124,69 +136,6 @@ export interface ToolAssemblyContext {
 }
 
 const PROTECTED_TEXT_EXTS = new Set(['.md', '.txt']);
-const LOCALITY_RANK: Readonly<Record<MatterLocality, number>> = {
-  standard: 0,
-  enterprise_only: 1,
-  local_only: 2,
-};
-
-/**
- * Resolves the effective locality of ANY matter (folder or single-file, DB or disk)
- * using fresh disk + DB state. Unknown/unregistered matters with unreadable or
- * missing policy fail closed to `local_only` for cloud drivers (H1).
- */
-export function resolveMatterPolicyLive(
-  db: StateDb,
-  workspace: WorkspaceStore,
-  matterId: string,
-  workspaceDefault: MatterLocality = 'standard',
-): MatterPolicy {
-  const folded = foldSegment(matterId);
-  const dbRow = db.getMatter(folded);
-  let locality: MatterLocality | null = dbRow ? stricterLocality(dbRow.locality, workspaceDefault) : null;
-  let interactionMode = dbRow?.interactionMode ?? 'working';
-
-  // Inspect both folder matter (`matters/<id>/matter.md`) and single-file matter (`matters/<id>.md`).
-  const candidates: string[] = [];
-  for (const entry of workspace.list('matters')) {
-    const entryId = foldSegment(entry.path.slice('matters/'.length).replace(/\.md$/i, ''));
-    if (entryId !== folded) continue;
-    if (entry.kind === 'dir' && workspace.exists(`${entry.path}/matter.md`)) {
-      candidates.push(`${entry.path}/matter.md`);
-    } else if (entry.kind === 'file' && entry.path.toLowerCase().endsWith('.md')) {
-      candidates.push(entry.path);
-    }
-  }
-
-  for (const mdPath of candidates) {
-    try {
-      const { frontmatter } = parseFrontmatter(workspace.readText(mdPath));
-      const parsedLoc = MatterLocality.safeParse(frontmatter['locality']);
-      const staysLocal =
-        frontmatter['stays_local'] === true || String(frontmatter['stays_local']).toLowerCase() === 'true';
-      const rawDiskLoc: MatterLocality = staysLocal
-        ? 'local_only'
-        : parsedLoc.success
-          ? parsedLoc.data
-          : workspaceDefault;
-      const diskLoc = stricterLocality(rawDiskLoc, workspaceDefault);
-      locality = locality === null ? diskLoc : stricterLocality(locality, diskLoc);
-      const modeRaw = String(frontmatter['interaction_mode'] ?? frontmatter['interactionMode'] ?? '');
-      if (modeRaw === 'advisory') interactionMode = 'advisory';
-      else if (modeRaw === 'supervised' && interactionMode !== 'advisory') interactionMode = 'supervised';
-    } catch {
-      // Unreadable policy fails closed to local_only.
-      locality = 'local_only';
-    }
-  }
-
-  if (locality === null) {
-    // Unknown matter not in DB and without a readable policy file -> fail closed (H1).
-    return { locality: 'local_only', interactionMode: 'advisory', source: 'matter', matterId: folded };
-  }
-
-  return { locality, interactionMode, source: 'matter', matterId: folded };
-}
 
 /**
  * Computes every folded matter ID that a run is NOT allowed to read, freshly
@@ -225,57 +174,6 @@ export function computeDisallowedMatters(
     }
   }
   return blocked;
-}
-
-/** Parses `stays_local` / `locality` from YAML frontmatter of any workspace markdown file. */
-export function parseDocLocalityFromFrontmatter(text: string): MatterLocality | null {
-  const { frontmatter } = parseFrontmatter(text);
-  const staysLocal =
-    frontmatter['stays_local'] === true || String(frontmatter['stays_local']).toLowerCase() === 'true';
-  if (staysLocal) return 'local_only';
-  const parsed = MatterLocality.safeParse(frontmatter['locality']);
-  return parsed.success ? parsed.data : null;
-}
-
-/**
- * Resolves the live strictest locality for any path under `practice/` (`practice/practice.md`,
- * `practice/library/*`, `practice/authorities/*`). Combines:
- * 1. `workspaceDefault`
- * 2. `practice/practice.md` frontmatter (so marking Your Practice Local Only protects all practice files)
- * 3. The specific file's own frontmatter (so individual `practice/library/*.md` files can be Local Only
- *    even when `practice/practice.md` is Standard).
- * Fails closed to `local_only` if an existing file cannot be read cleanly.
- */
-export function resolvePracticePathLocality(
-  workspace: WorkspaceStore,
-  relPath: string,
-  workspaceDefault: MatterLocality = 'standard',
-): MatterLocality {
-  let loc: MatterLocality = workspaceDefault;
-  const { normalized, abs } = workspace.resolveSafe(relPath);
-
-  if (workspace.exists('practice/practice.md')) {
-    try {
-      const pLoc = parseDocLocalityFromFrontmatter(workspace.readText('practice/practice.md'));
-      if (pLoc) loc = stricterLocality(loc, pLoc);
-    } catch {
-      return 'local_only';
-    }
-  }
-
-  const folded = normalized.normalize('NFKC').toLowerCase();
-  if (folded !== 'practice/practice.md' && workspace.exists(normalized)) {
-    try {
-      if (statSync(abs).isFile() && WorkspaceStore.isTextFile(normalized)) {
-        const docLoc = parseDocLocalityFromFrontmatter(workspace.readText(normalized));
-        if (docLoc) loc = stricterLocality(loc, docLoc);
-      }
-    } catch {
-      return 'local_only';
-    }
-  }
-
-  return loc;
 }
 
 /**
@@ -352,7 +250,49 @@ export function hasStricterReadablePracticeFiles(
   return false;
 }
 
-interface PracticeAccessCheck {
+/** Live locality of every file under `counterparties/`. */
+function counterpartyFileLocalities(
+  workspace: WorkspaceStore,
+  db: StateDb,
+  workspaceDefault: MatterLocality,
+): Array<{ path: string; locality: MatterLocality }> {
+  if (!workspace.exists('counterparties')) return [];
+  const localityOf = createCounterpartyLocalityResolver(workspace, db, workspaceDefault);
+  return workspace.walkFiles('counterparties').map(file => ({ path: file.path, locality: localityOf(file.path) }));
+}
+
+/** Computes every counterparty dossier path that `driver` is NOT allowed to read or search (H2). */
+export function computeDisallowedCounterpartyPaths(
+  workspace: WorkspaceStore,
+  db: StateDb,
+  driver: ProviderDriver,
+  workspaceDefault: MatterLocality = 'standard',
+): Set<string> {
+  return new Set(
+    counterpartyFileLocalities(workspace, db, workspaceDefault)
+      .filter(file => !isProviderAllowedByLocality(driver, file.locality))
+      .map(file => file.path),
+  );
+}
+
+/**
+ * Returns true if `driver` can read a dossier stricter than `baseLocality`. Native provider web search
+ * then stays off, because a tool call in the same turn can load that dossier (H2).
+ */
+export function hasStricterReadableCounterpartyFiles(
+  workspace: WorkspaceStore,
+  db: StateDb,
+  driver: ProviderDriver,
+  workspaceDefault: MatterLocality = 'standard',
+  baseLocality: MatterLocality = 'standard',
+): boolean {
+  return counterpartyFileLocalities(workspace, db, workspaceDefault).some(
+    file => isProviderAllowedByLocality(driver, file.locality) && isStricterLocality(file.locality, baseLocality),
+  );
+}
+
+interface KnowledgeAccessCheck {
+  db: StateDb;
   driver: ProviderDriver;
   workspaceDefault: MatterLocality;
   onAccess?: (locality: MatterLocality) => void;
@@ -362,7 +302,7 @@ function assertPathReadableByDriver(
   workspace: WorkspaceStore,
   relPath: string,
   disallowedMatters: ReadonlySet<string>,
-  practiceCheck?: PracticeAccessCheck,
+  knowledgeCheck?: KnowledgeAccessCheck,
 ): void {
   const { normalized, abs } = workspace.resolveSafe(relPath);
   if (isEvalPath(normalized)) {
@@ -381,26 +321,25 @@ function assertPathReadableByDriver(
       `Access denied: matter "${matterId}" has stricter data locality than the active model.`,
     );
   }
-  if (kind === 'practice' && practiceCheck) {
+  if ((kind === 'practice' || kind === 'counterparty') && knowledgeCheck) {
     const folded = normalized.normalize('NFKC').toLowerCase();
     const isDir =
       folded === 'practice' ||
       folded === 'practice/library' ||
       folded === 'practice/authorities' ||
+      folded === 'counterparties' ||
       (workspace.exists(normalized) && statSync(abs).isDirectory());
     if (!isDir) {
-      const check = isPracticePathReadable(
-        workspace,
-        normalized,
-        practiceCheck.driver,
-        practiceCheck.workspaceDefault,
-      );
-      if (!check.allowed) {
+      const locality =
+        kind === 'practice'
+          ? resolvePracticePathLocality(workspace, normalized, knowledgeCheck.workspaceDefault)
+          : resolveCounterpartyLocality(workspace, knowledgeCheck.db, normalized, knowledgeCheck.workspaceDefault);
+      if (!isProviderAllowedByLocality(knowledgeCheck.driver, locality)) {
         throw new PrivacyViolationError(
-          `Access denied: "${normalized}" has stricter data locality (${check.locality}) than the active model/session.`,
+          `Access denied: "${normalized}" has stricter data locality (${locality}) than the active model/session.`,
         );
       }
-      practiceCheck.onAccess?.(check.locality);
+      knowledgeCheck.onAccess?.(locality);
     }
   }
 }
@@ -451,8 +390,11 @@ function assertTargetMatterWritable(
           `Cannot write output from "${srcInfo.matterId}" (${srcPolicy.locality}) into "${foldedTarget}" (${targetPolicy.locality}).`,
         );
       }
-    } else if (srcInfo.kind === 'practice') {
-      const srcLoc = resolvePracticePathLocality(ctx.workspace, src, ctx.workspaceLocality ?? 'standard');
+    } else if (srcInfo.kind === 'practice' || srcInfo.kind === 'counterparty') {
+      const srcLoc =
+        srcInfo.kind === 'practice'
+          ? resolvePracticePathLocality(ctx.workspace, src, ctx.workspaceLocality ?? 'standard')
+          : resolveCounterpartyLocality(ctx.workspace, ctx.db, src, ctx.workspaceLocality ?? 'standard');
       if (LOCALITY_RANK[targetPolicy.locality] < LOCALITY_RANK[srcLoc]) {
         throw new PrivacyViolationError(
           `Cannot write output from "${src}" (${srcLoc}) into "${foldedTarget}" (${targetPolicy.locality}).`,
@@ -493,21 +435,12 @@ function preserveMatterPolicyFrontmatter(
   nextText: string,
   authoritative: MatterPolicy,
 ): string {
-  const existingFm = parseFrontmatter(existingText).frontmatter;
   const { frontmatter: nextFm, body } = parseFrontmatter(nextText);
-  const merged: Record<string, unknown> = { ...nextFm };
-  const effectiveLoc = stricterLocality(
-    authoritative.locality,
-    MatterLocality.safeParse(existingFm['locality']).success
-      ? (existingFm['locality'] as MatterLocality)
-      : 'standard',
-  );
-  merged['locality'] = effectiveLoc;
+  const merged = withoutPolicyKeys(nextFm, 'stays_local', 'locality', 'interaction_mode');
+  const locality = stricterLocality(authoritative.locality, parseDocLocalityFromFrontmatter(existingText) ?? 'standard');
+  merged['locality'] = locality;
   merged['interaction_mode'] = authoritative.interactionMode;
-  if (effectiveLoc === 'local_only' || existingFm['stays_local'] === true) {
-    merged['locality'] = 'local_only';
-    merged['stays_local'] = true;
-  }
+  if (locality === 'local_only') merged['stays_local'] = true;
   const yaml = Bun.YAML.stringify(merged).trimEnd();
   return `---\n${yaml}\n---\n${body.startsWith('\n') ? body : `\n${body}`}`;
 }
@@ -551,13 +484,14 @@ export function buildEngineTools(ctx: ToolAssemblyContext): ToolDef[] {
     return loc === base.locality ? base : { ...base, locality: loc };
   };
   const freshDisallowed = () => computeDisallowedMatters(ctx.db, ctx.workspace, ctx.driver, wsDefault, basePolicy());
-  const freshPracticeCheck = (): PracticeAccessCheck => ({
+  const freshKnowledgeCheck = (): KnowledgeAccessCheck => ({
+    db: ctx.db,
     driver: ctx.driver,
     workspaceDefault: wsDefault,
     onAccess: tightenTurnLocality,
   });
   const assertReadable = (path: string, disallowed?: ReadonlySet<string>) =>
-    assertPathReadableByDriver(ctx.workspace, path, disallowed ?? freshDisallowed(), freshPracticeCheck());
+    assertPathReadableByDriver(ctx.workspace, path, disallowed ?? freshDisallowed(), freshKnowledgeCheck());
 
   const all: PolicyScopedTool[] = [
     {
@@ -574,6 +508,19 @@ export function buildEngineTools(ctx: ToolAssemblyContext): ToolDef[] {
           return { path, text: ctx.workspace.readText(path), version: ctx.workspace.version(path) };
         }
         const bytes = ctx.workspace.readBytes(path);
+        if (ext === 'pdf') {
+          const pdf = await extractPdfForModel(bytes);
+          if (pdf.suspiciousContentWarning) ctx.onWarning?.(`${path}: ${pdf.suspiciousContentWarning}`);
+          return {
+            path,
+            text: pdf.text ?? '',
+            textStatus: pdf.textStatus,
+            notes: pdf.notes,
+            ...(pdf.suspiciousContentWarning
+              ? { suspiciousContent: { warning: pdf.suspiciousContentWarning, removed: pdf.removed } }
+              : {}),
+          };
+        }
         const extracted = await extractDocument(bytes, ext);
         return {
           path,
@@ -610,15 +557,21 @@ export function buildEngineTools(ctx: ToolAssemblyContext): ToolDef[] {
         const policy = basePolicy();
         const disallowed = computeDisallowedMatters(ctx.db, ctx.workspace, ctx.driver, wsDefault, policy);
         assertPathReadableByDriver(ctx.workspace, dir, disallowed, {
+          db: ctx.db,
           driver: ctx.driver,
           workspaceDefault: wsDefault,
         });
+        const dossierLocality = createCounterpartyLocalityResolver(ctx.workspace, ctx.db, wsDefault);
         return ctx.workspace.list(dir).filter(entry => {
           if (isEvalPath(entry.path) || isKernelPath(entry.path)) return false;
           const { kind, matterId } = ctx.workspace.classifyPath(entry.path);
           if (kind === 'matter' && matterId && disallowed.has(foldSegment(matterId))) return false;
           if (kind === 'practice' && entry.kind === 'file') {
             return isPracticePathReadable(ctx.workspace, entry.path, ctx.driver, wsDefault).allowed;
+          }
+          if (kind === 'counterparty' && foldSegment(entry.path) !== 'counterparties') {
+            // A dossier name also identifies a client, so names of blocked dossiers stay out of the list (H2).
+            return isProviderAllowedByLocality(ctx.driver, dossierLocality(entry.path));
           }
           return true;
         });
@@ -639,7 +592,10 @@ export function buildEngineTools(ctx: ToolAssemblyContext): ToolDef[] {
       execute: async ({ query, kind, matterId, limit }: { query: string; kind?: string; matterId?: string; limit?: number }) => {
         const policy = basePolicy();
         const disallowed = computeDisallowedMatters(ctx.db, ctx.workspace, ctx.driver, wsDefault, policy);
-        const disallowedPractice = computeDisallowedPracticePaths(ctx.workspace, ctx.driver, wsDefault);
+        const disallowedPaths = new Set([
+          ...computeDisallowedPracticePaths(ctx.workspace, ctx.driver, wsDefault),
+          ...computeDisallowedCounterpartyPaths(ctx.workspace, ctx.db, ctx.driver, wsDefault),
+        ]);
         if (matterId && disallowed.has(foldSegment(matterId))) {
           throw new PrivacyViolationError(`Access denied: matter "${matterId}" cannot be searched from this provider.`);
         }
@@ -651,17 +607,22 @@ export function buildEngineTools(ctx: ToolAssemblyContext): ToolDef[] {
           kind,
           matterId,
           excludeMatterIds: disallowed,
-          excludePaths: disallowedPractice,
+          excludePaths: disallowedPaths,
           limit,
         });
-        // Tighten turn locality synchronously before returning snippets from stricter Practice files (G1/G2).
-        for (const hit of hits) {
-          if (hit.kind === 'practice') {
-            const hitLoc = resolvePracticePathLocality(ctx.workspace, hit.path, wsDefault);
-            tightenTurnLocality(hitLoc);
-          }
-        }
-        return hits;
+        // Tighten turn locality synchronously before returning snippets from stricter knowledge files (G1/G2, H2).
+        // A dossier can be indexed but removed from disk, so check each hit again before it goes to the model.
+        const dossierLocality = createCounterpartyLocalityResolver(ctx.workspace, ctx.db, wsDefault);
+        return hits.filter(hit => {
+          if (hit.kind !== 'practice' && hit.kind !== 'counterparty') return true;
+          const hitLoc =
+            hit.kind === 'practice'
+              ? resolvePracticePathLocality(ctx.workspace, hit.path, wsDefault)
+              : dossierLocality(hit.path);
+          if (!isProviderAllowedByLocality(ctx.driver, hitLoc)) return false;
+          tightenTurnLocality(hitLoc);
+          return true;
+        });
       },
     },
     {
@@ -735,7 +696,8 @@ export function buildEngineTools(ctx: ToolAssemblyContext): ToolDef[] {
       enterpriseApproved: true,
       description:
         'Propose a markdown/text update to Your Practice (practice/) or Counterparties (counterparties/) for one-click lawyer approval. ' +
-        'Always supply expectedVersion from workspace_read (or null if creating a new file).',
+        'Always supply expectedVersion from workspace_read (or null if creating a new file). ' +
+        'A counterparty file that uses Local Only content must have `stays_local: true` in its frontmatter.',
       inputSchema: z.object({
         path: z.string(),
         content: z.string(),
@@ -763,6 +725,20 @@ export function buildEngineTools(ctx: ToolAssemblyContext): ToolDef[] {
         const kind = normalized.toLowerCase().startsWith('counterparties/') ? 'counterparty_update' : 'practice_update';
         const liveTurnLoc = effectiveTurnPolicy().locality;
         const proposedDocLoc = parseDocLocalityFromFrontmatter(content) ?? 'standard';
+        if (kind === 'counterparty_update') {
+          // A dossier outlives the matter and other models read it. Its own frontmatter must carry the
+          // strictest source locality: a link to a Local Only matter disappears when that matter does (H2).
+          const existingLoc = ctx.workspace.exists(normalized)
+            ? resolveCounterpartyLocality(ctx.workspace, ctx.db, normalized, wsDefault)
+            : 'standard';
+          const sourceLoc = stricterLocality(liveTurnLoc, existingLoc);
+          if (isStricterLocality(sourceLoc, stricterLocality(wsDefault, proposedDocLoc))) {
+            throw new PrivacyViolationError(
+              `Cannot copy ${localityLabel(sourceLoc)} content into "${normalized}", because that file is not marked ${localityLabel(sourceLoc)}. ` +
+                `Add \`${sourceLoc === 'local_only' ? 'stays_local: true' : `locality: ${sourceLoc}`}\` to the frontmatter of the proposed content, or remove the matter-specific facts and use a Standard thread.`,
+            );
+          }
+        }
         const isRootPractice = normalized.normalize('NFKC').toLowerCase() === 'practice/practice.md';
         const existingTargetLoc: MatterLocality =
           kind === 'practice_update'

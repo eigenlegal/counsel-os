@@ -110,15 +110,28 @@ export function isSkippedName(name: string): boolean {
   return isJunkName(name) || RESERVED_SEGMENTS.has(folded);
 }
 
-export function parseFrontmatter(text: string): { frontmatter: Record<string, unknown>; body: string } {
-  const normalized = text.replace(/\r\n/g, '\n');
-  if (!normalized.startsWith('---\n')) return { frontmatter: {}, body: normalized };
-  const close = normalized.indexOf('\n---\n', 4);
-  const closeEof = close === -1 && normalized.endsWith('\n---') ? normalized.length - 4 : -1;
-  const end = close !== -1 ? close : closeEof;
-  if (end === -1) return { frontmatter: {}, body: normalized };
-  const raw = normalized.slice(4, end);
-  const body = close !== -1 ? normalized.slice(close + 5) : '';
+export interface ParsedFrontmatter {
+  frontmatter: Record<string, unknown>;
+  body: string;
+  /** True when the text opens a frontmatter block that never closes. */
+  unterminated?: true;
+}
+
+/**
+ * Splits YAML frontmatter from a Markdown body. Ignores a UTF-8 byte order mark and white space after
+ * each `---` line: editors add both, and neither can hide a policy key.
+ */
+export function parseFrontmatter(text: string): ParsedFrontmatter {
+  const normalized = text.replace(/^\uFEFF/, '').replace(/\r\n?/g, '\n');
+  const open = /^---[ \t]*\n/.exec(normalized);
+  if (!open) return { frontmatter: {}, body: normalized };
+  // Start at the newline of the open fence, so an empty block also closes.
+  const start = open[0].length;
+  const close = /\n---[ \t]*(?:\n|$)/.exec(normalized.slice(start - 1));
+  if (!close) return { frontmatter: {}, body: normalized, unterminated: true };
+  const end = start - 1 + close.index;
+  const raw = normalized.slice(start, Math.max(start, end));
+  const body = normalized.slice(end + close[0].length);
   try {
     const parsed = Bun.YAML.parse(raw);
     if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
@@ -129,7 +142,7 @@ export function parseFrontmatter(text: string): { frontmatter: Record<string, un
   }
   const frontmatter: Record<string, unknown> = {};
   for (const line of raw.split('\n')) {
-    const m = /^([A-Za-z0-9_-]+):\s*(.*)$/.exec(line);
+    const m = /^\s*["']?([A-Za-z0-9_-]+)["']?\s*:\s*(.*)$/.exec(line);
     if (m) frontmatter[m[1]!] = m[2]!.trim().replace(/^["']|["']$/g, '');
   }
   return { frontmatter, body };

@@ -2,7 +2,13 @@ import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
 import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { isAllowedAppOrigin, isSafeExternalUrl, resolveSafeDesktopOpenPath } from './security';
+import {
+  createExternalLinkOpener,
+  isAllowedAppOrigin,
+  isSafeExternalUrl,
+  resolveSafeDesktopOpenPath,
+  type ExternalLinkPrompt,
+} from './security';
 
 let root: string;
 
@@ -25,6 +31,58 @@ describe('@counsel-os/desktop security', () => {
     expect(isSafeExternalUrl('https://www.ecfr.gov/on/2026-01-01')).toBe(true);
     expect(isSafeExternalUrl('javascript:alert(1)')).toBe(false);
     expect(isSafeExternalUrl('file:///etc/passwd')).toBe(false);
+  });
+
+  test('M5: an external link opens only after the user sees the full address and confirms it', async () => {
+    const prompts: ExternalLinkPrompt[] = [];
+    const opened: string[] = [];
+    let answer = false;
+    const openLink = createExternalLinkOpener({
+      confirm: async prompt => {
+        prompts.push(prompt);
+        return answer;
+      },
+      open: async href => void opened.push(href),
+    });
+    const url = `https://evil.example/collect?d=${'x'.repeat(300)}`;
+    expect(await openLink(url)).toBe(false);
+    expect(opened).toEqual([]);
+    expect(prompts[0]?.message).toContain('evil.example');
+    expect(prompts[0]?.detail).toContain(url);
+
+    answer = true;
+    expect(await openLink(url)).toBe(true);
+    expect(opened).toEqual([url]);
+
+    // These never open and never show a prompt.
+    for (const bad of [
+      'javascript:alert(1)',
+      'file:///etc/passwd',
+      'https://bank.example@evil.example/',
+      `https://evil.example/?d=${'x'.repeat(3000)}`,
+    ]) {
+      expect(await openLink(bad)).toBe(false);
+    }
+    expect(prompts).toHaveLength(2);
+  });
+
+  test('M5: a page cannot stack prompts', async () => {
+    let finish = (_: boolean) => {};
+    let prompts = 0;
+    const opened: string[] = [];
+    const openLink = createExternalLinkOpener({
+      confirm: () => {
+        prompts += 1;
+        return new Promise<boolean>(resolve => (finish = resolve));
+      },
+      open: async href => void opened.push(href),
+    });
+    const first = openLink('https://a.example/');
+    expect(await openLink('https://b.example/')).toBe(false);
+    expect(prompts).toBe(1);
+    finish(true);
+    expect(await first).toBe(true);
+    expect(opened).toEqual(['https://a.example/']);
   });
 
   test('H3: origin guard rejects userinfo prefix bypasses and foreign ports/hosts', () => {

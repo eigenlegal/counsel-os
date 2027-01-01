@@ -14,7 +14,7 @@ import {
   type RunStatus,
   type TaskId,
 } from '@counsel-os/contracts';
-import { extractDocument } from '@counsel-os/documents';
+import { extractDocument, extractPdfForModel } from '@counsel-os/documents';
 import {
   foldSegment,
   isEvalPath,
@@ -24,6 +24,7 @@ import {
   WorkspaceConflictError,
   WorkspaceStore,
 } from './workspace';
+import { parseDocumentPrivacyPolicy } from './privacy-policy';
 
 export interface MatterRecord {
   id: string;
@@ -102,6 +103,19 @@ export interface EvalScoreRow {
   meanCostUsd: number | null;
   medianMs: number | null;
   samples: number;
+}
+
+/** Marks index rows that hold clean PDF text. Change it when the PDF cleaning rules change. */
+const PDF_INDEX_PREFIX = 'pdf-clean-1:';
+
+function indexKey(bytes: Uint8Array, ext: string): string {
+  return ext === '.pdf' ? `${PDF_INDEX_PREFIX}${sha256Bytes(bytes)}` : sha256Bytes(bytes);
+}
+
+/** Search snippets go to the model, so a PDF is indexed without its hidden text. */
+async function extractIndexText(bytes: Uint8Array, ext: string): Promise<string> {
+  if (ext === '.pdf') return (await extractPdfForModel(bytes)).text ?? '';
+  return (await extractDocument(bytes, ext.slice(1))).body ?? '';
 }
 
 const LOCALITY_RANK: Readonly<Record<MatterLocality, number>> = {
@@ -320,6 +334,17 @@ export class StateDb {
     if (!eventCols.some(c => c.name === 'policy_locality')) {
       this.db.exec(`ALTER TABLE thread_events ADD COLUMN policy_locality TEXT`);
     }
+    // Older versions indexed PDF text that a reader cannot see. Remove those rows; the next index run adds clean ones.
+    // Read first: each CLI process opens this database, and an unneeded write here would make them contend for its lock.
+    const stale = `lower(path) LIKE '%.pdf' AND sha256 NOT LIKE '${PDF_INDEX_PREFIX}%'`;
+    if (this.db.query(`SELECT 1 FROM search_docs WHERE ${stale} LIMIT 1`).get()) {
+      this.db
+        .transaction(() => {
+          this.db.exec(`DELETE FROM search_fts WHERE path IN (SELECT path FROM search_docs WHERE ${stale})`);
+          this.db.exec(`DELETE FROM search_docs WHERE ${stale}`);
+        })
+        .immediate();
+    }
     this.db.query(`INSERT OR IGNORE INTO meta (key, value) VALUES ('schema_version', '2')`).run();
     if (dbPath !== ':memory:') {
       try {
@@ -411,15 +436,9 @@ export class StateDb {
         continue;
       }
       const { frontmatter, body } = parseFrontmatter(text);
-      const parsedLoc = MatterLocality.safeParse(frontmatter['locality']);
-      const staysLocalFlag = frontmatter['stays_local'] === true || String(frontmatter['stays_local']).toLowerCase() === 'true';
-      const diskLocality: MatterLocality = staysLocalFlag
-        ? 'local_only'
-        : parsedLoc.success
-          ? parsedLoc.data
-          : workspaceDefault;
-      const parsedMode = InteractionMode.safeParse(frontmatter['interaction_mode'] ?? frontmatter['interactionMode']);
-      const diskMode: InteractionMode = parsedMode.success ? parsedMode.data : 'working';
+      const diskPolicy = parseDocumentPrivacyPolicy(text);
+      const diskLocality: MatterLocality = diskPolicy.locality ?? workspaceDefault;
+      const diskMode: InteractionMode = diskPolicy.interactionMode ?? 'working';
       const stageRaw = String(frontmatter['stage'] ?? 'working');
       const stage: MatterRecord['stage'] =
         stageRaw === 'intake' || stageRaw === 'closed' ? stageRaw : 'working';
@@ -517,6 +536,7 @@ export class StateDb {
       }
       let locality = stricterLocality(m.locality, workspaceDefault);
       let interactionMode = m.interactionMode;
+      const warnings: string[] = [];
       if (workspace) {
         const folded = foldSegment(matterId);
         const candidates: string[] = [];
@@ -530,17 +550,19 @@ export class StateDb {
           }
         }
         for (const mdPath of candidates) {
-          const { frontmatter } = parseFrontmatter(workspace.readText(mdPath));
-          const parsedLoc = MatterLocality.safeParse(frontmatter['locality']);
-          const staysLocalFlag =
-            frontmatter['stays_local'] === true || String(frontmatter['stays_local']).toLowerCase() === 'true';
-          if (staysLocalFlag) locality = 'local_only';
-          else if (parsedLoc.success) locality = stricterLocality(locality, parsedLoc.data);
-          const parsedMode = InteractionMode.safeParse(frontmatter['interaction_mode'] ?? frontmatter['interactionMode']);
-          if (parsedMode.success) interactionMode = stricterMode(interactionMode, parsedMode.data);
+          const disk = parseDocumentPrivacyPolicy(workspace.readText(mdPath));
+          if (disk.locality) locality = stricterLocality(locality, disk.locality);
+          if (disk.interactionMode) interactionMode = stricterMode(interactionMode, disk.interactionMode);
+          warnings.push(...disk.warnings.map(w => `${mdPath}: ${w}`));
         }
       }
-      return { locality, interactionMode, source: 'matter', matterId: m.id };
+      return {
+        locality,
+        interactionMode,
+        source: 'matter',
+        matterId: m.id,
+        ...(warnings.length > 0 ? { warnings } : {}),
+      };
     }
     return {
       locality: workspaceDefault,
@@ -1103,14 +1125,13 @@ export class StateDb {
     const isPdf = ext === '.pdf';
     if (!isText && !isDocx && !isPdf) return false;
     const bytes = workspace.readBytes(normalized);
-    const hash = sha256Bytes(bytes);
+    const hash = indexKey(bytes, ext);
     let body = '';
     if (isText) {
       body = new TextDecoder('utf-8').decode(bytes);
     } else {
       try {
-        const extracted = await extractDocument(bytes, ext.slice(1));
-        body = extracted.body ?? '';
+        body = await extractIndexText(bytes, ext);
       } catch {
         return false;
       }
@@ -1164,7 +1185,7 @@ export class StateDb {
         failed++;
         continue;
       }
-      const hash = sha256Bytes(bytes);
+      const hash = indexKey(bytes, ext);
       if (existingMap.get(file.path) === hash) continue;
 
       let body = '';
@@ -1172,8 +1193,7 @@ export class StateDb {
         body = new TextDecoder('utf-8').decode(bytes);
       } else {
         try {
-          const extracted = await extractDocument(bytes, ext.slice(1));
-          body = extracted.body ?? '';
+          body = await extractIndexText(bytes, ext);
         } catch {
           // Do NOT cache failed extraction with its sha256 so future runs can retry.
           failed++;

@@ -116,18 +116,24 @@ import {
   counselHome,
   createVault,
   createVaultSecretStore,
+  approveMcpServer,
   ensureUniqueVaultManifest,
+  findMcpApproval,
   ExternalMcpServerEntry,
   keyIdFor,
   loadCounselConfig,
+  isVaultRegistered,
   loadVaultManifest,
   loadVaultRegistry,
   openSecretStore,
   readKey,
   registerVault,
+  revokeMcpServer,
+  stricterVaultPolicy,
+  updateVaultManifest,
+  VaultPrivacyDowngradeError,
   sanitizeVaultManifest,
   saveCounselConfig,
-  saveVaultManifest,
   stripIsolatedVaultEnv,
   VaultAlreadyExistsError,
   writeFileAtomic,
@@ -319,6 +325,8 @@ export function loadPersistedRuntimeConfig(
   secrets: SecretStore,
   env: NodeJS.ProcessEnv = process.env,
   vault?: LoadedVaultManifest,
+  /** Vault folder that owns the MCP approvals. Without it no external MCP server can start. */
+  workspaceRoot?: string,
 ): {
   drivers: ProviderDriver[];
   defaultProviderId?: string;
@@ -393,6 +401,9 @@ export function loadPersistedRuntimeConfig(
   const mcpManager = new ExternalMcpManager(mcpServers, secrets, {
     baseEnv: effectiveEnv,
     isolated: vault?.manifest.credentialScope === 'isolated',
+    ...(workspaceRoot
+      ? { approvals: (serverId, configHash) => findMcpApproval(workspaceRoot, serverId, configHash, env) }
+      : {}),
   });
   return {
     drivers,
@@ -420,15 +431,30 @@ export function loadWorkspaceRuntime(
   effectiveEnv: NodeJS.ProcessEnv;
   persisted: ReturnType<typeof loadPersistedRuntimeConfig>;
 } {
-  const vaultState = ensureUniqueVaultManifest(workspaceRoot, loadVaultManifest(workspaceRoot), env);
+  const vaultState = ensureUniqueVaultManifest(workspaceRoot, loadVaultManifest(workspaceRoot, { env }), env);
   const rawSecrets = baseSecrets ?? openSecretStore({ env });
   const vaultSecrets = createVaultSecretStore(rawSecrets, {
     vaultId: vaultState.manifest.id,
     credentialScope: () => vaultState.manifest.credentialScope,
   });
   const effectiveEnv = envForVault(env, vaultState);
-  const persisted = loadPersistedRuntimeConfig(vaultSecrets, env, vaultState);
+  const persisted = loadPersistedRuntimeConfig(vaultSecrets, env, vaultState, workspaceRoot);
   return { vaultState, vaultSecrets, effectiveEnv, persisted };
+}
+
+/**
+ * The vault manifest with the policy that is in force now. An edit of `vault.json` outside this process can
+ * only make the policy stricter; a weaker value needs a confirmed `vault.update`.
+ */
+export function liveVaultManifest(
+  workspaceRoot: string,
+  vaultState: LoadedVaultManifest,
+  env: NodeJS.ProcessEnv = process.env,
+): VaultManifest {
+  const disk = loadVaultManifest(workspaceRoot, { env });
+  // A folder without its own vault.json has no policy on disk.
+  if (!disk.existsOnDisk) return vaultState.manifest;
+  return { ...vaultState.manifest, ...stricterVaultPolicy(vaultState.manifest, disk.manifest) };
 }
 
 function safeEqual(a: string, b: string): boolean {
@@ -615,7 +641,7 @@ export async function dispatchRpc(
         kernel,
         lawPacks: registries.lawPacks,
         partnerConnectors: registries.partnerConnectors,
-        vaultManifest: () => vaultState.manifest,
+        vaultManifest: () => liveVaultManifest(engine.workspace.root, vaultState, env),
         vaultSecrets: secrets,
         db: engine.db,
         providerRouter: engine.router,
@@ -629,6 +655,72 @@ export async function dispatchRpc(
   const effectiveEnv = envForVault(env, vaultState);
   const ok = (result: unknown): RpcResponse => ({ id: req.id, ok: true, result });
   const fail = (code: string, message: string): RpcResponse => ({ id: req.id, ok: false, code, message });
+
+  /** Applies a changed vault policy to everything that runs in this process. */
+  const applyVaultPolicyChange = async (
+    prevLocality: MatterLocality,
+    prevScope: CredentialScope,
+    saved: VaultManifest,
+    opts: { forceRebuild?: boolean } = {},
+  ): Promise<void> => {
+    engine.setWorkspaceLocality(saved.defaultLocality);
+
+    // Playbook imports and law packs call drivers directly, outside engine.activeRuns. Stop them here.
+    if (stricterLocality(saved.defaultLocality, prevLocality) !== prevLocality) {
+      const reason = `vault privacy tightened to ${saved.defaultLocality}`;
+      for (const ac of activePlaybookImports.values()) ac.abort(new Error(reason));
+      activePlaybookImports.clear();
+      processRunner.abortRuns({ reason });
+    }
+
+    // On any credentialScope transition (e.g. shared_local_only -> isolated),
+    // immediately abort in-flight runs/batches/evals/playbook imports and rebuild
+    // live drivers, connectors, and external MCP connections under the new scope
+    // so shared credentials cannot survive in memory until restart (B6).
+    if (prevScope === saved.credentialScope && !opts.forceRebuild) return;
+    const reason = `vault credential scope changed to ${saved.credentialScope}`;
+    engine.abortAllRuns(reason);
+    processRunner.abortRuns({ reason });
+    for (const active of [activeBatches, activeEvalRuns, activePlaybookImports]) {
+      for (const ac of active.values()) ac.abort(new Error(reason));
+      active.clear();
+    }
+
+    const nextEffectiveEnv = envForVault(env, vaultState);
+    const rebuilt = loadPersistedRuntimeConfig(secrets, env, vaultState, engine.workspace.root);
+    engine.router.replaceAll(rebuilt.drivers, rebuilt.defaultProviderId ?? null);
+    engine.setReasoningEffort(rebuilt.reasoningEffort);
+    connectors.reconfigure({
+      env: nextEffectiveEnv,
+      initialEnabled: saved.connectors,
+      courtListenerToken: secrets.get('courtlistener') ?? undefined,
+      googleDriveConnected: Boolean(secrets.get('oauth:google_drive')),
+      microsoft365Connected: Boolean(secrets.get('oauth:microsoft_365')),
+      webSearch: {
+        braveApiKey: secrets.get('brave') ?? undefined,
+        tavilyApiKey: secrets.get('tavily') ?? undefined,
+        exaApiKey: secrets.get('exa') ?? undefined,
+      },
+    });
+    await mcpManager.reload(saved.mcpServers, {
+      baseEnv: nextEffectiveEnv,
+      isolated: saved.credentialScope === 'isolated',
+    });
+    broadcast({ event: 'connector.updated', payload: connectors.list() });
+  };
+
+  /**
+   * Saves one settings change. `mutate` gets the manifest that is on disk now and changes only its own
+   * entry, so an edit from a different process is kept (M6). A policy that became stricter on disk applies
+   * at once.
+   */
+  const saveVaultChange = async (mutate: (fresh: VaultManifest) => VaultManifest): Promise<void> => {
+    const prev = vaultState.manifest;
+    const saved = updateVaultManifest(engine.workspace.root, prev, mutate, { env });
+    vaultState.manifest = saved;
+    vaultState.corrupt = false;
+    await applyVaultPolicyChange(engine.getWorkspaceLocality(), prev.credentialScope, saved);
+  };
   const vaultActorRef = () => actorRefFromVaultManifest(vaultState.manifest);
   const vaultAutonomyLevel = (): z.infer<typeof DisengagementAutonomyLevel> =>
     vaultState.manifest.autonomyCeiling === 'L3' ? 'L3' : 'L2';
@@ -663,6 +755,7 @@ export async function dispatchRpc(
           effectiveLocality: engine.getWorkspaceLocality(),
           secretStorage: secrets.where(),
           ...(vaultState.corrupt ? { corrupt: true } : {}),
+          ...(vaultState.notices?.length ? { notices: vaultState.notices } : {}),
         });
 
       case 'vault.list':
@@ -681,6 +774,7 @@ export async function dispatchRpc(
             defaultActor: VaultActorIdentity.optional(),
             credentialScope: CredentialScope.optional(),
             defaultProvider: z.string().trim().min(1).optional(),
+            confirmPrivacyDowngrade: z.boolean().optional(),
           })
           .parse(req.params);
         try {
@@ -693,6 +787,9 @@ export async function dispatchRpc(
         } catch (err) {
           if (err instanceof VaultAlreadyExistsError) {
             return fail('vault_exists', err.message);
+          }
+          if (err instanceof VaultPrivacyDowngradeError) {
+            return fail('privacy_downgrade_requires_confirmation', err.message);
           }
           throw err;
         }
@@ -710,6 +807,8 @@ export async function dispatchRpc(
             credentialScope: CredentialScope.optional(),
             defaultProvider: z.string().trim().min(1).nullable().optional(),
             reasoningEffort: ReasoningEffort.optional(),
+            /** Set only after the user confirmed a weaker locality, credential scope, or autonomy ceiling. */
+            confirmPrivacyDowngrade: z.boolean().optional(),
           })
           .parse(req.params);
 
@@ -719,8 +818,8 @@ export async function dispatchRpc(
         const nextScope = patch.credentialScope ?? prevScope;
         const isolatingLegacy = !wasOnDisk && nextScope === 'isolated';
 
-        const nextCandidate: VaultManifest = {
-          ...prev,
+        const applyPatch = (fresh: VaultManifest): VaultManifest => ({
+          ...fresh,
           ...(patch.name !== undefined ? { name: patch.name } : {}),
           ...(patch.kind !== undefined ? { kind: patch.kind } : {}),
           ...(patch.principal === null
@@ -735,7 +834,7 @@ export async function dispatchRpc(
             : patch.defaultActor !== undefined
               ? { defaultActor: patch.defaultActor }
               : {}),
-          credentialScope: nextScope,
+          ...(patch.credentialScope !== undefined ? { credentialScope: patch.credentialScope } : {}),
           ...(patch.defaultProvider === null
             ? { defaultProvider: undefined }
             : patch.defaultProvider !== undefined
@@ -745,73 +844,38 @@ export async function dispatchRpc(
           // When upgrading a legacy workspace directly to `isolated`, never copy global
           // providers or global MCP servers into the newly isolated vault manifest.
           ...(isolatingLegacy ? { providers: [], defaultProvider: undefined } : {}),
-          connectors: wasOnDisk ? prev.connectors : connectors.snapshot(),
-          mcpServers: wasOnDisk ? prev.mcpServers : isolatingLegacy ? [] : mcpManager.snapshot(),
-        };
+          ...(wasOnDisk
+            ? {}
+            : { connectors: connectors.snapshot(), mcpServers: isolatingLegacy ? [] : mcpManager.snapshot() }),
+        });
 
         const prevLocality = engine.getWorkspaceLocality();
-        const saved = saveVaultManifest(engine.workspace.root, nextCandidate);
+        let saved: VaultManifest;
+        try {
+          saved = updateVaultManifest(engine.workspace.root, prev, applyPatch, {
+            env,
+            ...(patch.confirmPrivacyDowngrade ? { confirmPrivacyDowngrade: true } : {}),
+          });
+        } catch (err) {
+          if (err instanceof VaultPrivacyDowngradeError) {
+            return fail('privacy_downgrade_requires_confirmation', err.message);
+          }
+          throw err;
+        }
         vaultState.manifest = saved;
         vaultState.existsOnDisk = true;
         vaultState.corrupt = false;
-        engine.setWorkspaceLocality(saved.defaultLocality);
+        vaultState.notices = [];
         if (patch.reasoningEffort !== undefined) {
           engine.setReasoningEffort(saved.reasoningEffort ?? 'default');
         }
+        await applyVaultPolicyChange(prevLocality, prevScope, saved, { forceRebuild: isolatingLegacy });
 
-        // Abort in-flight playbook imports whenever vault defaultLocality tightens
-        // (playbook extraction invokes drivers directly outside engine.activeRuns).
-        if (stricterLocality(saved.defaultLocality, prevLocality) !== prevLocality) {
-          for (const ac of activePlaybookImports.values()) {
-            ac.abort(new Error(`vault privacy tightened to ${saved.defaultLocality}`));
-          }
-          activePlaybookImports.clear();
-        }
-
-        // On any credentialScope transition (e.g. shared_local_only -> isolated),
-        // immediately abort in-flight runs/batches/evals/playbook imports and rebuild
-        // live drivers, connectors, and external MCP connections under the new scope
-        // so shared credentials cannot survive in memory until restart (B6).
-        if (prevScope !== saved.credentialScope || isolatingLegacy) {
-          engine.abortAllRuns(`vault credential scope changed to ${saved.credentialScope}`);
-          for (const ac of activeBatches.values()) {
-            ac.abort(new Error(`vault credential scope changed to ${saved.credentialScope}`));
-          }
-          activeBatches.clear();
-          for (const ac of activeEvalRuns.values()) {
-            ac.abort(new Error(`vault credential scope changed to ${saved.credentialScope}`));
-          }
-          activeEvalRuns.clear();
-          for (const ac of activePlaybookImports.values()) {
-            ac.abort(new Error(`vault credential scope changed to ${saved.credentialScope}`));
-          }
-          activePlaybookImports.clear();
-
-          const nextEffectiveEnv = envForVault(env, vaultState);
-          const rebuilt = loadPersistedRuntimeConfig(secrets, env, vaultState);
-          engine.router.replaceAll(rebuilt.drivers, rebuilt.defaultProviderId ?? null);
-          engine.setReasoningEffort(rebuilt.reasoningEffort);
-          connectors.reconfigure({
-            env: nextEffectiveEnv,
-            initialEnabled: saved.connectors,
-            courtListenerToken: secrets.get('courtlistener') ?? undefined,
-            googleDriveConnected: Boolean(secrets.get('oauth:google_drive')),
-            microsoft365Connected: Boolean(secrets.get('oauth:microsoft_365')),
-            webSearch: {
-              braveApiKey: secrets.get('brave') ?? undefined,
-              tavilyApiKey: secrets.get('tavily') ?? undefined,
-              exaApiKey: secrets.get('exa') ?? undefined,
-            },
+        if (registerInRegistry || env['COUNSEL_OS_HOME'] || isVaultRegistered(engine.workspace.root, env)) {
+          registerVault(engine.workspace.root, saved, {
+            env,
+            ...(patch.confirmPrivacyDowngrade ? { confirmPrivacyDowngrade: true } : {}),
           });
-          await mcpManager.reload(saved.mcpServers, {
-            baseEnv: nextEffectiveEnv,
-            isolated: saved.credentialScope === 'isolated',
-          });
-          broadcast({ event: 'connector.updated', payload: connectors.list() });
-        }
-
-        if (registerInRegistry || env['COUNSEL_OS_HOME']) {
-          registerVault(engine.workspace.root, saved, { env });
         }
 
         // Sync vault actor metadata into kernel AFTER all privacy/credential aborts and rebuilds,
@@ -1000,6 +1064,8 @@ export async function dispatchRpc(
           })
           .parse(req.params);
         const updated = engine.updateMatterPolicy(input.id, input);
+        // A law pack calls its driver directly, so engine.updateMatterPolicy does not stop it (M3).
+        processRunner.abortRunsWithStalePolicy();
         if (input.locality) {
           for (const [sid, ac] of activePlaybookImports.entries()) {
             if (sessionReferencesMatter(engine.workspace, sid, input.id)) {
@@ -1763,10 +1829,7 @@ export async function dispatchRpc(
         }
         // Persist to disk BEFORE mutating in-memory router so failed saves leave state atomic (M7)
         if (vaultState.existsOnDisk) {
-          vaultState.manifest = saveVaultManifest(engine.workspace.root, {
-            ...vaultState.manifest,
-            defaultProvider: id,
-          });
+          await saveVaultChange(fresh => ({ ...fresh, defaultProvider: id }));
         } else {
           const cfg = loadCounselConfig(env);
           saveCounselConfig({ ...cfg, defaultProvider: id }, env);
@@ -1792,10 +1855,7 @@ export async function dispatchRpc(
         const shouldPersistVault = input.persistVaultDefault ?? !input.threadId;
         if (shouldPersistVault) {
           if (vaultState.existsOnDisk) {
-            vaultState.manifest = saveVaultManifest(engine.workspace.root, {
-              ...vaultState.manifest,
-              reasoningEffort: input.reasoningEffort,
-            });
+            await saveVaultChange(fresh => ({ ...fresh, reasoningEffort: input.reasoningEffort }));
           } else {
             const cfg = loadCounselConfig(env);
             saveCounselConfig({ ...cfg, reasoningEffort: input.reasoningEffort }, env);
@@ -1937,14 +1997,11 @@ export async function dispatchRpc(
           ...(effectiveExtra && Object.keys(effectiveExtra).length > 0 ? { extra: effectiveExtra } : {}),
         };
         if (vaultState.existsOnDisk) {
-          const existingProviders = vaultState.manifest.providers ?? [];
-          const nextProviders = existingProviders.filter(p => p.id !== input.id);
-          nextProviders.push(nextEntry);
-          vaultState.manifest = saveVaultManifest(engine.workspace.root, {
-            ...vaultState.manifest,
-            providers: nextProviders,
-            ...(input.makeDefault || !vaultState.manifest.defaultProvider ? { defaultProvider: driver.id } : {}),
-          });
+          await saveVaultChange(fresh => ({
+            ...fresh,
+            providers: [...(fresh.providers ?? []).filter(p => p.id !== input.id), nextEntry],
+            ...(input.makeDefault || !fresh.defaultProvider ? { defaultProvider: driver.id } : {}),
+          }));
         } else {
           // Legacy single-folder workspace: persist to <counselHome>/config.json so it survives restarts (H5).
           const cfg = loadCounselConfig(env);
@@ -1969,10 +2026,7 @@ export async function dispatchRpc(
         const { id, enabled } = z.object({ id: z.string(), enabled: z.boolean() }).parse(req.params);
         const updated = connectors.setEnabled(id, enabled);
         if (vaultState.existsOnDisk) {
-          vaultState.manifest = saveVaultManifest(engine.workspace.root, {
-            ...vaultState.manifest,
-            connectors: connectors.snapshot(),
-          });
+          await saveVaultChange(fresh => ({ ...fresh, connectors: { ...fresh.connectors, [id]: enabled } }));
         } else {
           const cfg = loadCounselConfig(env);
           saveCounselConfig({ ...cfg, connectors: connectors.snapshot() }, env);
@@ -2126,14 +2180,23 @@ export async function dispatchRpc(
         }
         let status = await mcpManager.addOrUpdate(parsed);
         if (vaultState.existsOnDisk) {
-          vaultState.manifest = saveVaultManifest(engine.workspace.root, {
-            ...vaultState.manifest,
-            mcpServers: mcpManager.snapshot(),
-          });
+          await saveVaultChange(fresh => ({
+            ...fresh,
+            mcpServers: [...fresh.mcpServers.filter(m => m.id !== parsed.id), parsed],
+          }));
         } else {
           const cfg = loadCounselConfig(env);
           saveCounselConfig({ ...cfg, mcpServers: mcpManager.snapshot() }, env);
         }
+        // The operator typed this configuration in an authenticated client, which approves exactly this one.
+        approveMcpServer(
+          engine.workspace.root,
+          parsed.id,
+          mcpManager.configHash(parsed),
+          { locality: parsed.locality, enterpriseApproved: parsed.enterpriseApproved, mutating: parsed.mutating },
+          env,
+        );
+        status = mcpManager.listStatus().find(s => s.id === parsed.id) ?? status;
         if (connectNow && parsed.enabled) {
           try {
             status = await mcpManager.connect(parsed.id);
@@ -2147,11 +2210,9 @@ export async function dispatchRpc(
       case 'mcp.remove': {
         const { id } = z.object({ id: z.string() }).parse(req.params);
         const removed = await mcpManager.remove(id);
+        revokeMcpServer(engine.workspace.root, id, env);
         if (vaultState.existsOnDisk) {
-          vaultState.manifest = saveVaultManifest(engine.workspace.root, {
-            ...vaultState.manifest,
-            mcpServers: mcpManager.snapshot(),
-          });
+          await saveVaultChange(fresh => ({ ...fresh, mcpServers: fresh.mcpServers.filter(m => m.id !== id) }));
         } else {
           const cfg = loadCounselConfig(env);
           saveCounselConfig({ ...cfg, mcpServers: mcpManager.snapshot() }, env);
@@ -2165,10 +2226,10 @@ export async function dispatchRpc(
           .parse(req.params);
         let status = await mcpManager.setEnabled(id, enabled);
         if (vaultState.existsOnDisk) {
-          vaultState.manifest = saveVaultManifest(engine.workspace.root, {
-            ...vaultState.manifest,
-            mcpServers: mcpManager.snapshot(),
-          });
+          await saveVaultChange(fresh => ({
+            ...fresh,
+            mcpServers: fresh.mcpServers.map(m => (m.id === id ? { ...m, enabled } : m)),
+          }));
         } else {
           const cfg = loadCounselConfig(env);
           saveCounselConfig({ ...cfg, mcpServers: mcpManager.snapshot() }, env);
@@ -2181,6 +2242,44 @@ export async function dispatchRpc(
           }
         }
         return ok(status);
+      }
+
+      case 'mcp.approve': {
+        const input = z
+          .object({
+            id: z.string().min(1),
+            /** Hash of the configuration that the operator examined. */
+            configHash: z.string().regex(/^[0-9a-f]{64}$/),
+            locality: z.enum(['local', 'cloud']).default('cloud'),
+            enterpriseApproved: z.boolean().default(false),
+            mutating: z.boolean().default(true),
+          })
+          .parse(req.params);
+        const current = mcpManager.listStatus().find(s => s.id === input.id);
+        if (!current) return fail('not_found', `unknown external MCP server: ${input.id}`);
+        if (current.configHash !== input.configHash) {
+          return fail(
+            'mcp_config_changed',
+            `The configuration of MCP server "${input.id}" changed after you examined it. Examine it again before you approve it.`,
+          );
+        }
+        const { locality, enterpriseApproved, mutating } = input;
+        approveMcpServer(
+          engine.workspace.root,
+          input.id,
+          input.configHash,
+          { locality, enterpriseApproved, mutating },
+          env,
+        );
+        if (current.enabled) await mcpManager.connect(input.id).catch(() => {});
+        return ok(mcpManager.listStatus().find(s => s.id === input.id));
+      }
+
+      case 'mcp.revoke': {
+        const { id } = z.object({ id: z.string().min(1) }).parse(req.params);
+        const revoked = revokeMcpServer(engine.workspace.root, id, env);
+        await mcpManager.disconnect(id);
+        return ok({ revoked, status: mcpManager.listStatus().find(s => s.id === id) ?? null });
       }
 
       case 'mcp.reconnect': {
@@ -3455,7 +3554,11 @@ export async function startDaemon(opts: DaemonOptions): Promise<RunningDaemon> {
 
   if (opts.writeStateFile || opts.registerInRegistry) {
     try {
-      registerVault(engine.workspace.root, vaultState.manifest, { setActive: true, env });
+      registerVault(engine.workspace.root, vaultState.manifest, {
+        setActive: true,
+        env,
+        ...(vaultState.corrupt ? { corrupt: true } : {}),
+      });
     } catch (err) {
       kernel.close();
       engine.close();
@@ -3487,7 +3590,7 @@ export async function startDaemon(opts: DaemonOptions): Promise<RunningDaemon> {
     kernel,
     lawPacks: processRegistries.lawPacks,
     partnerConnectors: processRegistries.partnerConnectors,
-    vaultManifest: () => vaultState.manifest,
+    vaultManifest: () => liveVaultManifest(engine.workspace.root, vaultState, env),
     vaultSecrets: secrets,
     db: engine.db,
     providerRouter: engine.router,
@@ -3913,6 +4016,8 @@ export async function startDaemon(opts: DaemonOptions): Promise<RunningDaemon> {
     mattersWatcher = watch(mattersAbsDir, { recursive: process.platform !== 'linux' }, () => {
       if (watchTimer) clearTimeout(watchTimer);
       watchTimer = setTimeout(() => {
+        // An edit of matter.md in any editor can tighten the policy of a law pack that runs now (M3).
+        processRunner.abortRunsWithStalePolicy();
         try {
           const edits = detectWordEdits(engine.workspace);
           for (const edit of edits) {
@@ -3978,6 +4083,7 @@ export async function startDaemon(opts: DaemonOptions): Promise<RunningDaemon> {
       activeEvalRuns.clear();
       for (const ac of activePlaybookImports.values()) ac.abort(new Error('daemon stopping'));
       activePlaybookImports.clear();
+      processRunner.abortRuns({ reason: 'daemon stopping' });
       await mcpManager.closeAll();
       for (const ws of sockets) ws.close();
       sockets.clear();

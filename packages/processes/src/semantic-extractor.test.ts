@@ -10,6 +10,7 @@ import { saveVaultManifest } from '@counsel-os/platform';
 import { FakeDriver, ProviderRouter } from '@counsel-os/providers';
 import { WorkspaceStore } from '@counsel-os/storage';
 import {
+  BASELINE_GUARDRAILS,
   citeDocumentQuote,
   createDefaultProcessRegistries,
   createProcessRegistries,
@@ -466,6 +467,7 @@ describe('K5 SemanticExtractor Port, Privacy Boundaries, Grounding & Runner Inva
             representedSideInferred: 'vendor',
             intakeVerdict: 'GREEN',
             checksEvaluated: 5,
+            guardrailEvaluations: BASELINE_GUARDRAILS.map(g => ({ guardrailId: g.id, finding: 'absent' })),
             redTriggers: [],
             yellowTriggers: [],
             practiceRulesApplied: false,
@@ -731,6 +733,7 @@ describe('K5 SemanticExtractor Port, Privacy Boundaries, Grounding & Runner Inva
             representedSideInferred: 'customer',
             intakeVerdict: 'GREEN',
             checksEvaluated: 5,
+            guardrailEvaluations: BASELINE_GUARDRAILS.map(g => ({ guardrailId: g.id, finding: 'absent' })),
             redTriggers: [],
             yellowTriggers: [],
             practiceRulesApplied: false,

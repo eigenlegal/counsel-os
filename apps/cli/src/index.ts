@@ -6,6 +6,7 @@ import { parseArgs } from 'node:util';
 import {
   AutonomyCeiling,
   CredentialScope,
+  escapeUntrustedText,
   MatterLocality,
   VaultId,
   VaultKind,
@@ -34,13 +35,16 @@ import {
 } from '@counsel-os/processes';
 import { runMcpStdio } from '@counsel-os/mcp-server';
 import {
+  approveMcpServer,
   createVault,
   loadVaultManifest,
   loadVaultRegistry,
   readKey,
   resolveVaultRef,
+  revokeMcpServer,
   sanitizeVaultManifest,
   VaultAlreadyExistsError,
+  VaultPrivacyDowngradeError,
 } from '@counsel-os/platform';
 import { createDirectDriver, FakeDriver, probeProviders, ProviderRouter } from '@counsel-os/providers';
 
@@ -59,6 +63,9 @@ const HELP_TEXT = `counsel-os ${DAEMON_VERSION}
 Usage:
   counsel-os serve [--vault <id|name> | --workspace <dir>] [--port <n>] [--fake]
   counsel-os mcp [--vault <id|name> | --workspace <dir>] [--allow-local-matters] [--read-only]
+  counsel-os mcp list [--vault <id|name> | --workspace <dir>] [--json]
+  counsel-os mcp approve <server-id> --config-hash <sha256> [--locality local|cloud] [--enterprise-approved] [--read-only] [--vault <id|name> | --workspace <dir>]
+  counsel-os mcp revoke <server-id> [--vault <id|name> | --workspace <dir>]
   counsel-os ask [--vault <id|name> | --workspace <dir>] [--matter <id>] [--provider <vendor/model>] "<prompt>"
   counsel-os run <process> --vault <id|name> --matter <id> [--run-id <id>] [--force-gate] [--json]
   counsel-os process list|run|status|approve [--vault <id|name> | --workspace <dir>] [--matter <id>] [--json]
@@ -67,7 +74,7 @@ Usage:
   counsel-os eval generate [--vault <id|name> | --workspace <dir>] [--use-model] [--json]
   counsel-os eval run [--vault <id|name> | --workspace <dir>] [--providers <id1,id2>] [--fake] [--json]
   counsel-os vault list [--json]
-  counsel-os vault create <name> --path <dir> [--kind company|client|personal] [--principal <text>] [--locality standard|enterprise_only|local_only] [--autonomy L1|L2|L3] [--credential-scope isolated|shared_local_only] [--json]
+  counsel-os vault create <name> --path <dir> [--kind company|client|personal] [--principal <text>] [--locality standard|enterprise_only|local_only] [--autonomy L1|L2|L3] [--credential-scope isolated|shared_local_only] [--confirm-privacy-downgrade] [--json]
   counsel-os vault export [--vault <id|name> | --workspace <dir>] [--out <file.zip>] [--json]
   counsel-os providers [--vault <id|name> | --workspace <dir>] [--json]
   counsel-os docx read|extract|check|apply|compare|rounds ...
@@ -146,6 +153,81 @@ function sameResolvedPath(a: string, b: string): boolean {
   return ra === rb;
 }
 
+/**
+ * `counsel-os mcp list|approve|revoke`. An approval needs the configuration hash, so the operator approves
+ * the exact command or URL that `list` showed and not one that a vault file changed after that (C1).
+ * Nothing here starts a server.
+ */
+function manageMcpApprovals(
+  workspaceRoot: string,
+  [sub, serverId]: string[],
+  opts: { json: boolean; configHash?: string; locality?: string; enterpriseApproved: boolean; mutating: boolean },
+): number {
+  if (!existsSync(workspaceRoot)) {
+    console.error(`Workspace not found: ${workspaceRoot}`);
+    return 1;
+  }
+  const { mcpManager } = loadWorkspaceRuntime(workspaceRoot).persisted;
+  const servers = mcpManager.listStatus();
+
+  if (sub === 'list') {
+    if (opts.json) {
+      console.log(JSON.stringify(servers, null, 2));
+      return 0;
+    }
+    if (servers.length === 0) console.log('This vault names no external MCP servers.');
+    for (const s of servers) {
+      // The text can come from a vault file of a different person. Show hidden and control characters.
+      const target = s.transport === 'http' ? s.url : JSON.stringify([s.command, ...(s.args ?? [])]);
+      console.log(`${s.approved ? '✓ approved    ' : '○ not approved'} ${escapeUntrustedText(s.id)} [${s.transport}]`);
+      console.log(`    ${escapeUntrustedText(target ?? '')}`);
+      console.log(`    config-hash ${s.configHash}`);
+    }
+    return 0;
+  }
+
+  if (sub !== 'approve' && sub !== 'revoke') {
+    console.error(`Unknown mcp subcommand: ${sub}. Use "list", "approve", or "revoke".`);
+    return 2;
+  }
+  if (!serverId) {
+    console.error(`mcp ${sub} requires a server id.`);
+    return 2;
+  }
+
+  if (sub === 'revoke') {
+    const revoked = revokeMcpServer(workspaceRoot, serverId);
+    console.log(revoked ? `Revoked the approval of "${serverId}".` : `"${serverId}" had no approval.`);
+    return 0;
+  }
+
+  const locality = opts.locality ?? 'cloud';
+  if (locality !== 'local' && locality !== 'cloud') {
+    console.error(`--locality must be "local" or "cloud" for an MCP server (got "${locality}").`);
+    return 2;
+  }
+  const server = servers.find(s => s.id === serverId);
+  if (!server) {
+    console.error(`Unknown MCP server: "${serverId}". Use "counsel-os mcp list" to see the servers of this vault.`);
+    return 1;
+  }
+  if (opts.configHash !== server.configHash) {
+    console.error(
+      opts.configHash
+        ? `The configuration of "${serverId}" does not match --config-hash. Use "counsel-os mcp list" to examine it again.`
+        : 'mcp approve requires --config-hash <sha256>. Use "counsel-os mcp list" to examine the server and get its hash.',
+    );
+    return opts.configHash ? 1 : 2;
+  }
+  approveMcpServer(workspaceRoot, serverId, server.configHash, {
+    locality,
+    enterpriseApproved: opts.enterpriseApproved,
+    mutating: opts.mutating,
+  });
+  console.log(`Approved "${serverId}" as a ${locality} server for this vault on this machine.`);
+  return 0;
+}
+
 export async function runCli(argv: string[]): Promise<number> {
   autoRegisterPdfResources();
   let parsed;
@@ -165,6 +247,9 @@ export async function runCli(argv: string[]): Promise<number> {
         locality: { type: 'string' },
         autonomy: { type: 'string' },
         'credential-scope': { type: 'string' },
+        'confirm-privacy-downgrade': { type: 'boolean' },
+        'config-hash': { type: 'string' },
+        'enterprise-approved': { type: 'boolean' },
         'actor-name': { type: 'string' },
         'actor-role': { type: 'string' },
         'run-id': { type: 'string' },
@@ -291,6 +376,7 @@ export async function runCli(argv: string[]): Promise<number> {
           autonomyCeiling,
           credentialScope,
           ...(defaultActor ? { defaultActor } : {}),
+          ...(values['confirm-privacy-downgrade'] ? { confirmPrivacyDowngrade: true } : {}),
         });
         if (values.json) {
           console.log(JSON.stringify({ manifest: sanitizeVaultManifest(created.manifest), path: created.path }, null, 2));
@@ -306,6 +392,10 @@ export async function runCli(argv: string[]): Promise<number> {
       } catch (err) {
         if (err instanceof VaultAlreadyExistsError) {
           console.error(err.message);
+          return 1;
+        }
+        if (err instanceof VaultPrivacyDowngradeError) {
+          console.error(`${err.message} Use --confirm-privacy-downgrade to confirm it.`);
           return 1;
         }
         throw err;
@@ -783,6 +873,16 @@ export async function runCli(argv: string[]): Promise<number> {
     } finally {
       kernel.close();
     }
+  }
+
+  if (cmd === 'mcp' && rest.length > 0) {
+    return manageMcpApprovals(workspaceRoot, rest, {
+      json: values.json === true,
+      configHash: values['config-hash'],
+      locality: values.locality,
+      enterpriseApproved: values['enterprise-approved'] === true,
+      mutating: values['read-only'] !== true,
+    });
   }
 
   if (cmd === 'mcp') {

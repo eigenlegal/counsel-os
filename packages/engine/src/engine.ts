@@ -1,4 +1,4 @@
-import { createHash, randomUUID } from 'node:crypto';
+import { randomUUID } from 'node:crypto';
 import {
   PrivacyViolationError,
   type ApprovalRequest,
@@ -24,6 +24,7 @@ import {
   parseFrontmatter,
   stricterLocality,
   sweepDocket,
+  withoutPolicyKeys,
   type DocketReport,
   type MatterRecord,
   type RunRecord,
@@ -32,17 +33,18 @@ import {
 import { classifyTaskByRules } from './classify';
 import {
   buildEngineTools,
+  hasStricterReadableCounterpartyFiles,
   hasStricterReadablePracticeFiles,
-  resolveMatterPolicyLive,
-  resolvePracticePathLocality,
   type PolicyScopedTool,
 } from './tools';
-
-const LOCALITY_RANK: Readonly<Record<MatterLocality, number>> = {
-  standard: 0,
-  enterprise_only: 1,
-  local_only: 2,
-};
+import {
+  LOCALITY_RANK,
+  counterpartyDossierPath,
+  localityLabel,
+  resolveCounterpartyLocality,
+  resolveMatterPolicyLive,
+  resolvePracticePathLocality,
+} from './locality';
 
 export interface EngineNotification {
   event: string;
@@ -98,24 +100,19 @@ interface ActiveRunEntry {
   matterId: string | null;
 }
 
-function counterpartySlug(name: string): string {
-  const ascii = name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '');
-  if (ascii.length > 0) return ascii.slice(0, 64);
-  return `entity-${createHash('sha256').update(name.trim()).digest('hex').slice(0, 12)}`;
-}
-
 /** Updates (or inserts) YAML frontmatter keys in a matter markdown file cleanly. */
 function upsertMatterFrontmatter(
   text: string,
   updates: Record<string, string>,
 ): string {
   const { frontmatter, body } = parseFrontmatter(text);
-  const merged: Record<string, unknown> = { ...frontmatter, ...updates };
-  if (updates['locality'] === 'local_only') {
-    merged['stays_local'] = true;
-  } else if (updates['locality']) {
-    delete merged['stays_local'];
-  }
+  const kept = withoutPolicyKeys(
+    frontmatter,
+    ...(updates['locality'] ? (['locality', 'stays_local'] as const) : []),
+    ...(updates['interaction_mode'] ? (['interaction_mode'] as const) : []),
+  );
+  const merged: Record<string, unknown> = { ...kept, ...updates };
+  if (updates['locality'] === 'local_only') merged['stays_local'] = true;
   const yaml = Bun.YAML.stringify(merged).trimEnd();
   return `---\n${yaml}\n---\n${body.startsWith('\n') ? body : `\n${body}`}`;
 }
@@ -422,6 +419,9 @@ export class CounselEngine {
           `This thread contains ${locLabel} content from an earlier turn, so it cannot be sent to ${targetDesc}. Switch to ${allowedModels} or start a new thread.`,
         );
       }
+      if (err instanceof PrivacyViolationError && basePolicy.warnings?.length) {
+        throw new PrivacyViolationError(`${err.message} ${basePolicy.warnings.join(' ')}`);
+      }
       throw err;
     }
   }
@@ -526,6 +526,14 @@ export class CounselEngine {
         });
       }
 
+      // A policy value that is not valid fails closed. Tell the lawyer, so the lock has a visible cause (H3).
+      for (const message of policy.warnings ?? []) {
+        const ev: RunEvent = { type: 'warning', message };
+        this.db.appendRunEvent(thread.id, runId, ev);
+        this.emit('run.event', { threadId: thread.id, runId, event: ev });
+        yield { ...ev, runId };
+      }
+
       let matterText: string | null = null;
       let counterpartyText: string | null = null;
       if (thread.matterId) {
@@ -533,8 +541,32 @@ export class CounselEngine {
         if (this.workspace.exists(matterPath)) matterText = this.workspace.readText(matterPath);
         const matter = this.db.getMatter(thread.matterId);
         if (matter?.counterparty) {
-          const cpPath = `counterparties/${counterpartySlug(matter.counterparty)}.md`;
-          if (this.workspace.exists(cpPath)) counterpartyText = this.workspace.readText(cpPath);
+          const cpPath = counterpartyDossierPath(matter.counterparty);
+          if (this.workspace.exists(cpPath)) {
+            // A dossier can hold facts from a stricter matter with the same counterparty (H2).
+            const cpLoc = resolveCounterpartyLocality(this.workspace, this.db, cpPath, this.workspaceLocality);
+            if (isProviderAllowedByLocality(routed.driver, cpLoc)) {
+              counterpartyText = this.workspace.readText(cpPath);
+              const tightenedLoc = stricterLocality(effectivePolicy.locality, cpLoc);
+              if (tightenedLoc !== effectivePolicy.locality) {
+                effectivePolicy = { ...effectivePolicy, locality: tightenedLoc };
+                this.db.tightenRunLocality(runId, tightenedLoc);
+              }
+            } else {
+              const allowedModel = cpLoc === 'local_only' ? 'local' : 'local or enterprise';
+              const ev: RunEvent = {
+                type: 'warning',
+                message: `The counterparty file (${cpPath}) is ${localityLabel(cpLoc)} and was omitted from this ${routed.driver.capabilities.locality} turn. Switch to a ${allowedModel} model to use it (once loaded, this thread stays ${localityLabel(cpLoc)}).`,
+              };
+              this.db.appendRunEvent(thread.id, runId, ev);
+              this.emit('run.event', { threadId: thread.id, runId, event: ev });
+              yield { ...ev, runId };
+              extraSections.push({
+                heading: 'Counterparty File (Withheld for Privacy)',
+                body: `The dossier for this counterparty is \`${cpLoc}\` and was intentionally omitted from this ${routed.driver.capabilities.locality} model turn. Do not claim to have read it, and do not say that no dossier exists. Tell the lawyer to switch to a ${allowedModel} model to use it.`,
+              });
+            }
+          }
         }
       }
 
@@ -580,7 +612,7 @@ export class CounselEngine {
             const locLabel = nextLoc === 'local_only' ? 'Local Only' : 'Enterprise Cloud Only';
             synthesizedEvents.push({
               type: 'warning',
-              message: `This thread loaded ${locLabel} Practice content and is now locked to ${locLabel} (cloud tools and weaker models are blocked for this thread).`,
+              message: `This thread loaded ${locLabel} content and is now locked to ${locLabel} (cloud tools and weaker models are blocked for this thread).`,
             });
           }
         },
@@ -599,6 +631,13 @@ export class CounselEngine {
         effectivePolicy.locality === 'standard' &&
         !hasStricterReadablePracticeFiles(
           this.workspace,
+          routed.driver,
+          this.workspaceLocality,
+          effectivePolicy.locality,
+        ) &&
+        !hasStricterReadableCounterpartyFiles(
+          this.workspace,
+          this.db,
           routed.driver,
           this.workspaceLocality,
           effectivePolicy.locality,

@@ -51,6 +51,8 @@ import {
   TabsList,
   TabsTrigger,
 } from './components/ui/primitives';
+import { escapeUntrustedText } from '@counsel-os/contracts/external-url';
+import { ExternalLink as ConfirmedLink } from './components/ExternalLink';
 import { MarkdownContent, RedlinePreview } from './components/RichText';
 import { InlineLegalCard } from './components/InlineCards';
 import { ModelBenchmarks } from './components/ModelBenchmarks';
@@ -159,13 +161,24 @@ interface ExternalMcpServerItem {
   name: string;
   transport: 'stdio' | 'http';
   command?: string;
+  args?: string[];
   url?: string;
   enabled: boolean;
+  approved: boolean;
+  configHash: string;
   effectiveLocality: 'local' | 'cloud';
   connected: boolean;
   toolCount: number;
   hasCredentials?: boolean;
   lastError?: string;
+}
+
+/** The exact command or URL of a server. It can come from a vault file, so hidden characters stay visible. */
+function mcpTargetText(s: ExternalMcpServerItem): string {
+  if (s.transport === 'http') return escapeUntrustedText(s.url ?? '');
+  return [s.command ?? '', ...(s.args ?? [])]
+    .map(part => escapeUntrustedText(/^[\w@%+=:,./-]+$/.test(part) ? part : JSON.stringify(part)))
+    .join(' ');
 }
 
 interface CloudFileItem {
@@ -448,6 +461,7 @@ export function App({ client }: { client: CounselClient }) {
   const [refreshingLiveModels, setRefreshingLiveModels] = useState(false);
   const [scoreboard, setScoreboard] = useState<ScoreboardRow[]>([]);
   const [mcpServers, setMcpServers] = useState<ExternalMcpServerItem[]>([]);
+  const [mcpApprovalTarget, setMcpApprovalTarget] = useState<ExternalMcpServerItem | null>(null);
   const [mcpId, setMcpId] = useState('');
   const [mcpName, setMcpName] = useState('');
   const [mcpTransport, setMcpTransport] = useState<'http' | 'stdio'>('http');
@@ -1852,6 +1866,36 @@ export function App({ client }: { client: CounselClient }) {
     }
   }
 
+  async function handleApproveMcpServer(server: ExternalMcpServerItem) {
+    setMcpMsg('');
+    try {
+      const status = await client.call<ExternalMcpServerItem>('mcp.approve', {
+        id: server.id,
+        configHash: server.configHash,
+      });
+      setMcpMsg(
+        status.connected
+          ? `Approved and connected ${status.name} (${status.toolCount} tools).`
+          : `Approved ${status.name}. ${status.lastError ? `Connection note: ${status.lastError}` : ''}`,
+      );
+    } catch (err) {
+      setMcpMsg(err instanceof Error ? err.message : String(err));
+    }
+    // Read the list again also after a refusal: the configuration can be different now.
+    setMcpServers(await client.call<ExternalMcpServerItem[]>('mcp.list').catch(() => mcpServers));
+  }
+
+  async function handleRevokeMcpServer(server: ExternalMcpServerItem) {
+    setMcpMsg('');
+    try {
+      await client.call('mcp.revoke', { id: server.id });
+      setMcpServers(await client.call<ExternalMcpServerItem[]>('mcp.list'));
+      setMcpMsg(`Revoked the approval of ${server.name}.`);
+    } catch (err) {
+      setMcpMsg(err instanceof Error ? err.message : String(err));
+    }
+  }
+
   async function handleStartNewThread() {
     stopVoiceIfActive(true);
     setDraft('');
@@ -2639,9 +2683,9 @@ export function App({ client }: { client: CounselClient }) {
                           <CheckCircle2 size={13} style={{ color: 'var(--forest)' }} />
                           <span>{honestCitationLabel(item.meta)}:</span>
                           {url ? (
-                            <a className="ui-ext-link" href={url} target="_blank" rel="noreferrer">
+                            <ConfirmedLink href={url}>
                               {item.text} <ExternalLink size={12} />
-                            </a>
+                            </ConfirmedLink>
                           ) : (
                             <span>{item.text}</span>
                           )}
@@ -3739,16 +3783,31 @@ export function App({ client }: { client: CounselClient }) {
                             <div>
                               <strong>{s.name}</strong>{' '}
                               <Badge tone={s.connected ? 'local' : 'warning'} dot={s.connected}>
-                                {s.connected ? `Connected (${s.toolCount} tools)` : s.enabled ? 'Disconnected' : 'Paused'}
+                                {!s.approved
+                                  ? 'Needs approval'
+                                  : s.connected
+                                    ? `Connected (${s.toolCount} tools)`
+                                    : s.enabled
+                                      ? 'Disconnected'
+                                      : 'Paused'}
                               </Badge>{' '}
                               <Badge tone={s.effectiveLocality === 'local' ? 'local' : 'enterprise'}>
                                 {s.effectiveLocality}
                               </Badge>{' '}
-                              <span className="muted">{s.transport === 'http' ? s.url : s.command}</span>
+                              <span className="muted">{mcpTargetText(s)}</span>
                               {s.lastError && <div className="muted" style={{ color: 'var(--danger)' }}>{s.lastError}</div>}
                             </div>
                             <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
-                              {s.enabled && (
+                              {s.approved ? (
+                                <Button size="sm" onClick={() => void handleRevokeMcpServer(s)}>
+                                  Revoke
+                                </Button>
+                              ) : (
+                                <Button size="sm" variant="primary" onClick={() => setMcpApprovalTarget(s)}>
+                                  Review…
+                                </Button>
+                              )}
+                              {s.enabled && s.approved && (
                                 <Button
                                   size="sm"
                                   onClick={async () => {
@@ -4413,6 +4472,34 @@ export function App({ client }: { client: CounselClient }) {
           )}
         </div>
       )}
+
+      {/* A vault file can name any command, so the user must examine it before it can run (C1) */}
+      <ConfirmDialog
+        open={mcpApprovalTarget !== null}
+        onOpenChange={open => {
+          if (!open) setMcpApprovalTarget(null);
+        }}
+        title="Approve this MCP server?"
+        description={
+          mcpApprovalTarget && (
+            <>
+              {mcpApprovalTarget.transport === 'http'
+                ? 'Counsel OS will send data to this address:'
+                : 'Counsel OS will run this command on your computer with your permissions:'}
+              <code className="ext-link-url">{mcpTargetText(mcpApprovalTarget)}</code>
+              Configuration SHA-256:
+              <code className="ext-link-url">{mcpApprovalTarget.configHash}</code>
+              Approve it only if you know this server. It counts as a cloud service, so it stays blocked for Local
+              Only matters. A change to the configuration needs a new approval.
+            </>
+          )
+        }
+        confirmLabel="Approve Server"
+        confirmVariant="danger"
+        onConfirm={async () => {
+          if (mcpApprovalTarget) await handleApproveMcpServer(mcpApprovalTarget);
+        }}
+      />
 
       {/* Accessible Radix Dialog for confirming target matter when opening a file from Finder (H6) */}
       <ConfirmDialog

@@ -14,7 +14,7 @@ import {
 } from '@counsel-os/documents';
 import { foldSegment, sha256Bytes, type StateDb, type WorkspaceStore } from '@counsel-os/storage';
 import { EVAL_SUITE_PATH, generateEvalSuite, loadEvalSuite, resolvePracticeLocality } from './evals';
-import { resolveMatterPolicyLive } from './tools';
+import { resolveMatterPolicyLive } from './locality';
 
 export type RoundDocRole =
   | 'original'

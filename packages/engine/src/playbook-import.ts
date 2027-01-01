@@ -42,13 +42,14 @@ import {
 import { isProviderAllowedByLocality, type ProviderDriver, type ProviderRouter } from '@counsel-os/providers';
 import {
   parseFrontmatter,
+  withoutPolicyKeys,
   sha256Bytes,
   type StateDb,
   type WorkspaceStore,
 } from '@counsel-os/storage';
 import { resolvePracticeLocality } from './evals';
 import { addCustomEvalCase, assertCanonicalMatterId } from './rounds';
-import { parseDocLocalityFromFrontmatter, resolveMatterPolicyLive } from './tools';
+import { parseDocLocalityFromFrontmatter, resolveMatterPolicyLive } from './locality';
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const MAX_CHANGES_PER_DOC = 60;
@@ -1447,7 +1448,9 @@ export function mergePositionsIntoPracticeMarkdown(opts: {
   draftingVoiceNote?: string;
 }): string {
   const { frontmatter, body } = parseFrontmatter(opts.existingMarkdown || '# Your Practice\n');
-  const nextFm: Record<string, unknown> = { ...frontmatter };
+  const nextFm: Record<string, unknown> = opts.upgradePracticeToLocalOnly
+    ? withoutPolicyKeys(frontmatter, 'locality', 'stays_local')
+    : { ...frontmatter };
   if (opts.upgradePracticeToLocalOnly) {
     nextFm['locality'] = 'local_only';
     nextFm['stays_local'] = true;
@@ -1558,7 +1561,8 @@ export function buildPlaybookLibraryMarkdown(opts: {
     : (opts.minLocality ?? 'standard');
   const finalLoc = stricterLocality(existingLoc, requestedLoc);
 
-  const nextFm: Record<string, unknown> = { ...frontmatter };
+  const nextFm: Record<string, unknown> =
+    finalLoc === 'standard' ? { ...frontmatter } : withoutPolicyKeys(frontmatter, 'locality', 'stays_local');
   if (finalLoc === 'local_only') {
     nextFm['locality'] = 'local_only';
     nextFm['stays_local'] = true;

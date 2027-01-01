@@ -538,6 +538,23 @@ body,
 .ui-ext-link:hover {
   text-decoration: underline;
 }
+.ui-ext-link-button {
+  display: inline;
+  padding: 0;
+  border: 0;
+  background: none;
+  font-family: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.ext-link-url {
+  display: block;
+  max-height: 180px;
+  margin: 8px 0;
+  overflow: auto;
+  overflow-wrap: anywhere;
+  user-select: text;
+}
 
 .muted {
   color: var(--muted);

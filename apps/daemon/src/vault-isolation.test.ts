@@ -346,6 +346,7 @@ describe('K1 Sovereign Multi-Vault Isolation (daemon)', () => {
           name: 'Export Co Updated',
           defaultLocality: 'enterprise_only',
           autonomyCeiling: 'L3',
+          confirmPrivacyDowngrade: true,
         },
       );
       expect(updated.ok).toBe(true);

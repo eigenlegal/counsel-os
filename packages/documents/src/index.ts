@@ -6,6 +6,7 @@ export * from './execution';
 export * from './brief';
 export * from './dealset';
 export * from './extract';
+export * from './invisible-text';
 export * from './images';
 export * from './image-types';
 export * from './pdf-resources';

@@ -1,6 +1,17 @@
 import { createHash, randomBytes } from 'node:crypto';
-import { copyFileSync, existsSync, mkdirSync, readFileSync, realpathSync } from 'node:fs';
-import { basename, join, resolve } from 'node:path';
+import {
+  closeSync,
+  copyFileSync,
+  existsSync,
+  mkdirSync,
+  openSync,
+  readFileSync,
+  realpathSync,
+  statSync,
+  unlinkSync,
+  writeSync,
+} from 'node:fs';
+import { basename, dirname, join, resolve } from 'node:path';
 import {
   AutonomyCeiling,
   CredentialScope,
@@ -68,6 +79,61 @@ function canonicalDirPath(dir: string): string {
     }
   }
   return abs;
+}
+
+/**
+ * Canonical identity of a vault folder on this machine: symlinks resolved and, on a file system that
+ * ignores case, the real letter case. Two spellings of one folder always give the same path.
+ */
+export function canonicalVaultPath(dir: string): string {
+  const abs = resolve(dir);
+  try {
+    return realpathSync.native(abs);
+  } catch {
+    return abs;
+  }
+}
+
+/** The policy fields of a vault. A change of any of them to a weaker value is a privacy downgrade. */
+export type VaultPrivacyPolicy = Pick<VaultManifest, 'defaultLocality' | 'credentialScope' | 'autonomyCeiling'>;
+
+const LOCALITY_STRICTNESS: Readonly<Record<MatterLocality, number>> = { standard: 0, enterprise_only: 1, local_only: 2 };
+const SCOPE_STRICTNESS: Readonly<Record<CredentialScope, number>> = { shared_local_only: 0, isolated: 1 };
+const AUTONOMY_STRICTNESS: Readonly<Record<AutonomyCeiling, number>> = { L3: 0, L2: 1, L1: 2 };
+
+/** Combines two vault policies. The stricter value of each field wins. */
+export function stricterVaultPolicy(a: VaultPrivacyPolicy, b: VaultPrivacyPolicy): VaultPrivacyPolicy {
+  return {
+    defaultLocality:
+      LOCALITY_STRICTNESS[a.defaultLocality] >= LOCALITY_STRICTNESS[b.defaultLocality]
+        ? a.defaultLocality
+        : b.defaultLocality,
+    credentialScope:
+      SCOPE_STRICTNESS[a.credentialScope] >= SCOPE_STRICTNESS[b.credentialScope] ? a.credentialScope : b.credentialScope,
+    autonomyCeiling:
+      AUTONOMY_STRICTNESS[a.autonomyCeiling] >= AUTONOMY_STRICTNESS[b.autonomyCeiling]
+        ? a.autonomyCeiling
+        : b.autonomyCeiling,
+  };
+}
+
+/** Names each policy field that `next` makes weaker than `current`. Empty when `next` is not a downgrade. */
+export function listPrivacyDowngrades(current: VaultPrivacyPolicy, next: VaultPrivacyPolicy): string[] {
+  const floor = stricterVaultPolicy(current, next);
+  return (['defaultLocality', 'credentialScope', 'autonomyCeiling'] as const)
+    .filter(field => floor[field] !== next[field])
+    .map(field => `${field}: ${current[field]} → ${next[field]}`);
+}
+
+export class VaultPrivacyDowngradeError extends Error {
+  readonly code = 'PRIVACY_DOWNGRADE_REQUIRES_CONFIRMATION' as const;
+  readonly downgrades: string[];
+
+  constructor(downgrades: string[]) {
+    super(`This change makes the vault privacy policy weaker (${downgrades.join('; ')}). Confirm the change to continue.`);
+    this.name = 'VaultPrivacyDowngradeError';
+    this.downgrades = downgrades;
+  }
 }
 
 /** Builds a clean, valid `VaultId` slug from a human name or folder basename. */
@@ -251,6 +317,38 @@ export interface LoadedVaultManifest {
   manifest: VaultManifest;
   existsOnDisk: boolean;
   corrupt?: boolean;
+  /** True when `.counsel/vault.json` was missing and the policy came from the vault registry. */
+  restoredFromRegistry?: true;
+  /** Messages for the operator, for example a stricter recorded policy that replaced the one on disk. */
+  notices?: string[];
+}
+
+function findRegisteredVault(canonical: string, env: NodeJS.ProcessEnv): VaultRegistryEntry | undefined {
+  const target = canonicalVaultPath(canonical);
+  return loadVaultRegistry(env).vaults.find(v => canonicalVaultPath(v.path) === target);
+}
+
+/** True when this machine has a recorded policy for the folder. */
+export function isVaultRegistered(workspaceRoot: string, env: NodeJS.ProcessEnv = process.env): boolean {
+  return findRegisteredVault(workspaceRoot, env) !== undefined;
+}
+
+/** Keeps the stricter policy of the registry row when the manifest on disk is weaker. */
+function applyRegistryFloor(
+  loaded: LoadedVaultManifest,
+  registered: VaultRegistryEntry | undefined,
+): LoadedVaultManifest {
+  if (!registered) return loaded;
+  const downgrades = listPrivacyDowngrades(registered, loaded.manifest);
+  if (downgrades.length === 0) return loaded;
+  return {
+    ...loaded,
+    manifest: VaultManifest.parse({ ...loaded.manifest, ...stricterVaultPolicy(registered, loaded.manifest) }),
+    notices: [
+      ...(loaded.notices ?? []),
+      `vault.json is weaker than the policy recorded on this machine (${downgrades.join('; ')}). The stricter policy stays active. To change it, edit the vault settings in Counsel OS and confirm the downgrade.`,
+    ],
+  };
 }
 
 /**
@@ -260,14 +358,60 @@ export interface LoadedVaultManifest {
  * Security invariant: if `.counsel/vault.json` exists on disk but is corrupt or
  * unreadable, we back it up to `.bak` and FAIL CLOSED (`local_only` + `isolated`
  * + `L1`) so corruption can never silently downgrade vault privacy or credentials.
+ *
+ * The registry row of this path is a policy floor: a manifest that is missing or weaker than the row
+ * never lowers the locality, credential scope, or autonomy ceiling (H4).
  */
 export function loadVaultManifest(
   workspaceRoot: string,
-  opts: { createIfMissing?: boolean } = {},
+  opts: { createIfMissing?: boolean; env?: NodeJS.ProcessEnv } = {},
 ): LoadedVaultManifest {
   const canonical = canonicalDirPath(workspaceRoot);
+  const registered = findRegisteredVault(canonical, opts.env ?? process.env);
+  return applyRegistryFloor(readVaultManifest(canonical, registered, opts.createIfMissing === true), registered);
+}
+
+/** A legacy folder that was registered but never had its own `vault.json` or a policy of its own. */
+function isUnconfiguredLegacyRow(canonical: string, row: VaultRegistryEntry): boolean {
+  return (
+    row.id.toLowerCase() === deriveLegacyVaultId(canonical).toLowerCase() &&
+    row.defaultLocality === 'standard' &&
+    row.credentialScope === 'shared_local_only'
+  );
+}
+
+function readVaultManifest(
+  canonical: string,
+  registered: VaultRegistryEntry | undefined,
+  createIfMissing: boolean,
+): LoadedVaultManifest {
   const file = vaultManifestPath(canonical);
   if (!existsSync(file)) {
+    if (registered && !isUnconfiguredLegacyRow(canonical, registered)) {
+      const manifest = VaultManifest.parse({
+        version: 1,
+        id: registered.id,
+        name: registered.name,
+        kind: registered.kind,
+        ...(registered.principal ? { principal: registered.principal } : {}),
+        defaultLocality: registered.defaultLocality,
+        autonomyCeiling: registered.autonomyCeiling,
+        credentialScope: registered.credentialScope,
+        providers: [],
+        connectors: {},
+        mcpServers: [],
+        ...(registered.createdAt ? { createdAt: registered.createdAt } : {}),
+      });
+      // `existsOnDisk` stays true: this vault has its own settings, so it must not use the global ones.
+      return {
+        manifest: createIfMissing ? saveVaultManifest(canonical, manifest) : manifest,
+        existsOnDisk: true,
+        restoredFromRegistry: true,
+        notices: [
+          'vault.json was missing. The privacy policy was restored from the record on this machine. Set up the model providers and connectors again.',
+        ],
+      };
+    }
     const manifest = VaultManifest.parse({
       version: 1,
       id: deriveLegacyVaultId(canonical),
@@ -282,7 +426,7 @@ export function loadVaultManifest(
       connectors: {},
       mcpServers: [],
     });
-    if (opts.createIfMissing) {
+    if (createIfMissing) {
       saveVaultManifest(canonical, manifest);
       return { manifest, existsOnDisk: true };
     }
@@ -474,6 +618,15 @@ export function ensureUniqueVaultManifest(
 ): LoadedVaultManifest {
   const canonical = canonicalDirPath(workspaceRoot);
   const reg = loadVaultRegistry(env);
+  // Callers can load the manifest without `env`, so apply the floor of this registry again.
+  loaded = applyRegistryFloor(loaded, findRegisteredVault(canonical, env));
+  if (loaded.restoredFromRegistry && !existsSync(vaultManifestPath(canonical))) {
+    try {
+      loaded = { ...loaded, manifest: saveVaultManifest(canonical, loaded.manifest) };
+    } catch {
+      /* The folder is read-only. The restored policy still applies in memory. */
+    }
+  }
   const idLower = loaded.manifest.id.toLowerCase();
   const colliding = reg.vaults.find(
     v => v.id.toLowerCase() === idLower && canonicalDirPath(v.path) !== canonical && isLiveVaultAtPath(v.path, v.id),
@@ -496,7 +649,7 @@ export function ensureUniqueVaultManifest(
   if (loaded.existsOnDisk) {
     try {
       const saved = saveVaultManifest(canonical, { ...loaded.manifest, id: freshId });
-      return { manifest: saved, existsOnDisk: true };
+      return { ...loaded, manifest: saved };
     } catch {
       throw new VaultIdCollisionError(loaded.manifest.id, colliding.path, canonical);
     }
@@ -512,11 +665,14 @@ export function ensureUniqueVaultManifest(
  * Refuses with `VaultIdCollisionError` if `manifest.id` is already registered to a
  * different live vault folder on disk (preventing copied folders from clobbering
  * the original vault's registry row or sharing its Keychain namespace).
+ *
+ * The recorded policy of a path only becomes stricter here. A weaker policy needs
+ * `confirmPrivacyDowngrade`, which a caller sets only after the user confirmed the change (H4).
  */
 export function registerVault(
   workspaceRoot: string,
   manifest: VaultManifest,
-  opts: { setActive?: boolean; env?: NodeJS.ProcessEnv } = {},
+  opts: { setActive?: boolean; env?: NodeJS.ProcessEnv; confirmPrivacyDowngrade?: boolean; corrupt?: boolean } = {},
 ): VaultRegistry {
   const env = opts.env ?? process.env;
   const canonical = canonicalDirPath(workspaceRoot);
@@ -532,15 +688,24 @@ export function registerVault(
   const now = new Date().toISOString();
   const existing = reg.vaults.find(v => v.id.toLowerCase() === idLower || canonicalDirPath(v.path) === canonical);
 
+  const samePath = reg.vaults.find(v => canonicalVaultPath(v.path) === canonicalVaultPath(canonical));
+  // A damaged manifest loads as Local Only. That is a temporary lock, not a policy that the user recorded.
+  const policy: VaultPrivacyPolicy =
+    !samePath || opts.confirmPrivacyDowngrade
+      ? manifest
+      : opts.corrupt
+        ? samePath
+        : stricterVaultPolicy(samePath, manifest);
+
   const entry: VaultRegistryEntry = VaultRegistryEntry.parse({
     id: manifest.id,
     name: manifest.name,
     kind: manifest.kind,
     ...(manifest.principal ? { principal: manifest.principal } : {}),
     path: canonical,
-    defaultLocality: manifest.defaultLocality,
-    autonomyCeiling: manifest.autonomyCeiling,
-    credentialScope: manifest.credentialScope,
+    defaultLocality: policy.defaultLocality,
+    autonomyCeiling: policy.autonomyCeiling,
+    credentialScope: policy.credentialScope,
     createdAt: manifest.createdAt ?? existing?.createdAt ?? now,
     lastOpenedAt: opts.setActive ? now : existing?.lastOpenedAt ?? now,
   });
@@ -576,6 +741,8 @@ export interface CreateVaultInput {
   credentialScope?: CredentialScope;
   defaultProvider?: string;
   setActive?: boolean;
+  /** The user confirmed a policy weaker than the one recorded for this path. */
+  confirmPrivacyDowngrade?: boolean;
 }
 
 /**
@@ -605,6 +772,17 @@ export function createVault(
   }
 
   const reg = loadVaultRegistry(env);
+  const requested: VaultPrivacyPolicy = {
+    defaultLocality: input.defaultLocality ?? 'standard',
+    autonomyCeiling: input.autonomyCeiling ?? 'L2',
+    credentialScope: input.credentialScope ?? 'isolated',
+  };
+  // The folder can hold files of a stricter vault whose vault.json is missing.
+  const recorded = findRegisteredVault(canonical, env);
+  if (recorded && !input.confirmPrivacyDowngrade) {
+    const downgrades = listPrivacyDowngrades(recorded, requested);
+    if (downgrades.length > 0) throw new VaultPrivacyDowngradeError(downgrades);
+  }
   const existingIds = new Set(reg.vaults.map(v => v.id.toLowerCase()));
   let id: string;
   if (input.id) {
@@ -636,10 +814,8 @@ export function createVault(
       name: input.name.trim(),
       kind,
       ...(input.principal?.trim() ? { principal: input.principal.trim() } : {}),
-      defaultLocality: input.defaultLocality ?? 'standard',
-      autonomyCeiling: input.autonomyCeiling ?? 'L2',
+      ...requested,
       ...(input.defaultActor ? { defaultActor: input.defaultActor } : {}),
-      credentialScope: input.credentialScope ?? 'isolated',
       ...(input.defaultProvider ? { defaultProvider: input.defaultProvider } : {}),
       providers: [],
       connectors: {},
@@ -649,7 +825,11 @@ export function createVault(
     }),
   );
 
-  const registry = registerVault(canonical, manifest, { setActive: input.setActive ?? false, env });
+  const registry = registerVault(canonical, manifest, {
+    setActive: input.setActive ?? false,
+    env,
+    ...(input.confirmPrivacyDowngrade ? { confirmPrivacyDowngrade: true } : {}),
+  });
   return { manifest, path: canonical, registry };
 }
 
@@ -681,4 +861,84 @@ export function removeVaultFromRegistry(vaultId: string, env: NodeJS.ProcessEnv 
     env,
   );
   return true;
+}
+
+const LOCK_STALE_MS = 10_000;
+const LOCK_WAIT_MS = 5_000;
+
+/** Runs `fn` while this process holds the exclusive lock file of the vault manifest. */
+function withVaultManifestLock<T>(workspaceRoot: string, fn: () => T): T {
+  const lock = `${vaultManifestPath(workspaceRoot)}.lock`;
+  const owner = `${process.pid}-${randomBytes(8).toString('hex')}`;
+  mkdirSync(dirname(lock), { recursive: true, mode: 0o700 });
+  const deadline = Date.now() + LOCK_WAIT_MS;
+  for (;;) {
+    try {
+      const fd = openSync(lock, 'wx', 0o600);
+      try {
+        writeSync(fd, owner);
+      } finally {
+        closeSync(fd);
+      }
+      break;
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== 'EEXIST') throw err;
+    }
+    try {
+      // A holder keeps the lock for one short read and write. An old lock is from a process that stopped.
+      if (Date.now() - statSync(lock).mtimeMs > LOCK_STALE_MS) {
+        unlinkSync(lock);
+        continue;
+      }
+    } catch {
+      continue; // The holder released the lock between the two calls.
+    }
+    if (Date.now() > deadline) {
+      throw new Error('The vault settings file is locked by a different process. Try again.');
+    }
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20);
+  }
+  try {
+    return fn();
+  } finally {
+    try {
+      if (readFileSync(lock, 'utf8') === owner) unlinkSync(lock);
+    } catch {
+      /* The lock is already gone. */
+    }
+  }
+}
+
+/**
+ * Changes `.counsel/vault.json` under a lock. Reads the file again first, so a change from Word, an
+ * editor, a sync client, or a second Counsel OS process is kept and not replaced by a cached copy (M6).
+ *
+ * `cached` is the manifest in memory. `mutate` gets the fresh manifest and must change only the fields that
+ * the operation owns. The result keeps the strictest policy of the cached copy, the file, and the registry,
+ * unless the user confirmed a downgrade.
+ */
+export function updateVaultManifest(
+  workspaceRoot: string,
+  cached: VaultManifest,
+  mutate: (fresh: VaultManifest) => VaultManifest,
+  opts: { confirmPrivacyDowngrade?: boolean; env?: NodeJS.ProcessEnv } = {},
+): VaultManifest {
+  const canonical = canonicalDirPath(workspaceRoot);
+  return withVaultManifestLock(canonical, () => {
+    let base = cached;
+    if (existsSync(vaultManifestPath(canonical))) {
+      const disk = loadVaultManifest(canonical, { env: opts.env });
+      // A damaged file has a backup copy. Repair it from memory.
+      if (!disk.corrupt) {
+        if (disk.manifest.id.toLowerCase() !== cached.id.toLowerCase()) {
+          throw new Error('The vault settings file now belongs to a different vault. Open the vault again.');
+        }
+        base = { ...disk.manifest, ...stricterVaultPolicy(disk.manifest, cached) };
+      }
+    }
+    const next = mutate(base);
+    const downgrades = listPrivacyDowngrades(base, next);
+    if (downgrades.length > 0 && !opts.confirmPrivacyDowngrade) throw new VaultPrivacyDowngradeError(downgrades);
+    return saveVaultManifest(canonical, next);
+  });
 }

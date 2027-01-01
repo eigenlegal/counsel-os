@@ -6,6 +6,7 @@ import { openDocx } from './docx/package';
 import { docxToMarkdown, type ChangesMode } from './docx/markdown';
 import { extractRedlines, type ExtractResult } from './docx/extract';
 import { descendants, modelOf, W_NS } from './docx/model';
+import { stripInvisibleFormatCharsForVerification } from './invisible-text';
 import { readPdfResource } from './pdf-resources';
 
 export class ImportFailure extends DocumentError {}
@@ -1207,6 +1208,54 @@ async function extractPdfInternal(bytes: Uint8Array): Promise<PdfVerificationExt
  */
 export async function extractPdfForVerification(bytes: Uint8Array): Promise<PdfVerificationExtraction> {
   return extractPdfInternal(bytes);
+}
+
+export interface PdfModelText {
+  /** Text a reader can see. Hidden, struck, and redacted text and invisible characters are removed. */
+  text: string | null;
+  textStatus: ExtractedDocument['textStatus'];
+  notes: string[];
+  /** Removed text, grouped by reason. It has no document text, so it is safe to show to a model. */
+  removed: Array<{ reason: string; count: number; pages: number[] }>;
+  /** One sentence that describes `removed`, or `null` when nothing was removed. */
+  suspiciousContentWarning: string | null;
+}
+
+/**
+ * Extracts PDF text for a language model. A PDF can carry text that the lawyer cannot see (white,
+ * micro-sized, off-layer, or covered text) and that gives instructions to the model, so the model gets only
+ * the same clean text that the verifiers use.
+ */
+export async function extractPdfForModel(bytes: Uint8Array): Promise<PdfModelText> {
+  if (!bytes.length || bytes.length > 25_000_000)
+    throw new ImportFailure('Choose a nonempty document of 25 MB or less.');
+  const { document, cleanText, struckOrRedactedItems } = await extractPdfInternal(bytes);
+  const visible = cleanText === null ? null : stripInvisibleFormatCharsForVerification(cleanText);
+
+  const byReason = new Map<string, { count: number; pages: Set<number> }>();
+  for (const item of struckOrRedactedItems) {
+    const group = byReason.get(item.subtype) ?? { count: 0, pages: new Set<number>() };
+    group.count += 1;
+    group.pages.add(item.page);
+    byReason.set(item.subtype, group);
+  }
+  const removed = [...byReason].map(([reason, g]) => ({ reason, count: g.count, pages: [...g.pages] }));
+  if (visible && visible.suspiciousCount > 0) {
+    removed.push({ reason: 'InvisibleCharacters', count: visible.suspiciousCount, pages: [] });
+  }
+
+  return {
+    text: visible?.cleanText ?? null,
+    textStatus: visible === null ? 'unavailable' : removed.length > 0 ? 'partial' : document.textStatus,
+    notes: document.extraction.notes,
+    removed,
+    suspiciousContentWarning:
+      removed.length === 0
+        ? null
+        : `This PDF contains text that is hidden, struck, or redacted (${removed
+            .map(r => `${r.reason}: ${r.count}${r.pages.length > 0 ? ` on page ${r.pages.join(', ')}` : ''}`)
+            .join('; ')}). That text was removed before the model read the file. Open the original to examine it.`,
+  };
 }
 
 export async function extractDocument(

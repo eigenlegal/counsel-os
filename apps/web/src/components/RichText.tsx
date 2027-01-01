@@ -1,6 +1,7 @@
 import React from 'react';
 import Markdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
+import { ExternalLink } from './ExternalLink';
 
 /**
  * Renders safe, sanitized GFM Markdown (headings, lists, tables, blockquotes, links)
@@ -13,11 +14,7 @@ export function MarkdownContent({ content }: { content: string }) {
       <Markdown
         remarkPlugins={[remarkGfm]}
         components={{
-          a: ({ href, children }) => (
-            <a href={href} target="_blank" rel="noreferrer" className="ui-ext-link">
-              {children}
-            </a>
-          ),
+          a: ({ href, children }) => <ExternalLink href={href}>{children}</ExternalLink>,
         }}
       >
         {content}

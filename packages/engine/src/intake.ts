@@ -1,5 +1,5 @@
 import { basename, extname } from 'node:path';
-import { docxToMarkdown, extractDocument, openDocx, scanDocxBrackets, scanTextBrackets } from '@counsel-os/documents';
+import { docxToMarkdown, extractPdfForModel, openDocx, scanDocxBrackets, scanTextBrackets } from '@counsel-os/documents';
 
 export type IntakeSeverity = 'GREEN' | 'YELLOW' | 'RED' | 'UNABLE_TO_ASSESS';
 
@@ -200,13 +200,13 @@ export async function evaluateClientIntake(params: {
         text = docxToMarkdown(pkg, { changes: 'accept' }).markdown;
         openBracketsCount = scanDocxBrackets(pkg, name).count;
       } else if (ext === '.pdf') {
-        const extRes = await extractDocument(params.bytes, 'pdf');
-        text = extRes.body ?? '';
+        const extRes = await extractPdfForModel(params.bytes);
+        text = extRes.text ?? '';
         extractionStatus = extRes.textStatus;
         openBracketsCount = scanTextBrackets(text, name).count;
         if (extRes.textStatus === 'partial') {
           partialExtractionDetail =
-            extRes.extraction.notes.slice(1).join(' ').trim() ||
+            extRes.notes.slice(1).join(' ').trim() ||
             'PDF text extraction was partial (some pages, form fields, signatures, or annotations were not fully extracted as plain text).';
           assessmentLimitations.push(partialExtractionDetail);
         } else if (extRes.textStatus === 'unavailable') {

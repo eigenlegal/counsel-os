@@ -2,7 +2,7 @@ import { basename, extname } from 'node:path';
 import { scanDocxBrackets, scanTextBrackets } from './brackets';
 import { docxToMarkdown } from './docx/markdown';
 import { openDocx } from './docx/package';
-import { extractDocument } from './extract';
+import { extractPdfForModel } from './extract';
 
 export interface DealSetDocumentInput {
   path: string;
@@ -437,11 +437,11 @@ async function extractDocTextAndBrackets(input: DealSetDocumentInput): Promise<{
       return { text: md, bracketsCount: brackets.count, status: 'ready' };
     }
     if (ext === '.pdf') {
-      const res = await extractDocument(input.bytes, 'pdf');
-      const body = res.body ?? '';
+      const res = await extractPdfForModel(input.bytes);
+      const body = res.text ?? '';
       const brackets = scanTextBrackets(body, name);
       if (res.textStatus !== 'ready' || body.replace(/\s+/g, '').length < 20) {
-        const specificPartialNote = res.extraction.notes.slice(1).join(' ').trim();
+        const specificPartialNote = res.notes.slice(1).join(' ').trim();
         return {
           text: body,
           bracketsCount: brackets.count,

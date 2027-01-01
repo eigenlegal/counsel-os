@@ -15,11 +15,17 @@ import { z } from 'zod';
 import {
   AutonomyCeiling,
   MatterLocality,
+  PrivacyViolationError,
   type VaultManifest,
 } from '@counsel-os/contracts';
-import { extractDocxForVerification, extractPdfForVerification } from '@counsel-os/documents';
+import {
+  extractDocxForVerification,
+  extractPdfForVerification,
+  stripInvisibleFormatCharsForVerification,
+} from '@counsel-os/documents';
 import {
   actorRefFromVaultManifest,
+  assertActorCanAccessMatter,
   computeFactSha256,
   DisengagementCategory,
   KernelEntityId,
@@ -46,6 +52,7 @@ import {
 } from '@counsel-os/providers';
 import {
   clipText,
+  PolicyGuardedExtractor,
   ProviderSemanticExtractor,
   type SemanticExtractor,
 } from './semantic-extractor';
@@ -273,6 +280,10 @@ export interface ApproveGateInput {
   diffSummary?: string;
   /** Must be explicitly true to approve or edit when matter source evidence changed after ingestion. */
   acknowledgeDrift?: boolean;
+  /**
+   * Optional check of who decides. The approver is always the authenticated vault operator, so a value
+   * that names a different person is refused and never recorded.
+   */
   actor?: {
     id?: string;
     name: string;
@@ -729,11 +740,24 @@ async function withRunLock<T>(lockKey: string, fn: () => Promise<T>): Promise<T>
   }
 }
 
+function assertVaultKindSupported(processDef: ProcessDefinition, vaultManifest: VaultManifest): void {
+  const supportedVaultKinds = processDef.supportedVaultKinds ?? ['company', 'client', 'personal'];
+  if (supportedVaultKinds.includes(vaultManifest.kind)) return;
+  throw new Error(
+    `Process "${processDef.id}" is not supported in "${vaultManifest.kind}" vault "${vaultManifest.id}" (supported vault kinds: ${supportedVaultKinds.join(', ')}).`,
+  );
+}
+
 interface ActiveRun {
   runId: string;
   /** The canonical request, or null for a resumed run, whose inputs are in its own record. */
   request: string | null;
   view: Promise<ProcessRunView>;
+  workspaceRoot: string;
+  matterId: string;
+  controller: AbortController;
+  /** Strictest locality that this run has seen. */
+  locality: MatterLocality;
 }
 
 /** Runs in progress in this OS process, by workspace, process, and matter. */
@@ -874,16 +898,6 @@ function isValidProductKernelJson(workspace: WorkspaceStore, relPath: string): b
   }
 }
 
-export interface InvisibleCharSanitization {
-  cleanText: string;
-  removedCount: number;
-  /** Count of suspicious invisible characters that require an L2 issue (bidi overrides/isolates, Unicode Tags, and zero-width/BOM chars inside a word). */
-  suspiciousCount: number;
-  inWordZeroWidthCount: number;
-  bidiOrTagCount: number;
-  softHyphenCount: number;
-}
-
 interface TextMarkupVerificationSanitization {
   cleanText: string;
   criticDeletions: string[];
@@ -901,7 +915,6 @@ const HTML_NONCONTENT_TAGS = new Set(['style', 'script', 'template']);
 const AUTOLINK_EMAIL_RE = /^[^<>\s@]+@[^<>\s@]+\.[^<>\s@]+$/;
 const HIDDEN_ATTR_RE =
   /(?:^|[\s;])hidden(?=$|[\s=/>])|display\s*:\s*none|visibility\s*:\s*hidden|opacity\s*:\s*0(?:\.0+)?(?=$|[\s;"])|font-size\s*:\s*0(?:\.0+)?(?:px|pt|em|rem|%)?(?=$|[\s;"])|text-decoration[^;"]*line-through/i;
-const UNICODE_WORD_CP_RE = /[\p{L}\p{N}]/u;
 const UNICODE_WS_CHAR_RE = /^\s$/;
 
 function isAsciiLetter(code: number): boolean {
@@ -921,113 +934,6 @@ function isWhitespaceAt(s: string, idx: number): boolean {
   if (isWhitespaceCode(code)) return true;
   if (code < 0x80) return false;
   return UNICODE_WS_CHAR_RE.test(s[idx]!);
-}
-
-function isWordCodePoint(cp: number): boolean {
-  if ((cp >= 0x30 && cp <= 0x39) || (cp >= 0x41 && cp <= 0x5a) || (cp >= 0x61 && cp <= 0x7a)) {
-    return true;
-  }
-  if (cp < 0x80) return false;
-  return UNICODE_WORD_CP_RE.test(String.fromCodePoint(cp));
-}
-
-function classifyInvisibleAt(s: string, idx: number): { kind: 'none' | 'zw' | 'shy' | 'bidi_tag'; step: number } {
-  const ch = s.charCodeAt(idx);
-  if (ch === 0x00ad) return { kind: 'shy', step: 1 };
-  if ((ch >= 0x200b && ch <= 0x200d) || ch === 0x2060 || ch === 0xfeff) {
-    return { kind: 'zw', step: 1 };
-  }
-  if ((ch >= 0x202a && ch <= 0x202e) || (ch >= 0x2066 && ch <= 0x2069)) {
-    return { kind: 'bidi_tag', step: 1 };
-  }
-  if (ch === 0xdb40 && idx + 1 < s.length) {
-    const lo = s.charCodeAt(idx + 1);
-    if (lo >= 0xdc00 && lo <= 0xdc7f) return { kind: 'bidi_tag', step: 2 };
-  }
-  return { kind: 'none', step: 0 };
-}
-
-/**
- * Strictly O(N) linear-time invisible character normalizer applied to verification text of EVERY format
- * (`.md`, `.txt`, `.docx`, `.pdf`, `.json`, `.yaml`, `.yml`, `.csv`):
- * - Always strips `U+00AD` (soft hyphen), `U+200B..U+200D` (ZWSP/ZWNJ/ZWJ), `U+2060` (word joiner),
- *   `U+FEFF` (BOM/ZWNBSP), bidi override/isolate controls (`U+202A..U+202E`, `U+2066..U+2069`),
- *   and Unicode Tag characters (`U+E0000..U+E007F`).
- * - Counts suspicious invisible characters (`suspiciousCount`) for L2 issue reporting ONLY for
- *   bidi/tag characters (anywhere) and zero-width/BOM characters embedded inside a word (between
- *   two Unicode letters/digits), so leading UTF-8 BOMs and normal soft hyphens do not false-positive.
- */
-export function stripInvisibleFormatCharsForVerification(raw: string): InvisibleCharSanitization {
-  const len = raw.length;
-  let removedCount = 0;
-  let inWordZeroWidthCount = 0;
-  let bidiOrTagCount = 0;
-  let softHyphenCount = 0;
-  let out: string[] | null = null;
-  let segStart = 0;
-  let lastVisibleCp = -1;
-
-  let i = 0;
-  while (i < len) {
-    const first = classifyInvisibleAt(raw, i);
-    if (first.kind === 'none') {
-      const cp = raw.codePointAt(i)!;
-      lastVisibleCp = cp;
-      i += cp > 0xffff ? 2 : 1;
-      continue;
-    }
-
-    if (!out) out = [];
-    if (i > segStart) out.push(raw.slice(segStart, i));
-
-    let j = i;
-    let runZw = 0;
-    let runShy = 0;
-    let runBidiTag = 0;
-    while (j < len) {
-      const cls = classifyInvisibleAt(raw, j);
-      if (cls.kind === 'none') break;
-      if (cls.kind === 'zw') runZw += 1;
-      else if (cls.kind === 'shy') runShy += 1;
-      else runBidiTag += 1;
-      j += cls.step;
-    }
-
-    const nextVisibleCp = j < len ? raw.codePointAt(j)! : -1;
-    const insideWord =
-      lastVisibleCp !== -1 &&
-      nextVisibleCp !== -1 &&
-      isWordCodePoint(lastVisibleCp) &&
-      isWordCodePoint(nextVisibleCp);
-
-    removedCount += runZw + runShy + runBidiTag;
-    softHyphenCount += runShy;
-    bidiOrTagCount += runBidiTag;
-    if (insideWord) inWordZeroWidthCount += runZw;
-
-    i = j;
-    segStart = j;
-  }
-
-  if (!out) {
-    return {
-      cleanText: raw,
-      removedCount: 0,
-      suspiciousCount: 0,
-      inWordZeroWidthCount: 0,
-      bidiOrTagCount: 0,
-      softHyphenCount: 0,
-    };
-  }
-  if (segStart < len) out.push(raw.slice(segStart));
-  return {
-    cleanText: out.join(''),
-    removedCount,
-    suspiciousCount: bidiOrTagCount + inWordZeroWidthCount,
-    inWordZeroWidthCount,
-    bidiOrTagCount,
-    softHyphenCount,
-  };
 }
 
 /**
@@ -1820,15 +1726,22 @@ export class ProcessRunner {
     return undefined;
   }
 
-  private resolveSemanticExtractor(): SemanticExtractor | undefined {
-    if (this.explicitSemanticExtractor) return this.explicitSemanticExtractor;
-    if (this.providerRouter) {
-      return new ProviderSemanticExtractor({ router: this.providerRouter });
-    }
-    if (this.provider) {
-      return new ProviderSemanticExtractor({ provider: this.provider });
-    }
-    return undefined;
+  private resolveSemanticExtractor(
+    matterId: string,
+    guard: Pick<ActiveRun, 'controller' | 'locality'>,
+  ): SemanticExtractor | undefined {
+    const extractor =
+      this.explicitSemanticExtractor ??
+      (this.providerRouter
+        ? new ProviderSemanticExtractor({ router: this.providerRouter })
+        : this.provider
+          ? new ProviderSemanticExtractor({ provider: this.provider })
+          : undefined);
+    if (!extractor) return undefined;
+    return new PolicyGuardedExtractor(extractor, guard.controller.signal, () => {
+      guard.locality = stricterLocality(guard.locality, this.authorizeMatter(matterId).effectiveLocality);
+      return guard.locality;
+    });
   }
 
   /**
@@ -2603,6 +2516,9 @@ export class ProcessRunner {
           forceGate: input.forceGate === true,
           stopAfterStage: input.stopAfterStage ?? null,
         });
+    assertVaultKindSupported(processDef, this.resolveVaultManifest());
+    // Check before a request can join a run in progress and read its result.
+    const { effectiveLocality } = this.authorizeMatter(matterId);
     const active = ACTIVE_RUNS.get(activeKey);
     if (active && active.runId !== runId) {
       if (request !== null && request === active.request) return active.view;
@@ -2611,11 +2527,14 @@ export class ProcessRunner {
       );
     }
 
-    const entry: ActiveRun = {
+    const guard = { controller: new AbortController(), locality: effectiveLocality };
+    const entry: ActiveRun = Object.assign(guard, {
       runId,
       request,
-      view: this.executeRun(input, pack, processDef, matterId, runId),
-    };
+      workspaceRoot: this.workspace.root,
+      matterId,
+      view: this.executeRun(input, pack, processDef, matterId, runId, guard),
+    });
     ACTIVE_RUNS.set(activeKey, entry);
     try {
       return await entry.view;
@@ -2624,12 +2543,76 @@ export class ProcessRunner {
     }
   }
 
+  /**
+   * Loads the live vault and matter policy, and checks that the vault operator can work on the matter.
+   * Throws for an operator behind a conflict wall and for a read-only (`advisory`) matter (M1).
+   */
+  private authorizeMatter(matterId: string): {
+    vaultManifest: VaultManifest;
+    matterPolicy: MatterKernelPolicy;
+    actor: Actor;
+    effectiveLocality: MatterLocality;
+  } {
+    const vaultManifest = this.resolveVaultManifest();
+    const matterPolicy = this.resolveMatterPolicy(matterId, vaultManifest);
+    const actor = this.kernel.ensureVaultActor(vaultManifest);
+    assertActorCanAccessMatter(actor, matterPolicy);
+    if (matterPolicy.interactionMode === 'advisory') {
+      throw new PrivacyViolationError(
+        `Matter "${matterPolicy.matterId}" is in read-only advisory mode. Change its interaction mode before you run a process or decide a gate.`,
+      );
+    }
+    return {
+      vaultManifest,
+      matterPolicy,
+      actor,
+      effectiveLocality: stricterLocality(matterPolicy.locality, vaultManifest.defaultLocality),
+    };
+  }
+
+  /**
+   * Stops the runs in progress in this workspace, or only those of one matter. Returns a promise that
+   * settles when the runs recorded their failure. A stopped run can resume under the new policy.
+   */
+  abortRuns(opts: { reason: string; matterId?: string }): Promise<void> {
+    return this.abortActiveRuns(run =>
+      opts.matterId === undefined || run.matterId === opts.matterId ? opts.reason : null,
+    );
+  }
+
+  /** Stops each run whose live policy is now stricter than the policy it works under (M3). */
+  abortRunsWithStalePolicy(): Promise<void> {
+    return this.abortActiveRuns(run => {
+      try {
+        const { effectiveLocality } = this.authorizeMatter(run.matterId);
+        return stricterLocality(effectiveLocality, run.locality) === run.locality
+          ? null
+          : `matter privacy tightened to ${effectiveLocality}`;
+      } catch (err) {
+        return err instanceof Error ? err.message : String(err);
+      }
+    });
+  }
+
+  private async abortActiveRuns(reasonFor: (run: ActiveRun) => string | null): Promise<void> {
+    const stopped: Array<Promise<unknown>> = [];
+    for (const run of ACTIVE_RUNS.values()) {
+      if (run.workspaceRoot !== this.workspace.root) continue;
+      const reason = reasonFor(run);
+      if (reason === null) continue;
+      run.controller.abort(new Error(`Process run stopped: ${reason}.`));
+      stopped.push(run.view.catch(() => {}));
+    }
+    await Promise.all(stopped);
+  }
+
   private async executeRun(
     input: RunProcessInput,
     pack: LawPack,
     processDef: ProcessDefinition,
     matterId: string,
     runId: string,
+    guard: Pick<ActiveRun, 'controller' | 'locality'>,
   ): Promise<ProcessRunView> {
     const lockKey = `${this.workspace.root}:${runId}`;
 
@@ -2647,15 +2630,9 @@ export class ProcessRunner {
         if (input.runId) {
           this.syncKernelSafely();
         }
-        const vaultManifest = this.resolveVaultManifest();
-        const supportedVaultKinds = processDef.supportedVaultKinds ?? ['company', 'client', 'personal'];
-        if (!supportedVaultKinds.includes(vaultManifest.kind)) {
-          throw new Error(
-            `Process "${processDef.id}" is not supported in "${vaultManifest.kind}" vault "${vaultManifest.id}" (supported vault kinds: ${supportedVaultKinds.join(', ')}).`,
-          );
-        }
-        const matterPolicy = this.resolveMatterPolicy(matterId, vaultManifest);
-        const actor = this.kernel.ensureVaultActor(vaultManifest);
+        // The policy can change while this run waits for its lock.
+        let { vaultManifest, matterPolicy, actor } = this.authorizeMatter(matterId);
+        assertVaultKindSupported(processDef, vaultManifest);
         const actorRef: ProvenanceActorRef = actorRefFromVaultManifest(vaultManifest);
 
         let run: ProcessRunRecord;
@@ -2740,12 +2717,36 @@ export class ProcessRunner {
             run.currentStage = stage;
             this.appendEvent(run, events, 'stage.started', stage, {});
 
+            // Each stage works under the policy that is in force when it starts (M3).
+            guard.controller.signal.throwIfAborted();
+            const live = this.authorizeMatter(matterId);
+            ({ vaultManifest, matterPolicy, actor } = live);
+            guard.locality = stricterLocality(guard.locality, live.effectiveLocality);
+            const semanticExtractor = this.resolveSemanticExtractor(matterId, guard);
+
             if (stage === 'ingest_facts') {
-              await this.executeIngestFacts(run, events, pack, processDef, vaultManifest, matterPolicy);
+              await this.executeIngestFacts(
+                run,
+                events,
+                pack,
+                processDef,
+                vaultManifest,
+                matterPolicy,
+                semanticExtractor,
+              );
             } else if (stage === 'bind_norms') {
               await this.executeBindNorms(run, events, pack, processDef, vaultManifest, matterPolicy, actorRef);
             } else if (stage === 'run_verifiers') {
-              await this.executeRunVerifiers(run, events, pack, processDef, vaultManifest, actor, matterPolicy);
+              await this.executeRunVerifiers(
+                run,
+                events,
+                pack,
+                processDef,
+                vaultManifest,
+                actor,
+                matterPolicy,
+                semanticExtractor,
+              );
             } else if (stage === 'emit_proof_gap_matrix') {
               this.executeEmitProofGapMatrix(run, events, pack, processDef, matterPolicy, actorRef);
             } else if (stage === 'draft_remediations') {
@@ -2758,6 +2759,7 @@ export class ProcessRunner {
                 actor,
                 actorRef,
                 matterPolicy,
+                semanticExtractor,
               );
             } else if (stage === 'gate_or_execute') {
               const paused = this.executeGateOrAutoExecute(
@@ -2772,6 +2774,7 @@ export class ProcessRunner {
               if (paused) break;
             }
 
+            guard.controller.signal.throwIfAborted();
             if (input.stopAfterStage === stage) {
               break;
             }
@@ -2799,12 +2802,12 @@ export class ProcessRunner {
     processDef: ProcessDefinition,
     vaultManifest: VaultManifest,
     matterPolicy: MatterKernelPolicy,
+    semanticExtractor: SemanticExtractor | undefined,
   ): Promise<void> {
     const effectiveLocality: MatterLocality = stricterLocality(
       matterPolicy.locality,
       vaultManifest.defaultLocality,
     );
-    const semanticExtractor = this.resolveSemanticExtractor();
     const existingFacts = this.kernel.listFacts({ matterId: run.matterId });
     const discovered = await this.defaultIngestWorkspaceFacts(run.matterId, matterPolicy, run.runId);
     const freshDocFactIds = new Set(discovered.facts.map(f => f.id));
@@ -2896,7 +2899,16 @@ export class ProcessRunner {
       }
     }
 
-    const ingestionIssues: IngestionIssue[] = [...discovered.issues];
+    const ingestionIssues: IngestionIssue[] = [
+      ...discovered.issues,
+      ...matterPolicy.policyWarnings.map(
+        (message): IngestionIssue => ({
+          path: matterPolicy.matterPath ?? `matters/${run.matterId}/matter.md`,
+          kind: 'invalid_policy',
+          message,
+        }),
+      ),
+    ];
     for (const item of [...discovered.facts, ...custom]) {
       let enrichedData = item.data;
       let recomputedSha = item.sha256;
@@ -3192,12 +3204,12 @@ export class ProcessRunner {
     vaultManifest: VaultManifest,
     actor: Actor,
     matterPolicy: MatterKernelPolicy,
+    semanticExtractor: SemanticExtractor | undefined,
   ): Promise<void> {
     const effectiveLocality: MatterLocality = stricterLocality(
       matterPolicy.locality,
       vaultManifest.defaultLocality,
     );
-    const semanticExtractor = this.resolveSemanticExtractor();
     const facts = run.factIds
       .map(id => this.kernel.getFact(id))
       .filter((f): f is Fact => f !== null);
@@ -3662,6 +3674,7 @@ export class ProcessRunner {
     actor: Actor,
     actorRef: ProvenanceActorRef,
     matterPolicy: MatterKernelPolicy,
+    semanticExtractor: SemanticExtractor | undefined,
   ): Promise<void> {
     const effectiveLocality: MatterLocality = stricterLocality(
       matterPolicy.locality,
@@ -3715,7 +3728,6 @@ export class ProcessRunner {
     const draftedActs: Act[] = [];
     const findingLinksByVerifier = new Map<string, ReturnType<typeof actToRemediationLink>[]>();
 
-    const semanticExtractor = this.resolveSemanticExtractor();
     for (const genId of processDef.artifactGeneratorIds) {
       const generator = pack.artifactGenerators.find(g => g.id === genId);
       if (!generator) continue;
@@ -4045,6 +4057,13 @@ export class ProcessRunner {
         throw new Error(`Process run "${input.runId}" not found.`);
       }
       const { run, events } = loaded;
+      const { actor, effectiveLocality } = this.authorizeMatter(run.matterId);
+      const claimed = input.actor;
+      if (claimed && ((claimed.id !== undefined && claimed.id !== actor.id) || claimed.name !== actor.name)) {
+        throw new PrivacyViolationError(
+          `Only the vault operator "${actor.name}" can decide this gate. The request names "${claimed.name}".`,
+        );
+      }
       if (run.status !== 'awaiting_approval' || !run.gate) {
         throw new Error(
           `Process run "${run.runId}" is in status "${run.status}" and cannot be decided at an L2 approval gate.`,
@@ -4151,25 +4170,6 @@ export class ProcessRunner {
           );
         }
       }
-
-      const vaultManifest = this.resolveVaultManifest();
-      const matterPolicy = this.resolveMatterPolicy(run.matterId, vaultManifest);
-      const effectiveLocality: MatterLocality = stricterLocality(
-        matterPolicy.locality,
-        vaultManifest.defaultLocality,
-      );
-
-      // Resolve named Actor (explicit actor override or vault default actor)
-      const actor: Actor = input.actor
-        ? this.kernel.upsertActor({
-            id: input.actor.id,
-            name: input.actor.name,
-            kind: input.actor.kind ?? 'counsel',
-            capacity: input.actor.capacity,
-            jurisdiction: input.actor.jurisdiction,
-            delegatedAuthority: ['approval_gate'],
-          })
-        : this.kernel.ensureVaultActor(vaultManifest);
 
       const actorRef: ProvenanceActorRef = {
         id: actor.id,

@@ -16,10 +16,16 @@ import {
   foldSegment,
   parseFrontmatter,
   sha256Text,
+  stricterLocality,
   type StateDb,
   type WorkspaceStore,
 } from '@counsel-os/storage';
-import { resolveMatterPolicyLive } from './tools';
+import {
+  LOCALITY_RANK,
+  resolveCounterpartyLocality,
+  resolveMatterPolicyLive,
+  resolvePracticePathLocality,
+} from './locality';
 
 export const EVAL_SUITE_PATH = 'evals/suite.json';
 export const EVAL_SUITE_BACKUP_PATH = 'evals/suite.json.bak';
@@ -27,36 +33,6 @@ export const EVAL_LAST_RUN_PATH = 'evals/last-run.json';
 
 const MAX_RESPONSE_CHARS = 12_000;
 const MIN_EVALUABLE_RESPONSE_CHARS = 25;
-const LOCALITY_RANK: Record<MatterLocality, number> = {
-  standard: 0,
-  enterprise_only: 1,
-  local_only: 2,
-};
-
-function stricterLocality(a: MatterLocality, b: MatterLocality): MatterLocality {
-  return LOCALITY_RANK[a] >= LOCALITY_RANK[b] ? a : b;
-}
-
-function parseDocLocality(text: string): MatterLocality | null {
-  const { frontmatter } = parseFrontmatter(text);
-  if (frontmatter['stays_local'] === true || frontmatter['stays_local'] === 'true') {
-    return 'local_only';
-  }
-  const raw = frontmatter['locality'];
-  if (raw === 'local_only' || raw === 'enterprise_only' || raw === 'standard') {
-    return raw;
-  }
-  return null;
-}
-
-function counterpartySlug(name: string): string {
-  const ascii = name
-    .toLowerCase()
-    .replace(/[^a-z0-9]+/g, '-')
-    .replace(/^-|-$/g, '')
-    .slice(0, 48);
-  return ascii || `cp-${sha256Text(name).slice(0, 12)}`;
-}
 
 /**
  * Resolves the strictest locality for `practice/practice.md` (workspace default + frontmatter).
@@ -65,86 +41,7 @@ export function resolvePracticeLocality(
   workspace: WorkspaceStore,
   workspaceLocality: MatterLocality = 'standard',
 ): MatterLocality {
-  let loc: MatterLocality = workspaceLocality;
-  if (workspace.exists('practice/practice.md')) {
-    const docLoc = parseDocLocality(workspace.readText('practice/practice.md'));
-    if (docLoc) loc = stricterLocality(loc, docLoc);
-  }
-  return loc;
-}
-
-/**
- * Resolves the live strictest locality for a counterparty dossier (`counterparties/<slug>.md`)
- * by combining:
- * 1. `workspaceLocality`
- * 2. Dossier frontmatter (`stays_local: true` / `locality: ...`)
- * 3. Live locality of EVERY matter (on disk or in SQLite) linked to that counterparty (C1).
- * Fails closed to `local_only` if the file cannot be read cleanly.
- */
-export function resolveCounterpartyLocality(
-  workspace: WorkspaceStore,
-  db: StateDb | undefined,
-  relPath: string,
-  workspaceLocality: MatterLocality = 'standard',
-): MatterLocality {
-  let loc: MatterLocality = workspaceLocality;
-  const fileStem = foldSegment(relPath.replace(/^counterparties\//i, '').replace(/\.md$/i, ''));
-  let headingSlug: string | null = null;
-
-  try {
-    if (workspace.exists(relPath)) {
-      const text = workspace.readText(relPath);
-      const docLoc = parseDocLocality(text);
-      if (docLoc) loc = stricterLocality(loc, docLoc);
-      const h = /^#\s+(.+)$/m.exec(text);
-      if (h?.[1]) headingSlug = foldSegment(counterpartySlug(h[1].trim()));
-    }
-  } catch {
-    return 'local_only';
-  }
-
-  const matchesCounterparty = (cpName: string | null | undefined): boolean => {
-    if (!cpName || !cpName.trim()) return false;
-    const slug = foldSegment(counterpartySlug(cpName.trim()));
-    return slug === fileStem || (headingSlug !== null && slug === headingSlug);
-  };
-
-  // Check SQLite matters
-  if (db) {
-    for (const m of db.listMatters()) {
-      if (matchesCounterparty(m.counterparty)) {
-        const live = resolveMatterPolicyLive(db, workspace, m.id, workspaceLocality);
-        loc = stricterLocality(loc, live.locality);
-      }
-    }
-  }
-
-  // Also scan matters/ directly on disk (covers freshly added or single-file matters not yet in SQLite)
-  if (workspace.exists('matters')) {
-    for (const entry of workspace.list('matters')) {
-      const matterId = entry.path.slice('matters/'.length).replace(/\.md$/i, '');
-      const mdPath = entry.kind === 'dir' ? `${entry.path}/matter.md` : entry.path.endsWith('.md') ? entry.path : null;
-      if (!mdPath || !workspace.exists(mdPath)) continue;
-      try {
-        const mdText = workspace.readText(mdPath);
-        const { frontmatter } = parseFrontmatter(mdText);
-        const cp = typeof frontmatter['counterparty'] === 'string' ? frontmatter['counterparty'] : null;
-        if (matchesCounterparty(cp)) {
-          const docLoc = parseDocLocality(mdText);
-          if (docLoc) loc = stricterLocality(loc, docLoc);
-          if (db) {
-            const live = resolveMatterPolicyLive(db, workspace, matterId, workspaceLocality);
-            loc = stricterLocality(loc, live.locality);
-          }
-        }
-      } catch {
-        // Unreadable linked matter -> fail closed
-        return 'local_only';
-      }
-    }
-  }
-
-  return loc;
+  return resolvePracticePathLocality(workspace, 'practice/practice.md', workspaceLocality);
 }
 
 function median(values: number[]): number | null {

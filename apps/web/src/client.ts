@@ -74,6 +74,17 @@ export interface ConnectionInfo {
 
 export type ConnectionStatus = 'connecting' | 'connected' | 'reconnecting' | 'disconnected';
 
+/** An error that the daemon returned. `code` is stable; the message is for the user. */
+export class RpcError extends Error {
+  constructor(
+    readonly code: string,
+    message: string,
+  ) {
+    super(message);
+    this.name = 'RpcError';
+  }
+}
+
 type NotificationHandler = (notif: RpcNotification) => void;
 type StatusHandler = (status: ConnectionStatus) => void;
 
@@ -219,7 +230,7 @@ export class CounselClient {
           clearTimeout(entry.timer);
           const resp = msg as unknown as RpcResponse;
           if (resp.ok) entry.resolve(resp.result);
-          else entry.reject(new Error(resp.message));
+          else entry.reject(new RpcError(resp.code, resp.message));
           return;
         }
         if (typeof msg['event'] === 'string') {
@@ -281,7 +292,7 @@ export class CounselClient {
       signal: AbortSignal.timeout(timeoutMs),
     });
     const data = (await res.json()) as RpcResponse;
-    if (!data.ok) throw new Error(data.message);
+    if (!data.ok) throw new RpcError(data.code, data.message);
     return data.result as T;
   }
 

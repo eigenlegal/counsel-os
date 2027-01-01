@@ -12,6 +12,7 @@ export {
   type CompanyAuditExtraction,
 } from './company-audit';
 export {
+  BASELINE_GUARDRAILS,
   COMMERCIAL_DEAL_LAWPACK,
   CommercialDealExtractionSchema,
   buildGroundedRedlineOps,
