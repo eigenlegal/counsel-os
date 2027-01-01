@@ -123,6 +123,12 @@ export interface ToolAssemblyContext {
   activeMatterId: string | null;
   threadId: string;
   runId: string;
+  /**
+   * True when `threadId` does not persist turn/tool events in `db` (e.g. external MCP sessions).
+   * Omits `threadId` from generated redline snapshots and tags Review Slips with a `local_only`
+   * provenance floor so usage benchmarks fail closed instead of reading an empty thread.
+   */
+  untrackedThread?: boolean;
   extraTools?: PolicyScopedTool[];
   onApprovalRequested?: (approval: ApprovalRequest) => void;
   onArtifactProduced?: (artifact: { id: string; path: string; kind: ArtifactKind; summary: ArtifactSummary }) => void;
@@ -779,6 +785,15 @@ export function buildEngineTools(ctx: ToolAssemblyContext): ToolDef[] {
           rationale: finalRationale,
           proposedContent: content,
           expectedVersion,
+          ...(ctx.untrackedThread
+            ? {
+                sourceContext: {
+                  matterIds: ctx.activeMatterId ? [ctx.activeMatterId] : [],
+                  paths: [],
+                  floor: 'local_only' as const,
+                },
+              }
+            : {}),
         });
         ctx.onApprovalRequested?.(approval);
         return { approvalId: approval.id, status: approval.status, path: normalized };
@@ -929,7 +944,7 @@ export function buildEngineTools(ctx: ToolAssemblyContext): ToolDef[] {
             recordGeneratedRedlineSnapshot(ctx.workspace, finalPath, bytes, {
               matterId: targetMatterId,
               basePath: normalizedOrig,
-              threadId: ctx.threadId,
+              ...(ctx.untrackedThread ? {} : { threadId: ctx.threadId }),
             });
           } catch {
             /* redline file is already saved; never report failure due to snapshot write */
@@ -1465,7 +1480,7 @@ export function buildEngineTools(ctx: ToolAssemblyContext): ToolDef[] {
           recordGeneratedRedlineSnapshot(ctx.workspace, finalRedlinePath, pkgResult.redlineBytes, {
             matterId,
             basePath: normalizedOrig,
-            threadId: ctx.threadId,
+            ...(ctx.untrackedThread ? {} : { threadId: ctx.threadId }),
           });
         } catch {
           /* non-fatal */

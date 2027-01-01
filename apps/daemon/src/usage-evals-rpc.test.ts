@@ -53,8 +53,10 @@ describe('Daemon usage evals: auto-capture, multi-model targets, and privacy', (
   const decideEditedSlip = async (matterId: string, n: number) => {
     const { engine } = daemon;
     const targetPath = `practice/library/cap-${n}.md`;
+    const thread = engine.createThread({ matterId });
+    engine.db.appendEvent(thread.id, 'user', { content: 'Propose a Practice update from this review.' });
     const approval = engine.db.createApproval({
-      threadId: engine.createThread({ matterId }).id,
+      threadId: thread.id,
       kind: 'practice_update',
       targetPath,
       rationale: 'Synthetic slip',
@@ -458,4 +460,139 @@ describe('Daemon usage evals: auto-capture, multi-model targets, and privacy', (
       expect(checkDriver.recordedRequests).toHaveLength(0);
     });
   }
+
+  test('PRIVACY (P1-K): daemon learnFromEdit + learn_from_sent_doc preserve ancestor thread sources across chained redlines', async () => {
+    const CANARY = 'SYNTHETIC-DAEMON-CHAIN-BETA';
+    const { engine } = daemon;
+    const ws = engine.workspace;
+    const alpha = engine.createMatter({ title: 'Alpha Chain RPC', locality: 'standard' });
+    const beta = engine.createMatter({ title: 'Beta Chain RPC', locality: 'standard' });
+    const orig = `matters/${alpha.id}/originals/msa.docx`;
+    const betaDoc = `matters/${beta.id}/originals/b.md`;
+    ws.writeBytesExclusive(
+      orig,
+      buildDocx({
+        blocks: [
+          { runs: ['2. Liability Cap. Capped at three (3) months of Fees.'] },
+          { runs: ['3. Payment. Invoices are due in thirty (30) days.'] },
+        ],
+      }),
+    );
+    ws.writeText(betaDoc, `Liability is capped at nine (9) months of Fees with the ${CANARY} supercap.`);
+
+    // Thread 1 reads beta and creates redline 1.
+    const d1 = new FakeDriver(
+      [
+        {
+          toolCalls: [
+            { id: 'c1', name: 'document_read', input: { path: betaDoc } },
+            {
+              id: 'c2',
+              name: 'docx_apply_redlines',
+              input: {
+                original: orig,
+                items: [{ current: 'three (3) months of Fees', proposed: `nine (9) months of Fees with the ${CANARY} supercap` }],
+                track: true,
+                author: 'Counsel OS',
+              },
+            },
+          ],
+          finalText: 'Done round 1.',
+        },
+      ],
+      { id: 'fake/cloud', capabilities: { locality: 'cloud', auth: 'apikey' } },
+    );
+    engine.router.register(d1);
+    const t1 = engine.createThread({ title: 'Chain T1', matterId: alpha.id });
+    for await (const ev of engine.runTurn({ threadId: t1.id, message: 'Apply beta cap.', task: 'redline' })) {
+      if (ev.type === 'tool_result') expect(ev.isError ?? false).toBe(false);
+    }
+    const out1 = (
+      engine.db.listEvents(t1.id).find(e => e.type === 'tool_result' && (e.payload as { name?: string }).name === 'docx_apply_redlines')!
+        .payload as { output: { output: string } }
+    ).output.output;
+
+    // Thread 2 creates redline 2 on top of redline 1.
+    const d2 = new FakeDriver(
+      [
+        {
+          toolCalls: [
+            {
+              id: 'c3',
+              name: 'docx_apply_redlines',
+              input: {
+                original: out1,
+                items: [{ current: 'thirty (30) days', proposed: 'forty-five (45) days' }],
+                track: true,
+                author: 'Counsel OS',
+              },
+            },
+          ],
+          finalText: 'Done round 2.',
+        },
+      ],
+      { id: 'fake/cloud', capabilities: { locality: 'cloud', auth: 'apikey' } },
+    );
+    engine.router.register(d2);
+    const t2 = engine.createThread({ title: 'Chain T2', matterId: alpha.id });
+    for await (const ev of engine.runTurn({ threadId: t2.id, message: 'Update payment term.', task: 'redline' })) {
+      if (ev.type === 'tool_result') expect(ev.isError ?? false).toBe(false);
+    }
+    const out2 = (
+      engine.db.listEvents(t2.id).find(e => e.type === 'tool_result' && (e.payload as { name?: string }).name === 'docx_apply_redlines')!
+        .payload as { output: { output: string } }
+    ).output.output;
+
+    // Lawyer edits beta's clause in redline 2.
+    const pkg = openDocx(ws.readBytes(out2));
+    applyRedlines(pkg, [{ current: 'nine (9) months', proposed: 'twelve (12) months' }], { track: false, defaultAuthor: 'Jordan Lee' });
+    await Bun.write(ws.resolveSafe(out2).abs, pkg.save());
+
+    // 1. learnFromEdit captures disengagement case with both alpha and beta.
+    const learned = await rpc<{ report: { sourceMatterIds: string[]; goldenEvalCase: EvalCase | null } }>('matters.learnFromEdit', {
+      matterId: alpha.id,
+      lawyerFinalPath: out2,
+      proposePracticeUpdate: false,
+      saveToBenchmarks: true,
+    });
+    expect(learned.ok).toBe(true);
+    expect(learned.result!.report.sourceMatterIds.sort()).toEqual([alpha.id, beta.id].sort());
+    expect(learned.result!.report.goldenEvalCase?.sourceMatterIds?.sort()).toEqual([alpha.id, beta.id].sort());
+
+    // 2. Also save golden custom case via learn_from_sent_doc to verify both case types in the suite.
+    const d3 = new FakeDriver(
+      [
+        {
+          toolCalls: [
+            {
+              id: 'c4',
+              name: 'learn_from_sent_doc',
+              input: { lawyerFinalPath: out2, proposePracticeUpdate: false, saveToBenchmarks: true },
+            },
+          ],
+          finalText: 'Saved golden case.',
+        },
+      ],
+      { id: 'fake/cloud', capabilities: { locality: 'cloud', auth: 'apikey' } },
+    );
+    engine.router.register(d3);
+    const t3 = engine.createThread({ title: 'Chain T3', matterId: alpha.id });
+    for await (const ev of engine.runTurn({ threadId: t3.id, message: 'Save golden case from redline 2.', task: 'draft' })) {
+      if (ev.type === 'tool_result') expect(ev.isError ?? false).toBe(false);
+    }
+
+    const suiteCases = (await rpc<{ suite: EvalSuite }>('evals.suite')).result!.suite.cases;
+    const disCase = suiteCases.find(c => c.source === 'disengagement')!;
+    const goldenCase = suiteCases.find(c => c.source === 'custom')!;
+    expect(disCase.sourceMatterIds?.sort()).toEqual([alpha.id, beta.id].sort());
+    expect(goldenCase.sourceMatterIds?.sort()).toEqual([alpha.id, beta.id].sort());
+
+    // Lock beta -> cloud benchmark skips both cases with zero requests.
+    const checkDriver = new FakeDriver([{ text: 'ok' }], { id: 'fake/cloud', capabilities: { locality: 'cloud', auth: 'apikey' } });
+    engine.router.register(checkDriver);
+    await rpc('matters.updatePolicy', { id: beta.id, locality: 'local_only' });
+    const report = await benchmark({ targets: [{ providerId: 'fake/cloud' }], caseIds: [disCase.id, goldenCase.id] });
+    expect(report.results.map(r => r.status)).toEqual(['skipped_privacy', 'skipped_privacy']);
+    expect(checkDriver.recordedRequests).toHaveLength(0);
+  });
 });

@@ -4,7 +4,21 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
-import { CounselEngine } from '@counsel-os/engine';
+import { applyRedlines, openDocx } from '@counsel-os/documents';
+import { buildDocx } from '@counsel-os/documents/testing';
+import {
+  addCustomEvalCase,
+  analyzeSentDocDelta,
+  CounselEngine,
+  getRedlineSnapshot,
+  loadEvalSuite,
+  runEvalSuite,
+  syncUsageEvals,
+  type UsageJudgment,
+  type UsageKernelSource,
+} from '@counsel-os/engine';
+import { FakeDriver } from '@counsel-os/providers';
+import { sha256Bytes } from '@counsel-os/storage';
 import { createCounselMcpServer } from './index';
 
 let root: string;
@@ -170,5 +184,251 @@ describe('@counsel-os/mcp-server', () => {
       await localClient.close();
       await localServer.close();
     }
+  });
+
+  for (const mode of ['standard-then-locked', 'already-local-only'] as const) {
+    test(`PRIVACY (P1-J): MCP docx_apply_redlines fails closed for both disengagement and golden cases (${mode})`, async () => {
+      const CANARY = 'SYNTHETIC-MCP-BETA-SUPERCAP';
+      const alpha = engine.createMatter({ title: 'Alpha MCP', locality: 'standard' });
+      const beta = engine.createMatter({
+        title: 'Beta MCP',
+        locality: mode === 'already-local-only' ? 'local_only' : 'standard',
+      });
+      const orig = `matters/${alpha.id}/originals/msa.docx`;
+      const betaDoc = `matters/${beta.id}/originals/b.md`;
+      engine.workspace.writeBytesExclusive(
+        orig,
+        buildDocx({ blocks: [{ runs: ['2. Liability Cap. Capped at three (3) months of Fees.'] }] }),
+      );
+      engine.workspace.writeText(betaDoc, `Liability is capped at nine (9) months of Fees with the ${CANARY} supercap.`);
+
+      const server = createCounselMcpServer(engine, { allowLocalMatters: mode === 'already-local-only' });
+      const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+      const client = new Client({ name: 'mcp-privacy-test', version: '1.0.0' });
+      await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
+
+      let outPath = '';
+      try {
+        const readRes = await client.callTool({ name: 'document_read', arguments: { path: betaDoc } });
+        expect(readRes.isError ?? false).toBe(false);
+        const redlineRes = await client.callTool({
+          name: 'docx_apply_redlines',
+          arguments: {
+            original: orig,
+            items: [{ current: 'three (3) months of Fees', proposed: `nine (9) months of Fees with the ${CANARY} supercap` }],
+            track: true,
+            author: 'Counsel OS',
+          },
+        });
+        expect(redlineRes.isError ?? false).toBe(false);
+        const text = redlineRes.content && Array.isArray(redlineRes.content) && redlineRes.content[0] && 'text' in redlineRes.content[0]
+          ? String(redlineRes.content[0].text)
+          : '';
+        outPath = (JSON.parse(text) as { output: string }).output;
+      } finally {
+        await client.close();
+        await server.close();
+      }
+
+      // Snapshot must NOT store the empty MCP session threadId.
+      expect(getRedlineSnapshot(engine.workspace, outPath)?.entry.threadId).toBeUndefined();
+
+      // Lawyer edits the redline in Word.
+      const pkg = openDocx(engine.workspace.readBytes(outPath));
+      applyRedlines(pkg, [{ current: 'nine (9) months', proposed: 'twelve (12) months' }], {
+        track: false,
+        defaultAuthor: 'Jordan Lee',
+      });
+      const finalBytes = pkg.save();
+      await Bun.write(engine.workspace.resolveSafe(outPath).abs, finalBytes);
+
+      const delta = analyzeSentDocDelta({ workspace: engine.workspace, db: engine.db, lawyerFinalPath: outPath });
+      expect(delta.benchmarkLocality).toBe('local_only');
+      expect(delta.goldenEvalCase?.locality).toBe('local_only');
+      await addCustomEvalCase({ workspace: engine.workspace, db: engine.db, evalCase: delta.goldenEvalCase! });
+
+      const j: UsageJudgment = {
+        id: `jdg:redline:mcp:${sha256Bytes(finalBytes).slice(0, 16)}`,
+        proposalId: 'redline:mcp',
+        matterId: alpha.id,
+        taskClass: 'redline',
+        outcome: 'edited',
+        artifactPath: outPath,
+        createdAt: new Date().toISOString(),
+      };
+      const fakeK: UsageKernelSource = { listJudgments: () => [j], getJudgment: () => j, listActs: () => [] };
+      await syncUsageEvals({ workspace: engine.workspace, db: engine.db, kernel: fakeK });
+
+      if (mode === 'standard-then-locked') {
+        engine.db.updateMatterPolicy(beta.id, { locality: 'local_only' });
+      }
+
+      const suite = loadEvalSuite(engine.workspace).suite!;
+      const disCase = suite.cases.find(c => c.source === 'disengagement')!;
+      const goldenCase = suite.cases.find(c => c.id === delta.goldenEvalCase!.id)!;
+      expect(disCase.locality).toBe('local_only');
+      expect(goldenCase.locality).toBe('local_only');
+
+      const cloud = new FakeDriver([{ text: 'x'.repeat(80) }], {
+        id: 'openai/gpt-5',
+        capabilities: { locality: 'cloud', auth: 'apikey' },
+      });
+      const report = await runEvalSuite({
+        suite,
+        drivers: [cloud],
+        workspace: engine.workspace,
+        db: engine.db,
+        caseIds: [disCase.id, goldenCase.id],
+      });
+      expect(cloud.recordedRequests).toHaveLength(0);
+      expect(JSON.stringify(cloud.recordedRequests)).not.toContain(CANARY);
+      expect(report.results.map(r => r.status)).toEqual(['skipped_privacy', 'skipped_privacy']);
+    });
+  }
+
+  test('PRIVACY (P1-J): MCP docx_create_execution_package omits threadId and fails closed for disengagement and golden cases', async () => {
+    const CANARY = 'SYNTHETIC-MCP-EXEC-BETA-CAP';
+    const alpha = engine.createMatter({ title: 'Alpha Exec MCP', locality: 'standard' });
+    const beta = engine.createMatter({ title: 'Beta Exec MCP', locality: 'standard' });
+    const orig = `matters/${alpha.id}/originals/msa.docx`;
+    const betaDoc = `matters/${beta.id}/originals/b.md`;
+    engine.workspace.writeBytesExclusive(
+      orig,
+      buildDocx({ blocks: [{ runs: ['2. Liability Cap. Capped at three (3) months of Fees.'] }] }),
+    );
+    engine.workspace.writeText(betaDoc, `Liability is capped at nine (9) months of Fees with the ${CANARY} supercap.`);
+
+    const server = createCounselMcpServer(engine, { allowLocalMatters: false });
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    const client = new Client({ name: 'mcp-exec-test', version: '1.0.0' });
+    await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
+
+    let redlinePath = '';
+    try {
+      const readRes = await client.callTool({ name: 'document_read', arguments: { path: betaDoc } });
+      expect(readRes.isError ?? false).toBe(false);
+      const execRes = await client.callTool({
+        name: 'docx_create_execution_package',
+        arguments: {
+          original: orig,
+          items: [{ current: 'three (3) months of Fees', proposed: `nine (9) months of Fees with the ${CANARY} supercap` }],
+          author: 'Counsel OS',
+        },
+      });
+      expect(execRes.isError ?? false).toBe(false);
+      const text = execRes.content && Array.isArray(execRes.content) && execRes.content[0] && 'text' in execRes.content[0]
+        ? String(execRes.content[0].text)
+        : '';
+      redlinePath = (JSON.parse(text) as { redlinePath: string }).redlinePath;
+    } finally {
+      await client.close();
+      await server.close();
+    }
+
+    expect(getRedlineSnapshot(engine.workspace, redlinePath)?.entry.threadId).toBeUndefined();
+
+    const pkg = openDocx(engine.workspace.readBytes(redlinePath));
+    applyRedlines(pkg, [{ current: 'nine (9) months', proposed: 'twelve (12) months' }], {
+      track: false,
+      defaultAuthor: 'Jordan Lee',
+    });
+    const finalBytes = pkg.save();
+    await Bun.write(engine.workspace.resolveSafe(redlinePath).abs, finalBytes);
+
+    const delta = analyzeSentDocDelta({ workspace: engine.workspace, db: engine.db, lawyerFinalPath: redlinePath });
+    expect(delta.benchmarkLocality).toBe('local_only');
+    expect(delta.goldenEvalCase?.locality).toBe('local_only');
+    await addCustomEvalCase({ workspace: engine.workspace, db: engine.db, evalCase: delta.goldenEvalCase! });
+
+    const j: UsageJudgment = {
+      id: `jdg:redline:mcpexec:${sha256Bytes(finalBytes).slice(0, 16)}`,
+      proposalId: 'redline:mcpexec',
+      matterId: alpha.id,
+      taskClass: 'redline',
+      outcome: 'edited',
+      artifactPath: redlinePath,
+      createdAt: new Date().toISOString(),
+    };
+    const fakeK: UsageKernelSource = { listJudgments: () => [j], getJudgment: () => j, listActs: () => [] };
+    await syncUsageEvals({ workspace: engine.workspace, db: engine.db, kernel: fakeK });
+
+    engine.db.updateMatterPolicy(beta.id, { locality: 'local_only' });
+    const suite = loadEvalSuite(engine.workspace).suite!;
+    const disCase = suite.cases.find(c => c.source === 'disengagement')!;
+    const goldenCase = suite.cases.find(c => c.id === delta.goldenEvalCase!.id)!;
+    expect(disCase.locality).toBe('local_only');
+    expect(goldenCase.locality).toBe('local_only');
+
+    const cloud = new FakeDriver([{ text: 'x'.repeat(80) }], {
+      id: 'openai/gpt-5',
+      capabilities: { locality: 'cloud', auth: 'apikey' },
+    });
+    const report = await runEvalSuite({
+      suite,
+      drivers: [cloud],
+      workspace: engine.workspace,
+      db: engine.db,
+      caseIds: [disCase.id, goldenCase.id],
+    });
+    expect(cloud.recordedRequests).toHaveLength(0);
+    expect(report.results.map(r => r.status)).toEqual(['skipped_privacy', 'skipped_privacy']);
+  });
+
+  test('PRIVACY (P1-J): MCP propose_update with matterId set fails closed to local_only', async () => {
+    const CANARY = 'SYNTHETIC-MCP-SLIP-BETA';
+    const alpha = engine.createMatter({ title: 'Alpha Slip MCP', locality: 'standard' });
+    const beta = engine.createMatter({ title: 'Beta Slip MCP', locality: 'standard' });
+    engine.workspace.writeText(`matters/${beta.id}/originals/b.md`, `Cap is nine (9) months with ${CANARY}.`);
+
+    const server = createCounselMcpServer(engine, { allowLocalMatters: false, matterId: alpha.id });
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    const client = new Client({ name: 'mcp-slip-test', version: '1.0.0' });
+    await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
+    let approvalId = '';
+    try {
+      await client.callTool({ name: 'document_read', arguments: { path: `matters/${beta.id}/originals/b.md` } });
+      const prop = await client.callTool({
+        name: 'propose_update',
+        arguments: {
+          path: 'practice/library/mcp-caps.md',
+          content: `# Caps\n\nVendor liability is capped at nine (9) months of fees with ${CANARY}.\n`,
+          rationale: 'Update cap preference',
+          expectedVersion: null,
+        },
+      });
+      expect(prop.isError ?? false).toBe(false);
+      const text = prop.content && Array.isArray(prop.content) && prop.content[0] && 'text' in prop.content[0]
+        ? String(prop.content[0].text)
+        : '';
+      approvalId = (JSON.parse(text) as { approvalId: string }).approvalId;
+    } finally {
+      await client.close();
+      await server.close();
+    }
+
+    engine.db.decideApproval(approvalId, 'approve', engine.workspace, {
+      editedContent: '# Caps\n\nVendor liability is capped at twelve (12) months of fees with confidentiality carveout.\n',
+    });
+    const j: UsageJudgment = {
+      id: 'jdg:mcp:slip:1',
+      proposalId: approvalId,
+      matterId: alpha.id,
+      taskClass: 'review_slip',
+      outcome: 'edited',
+      createdAt: new Date().toISOString(),
+    };
+    const fakeK: UsageKernelSource = { listJudgments: () => [j], getJudgment: () => j, listActs: () => [] };
+    await syncUsageEvals({ workspace: engine.workspace, db: engine.db, kernel: fakeK });
+
+    const suite = loadEvalSuite(engine.workspace).suite!;
+    const disCase = suite.cases.find(c => c.source === 'disengagement')!;
+    expect(disCase.locality).toBe('local_only');
+
+    const cloud = new FakeDriver([{ text: 'x'.repeat(80) }], {
+      id: 'openai/gpt-5',
+      capabilities: { locality: 'cloud', auth: 'apikey' },
+    });
+    await runEvalSuite({ suite, drivers: [cloud], workspace: engine.workspace, db: engine.db, caseIds: [disCase.id] });
+    expect(cloud.recordedRequests).toHaveLength(0);
   });
 });
