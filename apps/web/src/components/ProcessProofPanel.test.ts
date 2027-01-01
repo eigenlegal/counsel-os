@@ -123,6 +123,7 @@ describe('ProcessProofPanel helpers', () => {
   test('formatGatePauseReason returns human-readable explanations', () => {
     expect(formatGatePauseReason('evidence_drifted')).toContain('drift');
     expect(formatGatePauseReason('autonomy_ceiling_below_L3')).toContain('L3');
+    expect(formatGatePauseReason('process_requires_human_review')).toContain('L2 Safety Driver');
     expect(formatGatePauseReason('incomplete_evidence')).toContain('evidence');
   });
 

@@ -97,6 +97,7 @@ export type ProcessRunStatus = z.infer<typeof ProcessRunStatus>;
 
 export const GatePauseReason = z.enum([
   'autonomy_ceiling_below_L3',
+  'process_requires_human_review',
   'verifier_policy_failed',
   'matter_interaction_mode',
   'evidence_drifted',
@@ -3688,6 +3689,9 @@ export class ProcessRunner {
       if (evidence.invalidNorms.length > 0) {
         pauseRationale = `Bound norm(s) failed verification or currency check (${evidence.invalidNorms.join(', ')}); L3 auto-execution blocked.`;
       }
+    } else if (processDef.policy.allowAutoExecute === false) {
+      pauseReason = 'process_requires_human_review';
+      pauseRationale = `Process "${processDef.id}" requires L2 Safety Driver review (allowAutoExecute=false) even in L3 vaults.`;
     } else if (matterPolicy.interactionMode !== 'working') {
       pauseReason = 'matter_interaction_mode';
     }

@@ -138,6 +138,31 @@ export function addDaysIso(isoDate: string, deltaDays: number): string | null {
   return dt.toISOString().slice(0, 10);
 }
 
+/** Computes whole UTC calendar days from `startIso` to `endIso` (`endIso - startIso`). */
+export function daysBetweenIso(startIso: string, endIso: string): number | null {
+  const parseUtcMs = (iso: string): number | null => {
+    const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(iso.trim());
+    if (!m) return null;
+    const year = Number(m[1]);
+    const month = Number(m[2]);
+    const day = Number(m[3]);
+    const dt = new Date(Date.UTC(year, month - 1, day));
+    if (
+      !Number.isFinite(dt.getTime()) ||
+      dt.getUTCFullYear() !== year ||
+      dt.getUTCMonth() !== month - 1 ||
+      dt.getUTCDate() !== day
+    ) {
+      return null;
+    }
+    return dt.getTime();
+  };
+  const a = parseUtcMs(startIso);
+  const b = parseUtcMs(endIso);
+  if (a === null || b === null) return null;
+  return Math.round((b - a) / 86_400_000);
+}
+
 /** Adds `deltaYears` UTC calendar years to a `YYYY-MM-DD` ISO date string. */
 export function addYearsIso(isoDate: string, deltaYears: number): string | null {
   const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(isoDate.trim());
@@ -227,8 +252,29 @@ function parseDayExprMatch(wordPart?: string, parenNumPart?: string, numPart?: s
   return n !== null && Number.isInteger(n) && n >= 1 && n <= 365 ? n : null;
 }
 
-const RENEWAL_SENTENCE_RE =
-  /\b(?:auto(?:matically)?[\s-]*renew\w*|renews?\s+automatically|non-?renewal|opt-?out|not\s+to\s+renew|renewal\s+(?:date|notice|window|period|term)|expiration\s+date|lease\s+(?:end|expiration)\s+date|expires?\s+on|initial\s+term\s+ends?|before\s+(?:the\s+)?(?:expiration|expiry|renewal|lease\s+end|term\s+end)|prior\s+to\s+(?:the\s+)?(?:expiration|expiry|renewal|end\s+of\s+(?:the\s+)?(?:initial\s+|then-current\s+)?term))\b/i;
+/**
+ * Matches sentences explicitly governing non-renewal, opt-out, termination/cancellation prior to
+ * renewal/end-of-term, intent to vacate, or automatic continuation for another term.
+ */
+const OPT_OUT_INTENT_RE =
+  /\b(?:non-?renewal|opt-?out|not\s+to\s+renew|elect(?:s|ing)?\s+not\s+to\s+renew|prevent\s+(?:auto(?:matic)?[\s-]*)?renewal|avoid\s+(?:auto(?:matic)?[\s-]*)?renewal|decline\s+renewal|auto(?:matically)?[\s-]*renew\w*|renews?\s+automatically|continues?\s+(?:in\s+effect\s+)?for\s+(?:another|successive|additional|an?\s+additional|one|a\s+further)\s+(?:year|term|period|month)|intent\s+to\s+vacate|notice\s+to\s+vacate|vacate\s+the\s+premises|move\s+out|surrender\s+the\s+premises|terminat(?:e|es|ing|ion)\b[^.!?\n]{0,140}\b(?:notice|before\s+(?:the\s+)?(?:expiration|expiry|renewal|end\s+of)|prior\s+to\s+(?:the\s+)?(?:expiration|expiry|renewal|end\s+of)|term|lease)|cancel(?:s|ed|led|ing|ling|lation)?\b[^.!?\n]{0,140}\b(?:notice|before\s+(?:the\s+)?(?:expiration|expiry|renewal|end\s+of)|prior\s+to\s+(?:the\s+)?(?:expiration|expiry|renewal|end\s+of)|term|lease|continues?)|(?:written|advance|prior)\s+notice\s+(?:of\s+(?:non-?renewal|termination|cancellation|intent\s+to\s+(?:vacate|terminate|cancel|not\s+renew))|to\s+(?:terminate|cancel|vacate|opt-?out)))\b/i;
+
+/**
+ * Shorthand expiration/lease-end line (e.g. "Lease End Date: 2027-06-30 with 30 days prior written notice")
+ * accepted only when the sentence is NOT about an unrelated non-opt-out topic.
+ */
+const SHORTHAND_EXPIRATION_NOTICE_RE =
+  /\b(?:expiration\s+date|lease\s+(?:end|expiration)\s+date)\b[^.!?\n]{0,120}\b(?:prior\s+|advance\s+)?(?:written\s+)?notice\b/i;
+
+/**
+ * Non-opt-out notice topics (showing/entering premises, fee/price/rent changes, breach cure,
+ * invoice payment, policy/tier modifications) that must NEVER be accepted as the opt-out window.
+ */
+const NON_OPT_OUT_NOTICE_TOPIC_RE =
+  /\b(?:show\s+the\s+premises|enter\s+the\s+premises|entry\s+into\s+the\s+premises|access\s+the\s+premises|inspect\s+the\s+premises|change\s+(?:its\s+|the\s+)?(?:fees?|pric\w*|rates?|rent)|increase\s+(?:its\s+|the\s+)?(?:fees?|pric\w*|rates?|rent)|adjust\s+(?:its\s+|the\s+)?(?:fees?|pric\w*|rates?|rent)|(?:fee|price|rate|rent)\s+(?:change|increase|adjustment)|cure\s+(?:a\s+|any\s+|such\s+)?(?:breach|default|material\s+breach)|pay\s+(?:all\s+|undisputed\s+)?invoices?|modify\s+(?:these\s+)?(?:terms|service\s+tiers?)|update\s+(?:its\s+)?sub-?processor)\b/i;
+
+const END_OF_TERM_FRAGMENT =
+  '(?:expiration|expiry|renewal|lease\\s+end|term\\s+end|end\\s+of\\s+(?:the\\s+)?(?:initial\\s+|current\\s+|then-current\\s+|applicable\\s+)?(?:term|lease|period)|end)';
 
 export interface NoticeWindowExtraction {
   days: number;
@@ -240,67 +286,121 @@ export interface NoticeWindowExtraction {
 }
 
 /**
- * Extracts renewal / non-renewal / expiration advance notice window days, strictly bound
- * to renewal/non-renewal/expiration sentences so unrelated entry/cure/payment notice clauses
- * cannot produce a late opt-out Clock.
+ * Extracts renewal / non-renewal / termination / vacate advance notice window days, strictly
+ * bound to opt-out/non-renewal/termination/cancel/vacate clauses so unrelated notice clauses
+ * (e.g. showing premises, fee increases, breach cure) are NEVER adopted as the opt-out window.
  *
- * Supports numeric (`60 days`), parenthesized word+number (`ninety (90) days`, `sixty (60) days`),
- * and spelled-out (`thirty days`) forms.
- *
- * If conflicting renewal windows are detected, selects the LARGEST day count (earliest opt-out
- * deadline) and flags `needsReview: true`. If no renewal notice window is found, falls back to
- * `defaultDays` and flags `needsReview: true`.
+ * Conservative safety net: also scans all other `N days ... notice` / `notice ... N days` clauses
+ * in the document. If the document contains any larger notice count than the matched opt-out
+ * window (or default), selects the LARGEST count (earliest opt-out deadline) and sets
+ * `needsReview: true` so counsel reviews before any late clock can occur.
  */
 export function extractNoticeWindow(text: string, defaultDays: number): NoticeWindowExtraction {
   const sentences = splitSentences(text);
-  const candidates = new Set<number>();
+  const optOutCandidates = new Set<number>();
+  const otherNoticeCandidates = new Set<number>();
 
   const forwardRe = new RegExp(
-    `\\b${DAY_EXPR_FRAGMENT}(?:'|\\s)?\\s+(?:prior\\s+|advance\\s+)?(?:written\\s+)?(?:notice|opt-?out|non-?renewal|before\\s+(?:the\\s+)?(?:expiration|expiry|renewal|lease\\s+end|term\\s+end)|prior\\s+to\\s+(?:the\\s+)?(?:expiration|expiry|renewal|end))`,
+    `\\b${DAY_EXPR_FRAGMENT}(?:'|’)?\\s+(?:prior\\s+|advance\\s+)?(?:written\\s+)?(?:notice|opt-?out|non-?renewal|before\\s+(?:the\\s+)?${END_OF_TERM_FRAGMENT}|prior\\s+to\\s+(?:the\\s+)?${END_OF_TERM_FRAGMENT})`,
     'gi',
   );
   const reverseRe = new RegExp(
-    `(?:non-?renewal\\s+notice|opt-?out\\s+notice|notice\\s+of\\s+non-?renewal|notice\\s+(?:window|period|deadline)|at\\s+least|no\\s+less\\s+than|not\\s+less\\s+than)\\s*(?:of\\s+|at\\s+least\\s+|[:\\-]\\s*)?${DAY_EXPR_FRAGMENT}`,
+    `(?:non-?renewal\\s+notice|opt-?out\\s+notice|notice\\s+of\\s+(?:non-?renewal|termination|cancellation|intent\\s+to\\s+vacate)|notice\\s+(?:window|period|deadline)|at\\s+least|no\\s+less\\s+than|not\\s+less\\s+than)\\s*(?:of\\s+|at\\s+least\\s+|[:\\-]\\s*)?${DAY_EXPR_FRAGMENT}`,
+    'gi',
+  );
+  const anyNoticeForwardRe = new RegExp(
+    `\\b${DAY_EXPR_FRAGMENT}(?:'|’)?\\s+(?:prior\\s+|advance\\s+)?(?:written\\s+)?notice\\b`,
+    'gi',
+  );
+  const anyNoticeReverseRe = new RegExp(
+    `\\bnotice\\b[^.!?\\n]{0,40}?\\b${DAY_EXPR_FRAGMENT}`,
     'gi',
   );
 
   for (const sentence of sentences) {
-    if (!RENEWAL_SENTENCE_RE.test(sentence)) continue;
+    const isExcludedTopic = NON_OPT_OUT_NOTICE_TOPIC_RE.test(sentence);
+    const hasOptOutIntent =
+      OPT_OUT_INTENT_RE.test(sentence) || SHORTHAND_EXPIRATION_NOTICE_RE.test(sentence);
+    const isOptOutClause = hasOptOutIntent && !isExcludedTopic;
 
-    forwardRe.lastIndex = 0;
-    let m: RegExpExecArray | null;
-    while ((m = forwardRe.exec(sentence)) !== null) {
-      const n = parseDayExprMatch(m[1], m[2], m[3]);
-      if (n !== null) candidates.add(n);
-    }
+    if (isOptOutClause) {
+      forwardRe.lastIndex = 0;
+      let m: RegExpExecArray | null;
+      while ((m = forwardRe.exec(sentence)) !== null) {
+        const n = parseDayExprMatch(m[1], m[2], m[3]);
+        if (n !== null) optOutCandidates.add(n);
+      }
 
-    reverseRe.lastIndex = 0;
-    while ((m = reverseRe.exec(sentence)) !== null) {
-      const n = parseDayExprMatch(m[1], m[2], m[3]);
-      if (n !== null) candidates.add(n);
+      reverseRe.lastIndex = 0;
+      while ((m = reverseRe.exec(sentence)) !== null) {
+        const n = parseDayExprMatch(m[1], m[2], m[3]);
+        if (n !== null) optOutCandidates.add(n);
+      }
+    } else {
+      anyNoticeForwardRe.lastIndex = 0;
+      let m: RegExpExecArray | null;
+      while ((m = anyNoticeForwardRe.exec(sentence)) !== null) {
+        const n = parseDayExprMatch(m[1], m[2], m[3]);
+        if (n !== null) otherNoticeCandidates.add(n);
+      }
+
+      anyNoticeReverseRe.lastIndex = 0;
+      while ((m = anyNoticeReverseRe.exec(sentence)) !== null) {
+        const n = parseDayExprMatch(m[1], m[2], m[3]);
+        if (n !== null) otherNoticeCandidates.add(n);
+      }
     }
   }
 
-  const sorted = [...candidates].sort((a, b) => a - b);
-  if (sorted.length === 1) {
+  const sortedOptOut = [...optOutCandidates].sort((a, b) => a - b);
+  const sortedOther = [...otherNoticeCandidates].sort((a, b) => a - b);
+  const maxOtherNotice = sortedOther.length > 0 ? sortedOther[sortedOther.length - 1]! : 0;
+
+  if (sortedOptOut.length === 1) {
+    const matchedDays = sortedOptOut[0]!;
+    if (maxOtherNotice > matchedDays) {
+      const combined = [...new Set([...sortedOptOut, maxOtherNotice])].sort((a, b) => a - b);
+      return {
+        days: maxOtherNotice,
+        matched: true,
+        conflict: true,
+        candidates: combined,
+        needsReview: true,
+        reason: `Document contains a larger notice window (${maxOtherNotice} days) alongside the matched opt-out window (${matchedDays} days); using ${maxOtherNotice} days (earliest deadline) — manual review required.`,
+      };
+    }
     return {
-      days: sorted[0]!,
+      days: matchedDays,
       matched: true,
       conflict: false,
-      candidates: sorted,
+      candidates: sortedOptOut,
       needsReview: false,
     };
   }
-  if (sorted.length > 1) {
-    // Largest notice window = earliest opt-out deadline (safest default on conflict)
-    const safest = sorted[sorted.length - 1]!;
+
+  if (sortedOptOut.length > 1) {
+    const combined = [...new Set([...sortedOptOut, ...(maxOtherNotice > 0 ? [maxOtherNotice] : [])])].sort(
+      (a, b) => a - b,
+    );
+    const safest = combined[combined.length - 1]!;
     return {
       days: safest,
       matched: true,
       conflict: true,
-      candidates: sorted,
+      candidates: combined,
       needsReview: true,
-      reason: `Conflicting renewal notice windows (${sorted.join(' vs ')} days); using ${safest} days (earliest deadline) — manual review required.`,
+      reason: `Conflicting renewal notice windows (${combined.join(' vs ')} days); using ${safest} days (earliest deadline) — manual review required.`,
+    };
+  }
+
+  if (maxOtherNotice > defaultDays) {
+    return {
+      days: maxOtherNotice,
+      matched: false,
+      conflict: false,
+      candidates: [maxOtherNotice],
+      needsReview: true,
+      reason: `No explicit non-renewal notice window matched, but document contains a ${maxOtherNotice}-day notice clause; using ${maxOtherNotice} days (earliest deadline) — verify contract notice clause manually.`,
     };
   }
 
@@ -322,13 +422,65 @@ export function extractNoticeWindowDays(text: string, defaultDays: number): numb
 export type EvidenceState = 'affirmed' | 'mentioned_unconfirmed' | 'negated' | 'absent';
 
 export const DEFAULT_RECORD_NEGATION_RE =
-  /\b(?:not\s+(?:located|found|adopted|executed|signed|filed|entered|in\s+place|available|completed|on\s+file|maintained|reconciled|implemented|established|provided|confirmed|yet\s+(?:executed|signed|adopted|filed|completed))|have\s+no\b|has\s+no\b|had\s+no\b|never\s+(?:adopted|executed|signed|filed|entered|created|completed)|none\s+(?:exist|located|found|on\s+file|executed|signed)|do(?:es)?\s+not\s+(?:exist|have)|nobody\s+(?:has\s+)?(?:executed|signed)|neither\s+party\s+has\s+(?:executed|signed)|have\s+not\s+entered|has\s+not\s+entered|haven't\s+entered|hasn't\s+entered|missing|unsigned|unexecuted|draft\s+only|blank\s+form|template\s+(?:only|piia|ciiaa|dpa|agreement|form)|unexecuted\s+form|to\s+be\s+(?:executed|signed|adopted|drafted)|pending\s+(?:execution|signature|adoption)|without\s+(?:a\s+|an\s+|any\s+)?(?:signed|executed|adopted))\b/i;
+  /\b(?:not\s+(?:located|found|adopted|executed|signed|filed|entered|in\s+place|available|completed|on\s+file|maintained|reconciled|implemented|established|provided|confirmed|yet\s+(?:executed|signed|adopted|filed|completed))|cannot\s+(?:locate|find|verify|confirm|produce)|can't\s+(?:locate|find|verify|confirm|produce)|could\s+not\s+(?:locate|find|verify|confirm|produce)|couldn't\s+(?:locate|find|verify|confirm|produce)|unable\s+to\s+(?:locate|find|verify|confirm|produce)|unlocated|lost\s+(?:the\s+)?(?:signed|executed|original)?\s*(?:copy|record|document|agreement|bylaws|charter|consent|piia|dpa)|(?:signed|executed|original)?\s*copy\s+(?:is\s+)?(?:missing|lost|unavailable|not\s+located|not\s+found)|have\s+no\b|has\s+no\b|had\s+no\b|never\s+(?:adopted|executed|signed|filed|entered|created|completed)|none\s+(?:exist|located|found|on\s+file|executed|signed)|do(?:es)?\s+not\s+(?:exist|have)|nobody\s+(?:has\s+)?(?:executed|signed)|no\s+one\s+(?:has\s+)?(?:executed|signed)|neither\s+party\s+has\s+(?:executed|signed)|have\s+not\s+entered|has\s+not\s+entered|haven't\s+entered|hasn't\s+entered|missing|unsigned|unexecuted|draft\s+only|blank\s+form|template\s+(?:only|piia|ciiaa|dpa|agreement|form)|unexecuted\s+form|to\s+be\s+(?:executed|signed|adopted|drafted)|pending\s+(?:execution|signature|adoption)|without\s+(?:a\s+|an\s+|any\s+)?(?:signed|executed|adopted))\b/i;
+
+/**
+ * Matches prescriptive, modal, future, or conditional phrasing that expresses a policy,
+ * requirement, or future intention rather than an already-executed historical record.
+ */
+export const DEFAULT_MODAL_OR_PRESCRIPTIVE_RE =
+  /\b(?:must\s+(?:be|sign|execute|adopt|file|enter|include|provide|report|maintain|reconcile|obtain|complete)|shall\s+(?:be|sign|execute|adopt|file|enter|include|provide|report|maintain|reconcile|obtain|complete)|should\s+(?:be|sign|execute|adopt|file|enter|include|provide|report|maintain|reconcile|obtain|complete)|ought\s+to\b|needs?\s+to\s+(?:be|sign|execute|adopt|file|enter|include|provide|obtain|complete)|(?:has|have)\s+to\s+(?:be|sign|execute|adopt|file|enter|include|provide|obtain|complete)|required\s+to\s+(?:be|sign|execute|adopt|file|enter|include|provide|obtain|complete)|will\s+(?:be|sign|execute|adopt|file|enter|include|provide|obtain|complete)|would\s+(?:be|sign|execute|adopt|file|enter|include)|may\s+be\s+(?:signed|executed|adopted|filed|entered|included)|can\s+be\s+(?:signed|executed|adopted|filed|entered)|plan(?:s|ning)?\s+to\s+(?:sign|execute|adopt|file|enter|complete)|intend(?:s|ing)?\s+to\s+(?:sign|execute|adopt|file|enter|complete)|before\s+(?:the\s+)?(?:start\s+date|launch|closing|onboarding|hiring|processing)|prior\s+to\s+(?:the\s+)?(?:start\s+date|launch|closing|onboarding|hiring|processing))\b/i;
+
+/**
+ * Detects partial execution / incomplete coverage in a sentence (e.g., "Only 3 of 7 engineers
+ * have signed the PIIA", "4/6 contractors signed", "60% signed", "not all employees signed").
+ * Returns a concise reason string when partial coverage is detected, or `null` otherwise.
+ */
+export function detectPartialCoverage(sentence: string): string | null {
+  // Ratio patterns: "3 of 7", "3 out of 7", "3/7" (avoiding MM/DD/YYYY dates)
+  const ofRe = /\b(\d{1,4})\s+(?:of|out\s+of)\s+(\d{1,4})\b/gi;
+  let m: RegExpExecArray | null;
+  while ((m = ofRe.exec(sentence)) !== null) {
+    const num = Number(m[1]);
+    const denom = Number(m[2]);
+    if (Number.isInteger(num) && Number.isInteger(denom) && denom > 1 && num < denom) {
+      return `partial coverage (${num} of ${denom})`;
+    }
+  }
+
+  const slashRe =
+    /(?<!\d\/)\b(\d{1,3})\s*\/\s*(\d{1,3})\b(?!\s*\/\s*\d{2,4})\s+(?:founders?|employees?|engineers?|contractors?|staff|team\s+members?|vendors?|directors?|stockholders?|signatories?|signed|executed|completed)/gi;
+  while ((m = slashRe.exec(sentence)) !== null) {
+    const num = Number(m[1]);
+    const denom = Number(m[2]);
+    if (Number.isInteger(num) && Number.isInteger(denom) && denom > 1 && num < denom) {
+      return `partial coverage (${num}/${denom})`;
+    }
+  }
+
+  const pctRe = /\b(\d{1,2})\s*%\s*(?:of\s+)?(?:founders?|employees?|engineers?|contractors?|vendors?|have\s+signed|signed|executed|completed|covered)/gi;
+  while ((m = pctRe.exec(sentence)) !== null) {
+    const pct = Number(m[1]);
+    if (Number.isInteger(pct) && pct >= 0 && pct < 100) {
+      return `partial coverage (${pct}%)`;
+    }
+  }
+
+  const qualRe =
+    /\b(?:only\s+(?:\d+|one|two|three|four|five|six|seven|eight|nine|ten)\s+(?:founders?|employees?|engineers?|contractors?|vendors?|directors?|have\s+signed|signed|executed)|(?:one|two|three|four|five|six|seven|eight|nine|ten)\s+(?:of\s+(?:the\s+)?|out\s+of\s+(?:the\s+)?)(?:\d+|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve)\s+(?:founders?|employees?|engineers?|contractors?|vendors?|directors?)|half\s+of\s+(?:the\s+)?(?:founders?|employees?|engineers?|contractors?|vendors?|team)|not\s+all\s+(?:founders?|employees?|engineers?|contractors?|vendors?|directors?)|partial(?:ly)?\s+(?:signed|executed|completed|covered)|(?:some|several|most|few)\s+(?:of\s+the\s+)?(?:founders?|employees?|engineers?|contractors?|vendors?)\s+(?:have\s+)?(?:signed|executed)|remaining\s+(?:\d+\s+)?(?:founders?|employees?|engineers?|contractors?|vendors?)\s+(?:have\s+not|haven't|still\s+need|are\s+unsigned|unsigned|pending))\b/i;
+  const qm = qualRe.exec(sentence);
+  if (qm) {
+    return `partial coverage ("${qm[0]}")`;
+  }
+
+  return null;
+}
 
 /**
  * Evaluates sentence-level documentary evidence for a topic across a corpus:
- * - `'affirmed'`: at least one non-negated sentence matches `topicRe` AND `affirmativeRe` (and no explicit negation overrides it when `negationOverrides` is true).
- * - `'negated'`: a matching sentence explicitly negates existence or execution (e.g., "not located", "No bylaws were ever adopted", "Nobody has executed").
- * - `'mentioned_unconfirmed'`: the topic is mentioned without negation, but without affirmative execution/record evidence.
+ * - `'affirmed'`: at least one non-negated, non-modal, non-partial sentence matches `topicRe` AND `affirmativeRe` (and no explicit negation overrides it).
+ * - `'negated'`: a matching sentence explicitly negates existence, execution, locatability, or reports partial coverage.
+ * - `'mentioned_unconfirmed'`: the topic is mentioned without negation (including modal/prescriptive requirements like "must be signed" or "should include"), without affirmative execution evidence.
  * - `'absent'`: topic is not mentioned at all.
  */
 export function assessDocumentEvidence(
@@ -351,6 +503,7 @@ export function assessDocumentEvidence(
 
     const isNegated =
       DEFAULT_RECORD_NEGATION_RE.test(sentence) ||
+      detectPartialCoverage(sentence) !== null ||
       Boolean(opts?.extraNegationRe?.test(sentence)) ||
       Boolean(opts?.topicNegationRe?.test(sentence)) ||
       /\bno\s+(?:signed\s+|executed\s+|adopted\s+|current\s+|written\s+)?\w+(?:\s+\w+){0,3}\s+(?:exist|exists|were|was|are|is|on\s+file|located|found|adopted|executed|signed)\b/i.test(
@@ -362,6 +515,11 @@ export function assessDocumentEvidence(
 
     if (isNegated) {
       sawNegated = true;
+      continue;
+    }
+
+    if (DEFAULT_MODAL_OR_PRESCRIPTIVE_RE.test(sentence)) {
+      sawMentioned = true;
       continue;
     }
 

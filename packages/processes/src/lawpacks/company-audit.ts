@@ -2,23 +2,83 @@ import type { UpsertClockInput } from '@counsel-os/kernel';
 import { scanTextBrackets } from '@counsel-os/documents';
 import type { LawPack } from '../lawpack';
 import {
+  COMMON_DATE_FRAGMENT,
+  DEFAULT_MODAL_OR_PRESCRIPTIVE_RE,
+  DEFAULT_RECORD_NEGATION_RE,
   addDaysIso,
   assessDocumentEvidence,
-  DEFAULT_RECORD_NEGATION_RE,
+  daysBetweenIso,
+  detectPartialCoverage,
   extractLabeledDates,
   extractNoticeWindow,
   factFileLabel,
   normIdsByCitation,
+  parseDateToIso,
   safeSlug,
   selectRelevantFacts,
   splitSentences,
 } from './shared';
 
+const CAP_TABLE_TOPIC_RE =
+  /\b(?:cap(?:italization)?\s+table|stock\s+ledger|shareholder\s+register|equity\s+ledger)\b/i;
+
+function detectStaleCapTable(corpus: string, now: Date): string | null {
+  const nowIso = now.toISOString().slice(0, 10);
+  const nowYear = now.getUTCFullYear();
+  const fullDateRe = new RegExp(`(${COMMON_DATE_FRAGMENT})`, 'gi');
+  const bareYearRe = /\b(?:in|as\s+of|updated(?:\s+in)?|reconciled(?:\s+in)?|dated|from)\s+(19\d{2}|20\d{2})\b/gi;
+
+  let sawStaleExplicit = false;
+  let sawFreshDate = false;
+  let staleLabels: string[] = [];
+
+  for (const sentence of splitSentences(corpus)) {
+    if (!CAP_TABLE_TOPIC_RE.test(sentence)) continue;
+    if (/\b(?:outdated|stale|unreconciled|not\s+current|needs?\s+(?:updating|update|reconciliation))\b/i.test(sentence)) {
+      sawStaleExplicit = true;
+    }
+
+    let matchedFullDate = false;
+    fullDateRe.lastIndex = 0;
+    let m: RegExpExecArray | null;
+    while ((m = fullDateRe.exec(sentence)) !== null) {
+      const iso = m[1] ? parseDateToIso(m[1]) : null;
+      if (!iso) continue;
+      matchedFullDate = true;
+      const ageDays = daysBetweenIso(iso, nowIso);
+      if (ageDays !== null && ageDays > 365) {
+        staleLabels.push(iso);
+      } else {
+        sawFreshDate = true;
+      }
+    }
+
+    if (!matchedFullDate) {
+      bareYearRe.lastIndex = 0;
+      while ((m = bareYearRe.exec(sentence)) !== null) {
+        const year = Number(m[1]);
+        if (!Number.isInteger(year)) continue;
+        if (nowYear - year >= 2) {
+          staleLabels.push(String(year));
+        } else {
+          sawFreshDate = true;
+        }
+      }
+    }
+  }
+
+  if (sawStaleExplicit) return 'Capitalization table is marked outdated or unreconciled';
+  if (staleLabels.length > 0 && !sawFreshDate) {
+    return `Capitalization table appears stale (last updated ${staleLabels[staleLabels.length - 1]}) — current reconciliation required`;
+  }
+  return null;
+}
+
 const BLANK_OR_UNEXECUTED_FORM_RE =
   /\b(?:blank\s+form|template\s+(?:piia|ciiaa|ip\s+assignment|agreement|dpa|form)|unexecuted\s+(?:form|template|piia|agreement)|nobody\s+(?:has\s+)?(?:executed|signed)|no\s+one\s+(?:has\s+)?(?:executed|signed)|not\s+(?:yet\s+)?(?:executed|signed)\s+(?:this|the)\s+(?:form|template|agreement))\b/i;
 
 const NEGATED_UNLIMITED_LIABILITY_RE =
-  /\b(?:in\s+no\s+event|under\s+no\s+circumstances|shall\s+not\s+(?:have|be\s+subject\s+to|incur|assume)|will\s+not\s+(?:have|be\s+subject\s+to|incur|assume)|does\s+not\s+(?:have|incur|assume)|never\s+(?:have|incur|assume)|neither\s+party\s+(?:shall|will)\s+(?:have|incur|assume)|no\s+unlimited\s+liability|no\s+uncapped\s+liability|not\s+(?:unlimited|uncapped))\b/i;
+  /\b(?:in\s+no\s+event|under\s+no\s+circumstances|neither\s+party|nothing\s+in|(?:shall|will|may|does|do|must)\s+not\b|cannot|can't|won't|don't|doesn't|never\b|without\b|no\s+unlimited\s+liability|no\s+uncapped\s+liability|not\s+(?:unlimited|uncapped)|excluding\s+unlimited)\b/i;
 
 const COMMERCIAL_FACT_INCLUDE_RE =
   /\b(?:msa|master\s+services|sow|statement\s+of\s+work|nda|non-disclosure|vendor|customer|supplier|saas|commercial|order\s+form|subscription\s+agreement|license\s+agreement|service\s+agreement|consulting\s+agreement)\b/i;
@@ -229,7 +289,7 @@ export const COMPANY_AUDIT_LAWPACK: LawPack = {
       blocking: true,
       positionRelation: 'obligation',
       remediationGeneratorIds: ['gen-co-audit-remediation-plan', 'gen-co-remediation-consents'],
-      run({ facts, norms, clocks }) {
+      run({ facts, norms, clocks, now }) {
         const normIds = normIdsByCitation(norms, ['CORP-GOV-01']);
         const { matched, factIds } = selectRelevantFacts(
           facts,
@@ -257,15 +317,20 @@ export const COMPANY_AUDIT_LAWPACK: LawPack = {
         );
         const capTableState = assessDocumentEvidence(
           corpus,
-          /\b(?:cap(?:italization)?\s+table|stock\s+ledger|shareholder\s+register|equity\s+ledger)\b/i,
+          CAP_TABLE_TOPIC_RE,
           /\b(?:reconciled|current|updated|maintained|on\s+file|verified|audited|certified|executed)\b/i,
         );
+        const staleCapTableReason = detectStaleCapTable(corpus, now);
 
         const hasCharter = charterState === 'affirmed';
         const hasBylaws = bylawsState === 'affirmed';
         const hasBoardConsent = boardConsentState === 'affirmed';
-        const hasCapTable = capTableState === 'affirmed';
+        const hasCapTable = capTableState === 'affirmed' && staleCapTableReason === null;
 
+        const hasMissingSignedCopy =
+          /\b(?:(?:signed|executed)\s+copy\s+(?:is\s+)?(?:missing|lost|unlocated|not\s+(?:located|found))|(?:cannot|can't|could\s+not|unable\s+to)\s+(?:locate|find)\s+(?:the\s+)?(?:signed|executed)\s+(?:copy|original|document))\b/i.test(
+            corpus,
+          );
         const hasUnsignedConsent =
           /\b(?:unsigned\s+(?:board|stockholder|written)\s+consent|(?:board|written)\s+consent\s*(?:[:\-]|\s+is)\s*(?:unsigned|draft|missing|not\s+executed)|missing\s+board\s+(?:approval|consent|ratification))\b/i.test(
             corpus,
@@ -284,7 +349,7 @@ export const COMPANY_AUDIT_LAWPACK: LawPack = {
           unconfirmed.push('charter / certificate of incorporation execution/filing status');
         }
         if (bylawsState === 'absent' || bylawsState === 'negated') {
-          gaps.push('Missing or unadopted corporate bylaws');
+          gaps.push('Missing, unadopted, or unlocated corporate bylaws');
         } else if (bylawsState === 'mentioned_unconfirmed') {
           unconfirmed.push('bylaws adoption status');
         }
@@ -295,10 +360,15 @@ export const COMPANY_AUDIT_LAWPACK: LawPack = {
         }
         if (capTableState === 'absent' || capTableState === 'negated') {
           gaps.push('Missing capitalization table / stock ledger');
+        } else if (staleCapTableReason) {
+          gaps.push(staleCapTableReason);
         } else if (capTableState === 'mentioned_unconfirmed') {
           unconfirmed.push('capitalization table reconciliation status');
         }
 
+        if (hasMissingSignedCopy && bylawsState !== 'negated' && charterState !== 'negated' && boardConsentState !== 'negated') {
+          gaps.push('Unlocated or missing signed copy of a governance record detected');
+        }
         if (hasUnsignedConsent) gaps.push('Unsigned or unratified board/stockholder consent detected');
         if (hasDelinquentFiling) gaps.push('Delinquent franchise tax or annual report status detected');
 
@@ -324,6 +394,7 @@ export const COMPANY_AUDIT_LAWPACK: LawPack = {
               bylawsState,
               boardConsentState,
               capTableState,
+              staleCapTableReason,
               hasUnsignedConsent,
               hasDelinquentFiling,
               gaps,
@@ -360,9 +431,9 @@ export const COMPANY_AUDIT_LAWPACK: LawPack = {
           passed: true,
           status: 'pass',
           severity: 'info',
-          title: 'Corporate Governance Hygiene Verified',
+          title: 'Corporate Governance Records Evidenced',
           summary:
-            'Charter, bylaws, executed board consents, capitalization records, and filing standing verified under CORP-GOV-01.',
+            'Charter, bylaws, board consents, capitalization records, and filing standing evidenced in data-room records under CORP-GOV-01 (confirm executed originals at L2 review).',
           factIds,
           normIds,
           clockIds: filingClockIds,
@@ -398,6 +469,7 @@ export const COMPANY_AUDIT_LAWPACK: LawPack = {
         let hasBlankOrUnexecutedForm = false;
         let hasPresentTenseAssignment = false;
         let hasWeakFutureAssignment = false;
+        const partialCoverageReasons: string[] = [];
 
         for (const f of scopedFacts) {
           const isBlankForm = BLANK_OR_UNEXECUTED_FORM_RE.test(f.content);
@@ -410,9 +482,19 @@ export const COMPANY_AUDIT_LAWPACK: LawPack = {
           else if (state === 'mentioned_unconfirmed') mentionedUnconfirmedPiiaCount += 1;
           else if (state === 'negated') hasBlankOrUnexecutedForm = true;
 
-          // Only accept present-tense assignment phrasing from non-blank, non-negated sentences
+          // Scan sentences for partial coverage and present/future assignment phrasing
           for (const sentence of splitSentences(f.content)) {
-            if (DEFAULT_RECORD_NEGATION_RE.test(sentence) || BLANK_OR_UNEXECUTED_FORM_RE.test(sentence)) continue;
+            if (piiaTopicRe.test(sentence)) {
+              const partial = detectPartialCoverage(sentence);
+              if (partial) partialCoverageReasons.push(`${factFileLabel(f)}: ${partial}`);
+            }
+            if (
+              DEFAULT_RECORD_NEGATION_RE.test(sentence) ||
+              BLANK_OR_UNEXECUTED_FORM_RE.test(sentence) ||
+              DEFAULT_MODAL_OR_PRESCRIPTIVE_RE.test(sentence)
+            ) {
+              continue;
+            }
             if (/\bhereby\s+(?:irrevocably\s+)?assigns?\b/i.test(sentence)) {
               hasPresentTenseAssignment = true;
             } else if (/\b(?:agrees?\s+to\s+assign|will\s+assign|shall\s+assign\s+in\s+the\s+future)\b/i.test(sentence)) {
@@ -421,10 +503,11 @@ export const COMPANY_AUDIT_LAWPACK: LawPack = {
           }
         }
 
-        const hasPiiaEvidence = executedPiiaCount > 0;
+        const hasPartialCoverage = partialCoverageReasons.length > 0;
+        const hasPiiaEvidence = executedPiiaCount > 0 && !hasPartialCoverage;
         const hasWeakFutureAssignmentOnly = !hasPresentTenseAssignment && hasWeakFutureAssignment;
         const hasMissingSignatory =
-          /\b(?:missing\s+(?:piia|ip\s+assignment|signature)|no\s+(?:signed\s+|executed\s+)?(?:piia|ip\s+assignment)|(?:piia|ip\s+assignment)\s*(?:[:\-]|\s+(?:is|are))?\s*(?:missing|unsigned|unexecuted|pending|not\s+(?:signed|executed))|unsigned\s+(?:contractor|employee|founder)\s+(?:piia|ip\s+assignment)|nobody\s+(?:has\s+)?(?:executed|signed)|no\s+one\s+(?:has\s+)?(?:executed|signed))\b/i.test(
+          /\b(?:missing\s+(?:piia|ip\s+assignment|signature)|no\s+(?:signed\s+|executed\s+)?(?:piia|ip\s+assignment)|(?:piia|ip\s+assignment)\s*(?:[:\-]|\s+(?:is|are))?\s*(?:missing|unsigned|unexecuted|pending|not\s+(?:signed|executed))|(?:has|have)\s+not\s+(?:yet\s+)?(?:signed|executed)\s+(?:a\s+|an\s+|the\s+|his\s+|her\s+|their\s+)?(?:piia|ciiaa|ip\s+assignment|inventions?\s+assignment)|unsigned\s+(?:contractor|employee|founder)\s+(?:piia|ip\s+assignment)|nobody\s+(?:has\s+)?(?:executed|signed)|no\s+one\s+(?:has\s+)?(?:executed|signed))\b/i.test(
             corpus,
           );
         const hasPriorInventionConflict =
@@ -433,10 +516,13 @@ export const COMPANY_AUDIT_LAWPACK: LawPack = {
           );
 
         const gaps: string[] = [];
-        if (hasBlankOrUnexecutedForm) {
+        if (hasPartialCoverage) {
+          gaps.push(`Incomplete PIIA / IP assignment signatory coverage (${partialCoverageReasons.join('; ')})`);
+        }
+        if (hasBlankOrUnexecutedForm && !hasPartialCoverage) {
           gaps.push('Blank template or unexecuted PIIA / IP assignment form found — no executed signature evidence');
         }
-        if (!hasPiiaEvidence && mentionedUnconfirmedPiiaCount === 0 && !hasBlankOrUnexecutedForm) {
+        if (!hasPiiaEvidence && mentionedUnconfirmedPiiaCount === 0 && !hasBlankOrUnexecutedForm && !hasPartialCoverage) {
           gaps.push('No executed PIIA or IP assignment records located in data room');
         }
         if (hasMissingSignatory) gaps.push('Missing or unsigned founder/employee/contractor PIIA or IP assignment');
@@ -459,6 +545,8 @@ export const COMPANY_AUDIT_LAWPACK: LawPack = {
               executedPiiaCount,
               mentionedUnconfirmedPiiaCount,
               hasBlankOrUnexecutedForm,
+              hasPartialCoverage,
+              partialCoverageReasons,
               hasPresentTenseAssignment,
               hasWeakFutureAssignmentOnly,
               hasMissingSignatory,
@@ -505,9 +593,9 @@ export const COMPANY_AUDIT_LAWPACK: LawPack = {
           passed: true,
           status: 'pass',
           severity: 'info',
-          title: 'PIIA & IP Chain-of-Title Verified',
+          title: 'PIIA & IP Chain-of-Title Evidenced',
           summary:
-            'Executed PIIA/IP assignments with present-tense assignment language and no missing-signatory flags verified under CORP-IP-02.',
+            'PIIA/IP assignment records with present-tense assignment language and no missing-signatory flags evidenced under CORP-IP-02 (confirm executed originals at L2 review).',
           factIds,
           normIds,
           evidence: { hasPiiaEvidence, executedPiiaCount, hasPresentTenseAssignment },
@@ -754,12 +842,13 @@ export const COMPANY_AUDIT_LAWPACK: LawPack = {
             ) {
               hasSlowBreachNotice = true;
             } else if (/\b(?:24|48|72)\s*(?:\(\d+\)\s*)?hours?\b/i.test(sentence)) {
-              const isAspirationalOrNegated =
+              const isAspirationalOrPrescriptive =
                 DEFAULT_RECORD_NEGATION_RE.test(sentence) ||
-                /\b(?:targets?|aims?\s+to|hopes?\s+to|strives?\s+to|aspirational|goal\s+of|best\s+efforts|draft\s+plan|internal\s+target)\b/i.test(
+                DEFAULT_MODAL_OR_PRESCRIPTIVE_RE.test(sentence) ||
+                /\b(?:targets?|aims?\s+to|hopes?\s+to|strives?\s+to|aspirational|goal\s+of|best\s+efforts|draft\s+plan|internal\s+target|vendors?\s+must|should\s+report|must\s+report|policy\s+requires?)\b/i.test(
                   sentence,
                 );
-              if (isAspirationalOrNegated) {
+              if (isAspirationalOrPrescriptive) {
                 hasAspirational72hBreach = true;
               } else {
                 hasAffirmed72hBreach = true;
@@ -861,9 +950,9 @@ export const COMPANY_AUDIT_LAWPACK: LawPack = {
           passed: true,
           status: 'pass',
           severity: 'info',
-          title: 'Privacy & DPA Baseline Verified',
+          title: 'Privacy & DPA Baseline Evidenced',
           summary:
-            'Executed DPA, subprocessor schedule, <= 72-hour incident notification, and AI data governance verified under CORP-PRIV-04.',
+            'DPA, subprocessor schedule, <= 72-hour incident notification, and AI data governance evidenced in data-room records under CORP-PRIV-04 (confirm executed originals at L2 review).',
           factIds,
           normIds,
           evidence: { hasDpa, hasSubprocessorPolicy, has72hBreachNotice },
@@ -1064,6 +1153,7 @@ export const COMPANY_AUDIT_LAWPACK: LawPack = {
       ],
       policy: {
         minimumAutonomyForAutoExecute: 'L3',
+        allowAutoExecute: false,
         requireAllVerifiersPassForAutoExecute: true,
         requireNoCriticalOrHighFindingsForAutoExecute: true,
       },

@@ -94,6 +94,8 @@ export function formatGatePauseReason(reason?: string): string {
   switch (reason) {
     case 'autonomy_ceiling_below_L3':
       return 'Vault autonomy ceiling is below L3 (Safety Driver sign-off required)';
+    case 'process_requires_human_review':
+      return 'Process policy requires L2 Safety Driver review before execution';
     case 'verifier_policy_failed':
       return 'Deterministic verifier policy flagged open gaps or warnings';
     case 'matter_interaction_mode':

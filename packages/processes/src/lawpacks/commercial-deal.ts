@@ -164,29 +164,41 @@ function buildMatchSpec(location: string, paraText: string, absStart: number, ab
   };
 }
 
-const REDLINE_NEGATED_LIABILITY_RE =
-  /\b(?:in\s+no\s+event|under\s+no\s+circumstances|shall\s+not\s+(?:have|be\s+subject\s+to|incur|assume)|will\s+not\s+(?:have|be\s+subject\s+to|incur|assume)|does\s+not\s+(?:have|incur|assume)|never\s+(?:have|incur|assume)|neither\s+party\s+(?:shall|will)\s+(?:have|incur|assume)|no\s+unlimited\s+liability|no\s+uncapped\s+liability|excluding\s+unlimited|not\s+(?:unlimited|uncapped))\b/i;
+/**
+ * Universal clause-level negation guard: if a sentence contains any negation, prohibition,
+ * disclaimer, or absence keyword, deterministic auto-redlines MUST NOT mutate its text.
+ */
+const REDLINE_ANY_NEGATION_RE =
+  /\b(?:not|no|none|neither|nor|nothing|never|without|cannot|can't|won't|don't|doesn't|prohibit(?:s|ed|ing)?|forbid(?:s|den|ding)?|bar(?:s|red|ring)?|disclaim(?:s|ed|ing)?|waiv(?:e|es|ed|ing)|excluding)\b/i;
 
-const REDLINE_DIRECT_LIABILITY_RE =
-  /\b(?:assumes?|accepts?|shall\s+have|will\s+have|has|bears?|is\s+subject\s+to|subject\s+to)\s+(?:unlimited|uncapped)\s+liability\b/i;
+/** Strict known affirmative liability pattern eligible for automatic tracked-change text rewrite. */
+const REDLINE_STRICT_AFFIRMATIVE_LIABILITY_RE =
+  /\b(?:vendor|supplier|provider|company|customer|client|party|each\s+party|either\s+party|contractor|licensor|licensee)\s+(?:assumes?|accepts?|shall\s+have|will\s+have|has|bears?|is\s+subject\s+to)\s+(?:unlimited|uncapped)\s+liability\b/i;
 
 const REDLINE_LIABILITY_CARVEOUT_RE =
-  /\b(?:except|carve-?out|indemnif|gross\s+negligence|willful\s+misconduct|fraud|breach\s+of\s+confidentiality|data\s+breach|ip\s+infringement|supercap)\b/i;
+  /\b(?:caps?\s+do\s+not\s+apply|does\s+not\s+apply|excluded\s+from\s+(?:the\s+)?(?:liability\s+)?cap|except|carve-?out|indemnif|gross\s+negligence|willful\s+misconduct|fraud|breach\s+of\s+confidentiality|data\s+breach|ip\s+infringement|supercap)\b/i;
 
-const REDLINE_RENEWAL_SENTENCE_RE =
-  /\b(?:auto(?:matically)?[\s-]*renew\w*|renews?\s+automatically|non-?renewal|opt-?out|not\s+to\s+renew|expiration\s+date|renewal\s+date)\b/i;
+/** Strictly binds long-notice auto-redlines to auto-renewal / non-renewal opt-out sentences only. */
+const REDLINE_OPT_OUT_RENEWAL_RE =
+  /\b(?:auto(?:matically)?[\s-]*renew\w*|renews?\s+automatically|non-?renewal|opt-?out|not\s+to\s+renew)\b/i;
 
-const REDLINE_AMBIGUOUS_PAYMENT_OR_CURE_RE =
-  /\b(?:invoice|payment|pay\s+(?:all\s+)?(?:undisputed\s+)?(?:invoices?|fees?)\s+within|cure\s+(?:a\s+|any\s+)?breach)\b/i;
+/** Excludes fee/price/rent increases, payment terms, breach cure, premises access, and term changes. */
+const REDLINE_NON_OPT_OUT_NOTICE_RE =
+  /\b(?:invoice|payment|pay\s+(?:all\s+)?(?:undisputed\s+)?(?:invoices?|fees?)\s+within|cure\s+(?:a\s+|any\s+)?breach|increase\s+(?:its\s+|the\s+)?(?:fees?|pric\w*|rates?|rent)|change\s+(?:its\s+|the\s+)?(?:fees?|pric\w*|rates?|rent)|adjust\s+(?:its\s+|the\s+)?(?:fees?|pric\w*|rates?|rent)|(?:fee|price|rate|rent)\s+(?:increase|change|adjustment)|show\s+the\s+premises|enter\s+the\s+premises|sub-?processor)\b/i;
+
+/** Prohibitive negations on a notice sentence (outside "not to renew" / "not less than") block text mutation. */
+const REDLINE_PROHIBITIVE_NOTICE_NEGATION_RE =
+  /\b(?:may\s+not|shall\s+not|will\s+not|cannot|can't|without|never|neither|nothing)\b/i;
 
 const REDLINE_LONG_NOTICE_FORWARD_RE =
-  /\b((?:sixty|ninety|one\s+hundred\s+(?:and\s+)?twenty|one\s+hundred\s+(?:and\s+)?eighty)\s*(?:\(\s*\d{2,3}\s*\)\s*)?(?:calendar\s+|business\s+)?days?|(?:6\d|7\d|8\d|9\d|1\d\d)\s*(?:\(\s*\d{2,3}\s*\)\s*)?(?:calendar\s+|business\s+)?days?)(?=(?:'|\s)?\s+(?:prior\s+|advance\s+)?(?:written\s+)?(?:notice|opt-?out|non-?renewal|before\s+(?:the\s+)?(?:expiration|expiry|renewal)|prior\s+to\s+(?:the\s+)?(?:expiration|expiry|renewal)))/gi;
+  /\b((?:sixty|ninety|one\s+hundred\s+(?:and\s+)?twenty|one\s+hundred\s+(?:and\s+)?eighty)\s*(?:\(\s*\d{2,3}\s*\)\s*)?(?:calendar\s+|business\s+)?days?|(?:6\d|7\d|8\d|9\d|1\d\d)\s*(?:\(\s*\d{2,3}\s*\)\s*)?(?:calendar\s+|business\s+)?days?)(?=(?:'|’|\s)?\s+(?:prior\s+|advance\s+)?(?:written\s+)?(?:notice|opt-?out|non-?renewal|before\s+(?:the\s+)?(?:expiration|expiry|renewal)|prior\s+to\s+(?:the\s+)?(?:expiration|expiry|renewal)))/gi;
 
 const REDLINE_LONG_NOTICE_REVERSE_RE =
   /(?:non-?renewal\s+notice|opt-?out\s+notice|notice\s+of\s+non-?renewal)\s+(?:of\s+|at\s+least\s+)?((?:sixty|ninety|one\s+hundred\s+(?:and\s+)?twenty|one\s+hundred\s+(?:and\s+)?eighty)\s*(?:\(\s*\d{2,3}\s*\)\s*)?(?:calendar\s+|business\s+)?days?|(?:6\d|7\d|8\d|9\d|1\d\d)\s*(?:\(\s*\d{2,3}\s*\)\s*)?(?:calendar\s+|business\s+)?days?)/gi;
 
-const REDLINE_NEGATED_RESIDUAL_RE =
-  /\b(?:no\s+residual|neither\s+party\s+grants?\s+residual|not\s+(?:grant|retain|use)\s+(?:any\s+)?residual|without\s+(?:any\s+)?residual|prohibit(?:s|ed)?\s+residual|excludes?\s+residual)\b/i;
+/** Strict known affirmative residual-knowledge grant eligible for tracked text replacement. */
+const REDLINE_STRICT_AFFIRMATIVE_RESIDUAL_RE =
+  /\b(?:counterparty|vendor|recipient|receiving\s+party|provider|supplier|party|parties)\s+(?:retains?|shall\s+retain|may\s+retain)\s+(?:residual\s+knowledge|unaided\s+memory)\b/i;
 
 export function buildDeterministicRedlineOps(
   pkg: ReturnType<typeof openDocx>,
@@ -255,15 +267,29 @@ export function buildDeterministicRedlineOps(
     for (const span of sentenceSpansInParagraph(paraText)) {
       const sentence = span.text;
 
-      // 2a. Unlimited / uncapped liability — NEVER redline protective negations ("In no event shall Customer have unlimited liability")
+      // 2a. Unlimited / uncapped liability — NEVER edit negated protective clauses; comment-only unless exact affirmative match
       const uncapRe = /\b(?:unlimited\s+liability|uncapped\s+liability)\b/gi;
       let uncapMatch: RegExpExecArray | null;
       while ((uncapMatch = uncapRe.exec(sentence)) !== null) {
-        if (REDLINE_NEGATED_LIABILITY_RE.test(sentence)) continue;
         const absStart = span.start + uncapMatch.index;
         const absEnd = absStart + uncapMatch[0].length;
-        const isDirect = REDLINE_DIRECT_LIABILITY_RE.test(sentence) && !REDLINE_LIABILITY_CARVEOUT_RE.test(sentence);
-        if (isDirect) {
+        if (REDLINE_LIABILITY_CARVEOUT_RE.test(sentence)) {
+          // Carved-out liability clause: attach margin comment only (zero text mutation)
+          addOp(
+            para.location,
+            paraText,
+            absStart,
+            absEnd,
+            uncapMatch[0],
+            uncapMatch[0],
+            'DEAL-COM-01: Review uncapped/unlimited liability carve-out — manual counsel redline required.',
+          );
+          continue;
+        }
+        // Any negation in the clause (not/no/neither/nothing/never/without/etc.) = protective clause; NEVER edit
+        if (REDLINE_ANY_NEGATION_RE.test(sentence)) continue;
+
+        if (REDLINE_STRICT_AFFIRMATIVE_LIABILITY_RE.test(sentence)) {
           addOp(
             para.location,
             paraText,
@@ -274,7 +300,7 @@ export function buildDeterministicRedlineOps(
             'DEAL-COM-01: Replace uncapped general liability with standard 12-month fee cap.',
           );
         } else {
-          // Ambiguous or carve-out liability clause: attach margin comment only (zero text mutation)
+          // Unrecognized phrasing: comment-only (zero text mutation)
           addOp(
             para.location,
             paraText,
@@ -282,14 +308,17 @@ export function buildDeterministicRedlineOps(
             absEnd,
             uncapMatch[0],
             uncapMatch[0],
-            'DEAL-COM-01: Review uncapped/unlimited liability phrasing — clause context is ambiguous or carved out; manual counsel redline required.',
+            'DEAL-COM-01: Review uncapped/unlimited liability phrasing — clause context is ambiguous; manual counsel redline required.',
           );
         }
       }
 
-      // 2b. Auto-renewal long opt-out window — strictly bound to renewal/non-renewal sentence & notice phrase
-      if (REDLINE_RENEWAL_SENTENCE_RE.test(sentence)) {
-        const isAmbiguous = REDLINE_AMBIGUOUS_PAYMENT_OR_CURE_RE.test(sentence);
+      // 2b. Auto-renewal long opt-out window — strictly bound to non-renewal/opt-out sentences with no fee/payment/cure/prohibitive negation
+      if (
+        REDLINE_OPT_OUT_RENEWAL_RE.test(sentence) &&
+        !REDLINE_NON_OPT_OUT_NOTICE_RE.test(sentence) &&
+        !REDLINE_PROHIBITIVE_NOTICE_NEGATION_RE.test(sentence)
+      ) {
         const collectMatches = (re: RegExp) => {
           re.lastIndex = 0;
           let m: RegExpExecArray | null;
@@ -299,40 +328,27 @@ export function buildDeterministicRedlineOps(
             const relIdx = m.index + m[0].indexOf(target);
             const absStart = span.start + relIdx;
             const absEnd = absStart + target.length;
-            if (isAmbiguous) {
-              addOp(
-                para.location,
-                paraText,
-                absStart,
-                absEnd,
-                target,
-                target,
-                'DEAL-COM-01: Long notice window appears in a mixed renewal/payment/cure sentence — confirm manually before shortening.',
-              );
-            } else {
-              addOp(
-                para.location,
-                paraText,
-                absStart,
-                absEnd,
-                target,
-                'thirty (30) days',
-                'DEAL-COM-01: Shorten auto-renewal opt-out notice window to standard 30 days.',
-              );
-            }
+            addOp(
+              para.location,
+              paraText,
+              absStart,
+              absEnd,
+              target,
+              'thirty (30) days',
+              'DEAL-COM-01: Shorten auto-renewal opt-out notice window to standard 30 days.',
+            );
           }
         };
         collectMatches(REDLINE_LONG_NOTICE_FORWARD_RE);
         collectMatches(REDLINE_LONG_NOTICE_REVERSE_RE);
       }
 
-      // 2c. Residual knowledge / unaided memory — skip protective negations; comment-only if context unclear
+      // 2c. Residual knowledge / unaided memory — NEVER edit negated protective clauses; comment-only unless exact affirmative retention match
       const residualMatch = /\b(?:residual\s+knowledge|unaided\s+memory)\b/i.exec(sentence);
-      if (residualMatch && !REDLINE_NEGATED_RESIDUAL_RE.test(sentence)) {
+      if (residualMatch && !REDLINE_ANY_NEGATION_RE.test(sentence)) {
         const absStart = span.start + residualMatch.index;
         const absEnd = absStart + residualMatch[0].length;
-        const isDirectGrant = /\b(?:retains?|grants?|may\s+use|entitled\s+to\s+use|free\s+to\s+use)\b/i.test(sentence);
-        if (isDirectGrant) {
+        if (REDLINE_STRICT_AFFIRMATIVE_RESIDUAL_RE.test(sentence)) {
           addOp(
             para.location,
             paraText,

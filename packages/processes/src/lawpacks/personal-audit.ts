@@ -2,8 +2,11 @@ import type { UpsertClockInput } from '@counsel-os/kernel';
 import type { LawPack } from '../lawpack';
 import {
   COMMON_DATE_FRAGMENT,
+  DEFAULT_MODAL_OR_PRESCRIPTIVE_RE,
+  DEFAULT_RECORD_NEGATION_RE,
   addDaysIso,
   addYearsIso,
+  daysBetweenIso,
   extractLabeledDates,
   extractNoticeWindow,
   factFileLabel,
@@ -18,30 +21,39 @@ const GRANT_DATE_LABEL =
   'grant\\s+date|purchase\\s+date|early[\\s-]exercise\\s+date|stock\\s+issuance\\s+date';
 
 const SECTION_83B_NEGATION_OR_UNCONFIRMED_RE =
-  /\b(?:not|never|unfiled|unsubmitted|pending|hasn't|haven't|didn't|did\s+not|have\s+not|has\s+not|failed\s+to|forgot\s+to|missed|yet\s+to|still\s+need|no\s+(?:record|proof|receipt)|unconfirmed|unsigned|draft|blank|template)\b/i;
+  /\b(?:not|never|unfiled|unsubmitted|pending|hasn't|haven't|didn't|did\s+not|have\s+not|has\s+not|failed\s+to|forgot\s+to|missed|yet\s+to|still\s+need|no\s+(?:record|proof|receipt)|unconfirmed|unsigned|draft|blank|template|cannot\s+locate|can't\s+locate|unable\s+to\s+locate|late\s+filing|untimely)\b/i;
 
 const SECTION_83B_MODAL_OR_INSTRUCTIONAL_RE =
-  /\b(?:must\s+be|shall\s+be|should\s+be|may\s+be|can\s+be|will\s+be|to\s+be|needs?\s+to\s+be|has\s+to\s+be|ought\s+to\s+be|is\s+to\s+be|must\s+file|shall\s+file|should\s+file|may\s+file|will\s+file|need\s+to\s+file|needs\s+to\s+file|plan(?:s|ning)?\s+to\s+file|intend(?:s|ing)?\s+to\s+file|responsible\s+for|sole\s+responsibility|within\s+(?:30|thirty(?:\s*\(30\))?)\s+(?:calendar\s+)?days|if\s+(?:you|purchaser|recipient|grantee|employee)\s+(?:elect|file|filed|decide|choose)|eligible\s+to\s+file|option\s+to\s+file|consult\s+(?:your\s+)?tax)\b/i;
+  /\b(?:must\s+be|shall\s+be|should\s+be|may\s+be|can\s+be|will\s+be|would\s+be|could\s+be|might\s+be|to\s+be|needs?\s+to\s+be|has\s+to\s+be|ought\s+to\s+be|is\s+to\s+be|must\s+file|shall\s+file|should\s+file|may\s+file|will\s+file|would\s+file|need\s+to\s+file|needs\s+to\s+file|plan(?:s|ning)?\s+to\s+file|intend(?:s|ing)?\s+to\s+file|responsible\s+for|sole\s+responsibility|within\s+(?:30|thirty(?:\s*\(30\))?)\s+(?:calendar\s+)?days|if\s+(?:you|purchaser|recipient|grantee|employee|filed|submitted)|for\s+example|e\.g\.|hypothetical|valid\s+only\s+(?:when|if)|effective\s+only\s+(?:when|if)|only\s+(?:when|if)\s+(?:filed|submitted|mailed|postmarked)|when\s+filed|once\s+filed|unless\s+filed|is\s+valid\s+only|requires?\s+filing|to\s+qualify|in\s+order\s+to|eligible\s+to\s+file|option\s+to\s+file|consult\s+(?:your\s+)?tax|instructions?\s+for)\b/i;
 
 const SECTION_83B_PAST_EVIDENCE_RE = new RegExp(
-  `(?:(?:timely\\s+)?(?:filed|submitted|mailed|postmarked|sent\\s+to\\s+(?:the\\s+)?irs)\\b[^.!?\\n]{0,90}\\b(?:on\\s+${COMMON_DATE_FRAGMENT}|via\\s+(?:usps\\s+)?certified\\s+mail|certified\\s+mail\\s+receipt|return\\s+receipt|postmark\\s+receipt|irs\\s+stamp|confirmation\\s+(?:number|#)|tracking\\s+(?:number|#))|\\b(?:certified\\s+mail\\s+receipt|return\\s+receipt|stamped\\s+postmark|irs\\s+(?:filing\\s+)?receipt|proof\\s+of\\s+(?:timely\\s+)?filing)\\b|\\b(?:was|has\\s+been)\\s+(?:timely\\s+)?(?:filed|submitted|mailed|postmarked)\\s+(?:with\\s+(?:the\\s+)?irs|on\\s+${COMMON_DATE_FRAGMENT}|via\\s+(?:usps\\s+)?certified\\s+mail))`,
+  `(?:(?:timely\\s+)?(?:filed|submitted|mailed|postmarked|sent\\s+to\\s+(?:the\\s+)?irs)\\b[^.!?\\n]{0,90}\\b(?:on\\s+${COMMON_DATE_FRAGMENT}|via\\s+(?:usps\\s+)?certified\\s+mail|certified\\s+mail\\s+receipt|return\\s+receipt|postmark\\s+receipt|irs\\s+stamp|confirmation\\s+(?:number|#)|tracking\\s+(?:number|#))|\\b(?:certified\\s+mail\\s+receipt|return\\s+receipt|stamped\\s+postmark|irs\\s+(?:filing\\s+)?receipt|proof\\s+of\\s+(?:timely\\s+)?filing)\\b|\\b(?:was|has\\s+been)\\s+(?:timely\\s+)?(?:filed|submitted|mailed|postmarked)\\s+(?:with\\s+(?:the\\s+)?irs|on\\s+${COMMON_DATE_FRAGMENT}|via\\s+(?:usps\\s+)?certified\\s+mail)|\\b(?:filing|filed|submission|mailing|postmark(?:ed)?)\\s+date\\s*[:\\-]\\s*${COMMON_DATE_FRAGMENT}|\\bdate\\s+(?:filed|submitted|mailed|postmarked)\\s*[:\\-]\\s*${COMMON_DATE_FRAGMENT})`,
   'i',
 );
 
-const FILING_DATE_RE = new RegExp(
-  `(?:filed|submitted|mailed|postmarked|sent)[^.!?\\n]{0,60}?\\bon\\s+(${COMMON_DATE_FRAGMENT})`,
-  'gi',
-);
+const FILING_DATE_PATTERNS = [
+  new RegExp(`(?:filed|submitted|mailed|postmarked|sent)[^.!?\\n]{0,90}?\\bon\\s+(${COMMON_DATE_FRAGMENT})`, 'gi'),
+  new RegExp(`\\bon\\s+(${COMMON_DATE_FRAGMENT})[^.!?\\n]{0,60}?\\b(?:filed|submitted|mailed|postmarked|sent)\\b`, 'gi'),
+  new RegExp(`(?:filing|filed|submission|mailing|postmark(?:ed)?)\\s+date\\s*[:\\-]\\s*(${COMMON_DATE_FRAGMENT})`, 'gi'),
+  new RegExp(`date\\s+(?:filed|submitted|mailed|postmarked)\\s*[:\\-]\\s*(${COMMON_DATE_FRAGMENT})`, 'gi'),
+];
 
 /**
  * Returns true ONLY when `text` contains affirmative past-tense proof of an IRS § 83(b) filing
  * (e.g. "filed on <date>", "certified mail receipt", "timely filed ... via certified mail on <date>").
- * Rejects modal/future/instructional language ("must be filed", "shall be filed", "responsible for",
- * "within 30 days") and negations ("not filed", "pending", "unfiled").
+ * Rejects modal/future/conditional/instructional language ("must be filed", "is valid only when filed",
+ * "responsible for", "within 30 days") and negations ("not filed", "pending", "unfiled").
  */
 export function hasAffirmative83bFilingEvidence(text: string): boolean {
+  const docMentions83b = /(?:\b83\(b\)(?!\w)|\bsection\s+83\(b\))/i.test(text);
   for (const sentence of splitSentences(text)) {
-    if (!/(?:\b83\(b\)(?!\w)|\bsection\s+83\(b\)|\belection\b)/i.test(sentence)) continue;
+    const mentions83b = /(?:\b83\(b\)(?!\w)|\bsection\s+83\(b\)|\belection\b)/i.test(sentence);
+    const isLabeledFilingLine =
+      docMentions83b &&
+      /\b(?:(?:filing|filed|submission|mailing|postmark(?:ed)?)\s+date|date\s+(?:filed|submitted|mailed|postmarked))\s*[:\-]/i.test(
+        sentence,
+      );
+    if (!mentions83b && !isLabeledFilingLine) continue;
     if (SECTION_83B_NEGATION_OR_UNCONFIRMED_RE.test(sentence)) continue;
     if (SECTION_83B_MODAL_OR_INSTRUCTIONAL_RE.test(sentence)) continue;
     if (SECTION_83B_PAST_EVIDENCE_RE.test(sentence)) return true;
@@ -49,21 +61,43 @@ export function hasAffirmative83bFilingEvidence(text: string): boolean {
   return false;
 }
 
-function extractAffirmative83bFilingDates(text: string): string[] {
+/**
+ * Extracts canonical `YYYY-MM-DD` IRS § 83(b) filing dates from affirmative, non-negated,
+ * non-instructional sentences (or labeled filing-date lines in an 83(b) receipt document).
+ */
+export function extractAffirmative83bFilingDates(text: string): string[] {
   const dates = new Set<string>();
+  const docMentions83b = /(?:\b83\(b\)(?!\w)|\bsection\s+83\(b\))/i.test(text);
   for (const sentence of splitSentences(text)) {
-    if (!/(?:\b83\(b\)(?!\w)|\bsection\s+83\(b\)|\belection\b)/i.test(sentence)) continue;
+    const mentions83b = /(?:\b83\(b\)(?!\w)|\bsection\s+83\(b\)|\belection\b)/i.test(sentence);
+    const isLabeledFilingLine =
+      docMentions83b &&
+      /\b(?:(?:filing|filed|submission|mailing|postmark(?:ed)?)\s+date|date\s+(?:filed|submitted|mailed|postmarked))\s*[:\-]/i.test(
+        sentence,
+      );
+    if (!mentions83b && !isLabeledFilingLine) continue;
     if (SECTION_83B_NEGATION_OR_UNCONFIRMED_RE.test(sentence)) continue;
     if (SECTION_83B_MODAL_OR_INSTRUCTIONAL_RE.test(sentence)) continue;
-    if (!SECTION_83B_PAST_EVIDENCE_RE.test(sentence)) continue;
-    FILING_DATE_RE.lastIndex = 0;
-    let m: RegExpExecArray | null;
-    while ((m = FILING_DATE_RE.exec(sentence)) !== null) {
-      const iso = m[1] ? parseDateToIso(m[1]) : null;
-      if (iso) dates.add(iso);
+    if (!SECTION_83B_PAST_EVIDENCE_RE.test(sentence) && !isLabeledFilingLine) continue;
+
+    for (const pattern of FILING_DATE_PATTERNS) {
+      pattern.lastIndex = 0;
+      let m: RegExpExecArray | null;
+      while ((m = pattern.exec(sentence)) !== null) {
+        const iso = m[1] ? parseDateToIso(m[1]) : null;
+        if (iso) dates.add(iso);
+      }
     }
   }
   return [...dates].sort();
+}
+
+function hasExplicit83bNegation(text: string): boolean {
+  for (const sentence of splitSentences(text)) {
+    if (!/(?:\b83\(b\)(?!\w)|\bsection\s+83\(b\)|\belection\b)/i.test(sentence)) continue;
+    if (SECTION_83B_NEGATION_OR_UNCONFIRMED_RE.test(sentence)) return true;
+  }
+  return false;
 }
 
 interface EquityGrantUnit {
@@ -553,7 +587,9 @@ export const PERSONAL_AUDIT_LAWPACK: LawPack = {
           corpus,
         );
 
-        // Evaluate IRC § 83(b) filing evidence PER GRANT / PER FACT (never let one grant's filing clear another).
+        // Evaluate IRC § 83(b) filing evidence PER GRANT / PER FACT with strict statutory date-window validation:
+        // Require a parsed filing date satisfying `grantDate <= filingDate <= grantDate + 30`.
+        // Late filing (> grantDate + 30) = FAIL (critical). Missing grant date or missing filing date = NEVER pass.
         const equity83bFacts = scopedFacts.filter(f =>
           /(?:\b83\(b\)(?!\w)|\brestricted\s+stock\b|\bearly[\s-]exercise\b|\brsa\b)/i.test(f.content),
         );
@@ -562,6 +598,7 @@ export const PERSONAL_AUDIT_LAWPACK: LawPack = {
           .map(f => ({
             factId: f.id,
             content: f.content,
+            referencedGrantDates: extractLabeledDates(f.content, GRANT_DATE_LABEL),
             filingDates: extractAffirmative83bFilingDates(f.content),
           }));
 
@@ -577,28 +614,101 @@ export const PERSONAL_AUDIT_LAWPACK: LawPack = {
         }
 
         const has83bMention = grantUnits.length > 0;
+        const late83bGrants: string[] = [];
+        const unfiled83bGrants: string[] = [];
         const unconfirmed83bGrants: string[] = [];
+        const timely83bGrants: Array<{ label: string; grantDate: string; filingDate: string; daysElapsed: number }> = [];
 
         for (const unit of grantUnits) {
-          let confirmed = hasAffirmative83bFilingEvidence(unit.text);
-          if (!confirmed && unit.grantDate) {
-            const windowEnd = addDaysIso(unit.grantDate, 30);
-            confirmed = receiptFacts.some(rf => {
-              if (rf.factId === unit.factId) return false;
-              if (rf.content.includes(unit.grantDate!)) return true;
-              if (windowEnd && rf.filingDates.some(fd => fd >= unit.grantDate! && fd <= windowEnd)) {
-                return true;
-              }
-              return false;
+          if (!unit.grantDate) {
+            if (hasExplicit83bNegation(unit.text)) {
+              unfiled83bGrants.push(`${unit.label} (grant date missing; election marked unfiled)`);
+            } else {
+              unconfirmed83bGrants.push(
+                `${unit.label} (missing parseable Grant Date — cannot verify 30-day IRC § 83(b) window)`,
+              );
+            }
+            continue;
+          }
+
+          const windowEnd = addDaysIso(unit.grantDate, 30);
+          if (!windowEnd) {
+            unconfirmed83bGrants.push(`${unit.label} (invalid Grant Date "${unit.grantDate}")`);
+            continue;
+          }
+
+          const inDocFilingDates = extractAffirmative83bFilingDates(unit.text);
+          const matchingReceiptDates: string[] = [];
+          const explicitlyLinkedReceiptDates: string[] = [];
+          let hasDatelessReceiptForGrant = false;
+
+          for (const rf of receiptFacts) {
+            if (rf.factId === unit.factId) continue;
+            const explicitlyMatchesGrant = rf.referencedGrantDates.includes(unit.grantDate);
+            const belongsToDifferentGrant =
+              rf.referencedGrantDates.length > 0 && !explicitlyMatchesGrant;
+            if (belongsToDifferentGrant) continue;
+
+            if (rf.filingDates.length === 0) {
+              if (explicitlyMatchesGrant) hasDatelessReceiptForGrant = true;
+              continue;
+            }
+            for (const fd of rf.filingDates) {
+              matchingReceiptDates.push(fd);
+              if (explicitlyMatchesGrant) explicitlyLinkedReceiptDates.push(fd);
+            }
+          }
+
+          const allCandidateDates = [...new Set([...inDocFilingDates, ...matchingReceiptDates])].sort();
+          const timelyDate = allCandidateDates.find(fd => fd >= unit.grantDate! && fd <= windowEnd);
+          if (timelyDate) {
+            timely83bGrants.push({
+              label: unit.label,
+              grantDate: unit.grantDate,
+              filingDate: timelyDate,
+              daysElapsed: daysBetweenIso(unit.grantDate, timelyDate) ?? 0,
             });
+            continue;
           }
-          if (!confirmed) {
-            unconfirmed83bGrants.push(unit.label);
+
+          // Check for LATE filings (date strictly after grantDate + 30) in this unit or an explicitly linked receipt
+          const lateCandidateDates = [...new Set([...inDocFilingDates, ...explicitlyLinkedReceiptDates])]
+            .filter(fd => fd > windowEnd)
+            .sort();
+          if (lateCandidateDates.length > 0) {
+            const lateDate = lateCandidateDates[0]!;
+            const elapsed = daysBetweenIso(unit.grantDate, lateDate);
+            late83bGrants.push(
+              `${unit.label} (filed ${lateDate}${elapsed !== null ? `, ${elapsed} days after grant ${unit.grantDate}` : ''}; missed fatal 30-day deadline ${windowEnd})`,
+            );
+            continue;
           }
+
+          // Only filing dates strictly BEFORE this grantDate belong to an earlier grant, not this grant
+          const hasOnlyEarlierGrantDates =
+            inDocFilingDates.length > 0 && inDocFilingDates.every(fd => fd < unit.grantDate!);
+          if (hasOnlyEarlierGrantDates) {
+            unfiled83bGrants.push(
+              `${unit.label} (only earlier filing date ${inDocFilingDates.join(', ')} found before grant date ${unit.grantDate}; no timely election for this grant)`,
+            );
+            continue;
+          }
+
+          // Past-tense filing claim or receipt without ANY parseable filing date -> warn/unconfirmed (NEVER pass)
+          if (hasAffirmative83bFilingEvidence(unit.text) || hasDatelessReceiptForGrant) {
+            unconfirmed83bGrants.push(
+              `${unit.label} (filing mentioned without a parseable filing date to confirm within ${unit.grantDate}..${windowEnd})`,
+            );
+            continue;
+          }
+
+          unfiled83bGrants.push(unit.label);
         }
 
-        const is83bFiled = has83bMention && unconfirmed83bGrants.length === 0;
-        const unfiled83b = unconfirmed83bGrants.length > 0;
+        const late83b = late83bGrants.length > 0;
+        const unfiled83b = unfiled83bGrants.length > 0;
+        const unconfirmed83b = unconfirmed83bGrants.length > 0;
+        const is83bFiled = has83bMention && !late83b && !unfiled83b && !unconfirmed83b;
         const hasShortPte =
           /\b(?:post[\s-]termination\s+exercise|pte|exercise\s+period)[^\n.]{0,60}\b(?:30|60|90)\s+days?\b/i.test(
             corpus,
@@ -613,9 +723,19 @@ export const PERSONAL_AUDIT_LAWPACK: LawPack = {
           );
 
         if (!hasEmploymentDoc) gaps.push('No employment offer or equity grant record found');
+        if (late83b) {
+          gaps.push(
+            `LATE IRC § 83(b) election for ${late83bGrants.join('; ')} — statutory 30-day deadline expired; immediate CPA/tax counsel review required`,
+          );
+        }
         if (unfiled83b) {
           gaps.push(
-            `Unconfirmed IRC § 83(b) election for ${unconfirmed83bGrants.join(', ')} (fatal 30-day IRS deadline; affirmative past-tense filing date or certified mail receipt required)`,
+            `Unconfirmed IRC § 83(b) election for ${unfiled83bGrants.join(', ')} (fatal 30-day IRS deadline; verified filing date within grantDate..grantDate+30 required)`,
+          );
+        }
+        if (unconfirmed83b) {
+          gaps.push(
+            `IRC § 83(b) window unverified for ${unconfirmed83bGrants.join('; ')} — supply both Grant Date and IRS filing/postmark date`,
           );
         }
         if (hasShortPte) gaps.push('Short post-termination option exercise window (<= 90 days)');
@@ -625,13 +745,18 @@ export const PERSONAL_AUDIT_LAWPACK: LawPack = {
         }
 
         if (gaps.length > 0) {
+          const isHardFailure = late83b || unfiled83b || hasNonCompete || !hasEmploymentDoc;
           return {
             passed: false,
-            status: unfiled83b || hasNonCompete || !hasEmploymentDoc ? 'fail' : 'warn',
-            severity: unfiled83b ? 'critical' : hasNonCompete ? 'high' : 'medium',
-            title: unfiled83b
-              ? 'URGENT: IRC § 83(b) Election Window & Equity Review Required'
-              : 'Employment & Equity Terms Require Attention',
+            status: isHardFailure ? 'fail' : 'warn',
+            severity: late83b || unfiled83b ? 'critical' : unconfirmed83b || hasNonCompete ? 'high' : 'medium',
+            title: late83b
+              ? 'URGENT: Late IRC § 83(b) Election Detected (Past 30-Day Statutory Window)'
+              : unfiled83b
+                ? 'URGENT: IRC § 83(b) Election Window & Equity Review Required'
+                : unconfirmed83b
+                  ? 'IRC § 83(b) Filing Window Unconfirmed — Date Verification Required'
+                  : 'Employment & Equity Terms Require Attention',
             summary: `${gaps.length} employment/equity issue(s) under PERS-EMP-02: ${gaps.join('; ')}.`,
             factIds,
             normIds,
@@ -640,8 +765,13 @@ export const PERSONAL_AUDIT_LAWPACK: LawPack = {
               hasEmploymentDoc,
               has83bMention,
               is83bFiled,
+              late83b,
               unfiled83b,
+              unconfirmed83b,
               evaluatedGrantCount: grantUnits.length,
+              timely83bGrants,
+              late83bGrants,
+              unfiled83bGrants,
               unconfirmed83bGrants,
               hasShortPte,
               hasNonCompete,
@@ -651,16 +781,26 @@ export const PERSONAL_AUDIT_LAWPACK: LawPack = {
           };
         }
 
+        const timelyDetail =
+          timely83bGrants.length > 0
+            ? ` (${timely83bGrants.map(g => `${g.filingDate} within 30d of ${g.grantDate}`).join('; ')})`
+            : '';
+
         return {
           passed: true,
           status: 'pass',
           severity: 'info',
-          title: 'Employment, Equity & § 83(b) Posture Verified',
-          summary: `Employment and equity records verified with ${empClockIds.length} tracked tax/vesting clock(s) under PERS-EMP-02.`,
+          title: 'Employment, Equity & § 83(b) Window Verified',
+          summary: `Employment and equity records verified${timelyDetail} with ${empClockIds.length} tracked tax/vesting clock(s) under PERS-EMP-02.`,
           factIds,
           normIds,
           clockIds: empClockIds,
-          evidence: { hasEmploymentDoc, is83bFiled, empClockCount: empClockIds.length },
+          evidence: {
+            hasEmploymentDoc,
+            is83bFiled,
+            timely83bGrants,
+            empClockCount: empClockIds.length,
+          },
         };
       },
     },
@@ -691,9 +831,14 @@ export const PERSONAL_AUDIT_LAWPACK: LawPack = {
         const hasLapsed = /\b(?:policy\s+(?:lapsed|expired|cancelled|canceled)|status\s*[:\-]\s*(?:lapsed|expired))\b/i.test(
           corpus,
         );
-        const hasUmbrella =
-          /\bumbrella\s+(?:policy|coverage|liability)\b/i.test(corpus) &&
-          !/\bno\s+umbrella|umbrella\s*(?:[:\-]|\s+coverage\s*[:\-])\s*(?:none|missing|not\s+carried)\b/i.test(corpus);
+        const hasUmbrella = splitSentences(corpus).some(
+          s =>
+            /\bumbrella\s+(?:policy|coverage|liability)\b/i.test(s) &&
+            !/\bno\s+umbrella|umbrella\s*(?:[:\-]|\s+coverage\s*[:\-])\s*(?:none|missing|not\s+carried)|(?:should|must|need\s+to|plan\s+to|intend\s+to|will)\s+(?:get|buy|purchase|obtain|add)\s+(?:an?\s+)?umbrella\b/i.test(
+              s,
+            ) &&
+            !DEFAULT_RECORD_NEGATION_RE.test(s),
+        );
         const limit = parseDollarLimit(corpus);
         const lowLimit = limit !== null && limit < 300_000;
 
@@ -759,6 +904,8 @@ export const PERSONAL_AUDIT_LAWPACK: LawPack = {
           for (const line of lines) {
             if (!itemRe.test(line)) continue;
             if (
+              DEFAULT_RECORD_NEGATION_RE.test(line) ||
+              DEFAULT_MODAL_OR_PRESCRIPTIVE_RE.test(line) ||
               /\b(?:missing|none|not\s+(?:completed|executed|signed|designated|located|found|in\s+place)|unsigned|unexecuted|pending|todo|needed|outdated|no\s+(?:will|trust|power\s+of\s+attorney|poa|healthcare\s+directive|beneficiar)|have\s+no|never\s+(?:executed|signed|completed))\b/i.test(
                 line,
               )
@@ -957,6 +1104,7 @@ export const PERSONAL_AUDIT_LAWPACK: LawPack = {
       artifactGeneratorIds: ['gen-pers-audit-action-plan', 'gen-pers-83b-checklist'],
       policy: {
         minimumAutonomyForAutoExecute: 'L3',
+        allowAutoExecute: false,
         requireAllVerifiersPassForAutoExecute: true,
         requireNoCriticalOrHighFindingsForAutoExecute: true,
       },
