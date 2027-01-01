@@ -59,6 +59,7 @@ import { buildHeaderReasoningParams, HeaderModelPicker } from './components/Head
 import { LineDiffPreview } from './components/DiffPreview';
 import { PlaybookImportFlow, type PlaybookProviderOption } from './components/PlaybookImportFlow';
 import { VaultSwitcher } from './components/VaultSwitcher';
+import { ProcessProofPanel } from './components/ProcessProofPanel';
 import { buildPracticeMarkdown, PRACTICE_TEMPLATES, type PracticeTemplate } from './components/practiceTemplates';
 import {
   adjustVoiceSessionForManualEdit,
@@ -191,7 +192,7 @@ interface ProviderInfo {
   capabilities?: { auth?: string };
 }
 
-type ActiveSurface = 'matter' | 'general' | 'practice' | 'docket' | 'approvals' | 'models' | 'connectors';
+type ActiveSurface = 'matter' | 'general' | 'practice' | 'docket' | 'approvals' | 'processes' | 'models' | 'connectors';
 
 const VENDOR_PRESETS: Array<{
   prefix: string;
@@ -428,6 +429,7 @@ export function App({ client }: { client: CounselClient }) {
   } | null>(null);
 
   const [approvals, setApprovals] = useState<ApprovalRequest[]>([]);
+  const [pendingProcessGatesCount, setPendingProcessGatesCount] = useState(0);
   const [approvalTargetTextByPath, setApprovalTargetTextByPath] = useState<Record<string, string>>({});
   const [decidingApprovalIds, setDecidingApprovalIds] = useState<Record<string, boolean>>({});
   const [approvalFeedback, setApprovalFeedback] = useState<Record<string, string>>({});
@@ -2253,6 +2255,13 @@ export function App({ client }: { client: CounselClient }) {
                 </span>
                 {pendingApprovals.length > 0 && <Badge tone="warning">{pendingApprovals.length}</Badge>}
               </button>
+              <button className={`rail-item ${surface === 'processes' ? 'active' : ''}`} onClick={() => setSurface('processes')}>
+                <span className="rail-item-label">
+                  <FileCheck2 size={14} strokeWidth={1.7} />
+                  <span className="rail-item-text">Processes &amp; Proof</span>
+                </span>
+                {pendingProcessGatesCount > 0 && <Badge tone="warning">{pendingProcessGatesCount}</Badge>}
+              </button>
             </div>
 
             <Separator />
@@ -2378,6 +2387,15 @@ export function App({ client }: { client: CounselClient }) {
                             { value: 'advisory', label: 'Read-Only' },
                           ]}
                         />
+                        <Button
+                          size="sm"
+                          variant="secondary"
+                          onClick={() => setSurface('processes')}
+                          title="Run compiled LawPack processes and inspect Proof & Gap Matrix for this matter"
+                        >
+                          <FileCheck2 size={13} />
+                          Proof Matrix
+                        </Button>
                       </>
                     )}
 
@@ -3364,6 +3382,17 @@ export function App({ client }: { client: CounselClient }) {
                   );
                 })}
               </div>
+            )}
+
+            {surface === 'processes' && (
+              <ProcessProofPanel
+                client={client}
+                vault={vaultManifest}
+                matters={matters}
+                initialMatterId={activeMatterId}
+                onOpenArtifact={relPath => void handleOpenOrDownload(relPath)}
+                onPendingCountChange={setPendingProcessGatesCount}
+              />
             )}
 
             {surface === 'connectors' && (

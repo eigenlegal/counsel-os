@@ -742,4 +742,46 @@ describe('CLI <-> Daemon Compiled Process parity (`counsel-os run` & `counsel-os
       rmSync(l3VaultDir, { recursive: true, force: true });
     }
   }, 60_000);
+
+  test('CLI registers and runs K4 LawPacks (audit.company, deal.commercial, audit.personal)', async () => {
+    const listRes = await captureCli(['process', 'list', '--vault', 'synth-vault', '--json']);
+    expect(listRes.code).toBe(0);
+    const listPayload = JSON.parse(listRes.stdout) as {
+      processes: Array<{ processId: string; supportedVaultKinds: string[] }>;
+    };
+    const ids = new Set(listPayload.processes.map(p => p.processId));
+    expect(ids.has('audit.company')).toBe(true);
+    expect(ids.has('deal.commercial')).toBe(true);
+    expect(ids.has('audit.personal')).toBe(true);
+
+    const runRes = await captureCli([
+      'run',
+      'audit.company',
+      '--vault',
+      'synth-vault',
+      '--matter',
+      'm-cli-parity',
+      '--json',
+    ]);
+    expect(runRes.code).toBe(0);
+    const view = JSON.parse(runRes.stdout) as {
+      run: { processId: string; status: string; matrix: { findings: unknown[] } };
+    };
+    expect(view.run.processId).toBe('audit.company');
+    expect(view.run.status).toBe('awaiting_approval');
+    expect(view.run.matrix.findings.length).toBe(4);
+
+    // CLI rejects processes whose supportedVaultKinds exclude the active vault kind (company != personal)
+    await expect(
+      captureCli([
+        'run',
+        'audit.personal',
+        '--vault',
+        'synth-vault',
+        '--matter',
+        'm-cli-parity',
+        '--json',
+      ]),
+    ).rejects.toThrow(/not supported in "company" vault/i);
+  });
 });

@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { ArtifactKind } from '@counsel-os/contracts';
+import { ArtifactKind, VaultKind } from '@counsel-os/contracts';
 import type { ProviderDriver } from '@counsel-os/providers';
 import type { WorkspaceStore } from '@counsel-os/storage';
 import {
@@ -206,6 +206,8 @@ export interface ArtifactGenerator extends ArtifactGeneratorManifest {
 export const ProcessExecutionPolicy = z.object({
   /** Minimum vault autonomy ceiling required to auto-execute without an L2 actor gate. */
   minimumAutonomyForAutoExecute: z.literal('L3').default('L3'),
+  /** When false, this process always pauses at the L2 Safety Driver gate even in L3 vaults (e.g. prose-based audits). */
+  allowAutoExecute: z.boolean().default(true),
   /** When true, every applicable verifier must pass (`status === 'pass' && passed === true`) before L3 auto-execution; warnings and failures pause at the L2 gate. */
   requireAllVerifiersPassForAutoExecute: z.boolean().default(true),
   /** When true, any failed or warned critical/high finding forces an L2 actor gate even in an L3 vault. */
@@ -218,12 +220,14 @@ export const ProcessDefinitionManifest = z.object({
   name: z.string().trim().min(1).max(160),
   description: z.string().trim().max(1000),
   taskClass: z.string().trim().min(1).max(120),
+  supportedVaultKinds: z.array(VaultKind).min(1).default(['company', 'client', 'personal']),
   normSourceIds: z.array(KernelEntityId).max(64).default([]),
   clockRuleIds: z.array(KernelEntityId).max(64).default([]),
   verifierIds: z.array(KernelEntityId).max(64).default([]),
   artifactGeneratorIds: z.array(KernelEntityId).max(64).default([]),
   policy: ProcessExecutionPolicy.default({
     minimumAutonomyForAutoExecute: 'L3',
+    allowAutoExecute: true,
     requireAllVerifiersPassForAutoExecute: true,
     requireNoCriticalOrHighFindingsForAutoExecute: true,
   }),
@@ -240,7 +244,13 @@ export interface IngestFactsContext {
   now: Date;
 }
 
-export interface ProcessDefinition extends ProcessDefinitionManifest {
+export type ProcessExecutionPolicyInput = Omit<ProcessExecutionPolicy, 'allowAutoExecute'> & {
+  allowAutoExecute?: boolean;
+};
+
+export interface ProcessDefinition extends Omit<ProcessDefinitionManifest, 'supportedVaultKinds' | 'policy'> {
+  supportedVaultKinds?: VaultKind[];
+  policy: ProcessExecutionPolicyInput;
   /** Optional LawPack-specific fact ingestion hook (runs alongside built-in workspace fact discovery). */
   ingestFacts?: (ctx: IngestFactsContext) => Promise<UpsertFactInput[]> | UpsertFactInput[];
 }
@@ -281,6 +291,7 @@ export interface RegisteredProcessSummary {
   name: string;
   description: string;
   taskClass: string;
+  supportedVaultKinds: VaultKind[];
   lawPackId: string;
   lawPackVersion: string;
   domain: string;
@@ -339,6 +350,7 @@ export function validateLawPack(pack: LawPack): LawPackManifest {
       name: p.name,
       description: p.description,
       taskClass: p.taskClass,
+      supportedVaultKinds: p.supportedVaultKinds ?? ['company', 'client', 'personal'],
       normSourceIds: p.normSourceIds,
       clockRuleIds: p.clockRuleIds,
       verifierIds: p.verifierIds,
@@ -442,6 +454,7 @@ export class LawPackRegistry {
         name: process.name,
         description: process.description,
         taskClass: process.taskClass,
+        supportedVaultKinds: [...(process.supportedVaultKinds ?? ['company', 'client', 'personal'])],
         lawPackId: pack.id,
         lawPackVersion: pack.version,
         domain: pack.domain,
@@ -449,7 +462,7 @@ export class LawPackRegistry {
         clockRuleCount: process.clockRuleIds.length,
         verifierCount: process.verifierIds.length,
         artifactGeneratorCount: process.artifactGeneratorIds.length,
-        policy: process.policy,
+        policy: ProcessExecutionPolicy.parse(process.policy),
       }))
       .sort((a, b) => a.processId.localeCompare(b.processId));
   }

@@ -414,6 +414,7 @@ export class CounselClient {
     disengagementCategory?: string;
     rationale?: string;
     diffSummary?: string;
+    acknowledgeDrift?: boolean;
     actor?: {
       id?: string;
       name: string;
@@ -423,5 +424,16 @@ export class CounselClient {
     };
   }): Promise<T> {
     return this.call<T>('process.approve', params);
+  }
+
+  getDisengagementRate<T = unknown>(params?: {
+    taskClass?: string;
+    matterId?: string;
+    days?: number;
+    from?: string;
+    to?: string;
+    sync?: boolean;
+  }): Promise<T> {
+    return this.call<T>('kernel.disengagementRate', params ?? {});
   }
 }
