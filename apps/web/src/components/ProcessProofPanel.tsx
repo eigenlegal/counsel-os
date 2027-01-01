@@ -315,7 +315,7 @@ export function ProcessProofPanel({
       }
     }
     if (textPaths.length === 0) return;
-    let cancelled = false;
+    // A refresh of the run must not drop these texts: each path is unique and is requested one time.
     void Promise.all(
       textPaths.map(async relPath => {
         try {
@@ -328,7 +328,6 @@ export function ProcessProofPanel({
         }
       }),
     ).then(entries => {
-      if (cancelled) return;
       const loaded: Record<string, string> = {};
       for (const entry of entries) {
         if (entry) loaded[entry[0]] = entry[1];
@@ -337,9 +336,6 @@ export function ProcessProofPanel({
         setArtifactPreviewByPath(prev => ({ ...prev, ...loaded }));
       }
     });
-    return () => {
-      cancelled = true;
-    };
   }, [activeRun, client]);
 
   const selectedProcess = useMemo(
@@ -1008,11 +1004,14 @@ export function ProcessProofPanel({
                               size="sm"
                               variant="secondary"
                               aria-label={`${isEditing ? 'Cancel edit' : 'Edit'}: ${act.title ?? act.id}`}
-                              disabled={!editable || Boolean(decidingKey)}
+                              // Without the draft text, an edit would replace the draft with an empty document.
+                              disabled={!editable || !previewText || Boolean(decidingKey)}
                               title={
-                                editable
-                                  ? 'Edit remediation text and log a structured Disengagement'
-                                  : 'Binary Word (.docx) acts should be opened and edited in Word'
+                                !editable
+                                  ? 'Binary Word (.docx) acts should be opened and edited in Word'
+                                  : previewText
+                                    ? 'Edit remediation text and log a structured Disengagement'
+                                    : 'The draft text is not loaded. Select the run above to try again.'
                               }
                               onClick={() => {
                                 if (isEditing) {
