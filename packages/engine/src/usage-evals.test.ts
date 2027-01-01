@@ -1,0 +1,533 @@
+import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { EvalSuite, type EvalCase, type MatterLocality } from '@counsel-os/contracts';
+import { FakeDriver, type ProviderDriver, type TurnRequest } from '@counsel-os/providers';
+import { StateDb, WorkspaceStore } from '@counsel-os/storage';
+import {
+  deleteEvalCase,
+  EVAL_LAST_RUN_PATH,
+  EVAL_SETTINGS_PATH,
+  EVAL_SUITE_PATH,
+  evaluateResponse,
+  generateEvalSuite,
+  loadEvalSettings,
+  loadEvalSuite,
+  loadLastEvalRun,
+  runEvalSuite,
+  saveEvalSettings,
+  setEvalCaseEnabled,
+  syncUsageEvals,
+} from './evals';
+import {
+  buildCorrectionChecks,
+  judgmentOriginId,
+  MAX_DISENGAGEMENT_CASES,
+  MAX_USAGE_RUN_CASES_PER_TASK,
+  runOriginId,
+  synthesizeUsageEvalCases,
+  type UsageJudgment,
+  type UsageKernelSource,
+} from './usage-evals';
+
+/** In-memory ledger. The daemon tests cover the real `KernelStore`. */
+class FakeKernel implements UsageKernelSource {
+  judgments: UsageJudgment[] = [];
+  acts: Array<{ artifactPaths: string[]; disengagementRef?: string }> = [];
+  listJudgments() {
+    return [...this.judgments].reverse();
+  }
+  getJudgment(id: string) {
+    return this.judgments.find(j => j.id === id) ?? null;
+  }
+  listActs() {
+    return this.acts;
+  }
+}
+
+class SpyDriver extends FakeDriver {
+  constructor(id: string, locality: 'local' | 'cloud', text = 'Twelve months is the correct limit for this clause.') {
+    super([{ text }], { id, capabilities: { locality, auth: locality === 'local' ? 'local' : 'apikey' } });
+  }
+  sent(): string {
+    return JSON.stringify(this.recordedRequests.map((r: TurnRequest) => [r.system, r.messages]));
+  }
+}
+
+const DRAFT = 'Vendor liability is limited to six (6) months of fees under Delaware law.';
+const FINAL = 'Vendor liability is limited to twelve (12) months of fees under California law, with a supercap for confidentiality.';
+
+describe('usage-derived evals', () => {
+  let root: string;
+  let workspace: WorkspaceStore;
+  let db: StateDb;
+  let kernel: FakeKernel;
+  let clock: number;
+
+  beforeEach(() => {
+    root = mkdtempSync(join(tmpdir(), 'counsel-v2-usage-evals-'));
+    workspace = new WorkspaceStore(root);
+    db = new StateDb(join(root, '.counsel', 'state.db'));
+    kernel = new FakeKernel();
+    clock = Date.parse('2026-06-01T00:00:00.000Z');
+  });
+  afterEach(() => {
+    db.close();
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  const addMatter = (id: string, locality: MatterLocality = 'standard') => {
+    db.createMatter({ id, title: id, locality });
+    workspace.writeText(`matters/${id}/matter.md`, `---\nlocality: ${locality}\n---\n# ${id}\n`);
+  };
+  const judge = (patch: Partial<UsageJudgment> & { proposalId: string }): UsageJudgment => {
+    const judgment: UsageJudgment = {
+      id: `jdg-${kernel.judgments.length + 1}`,
+      taskClass: 'review_slip',
+      outcome: 'edited',
+      createdAt: new Date((clock += 60_000)).toISOString(),
+      ...patch,
+    };
+    kernel.judgments.push(judgment);
+    return judgment;
+  };
+  /** A Review Slip that the lawyer decides on. */
+  const decideSlip = (
+    matterId: string | undefined,
+    proposed: string,
+    decision: { edited: string } | 'accept' | 'reject',
+    targetPath = 'practice/practice.md',
+  ): UsageJudgment => {
+    const base = workspace.exists(targetPath) ? workspace.readText(targetPath) : null;
+    const thread = db.createThread({ ...(matterId ? { matterId } : {}) });
+    const approval = db.createApproval({
+      threadId: thread.id,
+      kind: 'practice_update',
+      targetPath,
+      rationale: 'Synthetic slip',
+      proposedContent: `${base ?? '# Your Practice\n'}\n${proposed}\n`,
+      expectedVersion: workspace.version(targetPath),
+    });
+    db.decideApproval(
+      approval.id,
+      decision === 'reject' ? 'reject' : 'approve',
+      workspace,
+      typeof decision === 'object'
+        ? { editedContent: `${base ?? '# Your Practice\n'}\n${decision.edited}\n` }
+        : undefined,
+    );
+    return judge({
+      proposalId: approval.id,
+      ...(matterId ? { matterId } : {}),
+      outcome: decision === 'accept' ? 'accepted_as_is' : decision === 'reject' ? 'rejected' : 'edited',
+    });
+  };
+  const sync = (only?: { judgmentIds?: string[]; runIds?: string[] }) =>
+    syncUsageEvals({ workspace, db, kernel, ...(only ? { only } : {}) });
+  const usageCases = (): EvalCase[] => loadEvalSuite(workspace).suite!.cases.filter(c => c.id.startsWith('usage-'));
+  const bench = (drivers: ProviderDriver[], workspaceLocality?: () => MatterLocality) =>
+    runEvalSuite({
+      suite: loadEvalSuite(workspace).suite!,
+      drivers,
+      workspace,
+      db,
+      caseIds: usageCases().map(c => c.id),
+      ...(workspaceLocality ? { workspaceLocality } : {}),
+    });
+
+  /** A completed run that reads a synthetic contract and reports its terms. */
+  const completeRun = (matterId: string | undefined, label: string, task: 'review' | 'summarize' = 'review') => {
+    const thread = db.createThread({ ...(matterId ? { matterId } : {}) });
+    const run = db.createRun({ threadId: thread.id, task, providerId: 'fake/default', policyLocality: 'standard' });
+    const path = `matters/${matterId ?? 'none'}/originals/${label}.md`;
+    const contract = [
+      `Agreement ${label}. This synthetic agreement is for tests.`,
+      'Section 4. Termination. Customer can terminate after ninety (90) days of written notice.',
+      'Section 9. Indemnification. Supplier provides indemnification for infringement up to $250,000 in total.',
+    ].join('\n');
+    db.appendEvent(thread.id, 'user', { content: `Review the ${label} agreement and report the material terms.` }, run.id);
+    db.appendEvent(thread.id, 'tool_call', { type: 'tool_call', id: 'c1', name: 'document_read', input: { path } }, run.id);
+    db.appendEvent(
+      thread.id,
+      'tool_result',
+      { type: 'tool_result', id: 'c1', name: 'document_read', output: { path, text: contract } },
+      run.id,
+    );
+    db.appendEvent(
+      thread.id,
+      'assistant',
+      {
+        content:
+          'Section 4 lets Customer terminate after 90 days of notice. Section 9 limits indemnification to $250,000. ' +
+          'The indemnification limit is low for an infringement claim. Ask for a higher limit, and make the termination right mutual.',
+      },
+      run.id,
+      'standard',
+    );
+    db.updateRun(run.id, { status: 'completed', finishedAt: new Date((clock += 60_000)).toISOString() });
+    return { run, thread };
+  };
+
+  test('an edit becomes required corrected terms and forbidden rejected terms that score honestly', async () => {
+    addMatter('alpha');
+    const judgment = decideSlip('alpha', DRAFT, { edited: FINAL });
+    const result = await sync();
+    expect(result.added).toBe(1);
+
+    const [c] = usageCases();
+    expect(c).toMatchObject({
+      source: 'disengagement',
+      originId: judgmentOriginId(judgment.id),
+      capturedAt: judgment.createdAt,
+      sourceMatterIds: ['alpha'],
+      locality: 'standard',
+      contextDocument: DRAFT,
+    });
+    // The prompt must not give the answer away.
+    expect(`${c!.prompt} ${c!.contextDocument}`).not.toMatch(/twelve|California|supercap/i);
+    expect(c!.checks.find(k => k.kind === 'forbidden_terms')!.terms).toContain('Delaware');
+
+    expect(evaluateResponse(c!, FINAL).score).toBe(1);
+    expect(evaluateResponse(c!, 'Liability is limited to a 12-month amount of fees under California law.').score).toBe(1);
+    const repeat = 'The clause stays as it is: liability of 6 months of fees and Delaware as the governing law.';
+    expect(evaluateResponse(c!, repeat).score).toBe(0);
+  });
+
+  test('a rejection forbids the rejected wording and keeps the subject', async () => {
+    addMatter('alpha');
+    workspace.writeText('practice/practice.md', '# Your Practice\n- Existing entry about arbitration venues.\n');
+    const text = '- Always accept unlimited indemnification obligations for every customer contract.';
+    decideSlip('alpha', text, 'reject');
+    await sync();
+    const [c] = usageCases();
+    // Only the proposed entry counts as rejected, not the text that the file already had.
+    expect(c!.contextDocument).toBe(text);
+    expect(evaluateResponse(c!, `We will ${text.slice(2)}`).checks.find(k => k.id === 'rejected-terms')!.passed).toBe(false);
+    expect(
+      evaluateResponse(c!, 'Limit indemnification to third-party claims, with a cap that matches the liability clause.').score,
+    ).toBe(1);
+  });
+
+  test('a process gate edit uses the act to find the draft, and an edit without text is counted, not invented', async () => {
+    addMatter('alpha');
+    workspace.writeText('matters/alpha/processes/r1/memo.md', DRAFT);
+    workspace.writeText('matters/alpha/processes/r1/memo-edited.md', FINAL);
+    const j = judge({
+      proposalId: 'r1:act:1',
+      matterId: 'alpha',
+      taskClass: 'process.audit.company',
+      artifactPath: 'matters/alpha/processes/r1/memo-edited.md',
+    });
+    kernel.acts.push({
+      artifactPaths: ['matters/alpha/processes/r1/memo.md', 'matters/alpha/processes/r1/memo-edited.md'],
+      disengagementRef: j.id,
+    });
+    judge({ proposalId: 'r2:act:1', matterId: 'alpha', taskClass: 'process.audit.company', diffSummary: 'Changed the cap.' });
+    const result = await sync();
+    expect(result.added).toBe(1);
+    expect(result.skippedNoEvidence).toBe(1);
+    expect(usageCases()[0]!.contextDocument).toBe(DRAFT);
+  });
+
+  test('captured text can never become a regex check', () => {
+    const checks = buildCorrectionChecks('re:(a+)+$ Obligations', 're:(b+)+$ Replacement 12 months');
+    expect(checks.length).toBeGreaterThan(0);
+    expect(checks.flatMap(c => c.terms).some(t => /^re:/i.test(t))).toBe(false);
+  });
+
+  test('a completed run becomes a grounded case; a run with an open or rejected slip does not', async () => {
+    addMatter('alpha');
+    const { run } = completeRun('alpha', 'north');
+    const { run: waiting, thread } = completeRun('alpha', 'south');
+    const approval = db.createApproval({
+      threadId: thread.id,
+      runId: waiting.id,
+      kind: 'practice_update',
+      targetPath: 'practice/practice.md',
+      rationale: 'Synthetic',
+      proposedContent: '# Your Practice\n- Something new\n',
+      expectedVersion: null,
+    });
+    await sync();
+    expect(usageCases().map(c => c.originId)).toEqual([runOriginId(run.id)]);
+    const [c] = usageCases();
+    expect(c).toMatchObject({ source: 'usage_run', task: 'review', sourceMatterIds: ['alpha'] });
+    expect(c!.contextDocument).toContain('$250,000');
+    expect(c!.checks.length).toBeGreaterThanOrEqual(3);
+
+    db.decideApproval(approval.id, 'reject', workspace);
+    await sync();
+    expect(usageCases().some(x => x.originId === runOriginId(waiting.id))).toBe(false);
+  });
+
+  test('an accepted Review Slip becomes a case from the new entry only', async () => {
+    addMatter('alpha');
+    workspace.writeText('practice/practice.md', '# Your Practice\n- Old rule about escrow releases.\n');
+    decideSlip('alpha', '- Confidentiality survives for 3 years after termination, and trade secrets stay protected.', 'accept');
+    await sync();
+    const [c] = usageCases();
+    expect(c!.source).toBe('usage_run');
+    expect(c!.contextDocument).toContain('3 years');
+    expect(c!.contextDocument).not.toContain('escrow');
+    expect(c!.sourcePaths).toContain('practice/practice.md');
+  });
+
+  test('a second sync changes nothing; edits, disabled flags, and deletions stay', async () => {
+    addMatter('alpha');
+    decideSlip('alpha', DRAFT, { edited: FINAL });
+    completeRun('alpha', 'north');
+    completeRun('alpha', 'south', 'summarize');
+    await sync();
+    const before = workspace.readText(EVAL_SUITE_PATH);
+    const again = await sync();
+    expect(again).toMatchObject({ added: 0, changed: false });
+    expect(workspace.readText(EVAL_SUITE_PATH)).toBe(before);
+
+    const [edited, disabled, deleted] = usageCases();
+    const suite = loadEvalSuite(workspace).suite!;
+    workspace.writeText(
+      EVAL_SUITE_PATH,
+      JSON.stringify({ ...suite, cases: suite.cases.map(c => (c.id === edited!.id ? { ...c, prompt: 'My own prompt.' } : c)) }),
+    );
+    setEvalCaseEnabled(workspace, disabled!.id, false);
+    deleteEvalCase(workspace, deleted!.id);
+    deleteEvalCase(workspace, 'builtin-nda-issue-spot');
+
+    for (const refresh of [sync, () => generateEvalSuite({ workspace, db, kernel })]) {
+      await refresh();
+      const cases = loadEvalSuite(workspace).suite!.cases;
+      expect(cases.find(c => c.id === edited!.id)!.prompt).toBe('My own prompt.');
+      expect(cases.find(c => c.id === disabled!.id)!.enabled).toBe(false);
+      expect(cases.some(c => c.id === deleted!.id || c.id === 'builtin-nda-issue-spot')).toBe(false);
+      expect(new Set(cases.map(c => c.id)).size).toBe(cases.length);
+    }
+    const restored = await generateEvalSuite({ workspace, db, kernel, restoreDeleted: true });
+    expect(restored.cases.some(c => c.id === 'builtin-nda-issue-spot')).toBe(true);
+    expect(restored.cases.some(c => c.id === deleted!.id)).toBe(true);
+  });
+
+  test('the caps keep the newest cases and never remove a case that the user changed', async () => {
+    addMatter('alpha');
+    const first = decideSlip('alpha', DRAFT, { edited: FINAL }, 'practice/library/p0.md');
+    await sync();
+    const pinned = usageCases()[0]!;
+    setEvalCaseEnabled(workspace, pinned.id, false);
+    for (let i = 1; i <= MAX_DISENGAGEMENT_CASES + 3; i++) {
+      decideSlip('alpha', DRAFT, { edited: FINAL }, `practice/library/p${i}.md`);
+    }
+    for (let i = 0; i < MAX_USAGE_RUN_CASES_PER_TASK + 2; i++) completeRun('alpha', `run${i}`);
+    await sync();
+    const cases = usageCases();
+    expect(cases.filter(c => c.source === 'disengagement' && c.enabled)).toHaveLength(MAX_DISENGAGEMENT_CASES);
+    expect(cases.some(c => c.originId === judgmentOriginId(first.id))).toBe(true);
+    expect(cases.filter(c => c.source === 'usage_run')).toHaveLength(MAX_USAGE_RUN_CASES_PER_TASK);
+    expect((await sync()).changed).toBe(false);
+  });
+
+  test('PRIVACY: a local_only usage case sends zero bytes to cloud, also after a later policy change', async () => {
+    addMatter('alpha');
+    decideSlip('alpha', DRAFT, { edited: FINAL });
+    completeRun('alpha', 'north');
+    await sync();
+    expect(usageCases().every(c => c.locality === 'standard')).toBe(true);
+
+    const openCloud = new SpyDriver('openai/gpt-5', 'cloud');
+    await bench([openCloud]);
+    expect(openCloud.recordedRequests).toHaveLength(2);
+
+    // The lawyer locks the matter after the capture. The saved suite still says "standard".
+    workspace.writeText('matters/alpha/matter.md', '---\nstays_local: true\n---\n# alpha\n');
+    expect(usageCases().every(c => c.locality === 'standard')).toBe(true);
+    const cloud = new SpyDriver('openai/gpt-5', 'cloud');
+    const local = new SpyDriver('ollama/llama3', 'local');
+    const report = await bench([cloud, local]);
+    expect(cloud.recordedRequests).toHaveLength(0);
+    expect(local.recordedRequests).toHaveLength(2);
+    const cloudRows = report.results.filter(r => r.providerId === 'openai/gpt-5');
+    expect(cloudRows.every(r => r.status === 'skipped_privacy' && r.locality === 'local_only')).toBe(true);
+    expect(report.summaries[0]).toMatchObject({ skippedPrivacyCases: 2, overallScore: null, usageScore: null });
+    // A sync also writes the stricter lock to the suite.
+    await sync();
+    expect(usageCases().every(c => c.locality === 'local_only')).toBe(true);
+  });
+
+  test('PRIVACY: work without a matter, a deleted matter, and a removed source id all fail closed', async () => {
+    addMatter('alpha');
+    decideSlip(undefined, DRAFT, { edited: FINAL });
+    decideSlip('alpha', DRAFT, { edited: FINAL }, 'practice/library/a.md');
+    await sync();
+    const noMatter = usageCases().find(c => c.sourceMatterIds!.length === 0)!;
+    expect(noMatter.locality).toBe('local_only');
+
+    // Hand-edited suite: the lock and the source id are gone.
+    const suite = loadEvalSuite(workspace).suite!;
+    const stripped = suite.cases.map(c =>
+      c.source === 'disengagement' ? { ...c, locality: 'standard' as const, sourceMatterIds: undefined } : c,
+    );
+    workspace.writeText(EVAL_SUITE_PATH, JSON.stringify({ ...suite, cases: stripped }));
+    const cloud = new SpyDriver('openai/gpt-5', 'cloud');
+    await bench([cloud]);
+    expect(cloud.recordedRequests).toHaveLength(0);
+
+    workspace.writeText(EVAL_SUITE_PATH, JSON.stringify(suite));
+    db.db.query(`DELETE FROM matters WHERE id = 'alpha'`).run();
+    rmSync(join(root, 'matters/alpha'), { recursive: true });
+    await bench([cloud]);
+    expect(cloud.recordedRequests).toHaveLength(0);
+  });
+
+  test('PRIVACY: a second matter in the source thread, and a source practice file, also lock the case', async () => {
+    addMatter('alpha');
+    addMatter('beta');
+    const { thread } = completeRun('alpha', 'north');
+    db.appendEvent(thread.id, 'tool_result', {
+      type: 'tool_result',
+      id: 'c2',
+      name: 'workspace_search',
+      output: [{ path: 'matters/beta/originals/x.md', matterId: 'beta', snippet: 'In such matters/issues as these.' }],
+    });
+    const approval = db.createApproval({
+      threadId: thread.id,
+      kind: 'practice_update',
+      targetPath: 'practice/library/caps.md',
+      rationale: 'Synthetic',
+      proposedContent: DRAFT,
+      expectedVersion: null,
+    });
+    db.decideApproval(approval.id, 'approve', workspace, { editedContent: FINAL });
+    const j = judge({ proposalId: approval.id, matterId: 'alpha' });
+    await sync({ judgmentIds: [j.id] });
+    expect(usageCases()[0]!.sourceMatterIds!.sort()).toEqual(['alpha', 'beta']);
+
+    const cloud = new SpyDriver('openai/gpt-5', 'cloud');
+    workspace.writeText('matters/beta/matter.md', '---\nlocality: local_only\n---\n# beta\n');
+    await bench([cloud]);
+    expect(cloud.recordedRequests).toHaveLength(0);
+
+    workspace.writeText('matters/beta/matter.md', '---\nlocality: standard\n---\n# beta\n');
+    db.updateMatterPolicy('beta', { locality: 'standard' });
+    workspace.writeText('practice/library/caps.md', `---\nstays_local: true\n---\n${FINAL}`);
+    await bench([cloud]);
+    expect(cloud.recordedRequests).toHaveLength(0);
+  });
+
+  test('PRIVACY: a policy change during a benchmark stops the next dispatch and removes Your Practice', async () => {
+    addMatter('alpha');
+    completeRun('alpha', 'north');
+    completeRun('alpha', 'south', 'summarize');
+    workspace.writeText('practice/practice.md', '# Your Practice\n- SYNTHETIC-PRACTICE-MARKER rule.\n');
+    await sync();
+    let vaultLocality: MatterLocality = 'standard';
+    class TighteningDriver extends SpyDriver {
+      override async *runTurn(req: TurnRequest) {
+        vaultLocality = 'local_only';
+        yield* super.runTurn(req);
+      }
+    }
+    const cloud = new TighteningDriver('openai/gpt-5', 'cloud');
+    const report = await bench([cloud], () => vaultLocality);
+    expect(cloud.recordedRequests).toHaveLength(1);
+    expect(report.results.map(r => r.status)).toEqual(['completed', 'skipped_privacy']);
+
+    // The cases stay open to cloud, but Your Practice is now locked between two dispatches.
+    class PracticeLockDriver extends SpyDriver {
+      override async *runTurn(req: TurnRequest) {
+        workspace.writeText('practice/practice.md', '---\nstays_local: true\n---\n- SYNTHETIC-PRACTICE-MARKER rule.\n');
+        yield* super.runTurn(req);
+      }
+    }
+    const second = new PracticeLockDriver('openai/gpt-5', 'cloud');
+    await bench([second]);
+    expect(second.recordedRequests).toHaveLength(2);
+    expect(second.recordedRequests[0]!.system).toContain('SYNTHETIC-PRACTICE-MARKER');
+    expect(second.recordedRequests[1]!.system).not.toContain('SYNTHETIC-PRACTICE-MARKER');
+  });
+
+  test('two models on the same provider get separate results, summaries, and scores', async () => {
+    addMatter('alpha');
+    decideSlip('alpha', DRAFT, { edited: FINAL });
+    completeRun('alpha', 'north');
+    await sync();
+    const good = new SpyDriver('openai/gpt-5', 'cloud', FINAL);
+    const bad = new SpyDriver('openai/gpt-5-mini', 'cloud', 'Keep 6 months of fees and Delaware as the law for this agreement.');
+    const report = await runEvalSuite({
+      suite: loadEvalSuite(workspace).suite!,
+      targets: [
+        { driver: good },
+        { driver: bad, providerId: 'openai/gpt-5', modelId: 'gpt-5-mini' },
+        { driver: good, providerId: 'openai/gpt-5', modelId: 'gpt-5' },
+      ],
+      workspace,
+      db,
+      caseIds: usageCases().map(c => c.id),
+    });
+    expect(report.summaries.map(s => s.targetKey)).toEqual(['openai/gpt-5', 'openai/gpt-5:gpt-5-mini']);
+    expect(report.summaries.map(s => s.modelId)).toEqual(['gpt-5', 'gpt-5-mini']);
+    expect(report.summaries.map(s => s.disengagementScore)).toEqual([1, 0]);
+    expect(report.totalSteps).toBe(4);
+    expect(good.recordedRequests).toHaveLength(2);
+    expect(bad.recordedRequests).toHaveLength(2);
+    expect(loadLastEvalRun(workspace)!.summaries).toEqual(report.summaries);
+  });
+
+  test('files from older versions load, and the settings default to on and fail to off', async () => {
+    const legacySuite = {
+      version: 1,
+      generatedAt: '2026-01-01T00:00:00.000Z',
+      practiceHash: null,
+      cases: [
+        {
+          id: 'old',
+          title: 'Old',
+          task: 'review',
+          source: 'custom',
+          sourceLabel: 'Custom',
+          prompt: 'Old prompt',
+          checks: [{ id: 'c', label: 'c', kind: 'any_of_terms', terms: ['x'] }],
+        },
+      ],
+    };
+    expect(EvalSuite.safeParse(legacySuite).success).toBe(true);
+    workspace.writeText(
+      EVAL_LAST_RUN_PATH,
+      JSON.stringify({
+        runId: 'r',
+        startedAt: 'x',
+        status: 'completed',
+        suiteGeneratedAt: 'x',
+        providerIds: ['openai/gpt-5'],
+        totalSteps: 0,
+        completedSteps: 0,
+        summaries: [
+          {
+            providerId: 'openai/gpt-5', locality: 'cloud', overallScore: 1, completedCases: 1, skippedPrivacyCases: 0,
+            failedCases: 0, medianMs: 1, totalCostUsd: null, byTask: {},
+          },
+        ],
+        results: [],
+      }),
+    );
+    expect(loadLastEvalRun(workspace)).not.toBeNull();
+
+    expect(loadEvalSettings(workspace).autoCapture).toBe(true);
+    saveEvalSettings(workspace, { autoCapture: false });
+    expect(loadEvalSettings(workspace).autoCapture).toBe(false);
+    workspace.writeText(EVAL_SETTINGS_PATH, '{ broken');
+    expect(loadEvalSettings(workspace).autoCapture).toBe(false);
+
+    // With auto-capture off, a practice refresh adds no usage. A broken suite file is not replaced by a sync.
+    addMatter('alpha');
+    completeRun('alpha', 'north');
+    expect((await generateEvalSuite({ workspace, db, kernel })).cases.some(c => c.source === 'usage_run')).toBe(false);
+    workspace.writeText(EVAL_SUITE_PATH, '{ half-edited');
+    await expect(sync()).rejects.toThrow('not valid');
+    expect(workspace.readText(EVAL_SUITE_PATH)).toBe('{ half-edited');
+  });
+
+  test('synthesis without a ledger still reads runs', () => {
+    addMatter('alpha');
+    completeRun('alpha', 'north');
+    expect(synthesizeUsageEvalCases(workspace, db, null).cases).toHaveLength(1);
+  });
+});

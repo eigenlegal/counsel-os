@@ -7,6 +7,9 @@ import {
   AutonomyCeiling,
   CredentialScope,
   EvalCase,
+  evalTargetKey,
+  EvalRunTarget,
+  type EvalSuite,
   InteractionMode,
   MatterLocality,
   PlaybookEditableCandidate,
@@ -65,6 +68,14 @@ import {
 } from '@counsel-os/documents';
 import {
   addCustomEvalCase,
+  deleteEvalCase,
+  judgmentOriginId,
+  loadEvalSettings,
+  resolveLiveCaseLocality,
+  saveEvalSettings,
+  setEvalCaseEnabled,
+  syncUsageEvals,
+  type EvalTarget,
   addUploadedDocxToSession,
   addWorkspaceDocxToSession,
   analyzeMatterRounds,
@@ -300,6 +311,47 @@ function resolveConfiguredProviderSource(
     ...(apiKey ? { apiKey } : {}),
     extraSecrets,
     sourceKeyId,
+  };
+}
+
+/**
+ * Finds the driver for one benchmark target. `modelId` can name a model that is not connected yet: the
+ * target then uses the endpoint and credentials of the connection `providerId`. Nothing is saved.
+ */
+export function resolveEvalTarget(
+  target: EvalRunTarget,
+  ctx: { secrets: SecretStore; env: NodeJS.ProcessEnv; vaultState: LoadedVaultManifest; engine: CounselEngine },
+): EvalTarget {
+  const source = ctx.engine.router.get(target.providerId);
+  if (!source) throw new Error(`Unknown provider: ${target.providerId}`);
+  const { modelId } = target;
+  if (!modelId || target.providerId.endsWith(`/${modelId}`)) return { driver: source };
+
+  const { prefix } = parseProviderId(target.providerId);
+  const id = `${prefix}/${modelId}`;
+  const derived = resolveConfiguredProviderSource(target.providerId, prefix, ctx);
+  const connected = ctx.engine.router.get(id);
+  if (connected && connected.baseURL === source.baseURL) return { driver: connected };
+  const driver = createDirectDriver(id, {
+    apiKey: derived.apiKey,
+    baseURL: derived.baseURL,
+    extra: derived.extra,
+    ...(Object.keys(derived.extraSecrets).length > 0 ? { secrets: derived.extraSecrets } : {}),
+    env: envForVault(ctx.env, ctx.vaultState),
+    isolated: ctx.vaultState.manifest.credentialScope === 'isolated',
+  });
+  return { driver, providerId: target.providerId, modelId };
+}
+
+/** Shows each case with its live locality, so the UI lock is correct after a policy change. */
+function presentEvalSuite(engine: CounselEngine, suite: EvalSuite): EvalSuite {
+  const wsLocality = engine.getWorkspaceLocality();
+  return {
+    ...suite,
+    cases: suite.cases.map(c => ({
+      ...c,
+      locality: resolveLiveCaseLocality(c, engine.workspace, engine.db, wsLocality),
+    })),
   };
 }
 
@@ -721,6 +773,10 @@ export async function dispatchRpc(
     vaultState.corrupt = false;
     await applyVaultPolicyChange(engine.getWorkspaceLocality(), prev.credentialScope, saved);
   };
+  const broadcastSuite = (suite: EvalSuite): void => {
+    const { practiceOutdated } = loadEvalSuite(engine.workspace);
+    broadcast({ event: 'eval.suite.updated', payload: { suite: presentEvalSuite(engine, suite), practiceOutdated } });
+  };
   const vaultActorRef = () => actorRefFromVaultManifest(vaultState.manifest);
   const vaultAutonomyLevel = (): z.infer<typeof DisengagementAutonomyLevel> =>
     vaultState.manifest.autonomyCeiling === 'L3' ? 'L3' : 'L2';
@@ -1135,18 +1191,6 @@ export async function dispatchRpc(
           broadcast({ event: 'approval.created', payload: approval });
         }
 
-        let benchmarkSaved = false;
-        if (input.saveToBenchmarks && report.goldenEvalCase) {
-          const updatedSuite = await addCustomEvalCase({
-            workspace: engine.workspace,
-            db: engine.db,
-            workspaceLocality: engine.getWorkspaceLocality(),
-            evalCase: report.goldenEvalCase,
-          });
-          benchmarkSaved = true;
-          broadcast({ event: 'eval.suite.updated', payload: { suite: updatedSuite } });
-        }
-
         if (!input.aiDraftPath) {
           // M2: Suppress repeated banner for this hash while keeping original snapshot intact if slip is rejected
           dismissWordEditBanner(engine.workspace, input.lawyerFinalPath);
@@ -1218,6 +1262,38 @@ export async function dispatchRpc(
         } catch (err) {
           judgmentError = err instanceof Error ? err.message : String(err);
           console.warn('[daemon] matters.learnFromEdit judgment recording warning:', judgmentError);
+        }
+
+        let benchmarkSaved = false;
+        if (input.saveToBenchmarks) {
+          // The recorded judgment gives the full case: required and forbidden terms, one case for each edit.
+          if (judgment && report.overrideCount > 0) {
+            const { id } = judgment;
+            try {
+              const synced = await syncUsageEvals({
+                workspace: engine.workspace,
+                db: engine.db,
+                kernel,
+                workspaceLocality: engine.getWorkspaceLocality(),
+                only: { judgmentIds: [id] },
+              });
+              benchmarkSaved = synced.suite.cases.some(c => c.originId === judgmentOriginId(id));
+              if (synced.changed) broadcastSuite(synced.suite);
+            } catch (err) {
+              console.warn('[daemon] learnFromEdit benchmark warning:', err instanceof Error ? err.message : String(err));
+            }
+          }
+          if (!benchmarkSaved && report.goldenEvalCase) {
+            broadcastSuite(
+              await addCustomEvalCase({
+                workspace: engine.workspace,
+                db: engine.db,
+                workspaceLocality: engine.getWorkspaceLocality(),
+                evalCase: report.goldenEvalCase,
+              }),
+            );
+            benchmarkSaved = true;
+          }
         }
 
         return ok({
@@ -1475,14 +1551,23 @@ export async function dispatchRpc(
       case 'evals.suite': {
         const loaded = loadEvalSuite(engine.workspace);
         if (loaded.suite) {
-          return ok({ suite: loaded.suite, practiceOutdated: loaded.practiceOutdated });
+          return ok({
+            suite: presentEvalSuite(engine, loaded.suite),
+            practiceOutdated: loaded.practiceOutdated,
+            settings: loadEvalSettings(engine.workspace),
+          });
         }
         const generated = await generateEvalSuite({
           workspace: engine.workspace,
           db: engine.db,
           workspaceLocality: engine.getWorkspaceLocality(),
+          kernel,
         });
-        return ok({ suite: generated, practiceOutdated: false });
+        return ok({
+          suite: presentEvalSuite(engine, generated),
+          practiceOutdated: false,
+          settings: loadEvalSettings(engine.workspace),
+        });
       }
 
       case 'evals.generate': {
@@ -1491,6 +1576,7 @@ export async function dispatchRpc(
             includeCounterparties: z.boolean().optional(),
             useModel: z.boolean().optional(),
             generatorProviderId: z.string().optional(),
+            restoreDeleted: z.boolean().optional(),
           })
           .parse(req.params ?? {});
         let generatorDriver;
@@ -1513,11 +1599,13 @@ export async function dispatchRpc(
           db: engine.db,
           workspaceLocality: engine.getWorkspaceLocality(),
           includeCounterparties: input.includeCounterparties,
+          restoreDeleted: input.restoreDeleted,
+          kernel,
           ...(generatorDriver ? { generatorDriver } : {}),
         });
         const { modelCasesAdded, ...suite } = generated;
-        broadcast({ event: 'eval.suite.updated', payload: { suite } });
-        return ok({ suite, practiceOutdated: false, modelCasesAdded });
+        broadcastSuite(suite);
+        return ok({ suite: presentEvalSuite(engine, suite), practiceOutdated: false, modelCasesAdded });
       }
 
       case 'evals.lastRun': {
@@ -1540,6 +1628,8 @@ export async function dispatchRpc(
         const input = z
           .object({
             providerIds: z.array(z.string().min(1)).optional(),
+            /** Specific models. Two targets can use the same provider connection. */
+            targets: z.array(EvalRunTarget).max(12).optional(),
             caseIds: z.array(z.string().min(1)).optional(),
             perCaseTimeoutMs: z.number().int().min(1000).max(300_000).optional(),
           })
@@ -1551,20 +1641,22 @@ export async function dispatchRpc(
             workspace: engine.workspace,
             db: engine.db,
             workspaceLocality: engine.getWorkspaceLocality(),
+            kernel,
           });
         }
 
-        const requestedIds =
-          input.providerIds && input.providerIds.length > 0 ? [...new Set(input.providerIds)] : null;
-        const drivers = requestedIds
-          ? requestedIds.map(id => {
-              const d = engine.router.get(id);
-              if (!d) throw new Error(`Unknown provider: ${id}`);
-              return d;
-            })
-          : engine.router.list();
+        const requested: EvalRunTarget[] = [
+          ...(input.providerIds ?? []).map(providerId => ({ providerId })),
+          ...(input.targets ?? []),
+        ];
+        const targets = new Map<string, EvalTarget>();
+        for (const t of requested.length > 0 ? requested : engine.router.list().map(d => ({ providerId: d.id }))) {
+          const resolved = resolveEvalTarget(t, { secrets, env, vaultState, engine });
+          const providerId = resolved.providerId ?? resolved.driver.id;
+          targets.set(evalTargetKey({ providerId, modelId: resolved.modelId }), resolved);
+        }
 
-        if (drivers.length === 0) {
+        if (targets.size === 0) {
           return fail('no_providers', 'Connect at least one AI model before running benchmarks.');
         }
 
@@ -1575,7 +1667,7 @@ export async function dispatchRpc(
         }
 
         const runId = randomUUID();
-        const totalSteps = enabledCases.length * drivers.length;
+        const totalSteps = enabledCases.length * targets.size;
         const ac = new AbortController();
         activeEvalRuns.set(runId, ac);
 
@@ -1584,10 +1676,10 @@ export async function dispatchRpc(
             const report = await runEvalSuite({
               runId,
               suite,
-              drivers,
+              targets: [...targets.values()],
               workspace: engine.workspace,
               db: engine.db,
-              workspaceLocality: engine.getWorkspaceLocality(),
+              workspaceLocality: () => engine.getWorkspaceLocality(),
               caseIds: input.caseIds,
               perCaseTimeoutMs: input.perCaseTimeoutMs,
               recordToScoreboard: false,
@@ -1613,7 +1705,8 @@ export async function dispatchRpc(
         return ok({
           runId,
           totalSteps,
-          providerIds: drivers.map(d => d.id),
+          providerIds: [...new Set([...targets.values()].map(t => t.providerId ?? t.driver.id))],
+          targetKeys: [...targets.keys()],
         });
       }
 
@@ -1633,8 +1726,50 @@ export async function dispatchRpc(
           workspaceLocality: engine.getWorkspaceLocality(),
           evalCase,
         });
-        broadcast({ event: 'eval.suite.updated', payload: { suite } });
-        return ok({ suite });
+        broadcastSuite(suite);
+        return ok({ suite: presentEvalSuite(engine, suite) });
+      }
+
+      case 'evals.syncFromUsage': {
+        const synced = await syncUsageEvals({
+          workspace: engine.workspace,
+          db: engine.db,
+          kernel,
+          workspaceLocality: engine.getWorkspaceLocality(),
+        });
+        if (synced.changed) broadcastSuite(synced.suite);
+        return ok({
+          suite: presentEvalSuite(engine, synced.suite),
+          practiceOutdated: loadEvalSuite(engine.workspace).practiceOutdated,
+          added: synced.added,
+          skippedNoEvidence: synced.skippedNoEvidence,
+        });
+      }
+
+      case 'evals.settings': {
+        const { autoCapture } = z.object({ autoCapture: z.boolean().optional() }).parse(req.params ?? {});
+        return ok({
+          settings:
+            autoCapture === undefined
+              ? loadEvalSettings(engine.workspace)
+              : saveEvalSettings(engine.workspace, { autoCapture }),
+        });
+      }
+
+      case 'evals.updateCase':
+      case 'evals.deleteCase': {
+        const { caseId } = z.object({ caseId: z.string().min(1) }).parse(req.params);
+        const suite =
+          req.method === 'evals.deleteCase'
+            ? deleteEvalCase(engine.workspace, caseId)
+            : setEvalCaseEnabled(
+                engine.workspace,
+                caseId,
+                z.object({ enabled: z.boolean() }).parse(req.params).enabled,
+              );
+        if (!suite) return fail('not_found', `unknown benchmark case: ${caseId}`);
+        broadcastSuite(suite);
+        return ok({ suite: presentEvalSuite(engine, suite) });
       }
 
       case 'approvals.list': {
@@ -3044,7 +3179,7 @@ export async function dispatchRpc(
         broadcast({ event: 'approval.created', payload: res.approval });
         if (res.benchmarksAdded > 0) {
           const suite = loadEvalSuite(engine.workspace).suite;
-          if (suite) broadcast({ event: 'eval.suite.updated', payload: { suite } });
+          if (suite) broadcastSuite(suite);
         }
         return ok(res);
       }
@@ -3567,7 +3702,7 @@ export async function startDaemon(opts: DaemonOptions): Promise<RunningDaemon> {
   }
 
   const sockets = new Set<ServerWebSocket<WsData>>();
-  const broadcast = (notification: { event: string; payload: unknown }) => {
+  const send = (notification: { event: string; payload: unknown }) => {
     const frame = JSON.stringify(notification);
     for (const ws of sockets) {
       if (ws.data.authenticated) {
@@ -3578,6 +3713,41 @@ export async function startDaemon(opts: DaemonOptions): Promise<RunningDaemon> {
         }
       }
     }
+  };
+
+  /**
+   * Keeps the private benchmark suite current. Every judgment and finished run passes through `broadcast`,
+   * so this one place covers all gates. A capture problem must never fail the lawyer's action.
+   */
+  const captureUsage = async (notification: { event: string; payload: unknown }): Promise<void> => {
+    const record = notification.payload as { id?: string; status?: string; outcome?: string } | null;
+    if (!record?.id) return;
+    const isJudgment = notification.event === 'kernel.judgment.recorded';
+    const isFinishedRun = notification.event === 'run.finished' && record.status === 'completed';
+    if (!isJudgment && !isFinishedRun) return;
+    try {
+      if (!loadEvalSettings(engine.workspace).autoCapture) return;
+      const synced = await syncUsageEvals({
+        workspace: engine.workspace,
+        db: engine.db,
+        kernel,
+        workspaceLocality: engine.getWorkspaceLocality(),
+        only: isJudgment ? { judgmentIds: [record.id] } : { runIds: [record.id] },
+      });
+      if (synced.added > 0) {
+        const { practiceOutdated } = loadEvalSuite(engine.workspace);
+        send({
+          event: 'eval.suite.updated',
+          payload: { suite: presentEvalSuite(engine, synced.suite), practiceOutdated },
+        });
+      }
+    } catch (err) {
+      console.warn('[daemon] benchmark auto-capture skipped:', err instanceof Error ? err.message : String(err));
+    }
+  };
+  const broadcast = (notification: { event: string; payload: unknown }) => {
+    send(notification);
+    void captureUsage(notification);
   };
   const unsubscribe = engine.subscribe(broadcast);
 

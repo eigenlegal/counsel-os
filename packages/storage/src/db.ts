@@ -96,6 +96,16 @@ export interface AuthorityReceiptRecord {
   notes: string[];
 }
 
+/** The three texts of a decided file proposal: the file before, what was proposed, and what the lawyer kept. */
+export interface ApprovalEvidence {
+  approval: ApprovalRequest;
+  /** Text of the target file before the decision. `null` when it was not recorded or did not exist. */
+  baseContent: string | null;
+  proposedContent: string | null;
+  /** `null` when the proposal was rejected. */
+  finalContent: string | null;
+}
+
 export interface EvalScoreRow {
   providerId: string;
   task: TaskId;
@@ -333,6 +343,12 @@ export class StateDb {
     const eventCols = this.db.query(`PRAGMA table_info(thread_events)`).all() as Array<{ name: string }>;
     if (!eventCols.some(c => c.name === 'policy_locality')) {
       this.db.exec(`ALTER TABLE thread_events ADD COLUMN policy_locality TEXT`);
+    }
+    const approvalCols = this.db.query(`PRAGMA table_info(approvals)`).all() as Array<{ name: string }>;
+    for (const col of ['original_content', 'base_content']) {
+      if (!approvalCols.some(c => c.name === col)) {
+        this.db.exec(`ALTER TABLE approvals ADD COLUMN ${col} TEXT`);
+      }
     }
     // Older versions indexed PDF text that a reader cannot see. Remove those rows; the next index run adds clean ones.
     // Read first: each CLI process opens this database, and an unneeded write here would make them contend for its lock.
@@ -913,6 +929,22 @@ export class StateDb {
     };
   }
 
+  /** Returns the before/after texts of a decided file proposal, or `null` while it has no decision. */
+  getApprovalEvidence(id: string): ApprovalEvidence | null {
+    const approval = this.getApproval(id);
+    if (!approval || (approval.status !== 'approved' && approval.status !== 'rejected')) return null;
+    const row = this.db.query(`SELECT original_content, base_content FROM approvals WHERE id = ?`).get(id) as {
+      original_content: string | null;
+      base_content: string | null;
+    };
+    return {
+      approval,
+      baseContent: row.base_content,
+      proposedContent: row.original_content ?? approval.proposedContent ?? null,
+      finalContent: approval.status === 'approved' ? (approval.proposedContent ?? null) : null,
+    };
+  }
+
   listApprovals(status?: ApprovalStatus): ApprovalRequest[] {
     const rows = (status
       ? this.db.query(`SELECT id FROM approvals WHERE status = ? ORDER BY created_at DESC`).all(status)
@@ -944,10 +976,22 @@ export class StateDb {
       }
     }
 
+    // Keep the file text from before the decision, so the lawyer's correction can be read later.
+    const readBase = (targetPath: string | undefined): string | null => {
+      if (!workspace || !targetPath) return null;
+      try {
+        return workspace.exists(targetPath) ? workspace.readText(targetPath) : null;
+      } catch {
+        return null;
+      }
+    };
+
     if (decision === 'reject') {
       const claimed = this.db
-        .query(`UPDATE approvals SET status = 'rejected', decided_at = ? WHERE id = ? AND status = 'pending'`)
-        .run(now, id);
+        .query(
+          `UPDATE approvals SET status = 'rejected', decided_at = ?, base_content = ? WHERE id = ? AND status = 'pending'`,
+        )
+        .run(now, readBase(this.getApproval(id)?.targetPath), id);
       if (Number(claimed.changes) === 0) {
         const cur = this.getApproval(id);
         if (!cur) throw new Error(`unknown approval: ${id}`);
@@ -973,13 +1017,16 @@ export class StateDb {
         this.db.query(`UPDATE approvals SET status = 'pending' WHERE id = ?`).run(id);
         throw new Error('workspace is required to apply file approval');
       }
+      const baseContent = readBase(existing.targetPath);
       try {
         const version = workspace.writeText(existing.targetPath, finalContent, {
           expectedVersion: existing.expectedVersion ?? null,
         });
         this.db
-          .query(`UPDATE approvals SET status = 'approved', proposed_content = ?, decided_at = ? WHERE id = ?`)
-          .run(finalContent, now, id);
+          .query(
+            `UPDATE approvals SET status = 'approved', proposed_content = ?, original_content = ?, base_content = ?, decided_at = ? WHERE id = ?`,
+          )
+          .run(finalContent, existing.proposedContent ?? null, baseContent, now, id);
         return { approval: this.getApproval(id)!, version };
       } catch (err) {
         if (err instanceof WorkspaceConflictError) {

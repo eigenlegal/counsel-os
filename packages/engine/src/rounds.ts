@@ -597,8 +597,11 @@ export function analyzeSentDocDelta(opts: {
   aiDraftPath?: string;
   basePath?: string | null;
   workspaceLocality?: MatterLocality;
+  /** Longest paragraph text in each override. The default fits the review UI. */
+  maxOverrideChars?: number;
 }): SentDocLearningReport {
   const { workspace, db } = opts;
+  const maxChars = opts.maxOverrideChars ?? 320;
   const wsLocality = opts.workspaceLocality ?? 'standard';
 
   const finalNorm = workspace.resolveSafe(opts.lawyerFinalPath).normalized;
@@ -684,8 +687,8 @@ export function analyzeSentDocDelta(opts: {
       overrides.push({
         classification: revertedToBase ? 'REVERTED' : 'MODIFIED',
         section: finP.section_context || aiP.section_context || `Paragraph ${i + 1}`,
-        aiProposed: aiText.slice(0, 320),
-        lawyerFinal: finText.slice(0, 320),
+        aiProposed: aiText.slice(0, maxChars),
+        lawyerFinal: finText.slice(0, maxChars),
         detail: revertedToBase
           ? 'Lawyer kept original wording instead of AI edit'
           : 'Lawyer revised AI proposed language',
@@ -695,14 +698,14 @@ export function analyzeSentDocDelta(opts: {
         classification: 'NEW',
         section: finP.section_context || `Paragraph ${i + 1}`,
         aiProposed: '',
-        lawyerFinal: finText.slice(0, 320),
+        lawyerFinal: finText.slice(0, maxChars),
         detail: 'Lawyer added a new paragraph',
       });
     } else if (aiP && !finP) {
       overrides.push({
         classification: 'DELETED',
         section: aiP.section_context || `Paragraph ${i + 1}`,
-        aiProposed: aiText.slice(0, 320),
+        aiProposed: aiText.slice(0, maxChars),
         lawyerFinal: '',
         detail: 'Lawyer removed an AI-drafted paragraph',
       });

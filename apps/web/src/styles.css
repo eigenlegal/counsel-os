@@ -1641,6 +1641,40 @@ body,
   margin: 0;
   cursor: pointer;
 }
+.eval-setting,
+.eval-filters,
+.eval-add-model {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+}
+.eval-setting {
+  flex-wrap: nowrap;
+  gap: 10px;
+}
+.eval-extra-target {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 4px 6px 4px 12px;
+  border: 1px solid var(--forest);
+  border-radius: var(--radius-sm);
+  background: var(--forest-soft);
+  font-size: 13px;
+  font-weight: 600;
+}
+.eval-model-input {
+  flex: 1 1 200px;
+  max-width: 320px;
+  padding: 6px 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+  color: inherit;
+  font: inherit;
+}
 .eval-progress-track {
   height: 7px;
   border-radius: 999px;

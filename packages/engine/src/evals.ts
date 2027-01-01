@@ -3,7 +3,10 @@ import { z } from 'zod';
 import {
   EvalCase,
   EvalRunReport,
+  EvalSettings,
   EvalSuite,
+  evalTargetKey,
+  isUsageEvalSource,
   type EvalCaseRunResult,
   type EvalCheck,
   type EvalCheckOutcome,
@@ -17,6 +20,7 @@ import {
   parseFrontmatter,
   sha256Text,
   stricterLocality,
+  WorkspaceConflictError,
   type StateDb,
   type WorkspaceStore,
 } from '@counsel-os/storage';
@@ -26,10 +30,12 @@ import {
   resolveMatterPolicyLive,
   resolvePracticePathLocality,
 } from './locality';
+import { selectUsageCases, synthesizeUsageEvalCases, type UsageKernelSource } from './usage-evals';
 
 export const EVAL_SUITE_PATH = 'evals/suite.json';
 export const EVAL_SUITE_BACKUP_PATH = 'evals/suite.json.bak';
 export const EVAL_LAST_RUN_PATH = 'evals/last-run.json';
+export const EVAL_SETTINGS_PATH = 'evals/settings.json';
 
 const MAX_RESPONSE_CHARS = 12_000;
 const MIN_EVALUABLE_RESPONSE_CHARS = 25;
@@ -78,7 +84,7 @@ function escapeRegExp(s: string): string {
   return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
-function termMatches(text: string, rawTerm: string): { matched: boolean; invalid?: boolean } {
+export function termMatches(text: string, rawTerm: string): { matched: boolean; invalid?: boolean } {
   if (rawTerm.startsWith('re:')) {
     try {
       const re = new RegExp(rawTerm.slice(3), 'i');
@@ -964,6 +970,12 @@ export interface GenerateEvalSuiteOptions {
   db?: StateDb;
   workspaceLocality?: MatterLocality;
   includeCounterparties?: boolean;
+  /** Disengagement Ledger for cases from human edits and rejections. Without it, only runs and slips are read. */
+  kernel?: UsageKernelSource;
+  /** Adds new cases from the user's work. Default: the vault's auto-capture setting. Saved cases always stay. */
+  includeUsage?: boolean;
+  /** Brings back the cases that the user deleted. */
+  restoreDeleted?: boolean;
   /** Optional model driver to synthesize 2 extra domain-specific cases from Your Practice. */
   generatorDriver?: ProviderDriver;
   signal?: AbortSignal;
@@ -984,11 +996,6 @@ export async function generateEvalSuite(
     : '';
   const practiceHash = practiceText.trim() ? sha256Text(practiceText) : null;
 
-  // Preserve custom user cases & disabled states from existing valid suite (M3)
-  const existing = loadEvalSuite(opts.workspace).suite;
-  const disabledIds = new Set((existing?.cases ?? []).filter(c => !c.enabled).map(c => c.id));
-  const customCases = (existing?.cases ?? []).filter(c => c.source === 'custom');
-
   const builtin = buildBuiltinEvalCases(wsLocality);
   const fromPractice = synthesizePracticeEvalCases(practiceText, practiceLocality);
   const fromCounterparties =
@@ -1008,20 +1015,178 @@ export async function generateEvalSuite(
     }
   }
 
-  const combined = [...builtin, ...fromPractice, ...fromCounterparties, ...modelGenerated, ...customCases].map(c => ({
-    ...c,
-    enabled: !disabledIds.has(c.id),
-  }));
+  const freshUsage =
+    (opts.includeUsage ?? loadEvalSettings(opts.workspace).autoCapture) && opts.db
+      ? synthesizeUsageEvalCases(opts.workspace, opts.db, opts.kernel ?? null, { workspaceLocality: wsLocality }).cases
+      : [];
 
-  const suite: EvalSuite = {
-    version: 1,
-    generatedAt: new Date().toISOString(),
-    practiceHash,
-    cases: combined,
-  };
-
-  opts.workspace.writeText(EVAL_SUITE_PATH, JSON.stringify(suite, null, 2));
+  // Read the saved suite only now: a capture can add cases while the model call above runs.
+  const suite = mutateEvalSuite(opts.workspace, existing => {
+    const saved = existing?.cases ?? [];
+    const dismissedIds = opts.restoreDeleted ? [] : (existing?.dismissedIds ?? []);
+    const dismissed = new Set(dismissedIds);
+    // Preserve custom user cases & disabled states from existing valid suite (M3)
+    const disabledIds = new Set(saved.filter(c => !c.enabled).map(c => c.id));
+    const generated = [...builtin, ...fromPractice, ...fromCounterparties, ...modelGenerated]
+      .filter(c => !dismissed.has(c.id))
+      .map(c => ({ ...c, enabled: !disabledIds.has(c.id) }));
+    const custom = saved.filter(c => c.source === 'custom');
+    const usage = mergeUsageCases(saved, freshUsage, dismissed);
+    return {
+      version: 1,
+      generatedAt: new Date().toISOString(),
+      practiceHash,
+      cases: [...generated, ...usage.cases, ...custom],
+      ...(dismissedIds.length > 0 ? { dismissedIds } : {}),
+    };
+  })!;
   return { ...suite, modelCasesAdded: modelGenerated.length };
+}
+
+/**
+ * Applies `change` to the suite on disk. A different process can write the same file, so the write is
+ * tied to the version that was read, and `change` runs again after a conflict. Return `null` to leave
+ * the file as it is.
+ */
+export function mutateEvalSuite(
+  workspace: WorkspaceStore,
+  change: (current: EvalSuite | null) => EvalSuite | null,
+): EvalSuite | null {
+  for (let attempt = 1; ; attempt++) {
+    const version = workspace.version(EVAL_SUITE_PATH);
+    const next = change(loadEvalSuite(workspace).suite);
+    if (!next) return null;
+    try {
+      workspace.writeText(EVAL_SUITE_PATH, JSON.stringify(next, null, 2), { expectedVersion: version });
+      return next;
+    } catch (err) {
+      if (!(err instanceof WorkspaceConflictError) || attempt >= 4) throw err;
+    }
+  }
+}
+
+/**
+ * Merges new usage cases into the saved ones. A saved case wins over a new case with the same origin, so
+ * user edits and disabled flags stay. Its locality can only become stricter.
+ */
+function mergeUsageCases(
+  saved: EvalCase[],
+  fresh: EvalCase[],
+  dismissed: ReadonlySet<string>,
+): { cases: EvalCase[]; added: number } {
+  const freshByOrigin = new Map(fresh.map(c => [c.originId, c]));
+  const savedUsage = saved
+    .filter(c => isUsageEvalSource(c.source))
+    .map(c => {
+      const match = c.originId ? freshByOrigin.get(c.originId) : undefined;
+      return match ? { ...c, locality: stricterLocality(c.locality, match.locality) } : c;
+    });
+  const known = new Set(saved.flatMap(c => (c.originId ? [c.id, c.originId] : [c.id])));
+  const additions = fresh.filter(
+    c => !known.has(c.id) && !known.has(c.originId!) && !dismissed.has(c.id) && !dismissed.has(c.originId!),
+  );
+  const cases = selectUsageCases([...savedUsage, ...additions]);
+  const addedIds = new Set(additions.map(c => c.id));
+  return { cases, added: cases.filter(c => addedIds.has(c.id)).length };
+}
+
+export interface SyncUsageEvalsOptions {
+  workspace: WorkspaceStore;
+  db: StateDb;
+  kernel?: UsageKernelSource | null;
+  workspaceLocality?: MatterLocality;
+  /** Reads only these judgments and runs. Without it, the sync reads all recent usage. */
+  only?: { judgmentIds?: string[]; runIds?: string[] };
+}
+
+export interface SyncUsageEvalsResult {
+  suite: EvalSuite;
+  added: number;
+  /** Edits and rejections whose before/after text is not available, so no honest check can be made. */
+  skippedNoEvidence: number;
+  changed: boolean;
+}
+
+/**
+ * Adds cases from the user's own work to `evals/suite.json`. It makes no model call, and a second sync
+ * with no new work does not change the file.
+ */
+export async function syncUsageEvals(opts: SyncUsageEvalsOptions): Promise<SyncUsageEvalsResult> {
+  const wsLocality = opts.workspaceLocality ?? 'standard';
+  if (!loadEvalSuite(opts.workspace).suite) {
+    // A suite file that cannot be parsed can be a hand edit in progress. Only an explicit refresh replaces it.
+    if (opts.workspace.exists(EVAL_SUITE_PATH)) {
+      throw new Error(`${EVAL_SUITE_PATH} is not valid. Refresh the benchmark suite to rebuild it.`);
+    }
+    await generateEvalSuite({
+      workspace: opts.workspace,
+      db: opts.db,
+      workspaceLocality: wsLocality,
+      includeUsage: false,
+    });
+  }
+  const fresh = synthesizeUsageEvalCases(opts.workspace, opts.db, opts.kernel ?? null, {
+    workspaceLocality: wsLocality,
+    ...(opts.only ? { only: opts.only } : {}),
+  });
+  let added = 0;
+  let current: EvalSuite | null = null;
+  const written = mutateEvalSuite(opts.workspace, existing => {
+    if (!existing) throw new Error(`${EVAL_SUITE_PATH} is not valid. Refresh the benchmark suite to rebuild it.`);
+    current = existing;
+    const merged = mergeUsageCases(existing.cases, fresh.cases, new Set(existing.dismissedIds ?? []));
+    added = merged.added;
+    const custom = existing.cases.filter(c => c.source === 'custom');
+    const generated = existing.cases.filter(c => c.source !== 'custom' && !isUsageEvalSource(c.source));
+    const next: EvalSuite = { ...existing, cases: [...generated, ...merged.cases, ...custom] };
+    return JSON.stringify(next) === JSON.stringify(existing) ? null : next;
+  });
+  return {
+    suite: (written ?? current)!,
+    added,
+    skippedNoEvidence: fresh.skippedNoEvidence,
+    changed: written !== null,
+  };
+}
+
+/** Turns one saved case on or off. Returns `null` when the suite or the case does not exist. */
+export function setEvalCaseEnabled(workspace: WorkspaceStore, caseId: string, enabled: boolean): EvalSuite | null {
+  return mutateEvalSuite(workspace, suite =>
+    suite?.cases.some(c => c.id === caseId)
+      ? { ...suite, cases: suite.cases.map(c => (c.id === caseId ? { ...c, enabled } : c)) }
+      : null,
+  );
+}
+
+/** Deletes one case and remembers its id and origin, so a refresh or sync does not add it again. */
+export function deleteEvalCase(workspace: WorkspaceStore, caseId: string): EvalSuite | null {
+  return mutateEvalSuite(workspace, suite => {
+    const target = suite?.cases.find(c => c.id === caseId);
+    if (!suite || !target) return null;
+    return {
+      ...suite,
+      cases: suite.cases.filter(c => c.id !== caseId),
+      dismissedIds: [
+        ...new Set([...(suite.dismissedIds ?? []), target.id, ...(target.originId ? [target.originId] : [])]),
+      ],
+    };
+  });
+}
+
+/** Reads the vault's benchmark settings. An unreadable file turns auto-capture off, because the choice is unknown. */
+export function loadEvalSettings(workspace: WorkspaceStore): EvalSettings {
+  if (!workspace.exists(EVAL_SETTINGS_PATH)) return EvalSettings.parse({});
+  try {
+    return EvalSettings.parse(JSON.parse(workspace.readText(EVAL_SETTINGS_PATH)));
+  } catch {
+    return { version: 1, autoCapture: false };
+  }
+}
+
+export function saveEvalSettings(workspace: WorkspaceStore, patch: { autoCapture: boolean }): EvalSettings {
+  const next: EvalSettings = { version: 1, autoCapture: patch.autoCapture };
+  workspace.writeText(EVAL_SETTINGS_PATH, JSON.stringify(next, null, 2));
+  return next;
 }
 
 /**
@@ -1070,8 +1235,47 @@ export function loadLastEvalRun(workspace: WorkspaceStore): EvalRunReport | null
   }
 }
 
+/** One resolved model in a benchmark. Two targets can share a provider and differ only in `modelId`. */
+export interface EvalTarget {
+  driver: ProviderDriver;
+  /** Connection that the user selected. Default: the driver id. */
+  providerId?: string;
+  modelId?: string;
+}
+
+interface ResolvedEvalTarget {
+  driver: ProviderDriver;
+  providerId: string;
+  modelId?: string;
+  targetKey: string;
+}
+
+function resolveEvalTargets(drivers: readonly ProviderDriver[], targets: readonly EvalTarget[]): ResolvedEvalTarget[] {
+  const byKey = new Map<string, ResolvedEvalTarget>();
+  for (const t of [...drivers.map((driver): EvalTarget => ({ driver })), ...targets]) {
+    const providerId = t.providerId ?? t.driver.id;
+    // A provider id is `<vendor>/<model>`, so it also names the model.
+    const slash = providerId.indexOf('/');
+    const modelId = t.modelId ?? (slash > 0 ? providerId.slice(slash + 1) : undefined);
+    const targetKey = evalTargetKey({ providerId, ...(modelId ? { modelId } : {}) });
+    // Deduplicate by target, not by provider (M4)
+    if (!byKey.has(targetKey)) {
+      byKey.set(targetKey, { driver: t.driver, providerId, ...(modelId ? { modelId } : {}), targetKey });
+    }
+  }
+  return [...byKey.values()];
+}
+
+/** Mean score with failed cases as 0 (H5), or `null` when nothing was attempted. */
+function meanScoreOf(rows: EvalCaseRunResult[]): number | null {
+  const attempted = rows.filter(r => r.status === 'failed' || (r.status === 'completed' && r.score !== null));
+  if (attempted.length === 0) return null;
+  const sum = attempted.reduce((s, r) => s + (r.status === 'completed' ? (r.score ?? 0) : 0), 0);
+  return Math.round((sum / attempted.length) * 10_000) / 10_000;
+}
+
 /**
- * Summarizes per-provider benchmark performance.
+ * Summarizes per-model benchmark performance.
  * Failed cases count as 0 in the score denominator so flaky providers cannot
  * appear as "100% Top Score" (H5). Privacy-skipped and cancelled cases are
  * excluded from the denominator and reported transparently.
@@ -1079,17 +1283,13 @@ export function loadLastEvalRun(workspace: WorkspaceStore): EvalRunReport | null
 export function summarizeEvalResults(
   drivers: ProviderDriver[],
   results: EvalCaseRunResult[],
+  targets: EvalTarget[] = [],
 ): EvalProviderSummary[] {
-  return drivers.map(driver => {
-    const rows = results.filter(r => r.providerId === driver.id);
+  return resolveEvalTargets(drivers, targets).map(({ driver, providerId, modelId, targetKey }) => {
+    const rows = results.filter(r => (r.targetKey ?? r.providerId) === targetKey);
     const completed = rows.filter(r => r.status === 'completed' && r.score !== null);
     const skippedPrivacy = rows.filter(r => r.status === 'skipped_privacy');
     const failed = rows.filter(r => r.status === 'failed');
-
-    const scoredCount = completed.length + failed.length;
-    const scoreSum = completed.reduce((s, r) => s + (r.score ?? 0), 0);
-    const overallScore =
-      scoredCount > 0 ? Math.round((scoreSum / scoredCount) * 10_000) / 10_000 : null;
 
     const medianMs = median(completed.map(r => r.durationMs));
     const costs = completed.map(r => r.costUsd).filter((c): c is number => c !== null);
@@ -1113,9 +1313,13 @@ export function summarizeEvalResults(
     }
 
     return {
-      providerId: driver.id,
+      providerId,
+      ...(modelId ? { modelId } : {}),
+      targetKey,
       locality: driver.capabilities.locality,
-      overallScore,
+      overallScore: meanScoreOf(rows),
+      usageScore: meanScoreOf(rows.filter(r => isUsageEvalSource(r.source))),
+      disengagementScore: meanScoreOf(rows.filter(r => r.source === 'disengagement')),
       completedCases: completed.length,
       skippedPrivacyCases: skippedPrivacy.length,
       failedCases: failed.length,
@@ -1129,10 +1333,13 @@ export function summarizeEvalResults(
 export interface RunEvalSuiteOptions {
   runId?: string;
   suite: EvalSuite;
-  drivers: ProviderDriver[];
+  drivers?: ProviderDriver[];
+  /** Specific models to compare, in addition to `drivers`. */
+  targets?: EvalTarget[];
   workspace: WorkspaceStore;
   db: StateDb;
-  workspaceLocality?: MatterLocality;
+  /** Pass a function when the vault policy can change during the run. It is read before each dispatch. */
+  workspaceLocality?: MatterLocality | (() => MatterLocality);
   caseIds?: string[];
   perCaseTimeoutMs?: number;
   /** Whether to persist `evals/last-run.json`. Set false for `--fake` dry runs (M8). Default: true. */
@@ -1148,16 +1355,37 @@ export interface RunEvalSuiteOptions {
   }) => void;
 }
 
+/** Live locality of one source file. A file outside the known folders has no policy -> fail closed. */
+function resolveSourcePathLocality(
+  workspace: WorkspaceStore,
+  db: StateDb,
+  path: string,
+  wsLocality: MatterLocality,
+): MatterLocality {
+  try {
+    const { kind, matterId } = workspace.classifyPath(path);
+    if (kind === 'practice') return resolvePracticePathLocality(workspace, path, wsLocality);
+    if (kind === 'counterparty') return resolveCounterpartyLocality(workspace, db, path, wsLocality);
+    if (kind === 'matter' && matterId) return resolveMatterPolicyLive(db, workspace, matterId, wsLocality).locality;
+  } catch {
+    /* fail closed below */
+  }
+  return 'local_only';
+}
+
 /**
  * Resolves live locality for an EvalCase right before dispatch so a stale `suite.json`
  * can NEVER leak a newly-restricted counterparty dossier or Practice doc to a cloud model (C1).
  */
-function resolveLiveCaseLocality(
+export function resolveLiveCaseLocality(
   evalCase: EvalCase,
   workspace: WorkspaceStore,
   db: StateDb,
   wsLocality: MatterLocality,
 ): MatterLocality {
+  // A usage case without a source matter cannot follow a later policy change -> fail closed.
+  const fromUsage = isUsageEvalSource(evalCase.source) || evalCase.originId !== undefined;
+  if (fromUsage && !evalCase.sourceMatterIds?.length) return 'local_only';
   let loc = stricterLocality(evalCase.locality, wsLocality);
   if (evalCase.source === 'counterparty') {
     if (evalCase.sourcePath) {
@@ -1177,6 +1405,9 @@ function resolveLiveCaseLocality(
       const live = resolveMatterPolicyLive(db, workspace, mid, wsLocality);
       loc = stricterLocality(loc, live.locality);
     }
+    for (const path of evalCase.sourcePaths ?? []) {
+      loc = stricterLocality(loc, resolveSourcePathLocality(workspace, db, path, wsLocality));
+    }
   } else if (evalCase.source === 'custom' && evalCase.id.startsWith('learned-')) {
     // Legacy learned case without sourceMatterIds -> fail closed to local_only (C3)
     return 'local_only';
@@ -1192,31 +1423,24 @@ function resolveLiveCaseLocality(
 export async function runEvalSuite(opts: RunEvalSuiteOptions): Promise<EvalRunReport> {
   const runId = opts.runId ?? randomUUID();
   const startedAt = new Date().toISOString();
-  const wsLocality: MatterLocality = opts.workspaceLocality ?? 'standard';
-  const practiceLocality = resolvePracticeLocality(opts.workspace, wsLocality);
+  const liveWorkspaceLocality = (): MatterLocality =>
+    typeof opts.workspaceLocality === 'function' ? opts.workspaceLocality() : (opts.workspaceLocality ?? 'standard');
   const selectedIds = opts.caseIds && opts.caseIds.length > 0 ? new Set(opts.caseIds) : null;
   const activeCases = opts.suite.cases.filter(c => c.enabled && (!selectedIds || selectedIds.has(c.id)));
 
-  // Deduplicate drivers by ID (M4)
-  const uniqueDrivers: ProviderDriver[] = [];
-  const seenDriverIds = new Set<string>();
-  for (const d of opts.drivers) {
-    if (!seenDriverIds.has(d.id)) {
-      seenDriverIds.add(d.id);
-      uniqueDrivers.push(d);
-    }
-  }
-
-  const totalSteps = activeCases.length * uniqueDrivers.length;
+  const targets = resolveEvalTargets(opts.drivers ?? [], opts.targets ?? []);
+  const totalSteps = activeCases.length * targets.length;
   const perCaseTimeoutMs = opts.perCaseTimeoutMs ?? 60_000;
 
-  const practiceText = opts.workspace.exists('practice/practice.md')
-    ? opts.workspace.readText('practice/practice.md')
-    : '';
-
   const buildSystemPrompt = (driver: ProviderDriver): string => {
-    // Only include Your Practice in the system prompt if this provider is permitted by practiceLocality (C1)
-    const allowPractice = practiceText.trim() !== '' && isProviderAllowedByLocality(driver, practiceLocality);
+    // Only include Your Practice if this provider is permitted by its live locality (C1). Read both on each
+    // call: the lawyer can mark Your Practice as Local Only while a benchmark runs.
+    const practiceLocality = resolvePracticeLocality(opts.workspace, liveWorkspaceLocality());
+    const practiceText =
+      isProviderAllowedByLocality(driver, practiceLocality) && opts.workspace.exists('practice/practice.md')
+        ? opts.workspace.readText('practice/practice.md')
+        : '';
+    const allowPractice = practiceText.trim() !== '';
     return [
       'You are Counsel OS, a rigorous legal AI assistant helping a lawyer evaluate, redline, research, and draft contracts.',
       'Follow the lawyer\'s Your Practice standards strictly whenever provided. Cite exact section numbers, give clear risk ratings, and never fabricate legal citations or facts not in the provided text.',
@@ -1227,8 +1451,14 @@ export async function runEvalSuite(opts: RunEvalSuiteOptions): Promise<EvalRunRe
   const results: EvalCaseRunResult[] = [];
   let completedSteps = 0;
 
-  const runSingleCase = async (driver: ProviderDriver, evalCase: EvalCase): Promise<EvalCaseRunResult> => {
-    const effectiveLocality = resolveLiveCaseLocality(evalCase, opts.workspace, opts.db, wsLocality);
+  const runSingleCase = async (target: ResolvedEvalTarget, evalCase: EvalCase): Promise<EvalCaseRunResult> => {
+    const { driver } = target;
+    const effectiveLocality = resolveLiveCaseLocality(evalCase, opts.workspace, opts.db, liveWorkspaceLocality());
+    const targetFields = {
+      providerId: target.providerId,
+      ...(target.modelId ? { modelId: target.modelId } : {}),
+      targetKey: target.targetKey,
+    };
 
     // STRICT PRIVACY GATE: never send a local_only or enterprise_only case to a disallowed provider (C1).
     if (!isProviderAllowedByLocality(driver, effectiveLocality)) {
@@ -1238,7 +1468,7 @@ export async function runEvalSuite(opts: RunEvalSuiteOptions): Promise<EvalRunRe
         task: evalCase.task,
         source: evalCase.source,
         locality: effectiveLocality,
-        providerId: driver.id,
+        ...targetFields,
         status: 'skipped_privacy',
         score: null,
         durationMs: 0,
@@ -1258,7 +1488,7 @@ export async function runEvalSuite(opts: RunEvalSuiteOptions): Promise<EvalRunRe
         task: evalCase.task,
         source: evalCase.source,
         locality: effectiveLocality,
-        providerId: driver.id,
+        ...targetFields,
         status: 'cancelled',
         score: null,
         durationMs: 0,
@@ -1345,7 +1575,7 @@ export async function runEvalSuite(opts: RunEvalSuiteOptions): Promise<EvalRunRe
         task: evalCase.task,
         source: evalCase.source,
         locality: effectiveLocality,
-        providerId: driver.id,
+        ...targetFields,
         status: 'completed',
         score,
         durationMs,
@@ -1369,7 +1599,7 @@ export async function runEvalSuite(opts: RunEvalSuiteOptions): Promise<EvalRunRe
         task: evalCase.task,
         source: evalCase.source,
         locality: effectiveLocality,
-        providerId: driver.id,
+        ...targetFields,
         status: isCancelled ? 'cancelled' : 'failed',
         score: null,
         durationMs,
@@ -1392,13 +1622,13 @@ export async function runEvalSuite(opts: RunEvalSuiteOptions): Promise<EvalRunRe
 
   for (const evalCase of activeCases) {
     if (opts.signal?.aborted) break;
-    const chunks: ProviderDriver[][] = [];
-    for (let i = 0; i < uniqueDrivers.length; i += 2) {
-      chunks.push(uniqueDrivers.slice(i, i + 2));
+    const chunks: ResolvedEvalTarget[][] = [];
+    for (let i = 0; i < targets.length; i += 2) {
+      chunks.push(targets.slice(i, i + 2));
     }
     for (const chunk of chunks) {
       if (opts.signal?.aborted) break;
-      const settled = await Promise.all(chunk.map(driver => runSingleCase(driver, evalCase)));
+      const settled = await Promise.all(chunk.map(target => runSingleCase(target, evalCase)));
       for (const res of settled) {
         results.push(res);
         completedSteps += 1;
@@ -1409,14 +1639,14 @@ export async function runEvalSuite(opts: RunEvalSuiteOptions): Promise<EvalRunRe
 
   const finishedAt = new Date().toISOString();
   const status: EvalRunReport['status'] = opts.signal?.aborted ? 'cancelled' : 'completed';
-  const summaries = summarizeEvalResults(uniqueDrivers, results);
+  const summaries = summarizeEvalResults([], results, targets);
   const report: EvalRunReport = {
     runId,
     startedAt,
     finishedAt,
     status,
     suiteGeneratedAt: opts.suite.generatedAt,
-    providerIds: uniqueDrivers.map(d => d.id),
+    providerIds: [...new Set(targets.map(t => t.providerId))],
     totalSteps,
     completedSteps,
     summaries,
