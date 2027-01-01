@@ -44,6 +44,7 @@ import {
   type ProviderRouter,
 } from '@counsel-os/providers';
 import {
+  clipText,
   ProviderSemanticExtractor,
   type SemanticExtractor,
 } from './semantic-extractor';
@@ -444,6 +445,18 @@ function canonicalJson(value: unknown): string {
     .filter(k => obj[k] !== undefined)
     .sort();
   return `{${keys.map(k => `${JSON.stringify(k)}:${canonicalJson(obj[k])}`).join(',')}}`;
+}
+
+const MAX_FINDING_TITLE_CHARS = 240;
+const MAX_FINDING_SUMMARY_CHARS = 2000;
+const CONFIRM_DATE_RE = /confirm\s+this\s+date/i;
+
+/** Clips `text`, but never loses the "confirm this date" guidance of an unconfirmed Clock. */
+function clipKeepingDateGuidance(text: string, max: number): string {
+  const clipped = clipText(text, max);
+  if (!CONFIRM_DATE_RE.test(text) || CONFIRM_DATE_RE.test(clipped)) return clipped;
+  const guidance = ' Clock dates come from document text — confirm this date before relying on it.';
+  return `${clipText(text, max - guidance.length)}${guidance}`;
 }
 
 function splitTextIntoChunks(
@@ -3156,7 +3169,17 @@ export class ProcessRunner {
         inputs: run.inputs,
         now: this.clockNow(),
       });
-      const check: VerifierCheckOutput = VerifierCheckOutputSchema.parse(rawCheck);
+      // Titles and summaries can include model text of any length. Bound them: a long finding must
+      // not stop the run. The structured detail stays complete in `evidence`.
+      const check: VerifierCheckOutput = VerifierCheckOutputSchema.parse({
+        ...rawCheck,
+        ...(typeof rawCheck.title === 'string'
+          ? { title: clipText(rawCheck.title, MAX_FINDING_TITLE_CHARS) }
+          : {}),
+        ...(typeof rawCheck.summary === 'string'
+          ? { summary: clipText(rawCheck.summary, MAX_FINDING_SUMMARY_CHARS) }
+          : {}),
+      });
 
       // Map LawPack-local norm IDs to this matter's scoped kernel norm IDs when applicable.
       const resolvedNormIds = check.normIds.map(id => (knownNormIds.has(id) ? id : (normAliases[id] ?? id)));
@@ -3209,7 +3232,7 @@ export class ProcessRunner {
           ...(finalEvidence ?? {}),
           unconfirmedClocks: citedUnconfirmedClocks,
         };
-        if (!/confirm\s+this\s+date/i.test(finalSummary)) {
+        if (!CONFIRM_DATE_RE.test(finalSummary)) {
           const datesList = citedUnconfirmedClocks.map(c => c.deadline).join(', ');
           const suffix =
             citedUnconfirmedClocks.length === 1
@@ -3226,7 +3249,7 @@ export class ProcessRunner {
         matterId: run.matterId,
         relation,
         subjectActorId: actor.id,
-        summary: `${check.title}: ${finalSummary}`.slice(0, 1000),
+        summary: clipKeepingDateGuidance(`${check.title}: ${finalSummary}`, 1000),
         factIds: check.factIds,
         normIds: resolvedNormIds,
         status: check.status === 'pass' ? 'satisfied' : check.status === 'fail' ? 'breached' : 'active',
@@ -3731,7 +3754,7 @@ export class ProcessRunner {
       verifier: o.verifierId,
       passed: o.passed,
       severity: o.status === 'fail' ? 'error' : o.status === 'warn' ? 'warning' : 'info',
-      message: `${o.title}: ${o.summary}`.slice(0, 600),
+      message: clipKeepingDateGuidance(`${o.title}: ${o.summary}`, 600),
     }));
   }
 

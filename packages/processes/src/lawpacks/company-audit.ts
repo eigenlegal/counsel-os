@@ -5,10 +5,15 @@ import type { LawPack } from '../lawpack';
 import {
   ExtractedNoticeWindowSchema,
   SemanticCitationSchema,
-  verifyCitationGrounding,
   type SemanticCitation,
   type SemanticDocumentInput,
 } from '../semantic-extractor';
+import {
+  GroundingLedger,
+  groundingReviewNote,
+  issuesForDomain,
+  quoteStatesHours,
+} from './grounding';
 import {
   addDaysIso,
   collectSemanticDocuments,
@@ -19,8 +24,10 @@ import {
   parseDateToIso,
   resolveExtractedNoticeWindows,
   safeSlug,
+  semanticAnalysisMissing,
   semanticAnalysisNotRunOutput,
   textDerivedClockMeta,
+  toSemanticEnvelope,
   type StoredSemanticEnvelope,
 } from './shared';
 
@@ -101,7 +108,15 @@ export const CompanyAuditExtractionSchema = z.object({
           hasChangeOfControlTrap: z.boolean().default(false),
           hasAutoRenewal: z.boolean().default(false),
           hasFixedTermOrNoAutoRenew: z.boolean().default(false),
-          expirationRawDates: z.array(z.string().trim().min(1).max(80)).default([]),
+          /** Each date has its own citation, and the quote must state the date. */
+          expirationDates: z
+            .array(
+              z.object({
+                rawDateText: z.string().trim().min(1).max(80),
+                citation: SemanticCitationSchema,
+              }),
+            )
+            .default([]),
           noticeWindows: z.array(ExtractedNoticeWindowSchema).default([]),
           unparsedRenewalNoticeClause: z.boolean().default(false),
           riskCitations: z.array(SemanticCitationSchema).default([]),
@@ -139,10 +154,11 @@ const COMPANY_AUDIT_INSTRUCTIONS = [
   '3. Commercial Contracts: Classify ONLY true commercial agreements (MSA, SOW, NDA, vendor/customer/SaaS/license agreements — exclude PIIAs, charters, bylaws, board minutes, cap tables, standalone DPAs). Distinguish real uncapped/unlimited liability from negated protective clauses ("in no event shall either party have unlimited liability"). Extract MFN/exclusivity, change-of-control consent/termination traps, liability caps, auto-renewal status, expiration dates, and notice windows (distinguishing renewal_opt_out from other notices like breach cure or fee increases).',
   '4. Privacy & DPA: Determine executed DPA status, subprocessor disclosure/notice schedule, contractual vs aspirational security incident notification window in hours, and whether permissive AI model training on customer/personal data is allowed (distinguishing explicit prohibitions).',
   'Every positive claim, date, notice window, and risk MUST carry a verbatim `citation` copied from the provided documents.',
+  'The quote of each date or number MUST contain that date or number. Give each contract expiration date its own citation from that contract.',
 ].join('\n');
 
 const COMPANY_AUDIT_SCHEMA_DESC =
-  '{ governance: { charter, bylaws, boardConsents: { status, hasUnsignedConsent, citation }, capTable: { status, lastUpdatedRawDate?, isExplicitlyStale, citation }, filingStatus: { isDelinquent, citation }, missingSignedCopies[], filingDeadlines[] }, ipChain: { piiaStatus, presentTenseGrant, partialCoverageDetails[], missingSignatories[], priorInventionConflicts[], citations[] }, commercialContracts: { contracts: [{ factId, sourceUri, hasLiabilityCap, hasUncappedLiability, hasMfnOrExclusivity, hasChangeOfControlTrap, hasAutoRenewal, hasFixedTermOrNoAutoRenew, expirationRawDates[], noticeWindows[], unparsedRenewalNoticeClause, riskCitations[], termCitation?, liabilityCitation? }] }, privacyDpa: { dpa, subprocessorDisclosure, breachNotice: { status, hours, citation }, aiTrainingExposure: { permissiveTrainingOnCustomerData, citation } } }';
+  '{ governance: { charter, bylaws, boardConsents: { status, hasUnsignedConsent, citation }, capTable: { status, lastUpdatedRawDate?, isExplicitlyStale, citation }, filingStatus: { isDelinquent, citation }, missingSignedCopies[], filingDeadlines[] }, ipChain: { piiaStatus, presentTenseGrant, partialCoverageDetails[], missingSignatories[], priorInventionConflicts[], citations[] }, commercialContracts: { contracts: [{ factId, sourceUri, hasLiabilityCap, hasUncappedLiability, hasMfnOrExclusivity, hasChangeOfControlTrap, hasAutoRenewal, hasFixedTermOrNoAutoRenew, expirationDates: [{ rawDateText, citation }], noticeWindows[], unparsedRenewalNoticeClause, riskCitations[], termCitation?, liabilityCitation? }] }, privacyDpa: { dpa, subprocessorDisclosure, breachNotice: { status, hours, citation }, aiTrainingExposure: { permissiveTrainingOnCustomerData, citation } } }';
 
 /**
  * Deterministically validates verbatim quote grounding for every claim in `CompanyAuditExtraction`.
@@ -153,65 +169,32 @@ function groundCompanyAuditExtraction(
   raw: CompanyAuditExtraction,
   documents: readonly SemanticDocumentInput[],
 ): { grounded: CompanyAuditExtraction; issues: string[] } {
-  const issues: string[] = [];
-
-  const checkCitation = (label: string, citation: SemanticCitation | undefined): SemanticCitation | undefined => {
-    if (!citation) return undefined;
-    const res = verifyCitationGrounding(citation, documents);
-    if (!res.grounded || !res.matchedFactId || !res.matchedSourceUri) {
-      issues.push(`${label}: ${res.reason ?? 'ungrounded citation'}`);
-      return undefined;
-    }
-    return { ...citation, factId: res.matchedFactId, sourceUri: res.matchedSourceUri };
-  };
+  const ledger = new GroundingLedger(documents);
 
   const groundRecord = <T extends z.infer<typeof GroundedRecordAssessmentSchema>>(
     label: string,
     rec: T,
   ): T => {
-    const verified = checkCitation(label, rec.citation);
+    const verified = ledger.cite(label, rec.citation);
     if (rec.status === 'executed' && !verified) {
-      issues.push(`${label}: affirmative "executed" status downgraded to "mentioned_unconfirmed" (missing verbatim grounded citation).`);
+      ledger.reject(
+        label,
+        'affirmative "executed" status downgraded to "mentioned_unconfirmed" (missing verbatim grounded citation).',
+      );
       return { ...rec, status: 'mentioned_unconfirmed', citation: undefined };
     }
     return { ...rec, citation: verified };
   };
 
-  const groundIssueItems = (
-    label: string,
-    items: Array<z.infer<typeof GroundedIssueItemSchema>>,
-  ): Array<z.infer<typeof GroundedIssueItemSchema>> => {
-    const kept: Array<z.infer<typeof GroundedIssueItemSchema>> = [];
-    for (const item of items) {
-      const verified = checkCitation(label, item.citation);
-      if (verified) {
-        kept.push({ ...item, citation: verified });
-      }
-    }
-    return kept;
-  };
-
-  const groundedFilingDeadlines: CompanyAuditExtraction['governance']['filingDeadlines'] = [];
-  for (const dl of raw.governance.filingDeadlines) {
-    const verified = checkCitation('governance.filingDeadline', dl.citation);
-    if (verified) {
-      groundedFilingDeadlines.push({ ...dl, citation: verified });
-    }
-  }
-
-  const groundedIpCitations: SemanticCitation[] = [];
-  for (const c of raw.ipChain.citations) {
-    const verified = checkCitation('ipChain.citation', c);
-    if (verified) groundedIpCitations.push(verified);
-  }
+  const groundedIpCitations = ledger.citeAll('ipChain.citation', raw.ipChain.citations);
   let piiaStatus = raw.ipChain.piiaStatus;
   let presentTenseGrant = raw.ipChain.presentTenseGrant;
   if (piiaStatus === 'executed_complete' && groundedIpCitations.length === 0) {
-    issues.push('ipChain.piiaStatus: "executed_complete" downgraded to "mentioned_unconfirmed" (no grounded verbatim citation).');
+    ledger.reject('ipChain.piiaStatus', '"executed_complete" downgraded to "mentioned_unconfirmed" (no grounded verbatim citation).');
     piiaStatus = 'mentioned_unconfirmed';
   }
   if (presentTenseGrant === 'present_tense' && groundedIpCitations.length === 0) {
-    issues.push('ipChain.presentTenseGrant: "present_tense" downgraded to "not_stated" (no grounded verbatim citation).');
+    ledger.reject('ipChain.presentTenseGrant', '"present_tense" downgraded to "not_stated" (no grounded verbatim citation).');
     presentTenseGrant = 'not_stated';
   }
 
@@ -222,29 +205,15 @@ function groundCompanyAuditExtraction(
       docById.get(c.factId) ??
       documents.find(d => d.sourceUri.toLowerCase() === c.sourceUri.toLowerCase());
     if (!doc) {
-      issues.push(`commercialContracts: skipped contract referencing unknown factId="${c.factId}" / sourceUri="${c.sourceUri}".`);
+      ledger.reject('commercialContract', `skipped contract referencing unknown factId="${c.factId}" / sourceUri="${c.sourceUri}".`);
       continue;
     }
-    const verifiedRisks: SemanticCitation[] = [];
-    for (const rc of c.riskCitations) {
-      const v = checkCitation(`commercialContract(${doc.label}).risk`, rc);
-      if (v) verifiedRisks.push(v);
-    }
-    const verifiedTerm = checkCitation(`commercialContract(${doc.label}).term`, c.termCitation);
-    const verifiedLiability = checkCitation(`commercialContract(${doc.label}).liability`, c.liabilityCitation);
-    const verifiedNoticeWindows = c.noticeWindows
-      .map(nw => {
-        const v = checkCitation(`commercialContract(${doc.label}).noticeWindow`, nw.citation);
-        return v ? { ...nw, citation: v } : null;
-      })
-      .filter((x): x is NonNullable<typeof x> => x !== null);
-
-    // Only keep expiration dates when backed by a grounded termCitation (or grounded noticeWindow citation)
-    const groundedExpirationDates =
-      verifiedTerm || verifiedNoticeWindows.length > 0 ? c.expirationRawDates : [];
-    if (c.expirationRawDates.length > 0 && groundedExpirationDates.length === 0) {
-      issues.push(`commercialContract(${doc.label}): rejected ungrounded expiration date(s) without verbatim citation.`);
-    }
+    // A claim about this contract needs a quote from this contract.
+    const label = (field: string) => `commercialContract(${doc.label}).${field}`;
+    const own = { sourceUri: doc.sourceUri };
+    const verifiedTerm = ledger.cite(label('term'), c.termCitation, own);
+    const verifiedLiability = ledger.cite(label('liability'), c.liabilityCitation, own);
+    const notice = ledger.noticeWindows(label('noticeWindow'), c.noticeWindows, own);
 
     groundedContracts.push({
       ...c,
@@ -252,29 +221,28 @@ function groundCompanyAuditExtraction(
       sourceUri: doc.sourceUri,
       hasLiabilityCap: c.hasLiabilityCap && Boolean(verifiedLiability),
       hasFixedTermOrNoAutoRenew: c.hasFixedTermOrNoAutoRenew && Boolean(verifiedTerm),
-      expirationRawDates: groundedExpirationDates,
-      noticeWindows: verifiedNoticeWindows,
-      riskCitations: verifiedRisks,
+      expirationDates: ledger.datedItems(label('expirationDate'), c.expirationDates, own),
+      noticeWindows: notice.windows,
+      unparsedRenewalNoticeClause: c.unparsedRenewalNoticeClause || notice.unresolved,
+      riskCitations: ledger.citeAll(label('risk'), c.riskCitations, own),
       termCitation: verifiedTerm,
       liabilityCitation: verifiedLiability,
     });
   }
 
-  const verifiedBreachCitation = checkCitation('privacyDpa.breachNotice', raw.privacyDpa.breachNotice.citation);
+  const verifiedBreachCitation = ledger.cite('privacyDpa.breachNotice', raw.privacyDpa.breachNotice.citation);
   let breachStatus = raw.privacyDpa.breachNotice.status;
   if (breachStatus === 'contractual_commitment' && !verifiedBreachCitation) {
-    issues.push('privacyDpa.breachNotice: "contractual_commitment" downgraded to "aspirational_or_policy_only" (ungrounded citation).');
+    ledger.reject(
+      'privacyDpa.breachNotice',
+      '"contractual_commitment" downgraded to "aspirational_or_policy_only" (ungrounded citation).',
+    );
     breachStatus = 'aspirational_or_policy_only';
   }
 
-  const verifiedAiCitation = checkCitation(
-    'privacyDpa.aiTrainingExposure',
-    raw.privacyDpa.aiTrainingExposure.citation,
-  );
-  const verifiedFilingCitation = checkCitation(
-    'governance.filingStatus',
-    raw.governance.filingStatus.citation,
-  );
+  const aiExposure = raw.privacyDpa.aiTrainingExposure;
+  const verifiedAiCitation = ledger.cite('privacyDpa.aiTrainingExposure', aiExposure.citation);
+  const capTable = groundRecord('governance.capTable', raw.governance.capTable);
 
   return {
     grounded: {
@@ -282,29 +250,36 @@ function groundCompanyAuditExtraction(
         charter: groundRecord('governance.charter', raw.governance.charter),
         bylaws: groundRecord('governance.bylaws', raw.governance.bylaws),
         boardConsents: groundRecord('governance.boardConsents', raw.governance.boardConsents),
-        capTable: groundRecord('governance.capTable', raw.governance.capTable),
+        capTable: {
+          ...capTable,
+          lastUpdatedRawDate: ledger.date(
+            'governance.capTable.lastUpdated',
+            capTable.lastUpdatedRawDate,
+            capTable.citation,
+          ),
+        },
         filingStatus: {
           ...raw.governance.filingStatus,
-          citation: verifiedFilingCitation,
+          citation: ledger.cite('governance.filingStatus', raw.governance.filingStatus.citation),
         },
-        missingSignedCopies: groundIssueItems(
+        missingSignedCopies: ledger.citedItems(
           'governance.missingSignedCopies',
           raw.governance.missingSignedCopies,
         ),
-        filingDeadlines: groundedFilingDeadlines,
+        filingDeadlines: ledger.datedItems('governance.filingDeadline', raw.governance.filingDeadlines),
       },
       ipChain: {
         piiaStatus,
         presentTenseGrant,
-        partialCoverageDetails: groundIssueItems(
+        partialCoverageDetails: ledger.citedItems(
           'ipChain.partialCoverageDetails',
           raw.ipChain.partialCoverageDetails,
         ),
-        missingSignatories: groundIssueItems(
+        missingSignatories: ledger.citedItems(
           'ipChain.missingSignatories',
           raw.ipChain.missingSignatories,
         ),
-        priorInventionConflicts: groundIssueItems(
+        priorInventionConflicts: ledger.citedItems(
           'ipChain.priorInventionConflicts',
           raw.ipChain.priorInventionConflicts,
         ),
@@ -322,17 +297,25 @@ function groundCompanyAuditExtraction(
         breachNotice: {
           ...raw.privacyDpa.breachNotice,
           status: breachStatus,
+          hours: ledger.number(
+            'privacyDpa.breachNotice.hours',
+            raw.privacyDpa.breachNotice.hours,
+            verifiedBreachCitation,
+            quoteStatesHours,
+          ),
           citation: verifiedBreachCitation,
         },
         aiTrainingExposure: {
-          permissiveTrainingOnCustomerData:
-            raw.privacyDpa.aiTrainingExposure.permissiveTrainingOnCustomerData &&
-            Boolean(verifiedAiCitation),
+          permissiveTrainingOnCustomerData: ledger.risk(
+            'privacyDpa.aiTrainingExposure',
+            aiExposure.permissiveTrainingOnCustomerData,
+            verifiedAiCitation,
+          ),
           citation: verifiedAiCitation,
         },
       },
     },
-    issues,
+    issues: ledger.issues,
   };
 }
 
@@ -476,8 +459,8 @@ export const COMPANY_AUDIT_LAWPACK: LawPack = {
           if (!sourceFact) continue;
           const isoDates = [
             ...new Set(
-              contract.expirationRawDates
-                .map(raw => parseDateToIso(raw))
+              contract.expirationDates
+                .map(d => parseDateToIso(d.rawDateText))
                 .filter((d): d is string => d !== null),
             ),
           ].sort();
@@ -675,6 +658,9 @@ export const COMPANY_AUDIT_LAWPACK: LawPack = {
           gaps.push(gov.filingStatus.summary || 'Delinquent franchise tax or annual report status detected');
         }
 
+        const reviewNote = groundingReviewNote(issuesForDomain(envelope.groundingIssues, 'governance.'));
+        if (reviewNote) unconfirmed.push(reviewNote);
+
         const hasCharter = gov.charter.status === 'executed';
         const hasBylaws = gov.bylaws.status === 'executed';
         const hasBoardConsent = gov.boardConsents.status === 'executed';
@@ -718,7 +704,7 @@ export const COMPANY_AUDIT_LAWPACK: LawPack = {
             status: 'warn',
             severity: 'medium',
             title: 'Corporate Governance Execution Unconfirmed',
-            summary: `Governance records were mentioned without grounded execution/adoption evidence under CORP-GOV-01: confirm ${unconfirmed.join('; ')}.`,
+            summary: `Governance records or values do not have complete grounded evidence under CORP-GOV-01: confirm ${unconfirmed.join('; ')}.`,
             factIds,
             normIds,
             clockIds: filingClockIds,
@@ -740,7 +726,7 @@ export const COMPANY_AUDIT_LAWPACK: LawPack = {
           severity: 'low',
           title: 'Corporate Governance Records Found — Confirm Originals',
           summary:
-            'Charter, bylaws, board consents, capitalization records, and filing standing verified with verbatim citations under CORP-GOV-01 — confirm executed originals at L2 review.',
+            `Charter, bylaws, board consents, and capitalization records have verbatim citations under CORP-GOV-01 — confirm executed originals${gov.filingStatus.citation ? '' : ' and state filing standing'} at L2 review.`,
           factIds,
           normIds,
           clockIds: filingClockIds,
@@ -857,6 +843,25 @@ export const COMPANY_AUDIT_LAWPACK: LawPack = {
           };
         }
 
+        const reviewNote = groundingReviewNote(issuesForDomain(envelope.groundingIssues, 'ipChain.'));
+        if (reviewNote) {
+          return {
+            passed: false,
+            status: 'warn',
+            severity: 'high',
+            title: 'PIIA / IP Assignment Evidence Needs Review',
+            summary: `PIIA records were found under CORP-IP-02, but ${reviewNote}.`,
+            factIds,
+            normIds,
+            evidence: {
+              piiaStatus: ip.piiaStatus,
+              presentTenseGrant: ip.presentTenseGrant,
+              groundingIssues: envelope.groundingIssues,
+              providerId: envelope.providerId,
+            },
+          };
+        }
+
         if (ip.presentTenseGrant !== 'present_tense') {
           return {
             passed: false,
@@ -953,6 +958,7 @@ export const COMPANY_AUDIT_LAWPACK: LawPack = {
 
         const contracts = envelope.data.commercialContracts.contracts;
         const factById = new Map(facts.map(f => [f.id, f]));
+        const reviewNote = groundingReviewNote(issuesForDomain(envelope.groundingIssues, 'commercialContract'));
 
         if (contracts.length === 0) {
           return {
@@ -960,7 +966,7 @@ export const COMPANY_AUDIT_LAWPACK: LawPack = {
             status: 'warn',
             severity: 'medium',
             title: 'No Commercial Contracts Located for Review',
-            summary: 'No material commercial agreement documents were identified in the data room under CORP-COM-03.',
+            summary: `No material commercial agreement documents were identified in the data room under CORP-COM-03.${reviewNote ? ` ${reviewNote}.` : ''}`,
             factIds: docFacts.map(f => f.id),
             normIds,
             clockIds: renewalClockIds,
@@ -968,6 +974,7 @@ export const COMPANY_AUDIT_LAWPACK: LawPack = {
               commercialContractCount: 0,
               renewalClockCount: renewalClockIds.length,
               bracketCount: allDocsBracketCount,
+              groundingIssues: envelope.groundingIssues,
               providerId: envelope.providerId,
             },
           };
@@ -1018,6 +1025,8 @@ export const COMPANY_AUDIT_LAWPACK: LawPack = {
             incompleteCommercialFiles.push(`${fileLabel} (missing ${missingParts.join(' & ')})`);
           }
         }
+
+        if (reviewNote) reviewWarnings.push(reviewNote);
 
         const missingRenewalClock = missingRenewalClockFiles.length > 0;
         if (hasUncapped) redFlags.push('Uncapped / unlimited general liability detected');
@@ -1174,6 +1183,12 @@ export const COMPANY_AUDIT_LAWPACK: LawPack = {
           gaps.push(`Security incident notification window (${breachHours}h) exceeds 72-hour baseline`);
         } else if (!hasAffirmed72hBreach && hasAspirational72hBreach) {
           unconfirmed.push('contractual <= 72-hour breach notice commitment (only aspirational/policy target found)');
+        } else if (
+          breachHours === null &&
+          priv.breachNotice.status !== 'not_stated' &&
+          issuesForDomain(envelope.groundingIssues, 'privacyDpa.breachNotice').length > 0
+        ) {
+          unconfirmed.push('contractual <= 72-hour breach notice commitment (the extracted window is not in its cited quote)');
         } else if (!hasAffirmed72hBreach) {
           gaps.push('Missing explicit <= 72-hour contractual security incident notification commitment');
         }
@@ -1181,7 +1196,11 @@ export const COMPANY_AUDIT_LAWPACK: LawPack = {
         const hasAiTrainingExposure = priv.aiTrainingExposure.permissiveTrainingOnCustomerData;
         if (hasAiTrainingExposure) {
           gaps.push('Permissive AI model training clause on customer/personal data detected');
+        } else if (!priv.aiTrainingExposure.citation) {
+          unconfirmed.push('AI model training restriction (no grounded quote found)');
         }
+        const reviewNote = groundingReviewNote(issuesForDomain(envelope.groundingIssues, 'privacyDpa.'));
+        if (reviewNote) unconfirmed.push(reviewNote);
 
         if (gaps.length > 0) {
           return {
@@ -1262,7 +1281,7 @@ export const COMPANY_AUDIT_LAWPACK: LawPack = {
           v =>
             (v.output.status === 'fail' || v.output.status === 'warn') &&
             v.output.evidence?.['proseConfirmOnly'] !== true &&
-            v.output.evidence?.['semanticAnalysisStatus'] !== 'semantic_analysis_not_run',
+            !semanticAnalysisMissing(v.output),
         );
         if (gaps.length === 0) return null;
 
@@ -1335,7 +1354,7 @@ export const COMPANY_AUDIT_LAWPACK: LawPack = {
             v.verifier.id === 'verify-co-piia-ip-chain' &&
             (v.output.status === 'fail' || v.output.status === 'warn') &&
             v.output.evidence?.['proseConfirmOnly'] !== true &&
-            v.output.evidence?.['semanticAnalysisStatus'] !== 'semantic_analysis_not_run',
+            !semanticAnalysisMissing(v.output),
         );
         if (!ipGap) return null;
 
@@ -1387,7 +1406,7 @@ export const COMPANY_AUDIT_LAWPACK: LawPack = {
             v.verifier.id === 'verify-co-governance-hygiene' &&
             (v.output.status === 'fail' || v.output.status === 'warn') &&
             v.output.evidence?.['proseConfirmOnly'] !== true &&
-            v.output.evidence?.['semanticAnalysisStatus'] !== 'semantic_analysis_not_run',
+            !semanticAnalysisMissing(v.output),
         );
         if (!govGap) return null;
 
@@ -1493,24 +1512,7 @@ export const COMPANY_AUDIT_LAWPACK: LawPack = {
             outputSchema: CompanyAuditExtractionSchema,
             inputs,
           });
-          if (res.status === 'ok' && res.data) {
-            const { grounded, issues } = groundCompanyAuditExtraction(res.data, documents);
-            envelope = {
-              status: 'ok',
-              providerId: res.providerId,
-              modelLocality: res.modelLocality,
-              data: grounded,
-              groundingIssues: issues,
-            };
-          } else {
-            envelope = {
-              status: res.status === 'error' ? 'error' : 'not_run',
-              reason: res.reason,
-              providerId: res.providerId,
-              modelLocality: res.modelLocality,
-              groundingIssues: [],
-            };
-          }
+          envelope = toSemanticEnvelope(res, data => groundCompanyAuditExtraction(data, documents));
         }
 
         const fact: UpsertFactInput = {

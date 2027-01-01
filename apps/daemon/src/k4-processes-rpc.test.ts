@@ -111,7 +111,9 @@ describe('Daemon K4/K5 Compiled Processes RPC (audit.company, deal.commercial, a
                   hasChangeOfControlTrap: false,
                   hasAutoRenewal: true,
                   hasFixedTermOrNoAutoRenew: false,
-                  expirationRawDates: ['2027-10-01'],
+                  expirationDates: [
+                    { rawDateText: '2027-10-01', citation: citeDocumentQuote(doc, 'Expiration Date: 2027-10-01.') },
+                  ],
                   noticeWindows: [],
                   unparsedRenewalNoticeClause: false,
                   riskCitations: [citeDocumentQuote(doc, 'Unlimited liability vendor contract.')],

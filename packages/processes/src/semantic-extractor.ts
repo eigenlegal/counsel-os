@@ -1,10 +1,32 @@
-import { z, type ZodType } from 'zod';
-import { MatterLocality } from '@counsel-os/contracts';
+import { z, type ZodError, type ZodType } from 'zod';
+import { MatterLocality, type RunEvent } from '@counsel-os/contracts';
 import {
   isProviderAllowedByLocality,
   ProviderRouter,
   type ProviderDriver,
 } from '@counsel-os/providers';
+
+/** Longest failure reason that can enter a Fact, a finding, or a memo. */
+export const MAX_SEMANTIC_REASON_CHARS = 400;
+
+/** Cuts `text` to `max` characters and marks the cut. */
+export function clipText(text: string, max: number): string {
+  return text.length <= max ? text : `${text.slice(0, Math.max(0, max - 1)).trimEnd()}…`;
+}
+
+/** Bounds a provider or schema failure reason to one short line. */
+export function boundReason(reason: string): string {
+  return clipText(reason.replace(/\s+/g, ' ').trim(), MAX_SEMANTIC_REASON_CHARS);
+}
+
+function summarizeSchemaError(error: ZodError): string {
+  const shown = error.issues
+    .slice(0, 3)
+    .map(i => `${i.path.join('.') || '(root)'}: ${i.message}`)
+    .join('; ');
+  const more = error.issues.length > 3 ? ` (+${error.issues.length - 3} more)` : '';
+  return `${error.issues.length} schema issue(s) — ${shown}${more}`;
+}
 
 /**
  * Verbatim source citation required on every LLM-extracted Fact, Position,
@@ -125,6 +147,36 @@ export interface SemanticExtractor {
 
 // ── Verbatim Quote Grounding Verification (Deterministic Kernel Invariant) ──
 
+/** Letters and digits of scripts that put spaces between words. */
+const WORD_CHAR_RE =
+  /(?![\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Thai}])[\p{L}\p{N}]/u;
+
+/**
+ * True when `text[start, end)` does not cut a word or a number. Without this rule, "limited
+ * liability" is grounded by "unlimited liability", and "90 days" is grounded by "190 days".
+ */
+function isTokenBounded(text: string, start: number, end: number): boolean {
+  const cuts = (left: number): boolean => {
+    const a = text[left] ?? '';
+    const b = text[left + 1] ?? '';
+    if (WORD_CHAR_RE.test(a) && WORD_CHAR_RE.test(b)) return true;
+    // Digit groups and decimals: "1,100,000" and "2.50".
+    if (/[.,]/.test(a) && /\d/.test(b) && /\d/.test(text[left - 1] ?? '')) return true;
+    return /\d/.test(a) && /[.,]/.test(b) && /\d/.test(text[left + 2] ?? '');
+  };
+  return !cuts(start - 1) && !cuts(end - 1);
+}
+
+/** Returns the start of every occurrence of `needle` that does not cut a word or a number. */
+export function findBoundedOccurrences(text: string, needle: string): number[] {
+  const out: number[] = [];
+  if (!needle) return out;
+  for (let i = text.indexOf(needle); i !== -1; i = text.indexOf(needle, i + 1)) {
+    if (isTokenBounded(text, i, i + needle.length)) out.push(i);
+  }
+  return out;
+}
+
 function normalizeWhitespaceForGrounding(raw: string): string {
   return raw.replace(/\s+/g, ' ').trim();
 }
@@ -141,7 +193,7 @@ export interface QuoteGroundingCheck {
  * Deterministically checks whether `citation.quote` appears verbatim in the cited
  * workspace document chunk (`factId` or `sourceUri`).
  * Rejects empty/trivial quotes (< 4 non-whitespace chars), nonexistent document citations,
- * and paraphrased/fabricated quotes.
+ * paraphrased/fabricated quotes, and quotes that start or stop inside a word or a number.
  */
 export function verifyCitationGrounding(
   citation: SemanticCitation | undefined | null,
@@ -176,7 +228,7 @@ export function verifyCitationGrounding(
   }
 
   for (const doc of candidates) {
-    if (doc.content.includes(quote)) {
+    if (findBoundedOccurrences(doc.content, quote).length > 0) {
       return {
         grounded: true,
         matchMode: 'exact',
@@ -188,7 +240,7 @@ export function verifyCitationGrounding(
 
   const normalizedQuote = normalizeWhitespaceForGrounding(quote);
   for (const doc of candidates) {
-    if (normalizeWhitespaceForGrounding(doc.content).includes(normalizedQuote)) {
+    if (findBoundedOccurrences(normalizeWhitespaceForGrounding(doc.content), normalizedQuote).length > 0) {
       return {
         grounded: true,
         matchMode: 'normalized_whitespace',
@@ -303,7 +355,12 @@ export interface ProviderSemanticExtractorOptions {
   /** Optional explicit provider ID override (still strictly gated by matter locality). */
   requestedProviderId?: string;
   maxTokens?: number;
+  /** Longest time for one extraction. Defaults to `DEFAULT_EXTRACTION_TIMEOUT_MS`. */
+  timeoutMs?: number;
 }
+
+/** Large local models can be slow, so the limit is generous. It exists to stop a hung provider. */
+export const DEFAULT_EXTRACTION_TIMEOUT_MS = 10 * 60_000;
 
 /**
  * Production provider-agnostic `SemanticExtractor` wired to Counsel OS's existing
@@ -322,12 +379,14 @@ export class ProviderSemanticExtractor implements SemanticExtractor {
   private readonly singleProvider?: ProviderDriver;
   private readonly requestedProviderId?: string;
   private readonly maxTokens?: number;
+  private readonly timeoutMs: number;
 
   constructor(opts: ProviderSemanticExtractorOptions) {
     this.router = opts.router;
     this.singleProvider = opts.provider;
     this.requestedProviderId = opts.requestedProviderId;
     this.maxTokens = opts.maxTokens;
+    this.timeoutMs = opts.timeoutMs ?? DEFAULT_EXTRACTION_TIMEOUT_MS;
     this.id = opts.provider ? `provider:${opts.provider.id}` : 'provider:router';
   }
 
@@ -402,32 +461,53 @@ export class ProviderSemanticExtractor implements SemanticExtractor {
 
     const driver = resolved.driver;
     const modelLocality = driver.capabilities.locality;
-    const controller = new AbortController();
-    const signal = request.signal ?? controller.signal;
+    const fail = (reason: string): SemanticExtractionResult<T> => ({
+      status: 'error',
+      reason: boundReason(reason),
+      providerId: driver.id,
+      modelLocality,
+    });
 
+    const timeout = new AbortController();
+    const timer = setTimeout(
+      () => timeout.abort(new Error(`no result after ${this.timeoutMs} ms`)),
+      this.timeoutMs,
+    );
+    const signal = request.signal ? AbortSignal.any([request.signal, timeout.signal]) : timeout.signal;
+    // A driver can ignore its signal, so each read also races the abort.
+    const aborted = new Promise<never>((_, reject) => {
+      const onAbort = () =>
+        reject(signal.reason instanceof Error ? signal.reason : new Error('extraction aborted'));
+      if (signal.aborted) onAbort();
+      else signal.addEventListener('abort', onAbort, { once: true });
+    });
+    aborted.catch(() => {});
+
+    let events: AsyncIterator<RunEvent> | undefined;
     try {
       let streamedText = '';
       let doneOutput: unknown;
       let hasDone = false;
 
-      for await (const ev of driver.runTurn({
-        system: buildExtractionSystemPrompt(request),
-        messages: [{ role: 'user', content: buildExtractionUserMessage(request) }],
-        tools: [],
-        outputSchema: request.outputSchema,
-        ...(this.maxTokens ? { maxTokens: this.maxTokens } : {}),
-        maxToolSteps: 1,
-        signal,
-      })) {
+      events = driver
+        .runTurn({
+          system: buildExtractionSystemPrompt(request),
+          messages: [{ role: 'user', content: buildExtractionUserMessage(request) }],
+          tools: [],
+          outputSchema: request.outputSchema,
+          ...(this.maxTokens ? { maxTokens: this.maxTokens } : {}),
+          maxToolSteps: 1,
+          signal,
+        })
+        [Symbol.asyncIterator]();
+      for (;;) {
+        const step = await Promise.race([events.next(), aborted]);
+        if (step.done) break;
+        const ev = step.value;
         if (ev.type === 'text') {
           streamedText += ev.text;
         } else if (ev.type === 'error') {
-          return {
-            status: 'error',
-            reason: `Semantic extraction provider error (${driver.id}): ${ev.message}`,
-            providerId: driver.id,
-            modelLocality,
-          };
+          return fail(`Semantic extraction provider error (${driver.id}): ${ev.message}`);
         } else if (ev.type === 'done') {
           hasDone = true;
           doneOutput = ev.output;
@@ -435,12 +515,7 @@ export class ProviderSemanticExtractor implements SemanticExtractor {
       }
 
       if (!hasDone) {
-        return {
-          status: 'error',
-          reason: `Semantic extraction provider (${driver.id}) ended without producing output.`,
-          providerId: driver.id,
-          modelLocality,
-        };
+        return fail(`Semantic extraction provider (${driver.id}) ended without producing output.`);
       }
 
       let candidate: unknown = doneOutput;
@@ -452,12 +527,9 @@ export class ProviderSemanticExtractor implements SemanticExtractor {
 
       const validated = request.outputSchema.safeParse(candidate);
       if (!validated.success) {
-        return {
-          status: 'error',
-          reason: `Semantic extraction output failed schema validation (${driver.id}): ${validated.error.message}`,
-          providerId: driver.id,
-          modelLocality,
-        };
+        return fail(
+          `Semantic extraction output failed schema validation (${driver.id}): ${summarizeSchemaError(validated.error)}`,
+        );
       }
 
       return {
@@ -467,12 +539,13 @@ export class ProviderSemanticExtractor implements SemanticExtractor {
         data: validated.data,
       };
     } catch (err) {
-      return {
-        status: 'error',
-        reason: `Semantic extraction failed (${driver.id}): ${err instanceof Error ? err.message : String(err)}`,
-        providerId: driver.id,
-        modelLocality,
-      };
+      return fail(
+        `Semantic extraction failed (${driver.id}): ${err instanceof Error ? err.message : String(err)}`,
+      );
+    } finally {
+      clearTimeout(timer);
+      // Release the provider stream. Do not wait: a hung driver never settles.
+      void Promise.resolve(events?.return?.()).catch(() => {});
     }
   }
 }
@@ -585,7 +658,9 @@ export class StubSemanticExtractor implements SemanticExtractor {
       if (!parsed.success) {
         return {
           status: 'error',
-          reason: `StubSemanticExtractor response for "${request.taskId}" failed schema validation: ${parsed.error.message}`,
+          reason: boundReason(
+            `StubSemanticExtractor response for "${request.taskId}" failed schema validation: ${summarizeSchemaError(parsed.error)}`,
+          ),
           providerId: this.id,
           modelLocality: this.modelLocality,
         };

@@ -1,12 +1,17 @@
 import { basename } from 'node:path';
 import type { Clock, Fact, Norm, UpsertFactInput } from '@counsel-os/kernel';
 import type { VerifierCheckOutput } from '../lawpack';
-import type {
-  ExtractedNoticeWindow,
-  SemanticDocumentInput,
+import {
+  boundReason,
+  clipText,
+  type ExtractedNoticeWindow,
+  type SemanticDocumentInput,
+  type SemanticExtractionResult,
 } from '../semantic-extractor';
 
-const MONTH_MAP: Record<string, number> = {
+export { clipText };
+
+export const MONTH_MAP: Record<string, number> = {
   jan: 1,
   january: 1,
   feb: 2,
@@ -538,6 +543,33 @@ export interface StoredSemanticEnvelope<T> {
   groundingIssues: string[];
 }
 
+/** Converts an extractor result into the stored envelope. Grounds the data and bounds the reason. */
+export function toSemanticEnvelope<TRaw, TGrounded>(
+  res: SemanticExtractionResult<TRaw>,
+  ground: (data: TRaw) => { grounded: TGrounded; issues: string[] },
+): StoredSemanticEnvelope<TGrounded> {
+  const base = { providerId: res.providerId, modelLocality: res.modelLocality };
+  if (res.status === 'ok' && res.data) {
+    const { grounded, issues } = ground(res.data);
+    return { status: 'ok', ...base, data: grounded, groundingIssues: issues };
+  }
+  return {
+    status: res.status === 'not_run' ? 'not_run' : 'error',
+    ...(res.reason ? { reason: boundReason(res.reason) } : {}),
+    ...base,
+    groundingIssues: [],
+  };
+}
+
+/**
+ * True when semantic analysis gave no result for a finding: no provider ran, or the provider
+ * failed. Generators must not draft legal remediation from such a finding.
+ */
+export function semanticAnalysisMissing(output: Pick<VerifierCheckOutput, 'evidence'>): boolean {
+  const status = output.evidence?.['semanticAnalysisStatus'];
+  return status === 'semantic_analysis_not_run' || status === 'semantic_analysis_error';
+}
+
 /**
  * Builds an honest `warn` verifier output when `SemanticExtractor` did not run (e.g. headless
  * offline with no configured LLM or cloud model blocked by `local_only` policy) or failed —
@@ -554,7 +586,7 @@ export function semanticAnalysisNotRunOutput(opts: {
   extraEvidence?: Record<string, unknown>;
 }): VerifierCheckOutput {
   const detail =
-    opts.reason?.trim() ||
+    boundReason(opts.reason ?? '') ||
     'No allowed LLM provider was available to run semantic legal extraction for this vault.';
   return {
     passed: false,

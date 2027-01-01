@@ -15,6 +15,7 @@ export {
   COMMERCIAL_DEAL_LAWPACK,
   CommercialDealExtractionSchema,
   buildGroundedRedlineOps,
+  planGroundedRedlines,
   type CommercialDealExtraction,
 } from './commercial-deal';
 export {

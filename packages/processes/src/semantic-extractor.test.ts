@@ -367,7 +367,7 @@ describe('K5 SemanticExtractor Port, Privacy Boundaries, Grounding & Runner Inva
                   hasChangeOfControlTrap: false,
                   hasAutoRenewal: true,
                   hasFixedTermOrNoAutoRenew: false,
-                  expirationRawDates: ['2027-09-01'],
+                  expirationDates: [{ rawDateText: '2027-09-01', citation: fakeCit }],
                   noticeWindows: [],
                   unparsedRenewalNoticeClause: false,
                   riskCitations: [],
@@ -683,7 +683,9 @@ describe('K5 SemanticExtractor Port, Privacy Boundaries, Grounding & Runner Inva
                   hasChangeOfControlTrap: false,
                   hasAutoRenewal: true,
                   hasFixedTermOrNoAutoRenew: false,
-                  expirationRawDates: ['2027-08-31'],
+                  expirationDates: [
+                    { rawDateText: '2027-08-31', citation: citeDocumentQuote(doc, 'Expires 2027-08-31') },
+                  ],
                   noticeWindows: [
                     {
                       value: 60,

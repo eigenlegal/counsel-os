@@ -177,7 +177,12 @@ describe('K4/K5 Compiled Processes (audit.company, deal.commercial, audit.person
                   hasChangeOfControlTrap: false,
                   hasAutoRenewal: true,
                   hasFixedTermOrNoAutoRenew: false,
-                  expirationRawDates: ['2027-08-31'],
+                  expirationDates: [
+                    {
+                      rawDateText: '2027-08-31',
+                      citation: citeDocumentQuote(msaDoc, 'Auto-renews on 2027-08-31'),
+                    },
+                  ],
                   noticeWindows: [
                     {
                       value: 60,
@@ -414,7 +419,9 @@ describe('K4/K5 Compiled Processes (audit.company, deal.commercial, audit.person
                   hasChangeOfControlTrap: false,
                   hasAutoRenewal: true,
                   hasFixedTermOrNoAutoRenew: false,
-                  expirationRawDates: ['2027-06-30'],
+                  expirationDates: [
+                    { rawDateText: '2027-06-30', citation: citeDocumentQuote(msa, 'Expiration Date: 2027-06-30') },
+                  ],
                   noticeWindows: [
                     {
                       value: 30,

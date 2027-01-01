@@ -4,10 +4,18 @@ import type { LawPack } from '../lawpack';
 import {
   ExtractedNoticeWindowSchema,
   SemanticCitationSchema,
-  verifyCitationGrounding,
   type SemanticCitation,
   type SemanticDocumentInput,
 } from '../semantic-extractor';
+import {
+  datesInText,
+  GroundingLedger,
+  groundingReviewNote,
+  issuesForDomain,
+  quoteStatesDayCount,
+  quoteStatesPercent,
+  quoteStatesUsd,
+} from './grounding';
 import {
   addDaysIso,
   addYearsIso,
@@ -19,8 +27,10 @@ import {
   parseDateToIso,
   resolveExtractedNoticeWindows,
   safeSlug,
+  semanticAnalysisMissing,
   semanticAnalysisNotRunOutput,
   textDerivedClockMeta,
+  toSemanticEnvelope,
   type StoredSemanticEnvelope,
 } from './shared';
 
@@ -33,7 +43,11 @@ const EquityGrantSchema = z.object({
   label: z.string().trim().min(1).max(200),
   grantRawDate: z.string().trim().max(80).optional(),
   vestingCommencementRawDate: z.string().trim().max(80).optional(),
+  /** Use when `citation.quote` does not contain the vesting commencement date. */
+  vestingCommencementCitation: SemanticCitationSchema.optional(),
   explicitCliffRawDate: z.string().trim().max(80).optional(),
+  /** Use when `citation.quote` does not contain the cliff date. */
+  explicitCliffCitation: SemanticCitationSchema.optional(),
   subjectTo83b: z.boolean().default(false),
   explicitlyUnfiled83b: z.boolean().default(false),
   citation: SemanticCitationSchema,
@@ -48,6 +62,8 @@ const Section83bFilingSchema = z.object({
   isDatelessReceipt: z.boolean().default(false),
   isStandaloneReceipt: z.boolean().default(false),
   referencedGrantRawDate: z.string().trim().max(80).optional(),
+  /** Use when `citation.quote` does not contain the referenced grant date. */
+  referencedGrantCitation: SemanticCitationSchema.optional(),
   referencedGrantYear: z.string().trim().max(10).optional(),
   citation: SemanticCitationSchema,
 });
@@ -118,6 +134,20 @@ export const PersonalAuditExtractionSchema = z.object({
 });
 export type PersonalAuditExtraction = z.infer<typeof PersonalAuditExtractionSchema>;
 
+type RawEmploymentEquity = PersonalAuditExtraction['employmentEquity'];
+
+/** Extraction after the Kernel verified each quote and value. */
+interface GroundedPersonalAudit extends Omit<PersonalAuditExtraction, 'employmentEquity'> {
+  employmentEquity: Omit<RawEmploymentEquity, 'section83bFilings'> & {
+    section83bFilings: Array<
+      RawEmploymentEquity['section83bFilings'][number] & {
+        /** True only when a grounded quote states `referencedGrantRawDate`. */
+        referencedGrantVerified: boolean;
+      }
+    >;
+  };
+}
+
 const PERSONAL_AUDIT_TASK_ID = 'audit.personal.extract';
 const PERSONAL_SEMANTIC_FACT_PREFIX = 'fact:semantic:personal.audit:';
 
@@ -128,130 +158,148 @@ const PERSONAL_AUDIT_INSTRUCTIONS = [
   '3. Insurance Declarations: Identify active insurance declarations, actually lapsed/cancelled/expired policies (NOT hypothetical "may be cancelled if unpaid" clauses), active personal umbrella coverage (NOT "plan to get umbrella" or "no umbrella"), primaryLiabilityLimitUsd (as exact USD number), and policy expiration dates.',
   '4. Estate Checklist: Determine executed status vs missing/unexecuted/unchecked-todo status for Will/Revocable Trust, Durable Financial Power of Attorney, Advance Healthcare Directive, and Account Beneficiary Designations.',
   'Every extracted fact, grant, filing receipt, date, notice window, and risk MUST carry a verbatim `citation` copied from the provided documents.',
+  'The quote of each date or number MUST contain that date or number. When one quote cannot contain all the dates of a grant or a filing, use vestingCommencementCitation, explicitCliffCitation, or referencedGrantCitation. The quote of a § 83(b) filing MUST contain the filing date and MUST NOT contain unrelated dates.',
 ].join('\n');
 
 const PERSONAL_AUDIT_SCHEMA_DESC =
-  '{ lease: { hasLeaseDoc, leaseEndDates[], hasHabitabilityWaiver, habitabilityCitation?, holdoverMultiplierPercent, holdoverCitation?, citations[] }, employmentEquity: { hasEmploymentDoc, equityGrants[], section83bFilings[], postTerminationExerciseDays, pteCitation?, hasNonCompete, nonCompeteCitation?, hasBroadIpAssignmentWithoutOutsideCarveout, ipAssignmentCitation?, citations[] }, insurance: { hasInsuranceDoc, lapsedPolicies[], hasActiveUmbrella, umbrellaCitation?, primaryLiabilityLimitUsd, liabilityLimitCitation?, policyExpirations[], citations[] }, estate: { willOrTrust, durableFinancialPoa, advanceHealthcareDirective, beneficiaryDesignations } }';
+  '{ lease: { hasLeaseDoc, leaseEndDates[], hasHabitabilityWaiver, habitabilityCitation?, holdoverMultiplierPercent, holdoverCitation?, citations[] }, employmentEquity: { hasEmploymentDoc, equityGrants: [{ label, grantRawDate?, vestingCommencementRawDate?, vestingCommencementCitation?, explicitCliffRawDate?, explicitCliffCitation?, subjectTo83b, explicitlyUnfiled83b, citation }], section83bFilings: [{ filingRawDate?, filedDirectlyWithIrs, isPastTenseActualFiling, isDatelessReceipt, isStandaloneReceipt, referencedGrantRawDate?, referencedGrantCitation?, referencedGrantYear?, citation }], postTerminationExerciseDays, pteCitation?, hasNonCompete, nonCompeteCitation?, hasBroadIpAssignmentWithoutOutsideCarveout, ipAssignmentCitation?, citations[] }, insurance: { hasInsuranceDoc, lapsedPolicies[], hasActiveUmbrella, umbrellaCitation?, primaryLiabilityLimitUsd, liabilityLimitCitation?, policyExpirations[], citations[] }, estate: { willOrTrust, durableFinancialPoa, advanceHealthcareDirective, beneficiaryDesignations } }';
 
 function groundPersonalAuditExtraction(
   raw: PersonalAuditExtraction,
   documents: readonly SemanticDocumentInput[],
-): { grounded: PersonalAuditExtraction; issues: string[] } {
-  const issues: string[] = [];
+): { grounded: GroundedPersonalAudit; issues: string[] } {
+  const ledger = new GroundingLedger(documents);
+  const { lease, employmentEquity: emp, insurance: ins } = raw;
 
-  const checkCitation = (label: string, citation: SemanticCitation | undefined): SemanticCitation | undefined => {
-    if (!citation) return undefined;
-    const res = verifyCitationGrounding(citation, documents);
-    if (!res.grounded || !res.matchedFactId || !res.matchedSourceUri) {
-      issues.push(`${label}: ${res.reason ?? 'ungrounded citation'}`);
-      return undefined;
-    }
-    return { ...citation, factId: res.matchedFactId, sourceUri: res.matchedSourceUri };
-  };
+  const leaseEndDates = ledger.datedItems('lease.endDate', lease.leaseEndDates).map(item => {
+    const notice = ledger.noticeWindows('lease.noticeWindow', item.noticeWindows);
+    return {
+      ...item,
+      noticeWindows: notice.windows,
+      unparsedNoticeClause: item.unparsedNoticeClause || notice.unresolved,
+    };
+  });
 
-  const groundCitations = (label: string, list: readonly SemanticCitation[]) => {
-    const out: SemanticCitation[] = [];
-    for (const c of list) {
-      const v = checkCitation(label, c);
-      if (v) out.push(v);
-    }
-    return out;
-  };
+  /** A date uses its own citation when it has one. Otherwise it uses the citation of its item. */
+  const itemDate = (
+    label: string,
+    rawDate: string | undefined,
+    own: SemanticCitation | undefined,
+    item: SemanticCitation,
+  ) => ledger.date(label, rawDate, own ? ledger.cite(label, own) : item);
 
-  const groundedLeaseEnds: PersonalAuditExtraction['lease']['leaseEndDates'] = [];
-  for (const item of raw.lease.leaseEndDates) {
-    const cit = checkCitation('lease.endDate', item.citation);
-    if (!cit) continue;
-    const windows = item.noticeWindows
-      .map(w => {
-        const wCit = checkCitation('lease.noticeWindow', w.citation);
-        return wCit ? { ...w, citation: wCit } : null;
-      })
-      .filter((x): x is NonNullable<typeof x> => x !== null);
-    groundedLeaseEnds.push({ ...item, citation: cit, noticeWindows: windows });
-  }
+  const equityGrants = emp.equityGrants.flatMap(raw83b => {
+    const label = `employmentEquity.grant(${raw83b.label})`;
+    return ledger.citedItems(label, [raw83b]).map(g => ({
+      ...g,
+      grantRawDate: ledger.date(`${label}.grantDate`, g.grantRawDate, g.citation),
+      vestingCommencementRawDate: itemDate(
+        `${label}.vestingCommencement`,
+        g.vestingCommencementRawDate,
+        g.vestingCommencementCitation,
+        g.citation,
+      ),
+      explicitCliffRawDate: itemDate(
+        `${label}.cliff`,
+        g.explicitCliffRawDate,
+        g.explicitCliffCitation,
+        g.citation,
+      ),
+    }));
+  });
 
-  const groundedGrants: PersonalAuditExtraction['employmentEquity']['equityGrants'] = [];
-  for (const g of raw.employmentEquity.equityGrants) {
-    const cit = checkCitation(`employmentEquity.grant(${g.label})`, g.citation);
-    if (cit) groundedGrants.push({ ...g, citation: cit });
-  }
-
-  // Hard safety invariant: an ungrounded § 83(b) filing claim is REJECTED so an LLM hallucination
-  // can NEVER clear a fatal 30-day statutory IRS election deadline.
-  const groundedFilings: PersonalAuditExtraction['employmentEquity']['section83bFilings'] = [];
-  for (const f of raw.employmentEquity.section83bFilings) {
-    const cit = checkCitation('employmentEquity.section83bFiling', f.citation);
-    if (cit) groundedFilings.push({ ...f, citation: cit });
-  }
-
-  const groundedLapsed: PersonalAuditExtraction['insurance']['lapsedPolicies'] = [];
-  for (const lp of raw.insurance.lapsedPolicies) {
-    const cit = checkCitation('insurance.lapsedPolicy', lp.citation);
-    if (cit) groundedLapsed.push({ ...lp, citation: cit });
-  }
-
-  const groundedPolicyExpirations: PersonalAuditExtraction['insurance']['policyExpirations'] = [];
-  for (const pe of raw.insurance.policyExpirations) {
-    const cit = checkCitation('insurance.policyExpiration', pe.citation);
-    if (cit) groundedPolicyExpirations.push({ ...pe, citation: cit });
-  }
+  // Hard safety invariant: an ungrounded § 83(b) filing claim is REJECTED, and a filing date that
+  // its own quote does not state is removed, so a hallucination can NEVER clear a fatal 30-day
+  // statutory IRS election deadline. An unverified grant reference stays as a restriction only.
+  const section83bFilings = ledger
+    .citedItems('employmentEquity.section83bFiling', emp.section83bFilings)
+    .map(f => ({
+      ...f,
+      filingRawDate: ledger.date('employmentEquity.section83bFiling.filingDate', f.filingRawDate, f.citation),
+      referencedGrantVerified:
+        itemDate(
+          'employmentEquity.section83bFiling.referencedGrant',
+          f.referencedGrantRawDate,
+          f.referencedGrantCitation,
+          f.citation,
+        ) !== undefined,
+    }));
 
   const groundEstateItem = (
     label: string,
     item: z.infer<typeof EstateItemSchema>,
   ): z.infer<typeof EstateItemSchema> => {
-    const cit = checkCitation(label, item.citation);
-    if (item.status === 'executed' && !cit) {
-      issues.push(`${label}: "executed" downgraded to "missing_or_unexecuted" (no verbatim grounded citation).`);
+    const citation = ledger.cite(label, item.citation);
+    if (item.status === 'executed' && !citation) {
+      ledger.reject(label, '"executed" downgraded to "missing_or_unexecuted" (no verbatim grounded citation).');
       return { status: 'missing_or_unexecuted', citation: undefined };
     }
-    return { status: item.status, citation: cit };
+    return { status: item.status, citation };
   };
 
-  const habCit = checkCitation('lease.habitabilityWaiver', raw.lease.habitabilityCitation);
-  const holdCit = checkCitation('lease.holdover', raw.lease.holdoverCitation);
-  const pteCit = checkCitation('employmentEquity.pte', raw.employmentEquity.pteCitation);
-  const nonCompCit = checkCitation('employmentEquity.nonCompete', raw.employmentEquity.nonCompeteCitation);
-  const ipCit = checkCitation('employmentEquity.ipAssignment', raw.employmentEquity.ipAssignmentCitation);
-  const umbCit = checkCitation('insurance.umbrella', raw.insurance.umbrellaCitation);
-  const limCit = checkCitation('insurance.liabilityLimit', raw.insurance.liabilityLimitCitation);
+  const habitabilityCitation = ledger.cite('lease.habitabilityWaiver', lease.habitabilityCitation);
+  const holdoverCitation = ledger.cite('lease.holdover', lease.holdoverCitation);
+  const pteCitation = ledger.cite('employmentEquity.pte', emp.pteCitation);
+  const nonCompeteCitation = ledger.cite('employmentEquity.nonCompete', emp.nonCompeteCitation);
+  const ipAssignmentCitation = ledger.cite('employmentEquity.ipAssignment', emp.ipAssignmentCitation);
+  const umbrellaCitation = ledger.cite('insurance.umbrella', ins.umbrellaCitation);
+  const liabilityLimitCitation = ledger.cite('insurance.liabilityLimit', ins.liabilityLimitCitation);
 
   return {
     grounded: {
       lease: {
-        hasLeaseDoc: raw.lease.hasLeaseDoc,
-        leaseEndDates: groundedLeaseEnds,
-        hasHabitabilityWaiver: raw.lease.hasHabitabilityWaiver && Boolean(habCit),
-        habitabilityCitation: habCit,
-        holdoverMultiplierPercent: holdCit ? (raw.lease.holdoverMultiplierPercent ?? null) : null,
-        holdoverCitation: holdCit,
-        citations: groundCitations('lease.citation', raw.lease.citations),
+        hasLeaseDoc: lease.hasLeaseDoc,
+        leaseEndDates,
+        hasHabitabilityWaiver: ledger.risk(
+          'lease.habitabilityWaiver',
+          lease.hasHabitabilityWaiver,
+          habitabilityCitation,
+        ),
+        habitabilityCitation,
+        holdoverMultiplierPercent: ledger.number(
+          'lease.holdoverMultiplierPercent',
+          lease.holdoverMultiplierPercent,
+          holdoverCitation,
+          quoteStatesPercent,
+        ),
+        holdoverCitation,
+        citations: ledger.citeAll('lease.citation', lease.citations),
       },
       employmentEquity: {
-        hasEmploymentDoc: raw.employmentEquity.hasEmploymentDoc,
-        equityGrants: groundedGrants,
-        section83bFilings: groundedFilings,
-        postTerminationExerciseDays: pteCit
-          ? (raw.employmentEquity.postTerminationExerciseDays ?? null)
-          : null,
-        pteCitation: pteCit,
-        hasNonCompete: raw.employmentEquity.hasNonCompete && Boolean(nonCompCit),
-        nonCompeteCitation: nonCompCit,
-        hasBroadIpAssignmentWithoutOutsideCarveout:
-          raw.employmentEquity.hasBroadIpAssignmentWithoutOutsideCarveout && Boolean(ipCit),
-        ipAssignmentCitation: ipCit,
-        citations: groundCitations('employmentEquity.citation', raw.employmentEquity.citations),
+        hasEmploymentDoc: emp.hasEmploymentDoc,
+        equityGrants,
+        section83bFilings,
+        postTerminationExerciseDays: ledger.number(
+          'employmentEquity.postTerminationExerciseDays',
+          emp.postTerminationExerciseDays,
+          pteCitation,
+          quoteStatesDayCount,
+        ),
+        pteCitation,
+        hasNonCompete: ledger.risk('employmentEquity.nonCompete', emp.hasNonCompete, nonCompeteCitation),
+        nonCompeteCitation,
+        hasBroadIpAssignmentWithoutOutsideCarveout: ledger.risk(
+          'employmentEquity.ipAssignment',
+          emp.hasBroadIpAssignmentWithoutOutsideCarveout,
+          ipAssignmentCitation,
+        ),
+        ipAssignmentCitation,
+        citations: ledger.citeAll('employmentEquity.citation', emp.citations),
       },
       insurance: {
-        hasInsuranceDoc: raw.insurance.hasInsuranceDoc,
-        lapsedPolicies: groundedLapsed,
-        hasActiveUmbrella: raw.insurance.hasActiveUmbrella && Boolean(umbCit),
-        umbrellaCitation: umbCit,
-        primaryLiabilityLimitUsd: limCit ? (raw.insurance.primaryLiabilityLimitUsd ?? null) : null,
-        liabilityLimitCitation: limCit,
-        policyExpirations: groundedPolicyExpirations,
-        citations: groundCitations('insurance.citation', raw.insurance.citations),
+        hasInsuranceDoc: ins.hasInsuranceDoc,
+        lapsedPolicies: ledger.citedItems('insurance.lapsedPolicy', ins.lapsedPolicies),
+        hasActiveUmbrella: ins.hasActiveUmbrella && Boolean(umbrellaCitation),
+        umbrellaCitation,
+        primaryLiabilityLimitUsd: ledger.number(
+          'insurance.primaryLiabilityLimitUsd',
+          ins.primaryLiabilityLimitUsd,
+          liabilityLimitCitation,
+          quoteStatesUsd,
+        ),
+        liabilityLimitCitation,
+        policyExpirations: ledger.datedItems('insurance.policyExpiration', ins.policyExpirations),
+        citations: ledger.citeAll('insurance.citation', ins.citations),
       },
       estate: {
         willOrTrust: groundEstateItem('estate.willOrTrust', raw.estate.willOrTrust),
@@ -269,16 +317,16 @@ function groundPersonalAuditExtraction(
         ),
       },
     },
-    issues,
+    issues: ledger.issues,
   };
 }
 
 function getPersonalSemanticEnvelope(
   facts: readonly Fact[],
-): StoredSemanticEnvelope<PersonalAuditExtraction> | null {
+): StoredSemanticEnvelope<GroundedPersonalAudit> | null {
   const sf = facts.find(f => f.id.startsWith(PERSONAL_SEMANTIC_FACT_PREFIX));
   if (!sf?.data?.['semanticExtraction']) return null;
-  return sf.data['semanticExtraction'] as StoredSemanticEnvelope<PersonalAuditExtraction>;
+  return sf.data['semanticExtraction'] as StoredSemanticEnvelope<GroundedPersonalAudit>;
 }
 
 function sourceDocFacts(facts: readonly Fact[]): Fact[] {
@@ -311,6 +359,10 @@ interface NormalizedFiling {
   isDatelessReceipt: boolean;
   isStandaloneReceipt: boolean;
   referencedGrantDate: string | null;
+  /** True only when a grounded quote states the referenced grant date. */
+  referencedGrantVerified: boolean;
+  /** Every date that the filing quote states. */
+  quotedDates: string[];
   referencedGrantYear: string | null;
 }
 
@@ -318,6 +370,43 @@ function filingMatchesGrant(f: NormalizedFiling, grantDate: string): boolean {
   if (f.referencedGrantDate && f.referencedGrantDate !== grantDate) return false;
   if (f.referencedGrantYear && f.referencedGrantYear !== grantDate.slice(0, 4)) return false;
   return true;
+}
+
+interface DatedGrant {
+  grantDate: string;
+  windowEnd: string;
+}
+
+/**
+ * Returns why a timely filing cannot clear `grant`, or null when it can. A filing clears a fatal
+ * deadline only when its quote has no date after the window, and when it identifies one grant:
+ * by a verified grant reference, or because enough filings exist for all the grants it fits.
+ */
+function filingClearanceBlocker(
+  filing: NormalizedFiling,
+  grant: DatedGrant,
+  grants: readonly DatedGrant[],
+  filings: readonly NormalizedFiling[],
+): string | null {
+  const laterDate = filing.quotedDates.find(d => d > grant.windowEnd);
+  if (laterDate) {
+    return `the filing quote also states ${laterDate}, which is after the window — confirm which date is the IRS filing date`;
+  }
+  if (filing.referencedGrantVerified) return null;
+  if (filing.isStandaloneReceipt && filing.referencedGrantDate) {
+    return `the receipt ${filing.sourceLabel} does not state the grant date ${filing.referencedGrantDate} — confirm which grant was filed`;
+  }
+  const fits = (f: NormalizedFiling, g: DatedGrant) =>
+    f.filingDate !== null &&
+    f.filingDate >= g.grantDate &&
+    f.filingDate <= g.windowEnd &&
+    // An unverified reference cannot narrow the choice of grants.
+    (!f.referencedGrantVerified || filingMatchesGrant(f, g.grantDate));
+  const candidateGrants = grants.filter(g => fits(filing, g));
+  const candidateFilings = filings.filter(f => candidateGrants.some(g => fits(f, g)));
+  return candidateGrants.length > candidateFilings.length
+    ? `the filing dated ${filing.filingDate} names no grant and matches ${candidateGrants.length} grants; one filing clears only one grant — confirm which grant was filed`
+    : null;
 }
 
 /**
@@ -689,6 +778,8 @@ export const PERSONAL_AUDIT_LAWPACK: LawPack = {
               : 'Lease renewal notice window requires manual verification';
           gaps.push(reason);
         }
+        const reviewNote = groundingReviewNote(issuesForDomain(envelope.groundingIssues, 'lease.'));
+        if (reviewNote) gaps.push(reviewNote);
 
         if (gaps.length > 0) {
           return {
@@ -797,6 +888,8 @@ export const PERSONAL_AUDIT_LAWPACK: LawPack = {
             referencedGrantDate: f.referencedGrantRawDate
               ? parseDateToIso(f.referencedGrantRawDate)
               : null,
+            referencedGrantVerified: f.referencedGrantVerified,
+            quotedDates: datesInText(f.citation.quote),
             referencedGrantYear: f.referencedGrantYear?.trim() || null,
           });
         }
@@ -867,9 +960,19 @@ export const PERSONAL_AUDIT_LAWPACK: LawPack = {
           );
           const inDocMatched = inDocFilings.filter(f => filingMatchesGrant(f, gd));
 
-          const timelyInDoc = inDocMatched.find(
+          const timelyCandidates = inDocMatched.filter(
             f => f.filingDate! >= gd && f.filingDate! <= windowEnd,
           );
+          const blockerOf = (f: NormalizedFiling) =>
+            filingClearanceBlocker(f, { grantDate: gd, windowEnd }, allDatedGrants, inDocFilings);
+          const timelyInDoc = timelyCandidates.find(f => blockerOf(f) === null);
+          const inDocBlocker =
+            !timelyInDoc && timelyCandidates.length > 0 ? blockerOf(timelyCandidates[0]!) : null;
+          if (inDocBlocker) {
+            if (nowIso <= windowEnd) openUnconfirmed83b = true;
+            unconfirmed83bGrants.push(`${grant.label} (${inDocBlocker})`);
+            continue;
+          }
           if (timelyInDoc) {
             timely83bGrants.push({
               label: grant.label,
@@ -889,6 +992,17 @@ export const PERSONAL_AUDIT_LAWPACK: LawPack = {
           );
           if (timelyExplicitReceipt) {
             consumedReceiptIds.add(timelyExplicitReceipt.id);
+            const receiptBlocker = filingClearanceBlocker(
+              timelyExplicitReceipt,
+              { grantDate: gd, windowEnd },
+              allDatedGrants,
+              datedStandaloneReceipts,
+            );
+            if (receiptBlocker) {
+              if (nowIso <= windowEnd) openUnconfirmed83b = true;
+              unconfirmed83bGrants.push(`${grant.label} (${receiptBlocker})`);
+              continue;
+            }
             timely83bGrants.push({
               label: grant.label,
               grantDate: gd,
@@ -943,8 +1057,16 @@ export const PERSONAL_AUDIT_LAWPACK: LawPack = {
           if (pendingMatching.length === 0) continue;
 
           consumedReceiptIds.add(r.id);
-          if (allMatching.length === 1 && pendingMatching.length === 1) {
-            const p = pendingMatching[0]!;
+          const only = pendingMatching[0]!;
+          const laterDate = r.quotedDates.find(d => d > only.windowEnd);
+          if (allMatching.length === 1 && pendingMatching.length === 1 && laterDate) {
+            resolvedInPass2.add(only);
+            if (nowIso <= only.windowEnd) openUnconfirmed83b = true;
+            unconfirmed83bGrants.push(
+              `${only.grant.label} (IRS receipt ${r.sourceLabel} also states ${laterDate}, which is after the window — confirm which date is the IRS filing date)`,
+            );
+          } else if (allMatching.length === 1 && pendingMatching.length === 1) {
+            const p = only;
             resolvedInPass2.add(p);
             timely83bGrants.push({
               label: p.grant.label,
@@ -1036,6 +1158,10 @@ export const PERSONAL_AUDIT_LAWPACK: LawPack = {
         if (emp.hasBroadIpAssignmentWithoutOutsideCarveout) {
           gaps.push('Broad IP assignment missing statutory outside-inventions carve-out (e.g. Cal. Lab. Code § 2870)');
         }
+        const reviewNote = groundingReviewNote(
+          issuesForDomain(envelope.groundingIssues, 'employmentEquity.'),
+        );
+        if (reviewNote) gaps.push(reviewNote);
 
         if (gaps.length > 0) {
           const isHardFailure = late83b || unfiled83b || emp.hasNonCompete || !emp.hasEmploymentDoc;
@@ -1165,6 +1291,8 @@ export const PERSONAL_AUDIT_LAWPACK: LawPack = {
         if (ins.hasInsuranceDoc && insClockIds.length === 0) {
           gaps.push('No insurance renewal review Clock tracked');
         }
+        const reviewNote = groundingReviewNote(issuesForDomain(envelope.groundingIssues, 'insurance.'));
+        if (reviewNote) gaps.push(reviewNote);
 
         if (gaps.length > 0) {
           return {
@@ -1312,7 +1440,7 @@ export const PERSONAL_AUDIT_LAWPACK: LawPack = {
           v =>
             (v.output.status === 'fail' || v.output.status === 'warn') &&
             v.output.evidence?.['proseConfirmOnly'] !== true &&
-            v.output.evidence?.['semanticAnalysisStatus'] !== 'semantic_analysis_not_run',
+            !semanticAnalysisMissing(v.output),
         );
         if (gaps.length === 0) return null;
 
@@ -1462,7 +1590,7 @@ export const PERSONAL_AUDIT_LAWPACK: LawPack = {
         const documents = collectSemanticDocuments(discoveredFacts, existingFacts);
         if (documents.length === 0) return [];
 
-        let envelope: StoredSemanticEnvelope<PersonalAuditExtraction>;
+        let envelope: StoredSemanticEnvelope<GroundedPersonalAudit>;
         if (!semanticExtractor) {
           envelope = {
             status: 'not_run',
@@ -1485,24 +1613,7 @@ export const PERSONAL_AUDIT_LAWPACK: LawPack = {
             outputSchema: PersonalAuditExtractionSchema,
             inputs,
           });
-          if (res.status === 'ok' && res.data) {
-            const { grounded, issues } = groundPersonalAuditExtraction(res.data, documents);
-            envelope = {
-              status: 'ok',
-              providerId: res.providerId,
-              modelLocality: res.modelLocality,
-              data: grounded,
-              groundingIssues: issues,
-            };
-          } else {
-            envelope = {
-              status: res.status === 'error' ? 'error' : 'not_run',
-              reason: res.reason,
-              providerId: res.providerId,
-              modelLocality: res.modelLocality,
-              groundingIssues: [],
-            };
-          }
+          envelope = toSemanticEnvelope(res, data => groundPersonalAuditExtraction(data, documents));
         }
 
         const fact: UpsertFactInput = {

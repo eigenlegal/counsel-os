@@ -1,7 +1,7 @@
 import { jsonSchema, Output, stepCountIs, streamText, tool, type LanguageModel, type ModelMessage } from 'ai';
 import { isLoopbackURL, type ProviderCapabilities, type RunEvent } from '@counsel-os/contracts';
 import { findVendor, parseProviderId, parseVertexCredentialsJson, resolveLocality, validateProviderBaseURL } from './catalog';
-import { buildReasoningProviderOptions } from './reasoning';
+import { buildReasoningProviderOptions, type ReasoningProviderOptions } from './reasoning';
 import { runToolSafely, type ProviderDriver, type TurnMessage, type TurnRequest } from './types';
 
 function toSdkMessages(messages: TurnMessage[]): ModelMessage[] {
@@ -20,6 +20,29 @@ function toSdkMessages(messages: TurnMessage[]): ModelMessage[] {
       ],
     };
   });
+}
+
+/** Provider option keys whose SDK sends `strict: true` with a JSON schema by default. */
+const STRICT_BY_DEFAULT: Readonly<Record<string, readonly string[]>> = {
+  openai: ['openai'],
+  azure: ['openai', 'azure'],
+  groq: ['groq'],
+};
+
+/**
+ * Strict mode rejects a schema that has an optional property (HTTP 400), and the
+ * extraction schemas use optional properties for "not stated". The schema still
+ * guides the model, and `Output.object` validates the result against it.
+ */
+function withNonStrictSchema(
+  vendor: string,
+  options: ReasoningProviderOptions | undefined,
+): ReasoningProviderOptions | undefined {
+  const keys = STRICT_BY_DEFAULT[vendor];
+  if (!keys) return options;
+  const merged: ReasoningProviderOptions = { ...options };
+  for (const key of keys) merged[key] = { ...merged[key], strictJsonSchema: false };
+  return merged;
 }
 
 export class DirectDriver implements ProviderDriver {
@@ -59,7 +82,8 @@ export class DirectDriver implements ProviderDriver {
       ]),
     );
 
-    const providerOptions = buildReasoningProviderOptions(this.vendor, this.modelId, req.reasoningEffort);
+    const reasoningOptions = buildReasoningProviderOptions(this.vendor, this.modelId, req.reasoningEffort);
+    const providerOptions = req.outputSchema ? withNonStrictSchema(this.vendor, reasoningOptions) : reasoningOptions;
 
     const result = streamText({
       model: this.model,

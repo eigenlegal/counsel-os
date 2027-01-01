@@ -21,12 +21,18 @@ import type { LawPack } from '../lawpack';
 import {
   ExtractedNoticeWindowSchema,
   ExtractedRedlineProposalSchema,
+  findBoundedOccurrences,
   SemanticCitationSchema,
-  verifyCitationGrounding,
   type ExtractedRedlineProposal,
-  type SemanticCitation,
   type SemanticDocumentInput,
 } from '../semantic-extractor';
+import {
+  GroundingLedger,
+  groundingReviewNote,
+  issuesForDomain,
+  quoteStatesNetDays,
+  quoteStatesYears,
+} from './grounding';
 import {
   addDaysIso,
   addYearsIso,
@@ -37,8 +43,10 @@ import {
   parseDateToIso,
   resolveExtractedNoticeWindows,
   safeSlug,
+  semanticAnalysisMissing,
   semanticAnalysisNotRunOutput,
   textDerivedClockMeta,
+  toSemanticEnvelope,
   type StoredSemanticEnvelope,
 } from './shared';
 
@@ -93,6 +101,16 @@ export const CommercialDealExtractionSchema = z.object({
 });
 export type CommercialDealExtraction = z.infer<typeof CommercialDealExtractionSchema>;
 
+/** `NEEDS_REVIEW` is a Kernel verdict: the model said GREEN, but its evidence does not support GREEN. */
+type DerivedIntakeVerdict = CommercialDealExtraction['intakeVerdict'] | 'NEEDS_REVIEW';
+
+/** Extraction after the Kernel verified each quote, value, and verdict. */
+interface GroundedCommercialDeal extends Omit<CommercialDealExtraction, 'intakeVerdict'> {
+  intakeVerdict: DerivedIntakeVerdict;
+  modelIntakeVerdict: CommercialDealExtraction['intakeVerdict'];
+  intakeReviewReasons: string[];
+}
+
 const DEAL_SEMANTIC_TASK_ID = 'deal.commercial.extract';
 const DEAL_SEMANTIC_FACT_PREFIX = 'fact:semantic:commercial.deal:';
 const DEAL_MECHANICAL_FACT_PREFIX = 'fact:deal:';
@@ -103,6 +121,7 @@ const COMMERCIAL_DEAL_INSTRUCTIONS = [
   '2. Commercial obligations & calendar anchors: governing law, liability cap, net payment days, confidentiality survival years, auto-renewal flag, expiration/renewal dates with notice windows (distinguishing renewal_opt_out from non-opt-out notices like breach cure or fee changes), effective dates, invoice dates, and payment due dates.',
   '3. Surgical redline proposals (for .docx agreements): for each risky clause, provide exact verbatim `current` text copied directly from the agreement, `proposed` text, `mode` ("edit" or "comment_only"), `obligatedParty` ("vendor" | "customer" | "mutual" | "unknown"), `isProtectiveNegation`, `benefitsCounterparty`, and a verbatim `citation`. NEVER propose editing protective negations or clauses that favor the represented party.',
   'Every trigger, obligation, date, notice window, and redline proposal MUST include a verbatim `citation` copied from the provided documents.',
+  'The quote of each date or number MUST contain that date or number. The quote of each redline proposal MUST come from inputs.primaryPath, MUST contain the complete `current` text one time, and MUST be long enough to identify one clause.',
 ].join('\n');
 
 const COMMERCIAL_DEAL_SCHEMA_DESC =
@@ -167,115 +186,111 @@ function pickPrimaryDealPath(
   return files[0] ?? null;
 }
 
+/**
+ * Derives the intake verdict from grounded evidence. The model verdict can make the result
+ * stricter, but it can never clear a grounded trigger or an incomplete assessment.
+ */
+function deriveIntakeVerdict(
+  raw: CommercialDealExtraction,
+  redTriggers: CommercialDealExtraction['redTriggers'],
+  yellowTriggers: CommercialDealExtraction['yellowTriggers'],
+): Pick<GroundedCommercialDeal, 'intakeVerdict' | 'modelIntakeVerdict' | 'intakeReviewReasons'> {
+  const reasons: string[] = [];
+  const dropped =
+    raw.redTriggers.length + raw.yellowTriggers.length - redTriggers.length - yellowTriggers.length;
+  if (dropped > 0) reasons.push(`${dropped} reported trigger(s) had no grounded quote`);
+  if (raw.checksEvaluated === 0) reasons.push('the model evaluated 0 checks');
+  for (const limitation of raw.assessmentLimitations) reasons.push(`limitation: ${limitation}`);
+
+  let verdict: DerivedIntakeVerdict = raw.intakeVerdict;
+  if (redTriggers.length > 0) verdict = 'RED';
+  else if (verdict === 'GREEN' && yellowTriggers.length > 0) verdict = 'YELLOW';
+  else if (verdict === 'GREEN' && reasons.length > 0) verdict = 'NEEDS_REVIEW';
+
+  return {
+    intakeVerdict: verdict,
+    modelIntakeVerdict: raw.intakeVerdict,
+    intakeReviewReasons: reasons,
+  };
+}
+
 function groundCommercialDealExtraction(
   raw: CommercialDealExtraction,
   documents: readonly SemanticDocumentInput[],
-): { grounded: CommercialDealExtraction; issues: string[] } {
-  const issues: string[] = [];
+  primaryPath: string,
+): { grounded: GroundedCommercialDeal; issues: string[] } {
+  const ledger = new GroundingLedger(documents);
+  const ob = raw.obligations;
 
-  const checkCitation = (label: string, citation: SemanticCitation | undefined): SemanticCitation | undefined => {
-    if (!citation) return undefined;
-    const res = verifyCitationGrounding(citation, documents);
-    if (!res.grounded || !res.matchedFactId || !res.matchedSourceUri) {
-      issues.push(`${label}: ${res.reason ?? 'ungrounded citation'}`);
-      return undefined;
-    }
-    return { ...citation, factId: res.matchedFactId, sourceUri: res.matchedSourceUri };
-  };
+  const redTriggers = raw.redTriggers.flatMap(t => ledger.citedItems(`redTrigger(${t.id})`, [t]));
+  const yellowTriggers = raw.yellowTriggers.flatMap(t => ledger.citedItems(`yellowTrigger(${t.id})`, [t]));
 
-  const groundTriggers = (label: string, triggers: CommercialDealExtraction['redTriggers']) => {
-    const kept: CommercialDealExtraction['redTriggers'] = [];
-    for (const t of triggers) {
-      const verified = checkCitation(`${label}(${t.id})`, t.citation);
-      if (verified) kept.push({ ...t, citation: verified });
-    }
-    return kept;
-  };
+  const governingLawCitation = ledger.cite('obligations.governingLaw', ob.governingLawCitation);
+  const liabilityCapCitation = ledger.cite('obligations.liabilityCap', ob.liabilityCapCitation);
+  const paymentCitation = ledger.cite('obligations.payment', ob.paymentCitation);
+  const confidentialityCitation = ledger.cite('obligations.confidentiality', ob.confidentialityCitation);
 
-  const redTriggers = groundTriggers('redTrigger', raw.redTriggers);
-  const yellowTriggers = groundTriggers('yellowTrigger', raw.yellowTriggers);
-
-  const govLawCit = checkCitation('obligations.governingLaw', raw.obligations.governingLawCitation);
-  const capCit = checkCitation('obligations.liabilityCap', raw.obligations.liabilityCapCitation);
-  const payCit = checkCitation('obligations.payment', raw.obligations.paymentCitation);
-  const confCit = checkCitation('obligations.confidentiality', raw.obligations.confidentialityCitation);
-
-  const groundedExpirationDates: CommercialDealExtraction['obligations']['expirationDates'] = [];
-  for (const exp of raw.obligations.expirationDates) {
-    const cit = checkCitation('obligations.expirationDate', exp.citation);
-    if (!cit) continue;
-    const verifiedWindows = exp.noticeWindows
-      .map(w => {
-        const wCit = checkCitation('obligations.noticeWindow', w.citation);
-        return wCit ? { ...w, citation: wCit } : null;
-      })
-      .filter((x): x is NonNullable<typeof x> => x !== null);
-    groundedExpirationDates.push({
+  const expirationDates = ledger.datedItems('obligations.expirationDate', ob.expirationDates).map(exp => {
+    const notice = ledger.noticeWindows('obligations.noticeWindow', exp.noticeWindows);
+    return {
       ...exp,
-      citation: cit,
-      noticeWindows: verifiedWindows,
+      noticeWindows: notice.windows,
+      unparsedNoticeClause: exp.unparsedNoticeClause || notice.unresolved,
+    };
+  });
+
+  // A proposal can change only text that its own quote contains, in the primary agreement.
+  const redlineProposals = ledger
+    .citedItems('redlineProposal', raw.redlineProposals)
+    .filter(prop => {
+      if (prop.citation.sourceUri !== primaryPath) {
+        ledger.reject(
+          'redlineProposal',
+          `"${prop.current.slice(0, 60)}" cites ${prop.citation.sourceUri}, not the primary agreement ${primaryPath}.`,
+        );
+        return false;
+      }
+      if (findBoundedOccurrences(prop.citation.quote, prop.current).length === 0) {
+        ledger.reject('redlineProposal', `"${prop.current.slice(0, 60)}" is not in its own cited quote.`);
+        return false;
+      }
+      return true;
     });
-  }
-
-  const groundSimpleDates = (label: string, list: CommercialDealExtraction['obligations']['effectiveDates']) => {
-    const out: CommercialDealExtraction['obligations']['effectiveDates'] = [];
-    for (const item of list) {
-      const cit = checkCitation(label, item.citation);
-      if (cit) out.push({ ...item, citation: cit });
-    }
-    return out;
-  };
-
-  const groundedProposals: ExtractedRedlineProposal[] = [];
-  for (const prop of raw.redlineProposals) {
-    const cit = checkCitation('redlineProposal', prop.citation);
-    if (!cit) continue;
-    // Also verify `current` appears verbatim in the cited document chunk
-    const currentCheck = verifyCitationGrounding(
-      { factId: cit.factId, sourceUri: cit.sourceUri, quote: prop.current },
-      documents,
-    );
-    if (!currentCheck.grounded) {
-      issues.push(
-        `redlineProposal rejected: current text "${prop.current.slice(0, 60)}" not found verbatim in ${cit.sourceUri}.`,
-      );
-      continue;
-    }
-    groundedProposals.push({ ...prop, citation: cit });
-  }
-
-  // Reconcile intakeVerdict if grounding dropped all ungrounded triggers or flagged limitations
-  let verdict = raw.intakeVerdict;
-  if (verdict === 'GREEN' && issues.length > 0 && (!govLawCit && !capCit)) {
-    // Keep GREEN only if no grounding failures invalidated the extraction
-  }
 
   return {
     grounded: {
       ...raw,
-      intakeVerdict: verdict,
+      ...deriveIntakeVerdict(raw, redTriggers, yellowTriggers),
       redTriggers,
       yellowTriggers,
       obligations: {
-        hasGoverningLaw: raw.obligations.hasGoverningLaw && Boolean(govLawCit),
-        governingLawCitation: govLawCit,
-        hasLiabilityCap: raw.obligations.hasLiabilityCap && Boolean(capCit),
-        liabilityCapCitation: capCit,
-        netPaymentDays: payCit ? (raw.obligations.netPaymentDays ?? null) : null,
-        paymentCitation: payCit,
-        confidentialitySurvivalYears: confCit
-          ? (raw.obligations.confidentialitySurvivalYears ?? null)
-          : null,
-        confidentialityCitation: confCit,
-        hasAutoRenewal: raw.obligations.hasAutoRenewal,
-        expirationDates: groundedExpirationDates,
-        effectiveDates: groundSimpleDates('obligations.effectiveDate', raw.obligations.effectiveDates),
-        invoiceDates: groundSimpleDates('obligations.invoiceDate', raw.obligations.invoiceDates),
-        paymentDueDates: groundSimpleDates('obligations.paymentDueDate', raw.obligations.paymentDueDates),
+        hasGoverningLaw: ob.hasGoverningLaw && Boolean(governingLawCitation),
+        governingLawCitation,
+        hasLiabilityCap: ob.hasLiabilityCap && Boolean(liabilityCapCitation),
+        liabilityCapCitation,
+        netPaymentDays: ledger.number(
+          'obligations.netPaymentDays',
+          ob.netPaymentDays,
+          paymentCitation,
+          quoteStatesNetDays,
+        ),
+        paymentCitation,
+        confidentialitySurvivalYears: ledger.number(
+          'obligations.confidentialitySurvivalYears',
+          ob.confidentialitySurvivalYears,
+          confidentialityCitation,
+          quoteStatesYears,
+        ),
+        confidentialityCitation,
+        hasAutoRenewal: ob.hasAutoRenewal,
+        expirationDates,
+        effectiveDates: ledger.datedItems('obligations.effectiveDate', ob.effectiveDates),
+        invoiceDates: ledger.datedItems('obligations.invoiceDate', ob.invoiceDates),
+        paymentDueDates: ledger.datedItems('obligations.paymentDueDate', ob.paymentDueDates),
       },
-      redlineProposals: groundedProposals,
+      redlineProposals,
     },
-    issues,
+    issues: ledger.issues,
   };
 }
 
@@ -286,9 +301,9 @@ function getDealMechanicalTelemetry(facts: readonly Fact[]): DealMechanicalTelem
 
 function getDealSemanticEnvelope(
   facts: readonly Fact[],
-): StoredSemanticEnvelope<CommercialDealExtraction> | null {
+): StoredSemanticEnvelope<GroundedCommercialDeal> | null {
   const f = facts.find(item => item.id.startsWith(DEAL_SEMANTIC_FACT_PREFIX) && item.data?.['semanticExtraction']);
-  return (f?.data?.['semanticExtraction'] as StoredSemanticEnvelope<CommercialDealExtraction> | undefined) ?? null;
+  return (f?.data?.['semanticExtraction'] as StoredSemanticEnvelope<GroundedCommercialDeal> | undefined) ?? null;
 }
 
 function sourceDocFacts(facts: readonly Fact[]): Fact[] {
@@ -315,25 +330,120 @@ function buildMatchSpec(location: string, paraText: string, absStart: number, ab
   };
 }
 
+interface ParagraphText {
+  location: string;
+  label: string;
+  text: string;
+}
+
+interface TextSpan {
+  paragraph: number;
+  start: number;
+  end: number;
+}
+
+/** Characters that the Markdown view adds to `.docx` text, plus whitespace. Both sides drop them. */
+const QUOTE_NOISE_RE = /[\s#*_|\\•-]/;
+
+/**
+ * Finds each place where `quote` occurs in the paragraphs. A quote can span paragraphs and can
+ * include the numbering label, because the source text comes from the Markdown view. Each match
+ * is a list of spans, one for each paragraph that the quote touches.
+ */
+function locateQuote(paragraphs: readonly ParagraphText[], quote: string): TextSpan[][] {
+  let stream = '';
+  const origin: Array<{ paragraph: number; offset: number } | null> = [];
+  const push = (char: string, at: { paragraph: number; offset: number } | null) => {
+    if (QUOTE_NOISE_RE.test(char)) return;
+    stream += char;
+    origin.push(at);
+  };
+  paragraphs.forEach((p, paragraph) => {
+    for (let i = 0; i < p.label.length; i++) push(p.label[i]!, null);
+    for (let i = 0; i < p.text.length; i++) push(p.text[i]!, { paragraph, offset: i });
+  });
+  let needle = '';
+  for (let i = 0; i < quote.length; i++) if (!QUOTE_NOISE_RE.test(quote[i]!)) needle += quote[i]!;
+  if (!needle) return [];
+
+  const matches: TextSpan[][] = [];
+  for (let i = stream.indexOf(needle); i !== -1; i = stream.indexOf(needle, i + 1)) {
+    const spans = new Map<number, TextSpan>();
+    for (const at of origin.slice(i, i + needle.length)) {
+      if (!at) continue;
+      const span = spans.get(at.paragraph);
+      if (span) span.end = at.offset + 1;
+      else spans.set(at.paragraph, { paragraph: at.paragraph, start: at.offset, end: at.offset + 1 });
+    }
+    const list = [...spans.values()];
+    const bounded = list.every(s => {
+      const text = paragraphs[s.paragraph]!.text;
+      return findBoundedOccurrences(text, text.slice(s.start, s.end)).includes(s.start);
+    });
+    if (list.length > 0 && bounded) matches.push(list);
+  }
+  return matches;
+}
+
+type ProposalLocation =
+  | { kind: 'found' | 'repeated'; span: TextSpan }
+  | { kind: 'rejected'; reason: string };
+
+/** Locates `proposal.current` inside the one clause that `proposal.citation` quotes. */
+function locateProposal(
+  paragraphs: readonly ParagraphText[],
+  proposal: ExtractedRedlineProposal,
+): ProposalLocation {
+  const clauses = locateQuote(paragraphs, proposal.citation.quote);
+  if (clauses.length === 0) return { kind: 'rejected', reason: 'the cited clause was not located in the .docx' };
+  if (clauses.length > 1) {
+    return {
+      kind: 'rejected',
+      reason: `the cited clause is ambiguous (it occurs ${clauses.length} times in the .docx)`,
+    };
+  }
+  const hits = clauses[0]!.flatMap(clause =>
+    findBoundedOccurrences(paragraphs[clause.paragraph]!.text, proposal.current)
+      .map(start => ({ paragraph: clause.paragraph, start, end: start + proposal.current.length }))
+      .filter(hit => hit.start >= clause.start && hit.end <= clause.end),
+  );
+  if (hits.length === 0) {
+    return { kind: 'rejected', reason: 'the current text was not located in the cited clause' };
+  }
+  if (new Set(hits.map(h => h.paragraph)).size > 1) {
+    return { kind: 'rejected', reason: 'the current text is ambiguous (it occurs in more than one cited paragraph)' };
+  }
+  return { kind: hits.length === 1 ? 'found' : 'repeated', span: hits[0]! };
+}
+
+export interface GroundedRedlinePlan {
+  ops: RedlineItem[];
+  /** Proposals that could not be applied, with the reason. Reported as grounding issues. */
+  rejected: string[];
+}
+
 /**
  * Deterministically converts explicit caller `inputs.redlineOps` OR grounded LLM
  * `ExtractedRedlineProposal[]` into safe OOXML `RedlineItem[]` operations.
  *
  * Hard Kernel safety invariants (ZERO regex heuristics):
  * 1. Explicit `inputs.redlineOps` are honored verbatim if supplied.
- * 2. Every LLM proposal MUST locate its `current` text verbatim in the `.docx` paragraph model.
- * 3. Any proposal marked `isProtectiveNegation: true` is NEVER mutated.
+ * 2. The location of an edit comes from the proposal's own citation quote. The quote must identify
+ *    exactly one clause, and `current` must be inside it. A missing or ambiguous clause is rejected.
+ *    When `current` occurs more than once in the clause, the proposal becomes a margin comment.
+ * 3. Any proposal marked `isProtectiveNegation: true` is NEVER mutated, and no other proposal can
+ *    edit text in the clause that it cites.
  * 4. Text mutations (`proposed !== current`) are ONLY permitted when `inputs.representedSide`
  *    is explicitly known AND the clause unilaterally exposes the represented side (or grants a
  *    unilateral right to the counterparty). Unknown or mutual clauses are deterministically
  *    downgraded to margin comment-only (`proposed === current`, 0 text edits).
  */
-export function buildGroundedRedlineOps(
+export function planGroundedRedlines(
   pkg: ReturnType<typeof openDocx>,
   actorName: string,
   proposals: readonly ExtractedRedlineProposal[],
   inputs?: Record<string, unknown>,
-): RedlineItem[] {
+): GroundedRedlinePlan {
   // 1. Honor explicit caller-provided redline ops verbatim if supplied.
   const rawOps = inputs?.['redlineOps'];
   if (Array.isArray(rawOps) && rawOps.length > 0) {
@@ -355,15 +465,16 @@ export function buildGroundedRedlineOps(
         });
       }
     }
-    if (validated.length > 0) return validated;
+    if (validated.length > 0) return { ops: validated, rejected: [] };
   }
 
-  if (proposals.length === 0) return [];
+  if (proposals.length === 0) return { ops: [], rejected: [] };
 
   const representedSide = parseRepresentedSide(inputs);
   const model = modelOf(pkg);
-  const paragraphViews = model.paragraphs.map(para => ({
+  const paragraphs: ParagraphText[] = model.paragraphs.map(para => ({
     location: para.location,
+    label: para.numberLabel ?? '',
     text: para.runs
       .filter(r => r.change?.kind !== 'del')
       .map(r => r.text)
@@ -371,31 +482,32 @@ export function buildGroundedRedlineOps(
   }));
 
   const ops: RedlineItem[] = [];
+  const rejected: string[] = [];
   const seenKeys = new Set<string>();
+  const protectedSpans = proposals
+    .filter(p => p.isProtectiveNegation)
+    .flatMap(p => locateQuote(paragraphs, p.citation.quote).flat());
 
   for (const proposal of proposals) {
     // Hard invariant: never mutate or auto-edit protective negations
     if (proposal.isProtectiveNegation) continue;
 
-    // Locate verbatim `current` in the OOXML paragraph model
-    let matchedPara: { location: string; text: string; start: number; end: number } | null = null;
-    for (const pv of paragraphViews) {
-      const idx = pv.text.indexOf(proposal.current);
-      if (idx !== -1) {
-        matchedPara = {
-          location: pv.location,
-          text: pv.text,
-          start: idx,
-          end: idx + proposal.current.length,
-        };
-        break;
-      }
+    const located = locateProposal(paragraphs, proposal);
+    if (located.kind === 'rejected') {
+      rejected.push(`"${proposal.current.slice(0, 60)}" was not applied: ${located.reason}.`);
+      continue;
     }
-    if (!matchedPara) continue;
+    const { span } = located;
+    const paragraph = paragraphs[span.paragraph]!;
+    const match = buildMatchSpec(paragraph.location, paragraph.text, span.start, span.end);
 
-    const key = `${matchedPara.location}:${matchedPara.start}:${matchedPara.end}`;
+    const key = `${paragraph.location}:${span.start}:${span.end}`;
     if (seenKeys.has(key)) continue;
     seenKeys.add(key);
+
+    const overlapsProtectedClause = protectedSpans.some(
+      p => p.paragraph === span.paragraph && p.start < span.end && span.start < p.end,
+    );
 
     // Determine whether text edit is permitted under representedSide safety policy
     const counterpartySide: RepresentedSide | null =
@@ -409,6 +521,8 @@ export function buildGroundedRedlineOps(
       proposal.obligatedParty === counterpartySide;
 
     const allowTextEdit =
+      located.kind === 'found' &&
+      !overlapsProtectedClause &&
       proposal.mode === 'edit' &&
       proposal.proposed !== proposal.current &&
       (unilateralExposureToRepresentedSide || unilateralGrantToCounterparty);
@@ -420,7 +534,7 @@ export function buildGroundedRedlineOps(
         proposed: proposal.proposed,
         comment: `${prefix}(${representedSide} side) ${proposal.rationale}`,
         author: actorName,
-        match: buildMatchSpec(matchedPara.location, matchedPara.text, matchedPara.start, matchedPara.end),
+        match,
       });
     } else {
       const note = representedSide
@@ -431,12 +545,22 @@ export function buildGroundedRedlineOps(
         proposed: proposal.current,
         comment: note,
         author: actorName,
-        match: buildMatchSpec(matchedPara.location, matchedPara.text, matchedPara.start, matchedPara.end),
+        match,
       });
     }
   }
 
-  return ops;
+  return { ops, rejected };
+}
+
+/** Returns only the operations of `planGroundedRedlines`. */
+export function buildGroundedRedlineOps(
+  pkg: ReturnType<typeof openDocx>,
+  actorName: string,
+  proposals: readonly ExtractedRedlineProposal[],
+  inputs?: Record<string, unknown>,
+): RedlineItem[] {
+  return planGroundedRedlines(pkg, actorName, proposals, inputs).ops;
 }
 
 /**
@@ -756,58 +880,74 @@ export const COMMERCIAL_DEAL_LAWPACK: LawPack = {
         }
 
         const intake = envelope.data;
+        const verdict = intake.intakeVerdict;
+        const defaultDisposition: Record<DerivedIntakeVerdict, string> = {
+          RED: 'Escalate to Legal Counsel',
+          YELLOW: 'Counsel Review Recommended',
+          GREEN: 'No Listed Triggers Found',
+          NEEDS_REVIEW: 'Model Assessment Not Supported by Evidence',
+          UNABLE_TO_ASSESS: 'Unable to Assess — Manual Review Required',
+        };
+        // The model wrote its disposition for its own verdict. Do not use it for a different one.
         const disposition =
-          intake.disposition ??
-          (intake.intakeVerdict === 'RED'
-            ? 'Escalate to Legal Counsel'
-            : intake.intakeVerdict === 'YELLOW'
-              ? 'Counsel Review Recommended'
-              : intake.intakeVerdict === 'GREEN'
-                ? 'No Listed Triggers Found'
-                : 'Unable to Assess — Manual Review Required');
+          (verdict === intake.modelIntakeVerdict ? intake.disposition : undefined) ??
+          defaultDisposition[verdict];
+        const fileName = basename(telemetry.primaryPath);
+        const reviewReasons = intake.intakeReviewReasons.join('; ');
+        const reviewSuffix = reviewReasons ? ` Review also: ${reviewReasons}.` : '';
+        const evidence = {
+          primaryPath: telemetry.primaryPath,
+          verdict,
+          modelVerdict: intake.modelIntakeVerdict,
+          checksEvaluated: intake.checksEvaluated,
+          redTriggers: intake.redTriggers.map(r => r.id),
+          yellowTriggers: intake.yellowTriggers.map(y => y.id),
+          practiceRulesApplied: intake.practiceRulesApplied,
+          intakeReviewReasons: intake.intakeReviewReasons,
+          groundingIssues: envelope.groundingIssues,
+          providerId: envelope.providerId,
+        };
 
-        if (intake.intakeVerdict === 'RED' || intake.intakeVerdict === 'UNABLE_TO_ASSESS') {
-          const triggerNames = intake.redTriggers.map(t => t.rule);
+        if (verdict === 'RED' || verdict === 'UNABLE_TO_ASSESS') {
           const detail =
-            triggerNames.length > 0
-              ? triggerNames.join('; ')
-              : intake.assessmentLimitations.join('; ') || disposition;
+            intake.redTriggers.length > 0
+              ? `triggered ${intake.redTriggers.length} RED guardrail(s): ${intake.redTriggers.map(t => t.rule).join('; ')}.`
+              : `has a model verdict of ${verdict} without a grounded RED trigger — ${disposition}.`;
           return {
             passed: false,
             status: 'fail',
             severity: 'high',
-            title: `Governed Intake ${intake.intakeVerdict} — ${disposition}`,
-            summary: `${basename(telemetry.primaryPath)} (${intake.agreementType}) triggered ${intake.redTriggers.length} RED guardrail(s): ${detail}.`,
+            title: `Governed Intake ${verdict} — ${disposition}`,
+            summary: `${fileName} (${intake.agreementType}) ${detail}${reviewSuffix}`,
             factIds,
             normIds,
-            evidence: {
-              primaryPath: telemetry.primaryPath,
-              verdict: intake.intakeVerdict,
-              redTriggers: intake.redTriggers.map(r => r.id),
-              yellowTriggers: intake.yellowTriggers.map(y => y.id),
-              practiceRulesApplied: intake.practiceRulesApplied,
-              groundingIssues: envelope.groundingIssues,
-              providerId: envelope.providerId,
-            },
+            evidence,
           };
         }
 
-        if (intake.intakeVerdict === 'YELLOW') {
+        if (verdict === 'YELLOW') {
           return {
             passed: false,
             status: 'warn',
             severity: 'medium',
             title: `Governed Intake YELLOW — ${disposition}`,
-            summary: `${basename(telemetry.primaryPath)} (${intake.agreementType}) flagged ${intake.yellowTriggers.length} negotiable guardrail(s): ${intake.yellowTriggers.map(y => y.rule).join('; ')}.`,
+            summary: `${fileName} (${intake.agreementType}) flagged ${intake.yellowTriggers.length} negotiable guardrail(s): ${intake.yellowTriggers.map(y => y.rule).join('; ')}.${reviewSuffix}`,
             factIds,
             normIds,
-            evidence: {
-              primaryPath: telemetry.primaryPath,
-              verdict: intake.intakeVerdict,
-              yellowTriggers: intake.yellowTriggers.map(y => y.id),
-              groundingIssues: envelope.groundingIssues,
-              providerId: envelope.providerId,
-            },
+            evidence,
+          };
+        }
+
+        if (verdict === 'NEEDS_REVIEW') {
+          return {
+            passed: false,
+            status: 'warn',
+            severity: 'medium',
+            title: `Governed Intake Needs Review — ${disposition}`,
+            summary: `The model reported ${intake.modelIntakeVerdict} for ${fileName} (${intake.agreementType}), but the evidence does not support it under DEAL-COM-01: ${reviewReasons}. Review the agreement manually.`,
+            factIds,
+            normIds,
+            evidence,
           };
         }
 
@@ -816,16 +956,10 @@ export const COMMERCIAL_DEAL_LAWPACK: LawPack = {
           status: 'pass',
           severity: 'info',
           title: `Governed Intake GREEN (${intake.agreementType})`,
-          summary: `${basename(telemetry.primaryPath)} passed ${intake.checksEvaluated} governed intake checks under DEAL-COM-01${intake.practiceRulesApplied ? ` (including ${intake.practiceRulesCount} Your Practice rule(s))` : ''}.`,
+          summary: `${fileName} passed ${intake.checksEvaluated} governed intake checks under DEAL-COM-01${intake.practiceRulesApplied ? ` (including ${intake.practiceRulesCount} Your Practice rule(s))` : ''}.`,
           factIds,
           normIds,
-          evidence: {
-            primaryPath: telemetry.primaryPath,
-            verdict: intake.intakeVerdict,
-            checksEvaluated: intake.checksEvaluated,
-            practiceRulesApplied: intake.practiceRulesApplied,
-            providerId: envelope.providerId,
-          },
+          evidence,
         };
       },
     },
@@ -1107,6 +1241,8 @@ export const COMMERCIAL_DEAL_LAWPACK: LawPack = {
           missing.push('parseable auto-renewal expiration/opt-out Clock');
         }
         missing.push(...noticeReviewWarnings);
+        const reviewNote = groundingReviewNote(issuesForDomain(envelope.groundingIssues, 'obligations.'));
+        if (reviewNote) missing.push(reviewNote);
 
         if (missing.length > 0) {
           return {
@@ -1260,7 +1396,7 @@ export const COMMERCIAL_DEAL_LAWPACK: LawPack = {
           v =>
             (v.output.status === 'fail' || v.output.status === 'warn') &&
             v.output.evidence?.['dateConfirmOnly'] !== true &&
-            v.output.evidence?.['semanticAnalysisStatus'] !== 'semantic_analysis_not_run',
+            !semanticAnalysisMissing(v.output),
         );
         if (gaps.length === 0 && inputs?.['alwaysEmitPackage'] !== true) return null;
 
@@ -1493,7 +1629,7 @@ export const COMMERCIAL_DEAL_LAWPACK: LawPack = {
           ...(practiceText ? { practiceRules: practiceText } : {}),
         };
 
-        let envelope: StoredSemanticEnvelope<CommercialDealExtraction>;
+        let envelope: StoredSemanticEnvelope<GroundedCommercialDeal>;
         if (!semanticExtractor) {
           envelope = {
             status: 'not_run',
@@ -1516,23 +1652,14 @@ export const COMMERCIAL_DEAL_LAWPACK: LawPack = {
             outputSchema: CommercialDealExtractionSchema,
             inputs: semanticInputs,
           });
-          if (res.status === 'ok' && res.data) {
-            const { grounded, issues } = groundCommercialDealExtraction(res.data, documents);
-            envelope = {
-              status: 'ok',
-              providerId: res.providerId,
-              modelLocality: res.modelLocality,
-              data: grounded,
-              groundingIssues: issues,
-            };
-          } else {
-            envelope = {
-              status: res.status === 'error' ? 'error' : 'not_run',
-              reason: res.reason,
-              providerId: res.providerId,
-              modelLocality: res.modelLocality,
-              groundingIssues: [],
-            };
+          envelope = toSemanticEnvelope(res, data =>
+            groundCommercialDealExtraction(data, documents, primaryPath),
+          );
+          const proposals = envelope.data?.redlineProposals ?? [];
+          if (ext === '.docx' && proposals.length > 0 && !qaSkippedReason) {
+            // Report each proposal that the redline generator will not apply.
+            const { rejected } = planGroundedRedlines(openDocx(primaryBytes), 'Counsel OS', proposals, inputs);
+            envelope.groundingIssues.push(...rejected.map(r => `redlineProposal: ${r}`));
           }
         }
 
