@@ -125,7 +125,12 @@ describe('H1: deal.commercial does not send Local Only practice rules to a cloud
     vault.workspace.writeText('practice/practice.md', `${frontmatter}# Your Practice\n${CANARY}\n`);
 
   test('the prompt omits the rules, and the result says that they were not applied', async () => {
-    for (const frontmatter of ['---\nstays_local: true\n---\n', '---\nlocality: prviate\n---\n']) {
+    for (const frontmatter of [
+      '---\nstays_local: true\n---\n',
+      '---\nlocality: prviate\n---\n',
+      '---\nlocality: local_only\nlocality: standard\n---\n',
+      '---\nlocality: standard\nstays_local: true\n---\n',
+    ]) {
       const cloud = driverOf('cloud', 'fakecloud');
       const vault = createVault({ drivers: [cloud] });
       writePractice(vault, frontmatter);
@@ -135,6 +140,12 @@ describe('H1: deal.commercial does not send Local Only practice rules to a cloud
       const finding = intakeOf(view);
       expect(finding.status).toBe('warn');
       expect(finding.summary).toContain('Your Practice rules are Local Only');
+      if (frontmatter.includes('locality: local_only\nlocality: standard')) {
+        expect(finding.summary).toContain('Duplicate locality');
+      }
+      if (frontmatter.includes('locality: standard\nstays_local: true')) {
+        expect(finding.summary).toContain('Conflicting privacy settings');
+      }
       expect(view.run.status).toBe('awaiting_approval');
     }
   });

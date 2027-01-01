@@ -4,7 +4,13 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { RunEvent } from '@counsel-os/contracts';
 import { FakeDriver, type FakeTurnScript } from '@counsel-os/providers';
-import { CounselEngine, resolveCounterpartyLocality } from './index';
+import {
+  CounselEngine,
+  resolveCounterpartyLocality,
+  resolveCounterpartyPolicy,
+  resolveMatterPolicyLive,
+  resolvePracticePathPolicy,
+} from './index';
 
 /** Privacy and prompt-injection regressions of the chat tools. Every fixture is synthetic. */
 
@@ -176,5 +182,311 @@ describe('M4: chat gets only the PDF text that a reader can see', () => {
       expect(JSON.stringify(turn.events)).not.toContain(canary);
     }
     expect(turn.warnings.join(' ')).toMatch(/hidden, struck, or redacted/);
+  });
+});
+
+describe('Duplicate privacy keys: strictest value wins with a warning across matters, practice.md, and dossiers', () => {
+  const DUPLICATE_CASES = [
+    ['local_only above standard', 'locality: local_only\nlocality: standard'],
+    ['standard above local_only', 'locality: standard\nlocality: local_only'],
+    ['mixed spelling duplicate locality', 'locality: local_only\nLocality: standard'],
+    ['duplicate stays_local (true above false)', 'stays_local: true\nstays_local: false'],
+    ['mixed spelling stays_local (false above true)', 'stays-local: false\nstaysLocal: yes'],
+    ['locality standard plus stays_local true', 'locality: standard\nstays_local: true'],
+    ['locality local_only plus stays_local false', 'locality: local_only\nstays_local: false'],
+  ] as const;
+
+  test('matters: cloud dispatch is blocked with a warning, and local turns surface the warning', async () => {
+    for (const [label, lines] of DUPLICATE_CASES) {
+      const cloudTurn = await runTurn(
+        'cloud',
+        engine => {
+          const m = engine.createMatter({ title: `Matter ${label}`, locality: 'standard' });
+          engine.workspace.writeText(
+            `matters/${m.id}/matter.md`,
+            `---\ntitle: "${m.title}"\n${lines}\n---\nMATTERCANARY\n`,
+          );
+          const live = resolveMatterPolicyLive(engine.db, engine.workspace, m.id, 'standard');
+          expect([label, live.locality]).toEqual([label, 'local_only']);
+          expect(live.warnings?.length).toBeGreaterThanOrEqual(1);
+          return m.id;
+        },
+        () => [],
+      );
+      expect(cloudTurn.system).toBe('');
+      const errEv = cloudTurn.events.find(e => e.type === 'error') as { type: 'error'; message: string } | undefined;
+      expect(errEv?.message).toMatch(/Local Only|local_only/i);
+      expect(errEv?.message).toMatch(/Duplicate|Conflicting/);
+
+      const localTurn = await runTurn(
+        'local',
+        engine => {
+          const m = engine.createMatter({ title: `Local ${label}`, locality: 'standard' });
+          engine.workspace.writeText(
+            `matters/${m.id}/matter.md`,
+            `---\ntitle: "${m.title}"\n${lines}\n---\nMATTERCANARY\n`,
+          );
+          return m.id;
+        },
+        () => [],
+      );
+      expect(localTurn.warnings.join(' ')).toMatch(/Duplicate|Conflicting/);
+    }
+  });
+
+  test('practice.md: cloud turns withhold content and warn; local turns load content and warn', async () => {
+    const PRACTICE_CANARY = 'PRACTICEDUPCANARY';
+    for (const [label, lines] of DUPLICATE_CASES) {
+      const cloudTurn = await runTurn(
+        'cloud',
+        engine => {
+          engine.workspace.writeText(
+            'practice/practice.md',
+            `---\n${lines}\n---\n# Your Practice\n${PRACTICE_CANARY}\n`,
+          );
+          const resolved = resolvePracticePathPolicy(engine.workspace, 'practice/practice.md', 'standard');
+          expect([label, resolved.locality]).toEqual([label, 'local_only']);
+          expect(resolved.warnings.length).toBeGreaterThanOrEqual(1);
+          return null;
+        },
+        () => [
+          { name: 'workspace_read', input: { path: 'practice/practice.md' } },
+          { name: 'workspace_search', input: { query: PRACTICE_CANARY } },
+        ],
+      );
+      expect(cloudTurn.system).not.toContain(PRACTICE_CANARY);
+      expect(cloudTurn.system).toContain('Withheld for Privacy');
+      expect(cloudTurn.warnings.join(' ')).toMatch(/Duplicate|Conflicting/);
+      expect(cloudTurn.result('workspace_read')?.isError).toBe(true);
+      expect(JSON.stringify(cloudTurn.result('workspace_read'))).toMatch(/Duplicate|Conflicting/);
+      expect(JSON.stringify(cloudTurn.result('workspace_search'))).not.toContain(PRACTICE_CANARY);
+
+      const localTurn = await runTurn(
+        'local',
+        engine => {
+          engine.workspace.writeText(
+            'practice/practice.md',
+            `---\n${lines}\n---\n# Your Practice\n${PRACTICE_CANARY}\n`,
+          );
+          return null;
+        },
+        () => [],
+      );
+      expect(localTurn.system).toContain(PRACTICE_CANARY);
+      expect(localTurn.warnings.join(' ')).toMatch(/Duplicate|Conflicting/);
+    }
+  });
+
+  test('counterparty dossiers: cloud turns withhold content and warn; local turns load content and warn', async () => {
+    for (const [label, lines] of DUPLICATE_CASES) {
+      const setup = (engine: CounselEngine) => {
+        const open = engine.createMatter({ title: `Open ${label}`, counterparty: 'Globex Corp', locality: 'standard' });
+        engine.workspace.writeText(DOSSIER, `---\n${lines}\n---\n# Globex Corp\n${SECRET}\n`);
+        const resolved = resolveCounterpartyPolicy(engine.workspace, engine.db, DOSSIER, 'standard');
+        expect([label, resolved.locality]).toEqual([label, 'local_only']);
+        expect(resolved.warnings.length).toBeGreaterThanOrEqual(1);
+        return open.id;
+      };
+
+      const cloudTurn = await runTurn('cloud', setup, () => READ_TOOLS);
+      expect(cloudTurn.system).not.toContain(SECRET);
+      expect(cloudTurn.system).toContain('Withheld for Privacy');
+      expect(cloudTurn.warnings.join(' ')).toMatch(/Duplicate|Conflicting/);
+      expect(cloudTurn.result('workspace_read')?.isError).toBe(true);
+      expect(JSON.stringify(cloudTurn.result('workspace_read'))).toMatch(/Duplicate|Conflicting/);
+      expect(JSON.stringify(cloudTurn.result('workspace_list'))).not.toContain('globex');
+      expect(JSON.stringify(cloudTurn.result('workspace_search'))).not.toContain(SECRET);
+
+      const localTurn = await runTurn('local', setup, () => []);
+      expect(localTurn.system).toContain(SECRET);
+      expect(localTurn.warnings.join(' ')).toMatch(/Duplicate|Conflicting/);
+    }
+  });
+
+  test('counterparty dossier inherits Local Only when a linked matter has duplicate locality keys', () => {
+    const engine = new CounselEngine({ workspaceRoot: root });
+    try {
+      engine.workspace.writeText(DOSSIER, '# Globex Corp\n');
+      engine.workspace.writeText(
+        'matters/linked-dup/matter.md',
+        '---\ntitle: Linked Dup\ncounterparty: Globex Corp\nlocality: local_only\nlocality: standard\n---\n',
+      );
+      expect(resolveCounterpartyLocality(engine.workspace, engine.db, DOSSIER)).toBe('local_only');
+    } finally {
+      engine.close();
+    }
+  });
+
+  test('practice.md and counterparty dossiers with an apostrophe in the title above duplicate locality keys are withheld from cloud models with a warning', async () => {
+    const PRACTICE_CANARY = 'PRACTICEAPOSCANARY';
+    const practiceCloudTurn = await runTurn(
+      'cloud',
+      engine => {
+        engine.workspace.writeText(
+          'practice/practice.md',
+          `---\ntitle: Globex's NDA\nlocality: local_only\nlocality: standard\n---\n# Your Practice\n${PRACTICE_CANARY}\n`,
+        );
+        const resolved = resolvePracticePathPolicy(engine.workspace, 'practice/practice.md', 'standard');
+        expect(resolved.locality).toBe('local_only');
+        expect(resolved.warnings.join(' ')).toContain('Duplicate locality');
+        return null;
+      },
+      () => [
+        { name: 'workspace_read', input: { path: 'practice/practice.md' } },
+        { name: 'workspace_search', input: { query: PRACTICE_CANARY } },
+      ],
+    );
+    expect(practiceCloudTurn.system).not.toContain(PRACTICE_CANARY);
+    expect(practiceCloudTurn.system).toContain('Withheld for Privacy');
+    expect(practiceCloudTurn.warnings.join(' ')).toContain('Duplicate locality');
+    expect(practiceCloudTurn.result('workspace_read')?.isError).toBe(true);
+    expect(JSON.stringify(practiceCloudTurn.result('workspace_search'))).not.toContain(PRACTICE_CANARY);
+
+    const dossierCloudTurn = await runTurn(
+      'cloud',
+      engine => {
+        const open = engine.createMatter({ title: 'Open NDA', counterparty: 'Globex Corp', locality: 'standard' });
+        engine.workspace.writeText(
+          DOSSIER,
+          `---\ntitle: Globex's NDA\nlocality: local_only\nlocality: standard\n---\n# Globex Corp\n${SECRET}\n`,
+        );
+        const resolved = resolveCounterpartyPolicy(engine.workspace, engine.db, DOSSIER, 'standard');
+        expect(resolved.locality).toBe('local_only');
+        expect(resolved.warnings.join(' ')).toContain('Duplicate locality');
+        return open.id;
+      },
+      () => READ_TOOLS,
+    );
+    expect(dossierCloudTurn.system).not.toContain(SECRET);
+    expect(dossierCloudTurn.system).toContain('Withheld for Privacy');
+    expect(dossierCloudTurn.warnings.join(' ')).toContain('Duplicate locality');
+    expect(dossierCloudTurn.result('workspace_read')?.isError).toBe(true);
+    expect(JSON.stringify(dossierCloudTurn.result('workspace_list'))).not.toContain('globex');
+    expect(JSON.stringify(dossierCloudTurn.result('workspace_search'))).not.toContain(SECRET);
+  });
+
+  test('updateMatterPolicy preserves strictest on-disk duplicate privacy keys when only stage changes', () => {
+    const engine = new CounselEngine({ workspaceRoot: root });
+    try {
+      const m = engine.createMatter({ title: "Globex's NDA", locality: 'standard' });
+      const matterPath = `matters/${m.id}/matter.md`;
+      engine.workspace.writeText(
+        matterPath,
+        [
+          '---',
+          "title: Globex's NDA",
+          'stage: working',
+          'locality: local_only',
+          'locality: standard',
+          'interaction_mode: advisory',
+          'interaction_mode: working',
+          '---',
+          '',
+          '# Matter',
+          '',
+        ].join('\n'),
+      );
+      const updated = engine.updateMatterPolicy(m.id, { stage: 'closed' });
+      expect(updated.stage).toBe('closed');
+      expect(updated.locality).toBe('local_only');
+      expect(updated.interactionMode).toBe('advisory');
+      const rewritten = engine.workspace.readText(matterPath);
+      expect(rewritten).toContain('locality: local_only');
+      expect(rewritten).toContain('stays_local: true');
+      expect(rewritten).toContain('interaction_mode: advisory');
+      expect(rewritten).not.toContain('locality: standard');
+    } finally {
+      engine.close();
+    }
+  });
+
+  test('policy lines without a space after the colon (locality:local_only, stays_local:true) still protect practice.md, dossiers, and matters from cloud models with a warning', async () => {
+    const PRACTICE_CANARY = 'PRACTICENOSPACECANARY';
+    const MATTER_CANARY = 'MATTERNOSPACECANARY';
+
+    for (const policyLine of ['locality:local_only', 'stays_local:true'] as const) {
+      const practiceCloudTurn = await runTurn(
+        'cloud',
+        engine => {
+          engine.workspace.writeText(
+            'practice/practice.md',
+            `---\ntitle: Synthetic\n${policyLine}\n---\n# Your Practice\n${PRACTICE_CANARY}\n`,
+          );
+          const resolved = resolvePracticePathPolicy(engine.workspace, 'practice/practice.md', 'standard');
+          expect([policyLine, resolved.locality]).toEqual([policyLine, 'local_only']);
+          expect(resolved.warnings.length).toBeGreaterThanOrEqual(1);
+          return null;
+        },
+        () => [
+          { name: 'workspace_read', input: { path: 'practice/practice.md' } },
+          { name: 'workspace_search', input: { query: PRACTICE_CANARY } },
+        ],
+      );
+      expect(practiceCloudTurn.system).not.toContain(PRACTICE_CANARY);
+      expect(practiceCloudTurn.system).toContain('Withheld for Privacy');
+      expect(practiceCloudTurn.warnings.length).toBeGreaterThanOrEqual(1);
+      expect(practiceCloudTurn.result('workspace_read')?.isError).toBe(true);
+      expect(JSON.stringify(practiceCloudTurn.result('workspace_search'))).not.toContain(PRACTICE_CANARY);
+
+      const dossierCloudTurn = await runTurn(
+        'cloud',
+        engine => {
+          const open = engine.createMatter({ title: 'Open MSA', counterparty: 'Globex Corp', locality: 'standard' });
+          engine.workspace.writeText(
+            DOSSIER,
+            `---\ntitle: Synthetic\n${policyLine}\n---\n# Globex Corp\n${SECRET}\n`,
+          );
+          const resolved = resolveCounterpartyPolicy(engine.workspace, engine.db, DOSSIER, 'standard');
+          expect([policyLine, resolved.locality]).toEqual([policyLine, 'local_only']);
+          expect(resolved.warnings.length).toBeGreaterThanOrEqual(1);
+          return open.id;
+        },
+        () => READ_TOOLS,
+      );
+      expect(dossierCloudTurn.system).not.toContain(SECRET);
+      expect(dossierCloudTurn.system).toContain('Withheld for Privacy');
+      expect(dossierCloudTurn.warnings.length).toBeGreaterThanOrEqual(1);
+      expect(dossierCloudTurn.result('workspace_read')?.isError).toBe(true);
+      expect(JSON.stringify(dossierCloudTurn.result('workspace_list'))).not.toContain('globex');
+      expect(JSON.stringify(dossierCloudTurn.result('workspace_search'))).not.toContain(SECRET);
+
+      const matterCloudTurn = await runTurn(
+        'cloud',
+        engine => {
+          const m = engine.createMatter({ title: 'Standard in SQLite', locality: 'standard' });
+          engine.workspace.writeText(
+            `matters/${m.id}/matter.md`,
+            `---\ntitle: Synthetic\n${policyLine}\n---\n${MATTER_CANARY}\n`,
+          );
+          const live = resolveMatterPolicyLive(engine.db, engine.workspace, m.id, 'standard');
+          expect([policyLine, live.locality]).toEqual([policyLine, 'local_only']);
+          expect(live.warnings?.length).toBeGreaterThanOrEqual(1);
+          return m.id;
+        },
+        () => [],
+      );
+      expect(matterCloudTurn.system).toBe('');
+      const errEv = matterCloudTurn.events.find(e => e.type === 'error') as { type: 'error'; message: string } | undefined;
+      expect(errEv?.message).toMatch(/Local Only|local_only/i);
+    }
+  });
+
+  test('single-key files keep their exact locality with no spurious warnings', async () => {
+    const turn = await runTurn(
+      'cloud',
+      engine => {
+        engine.workspace.writeText('practice/practice.md', '---\nlocality: standard\n---\n# Your Practice\nOKPRACTICE\n');
+        const m = engine.createMatter({ title: 'Clean MSA', counterparty: 'Globex Corp', locality: 'standard' });
+        engine.workspace.writeText(DOSSIER, '---\nlocality: standard\n---\n# Globex Corp\nOKDOSSIER\n');
+        expect(resolveMatterPolicyLive(engine.db, engine.workspace, m.id, 'standard').warnings).toBeUndefined();
+        expect(resolvePracticePathPolicy(engine.workspace, 'practice/practice.md', 'standard').warnings).toEqual([]);
+        expect(resolveCounterpartyPolicy(engine.workspace, engine.db, DOSSIER, 'standard').warnings).toEqual([]);
+        return m.id;
+      },
+      () => [],
+    );
+    expect(turn.system).toContain('OKPRACTICE');
+    expect(turn.system).toContain('OKDOSSIER');
+    expect(turn.warnings).toEqual([]);
   });
 });

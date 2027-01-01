@@ -41,6 +41,7 @@ import {
 } from '@counsel-os/documents';
 import { isProviderAllowedByLocality, type ProviderDriver, type ProviderRouter } from '@counsel-os/providers';
 import {
+  parseDocumentPrivacyPolicy,
   parseFrontmatter,
   withoutPolicyKeys,
   sha256Bytes,
@@ -1447,13 +1448,26 @@ export function mergePositionsIntoPracticeMarkdown(opts: {
   upgradePracticeToLocalOnly?: boolean;
   draftingVoiceNote?: string;
 }): string {
-  const { frontmatter, body } = parseFrontmatter(opts.existingMarkdown || '# Your Practice\n');
-  const nextFm: Record<string, unknown> = opts.upgradePracticeToLocalOnly
-    ? withoutPolicyKeys(frontmatter, 'locality', 'stays_local')
-    : { ...frontmatter };
-  if (opts.upgradePracticeToLocalOnly) {
+  const existingText = opts.existingMarkdown || '# Your Practice\n';
+  const { frontmatter, body } = parseFrontmatter(existingText);
+  const existingPolicy = parseDocumentPrivacyPolicy(existingText);
+  const effectiveLocality: MatterLocality | null = opts.upgradePracticeToLocalOnly
+    ? 'local_only'
+    : existingPolicy.locality;
+  const nextFm: Record<string, unknown> = withoutPolicyKeys(
+    frontmatter,
+    'locality',
+    'stays_local',
+    'interaction_mode',
+  );
+  if (effectiveLocality === 'local_only') {
     nextFm['locality'] = 'local_only';
     nextFm['stays_local'] = true;
+  } else if (effectiveLocality !== null) {
+    nextFm['locality'] = effectiveLocality;
+  }
+  if (existingPolicy.interactionMode !== null) {
+    nextFm['interaction_mode'] = existingPolicy.interactionMode;
   }
 
   let workingBody = body.trim() ? body.replace(/\r\n/g, '\n') : '# Your Practice\n';
@@ -1553,21 +1567,31 @@ export function buildPlaybookLibraryMarkdown(opts: {
     ? parseFrontmatter(opts.existingMarkdown!)
     : { frontmatter: {} as Record<string, unknown>, body: '' };
 
-  const existingLoc = hasExisting
-    ? (parseDocLocalityFromFrontmatter(opts.existingMarkdown!) ?? 'standard')
-    : 'standard';
+  const existingPolicy = hasExisting
+    ? parseDocumentPrivacyPolicy(opts.existingMarkdown!)
+    : { locality: null, interactionMode: null, warnings: [] };
+  const existingLoc: MatterLocality = existingPolicy.locality ?? 'standard';
   const requestedLoc: MatterLocality = opts.staysLocal
     ? 'local_only'
     : (opts.minLocality ?? 'standard');
   const finalLoc = stricterLocality(existingLoc, requestedLoc);
 
-  const nextFm: Record<string, unknown> =
-    finalLoc === 'standard' ? { ...frontmatter } : withoutPolicyKeys(frontmatter, 'locality', 'stays_local');
+  const nextFm: Record<string, unknown> = withoutPolicyKeys(
+    frontmatter,
+    'locality',
+    'stays_local',
+    'interaction_mode',
+  );
   if (finalLoc === 'local_only') {
     nextFm['locality'] = 'local_only';
     nextFm['stays_local'] = true;
   } else if (finalLoc === 'enterprise_only') {
     nextFm['locality'] = 'enterprise_only';
+  } else if (hasExisting && existingPolicy.locality === 'standard') {
+    nextFm['locality'] = 'standard';
+  }
+  if (existingPolicy.interactionMode !== null) {
+    nextFm['interaction_mode'] = existingPolicy.interactionMode;
   }
 
   if (!hasExisting) {
