@@ -632,7 +632,7 @@ function parseFlowMappingEntries(
           const rewritten = `__counsel_merge__: ${valueRest}`;
           let mergeObj: Record<string, unknown> | null = null;
           try {
-            const direct = Bun.YAML.parse(`{ ${rewritten} }`);
+            const direct = Bun.YAML.parse(`{ ${rewritten}\n}`);
             if (direct && typeof direct === 'object' && !Array.isArray(direct)) {
               mergeObj = direct as Record<string, unknown>;
             }
@@ -663,7 +663,7 @@ function parseFlowMappingEntries(
 
     let parsedObj: Record<string, unknown> | null = null;
     try {
-      const obj = Bun.YAML.parse(`{ ${part} }`);
+      const obj = Bun.YAML.parse(`{ ${part}\n}`);
       if (obj && typeof obj === 'object' && !Array.isArray(obj)) {
         parsedObj = obj as Record<string, unknown>;
       }
