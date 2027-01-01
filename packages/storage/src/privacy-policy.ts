@@ -173,6 +173,59 @@ export function readPrivacyPolicy(
   return policy;
 }
 
+/** Extracts a policy key from a raw top-level block YAML line without relying on the delimiter scanner. */
+function extractRawLinePolicyKey(trimmed: string): PolicyKey | undefined {
+  if (!trimmed || trimmed.startsWith('#')) return undefined;
+  if (trimmed === '-' || trimmed.startsWith('- ') || trimmed.startsWith('-\t')) return undefined;
+  const explicit =
+    /^\?[ \t]+(?:(?:&[^\s,[\]{}]+|!(?:<[^>]+>|[^\s,[\]{}]*))[ \t]+)*(?:"([^"\\]*(?:\\.[^"\\]*)*)"|'([^']*(?:''[^']*)*)'|([A-Za-z][A-Za-z0-9_ \t-]*?))[ \t]*(?:#.*)?$/.exec(
+      trimmed,
+    );
+  if (explicit) {
+    const rawKey = (explicit[1] ?? explicit[2] ?? explicit[3] ?? '').trim();
+    return rawKey ? policyKeyOf(rawKey) : undefined;
+  }
+  const standard =
+    /^(?:(?:&[^\s,[\]{}]+|!(?:<[^>]+>|[^\s,[\]{}]*))[ \t]+)*(?:"([^"\\]*(?:\\.[^"\\]*)*)"|'([^']*(?:''[^']*)*)'|([A-Za-z][A-Za-z0-9_ \t-]*?))[ \t]*:(?:[ \t]|$)/.exec(
+      trimmed,
+    );
+  if (standard) {
+    const rawKey = (standard[1] ?? standard[2] ?? standard[3] ?? '').trim();
+    return rawKey ? policyKeyOf(rawKey) : undefined;
+  }
+  return undefined;
+}
+
+/** Counts top-level policy-key lines at or below `baseIndent` directly from raw YAML (scanner-independent backstop). */
+function countRawBaseIndentPolicyKeys(raw: string): Record<PolicyKey, number> {
+  const counts: Record<PolicyKey, number> = { locality: 0, stays_local: 0, interaction_mode: 0 };
+  const lines = raw.split('\n');
+  const firstMeaningfulIdx = lines.findIndex(line => !/^[ \t]*(?:#.*)?$/.test(line));
+  if (firstMeaningfulIdx === -1) return counts;
+  const baseIndent = /^ */.exec(lines[firstMeaningfulIdx]!)![0].length;
+  for (let i = firstMeaningfulIdx; i < lines.length; i++) {
+    const line = lines[i]!;
+    const indent = /^ */.exec(line)![0].length;
+    if (indent === 0 && /^\.\.\.[ \t]*(?:#.*)?$/.test(line)) break;
+    if (indent > baseIndent) continue;
+    const key = extractRawLinePolicyKey(line.trim());
+    if (key) counts[key]++;
+  }
+  return counts;
+}
+
+/** Detects which policy key families appear anywhere in raw frontmatter (used only when an entry anomaly occurred). */
+function findAnyPolicyKeysInRaw(raw: string): Set<PolicyKey> {
+  const found = new Set<PolicyKey>();
+  const re = /(?:^|[{,\n])[ \t]*(?:\?[ \t]+)?(?:(?:&[^\s,[\]{}]+|!(?:<[^>]+>|[^\s,[\]{}]*))[ \t]+)*(?:"([^"\\]*(?:\\.[^"\\]*)*)"|'([^']*(?:''[^']*)*)'|([A-Za-z][A-Za-z0-9_ \t-]*?))[ \t]*(?::(?=[ \t\r\n,}\]]|$)|(?=[ \t]*(?:#|$|\r|\n)))/g;
+  for (const m of raw.matchAll(re)) {
+    const name = (m[1] ?? m[2] ?? m[3] ?? '').trim();
+    const key = name ? policyKeyOf(name) : undefined;
+    if (key) found.add(key);
+  }
+  return found;
+}
+
 /**
  * Reads the privacy policy of a complete Markdown document. A frontmatter block that opens and does
  * not close is not parsed as frontmatter, so a policy key in it also fails closed.
@@ -180,7 +233,55 @@ export function readPrivacyPolicy(
 export function parseDocumentPrivacyPolicy(text: string): DocumentPrivacyPolicy {
   const source = text.replace(/^[\uFEFF\s]+/, '');
   const parsed = parseFrontmatter(source);
-  if (!parsed.unterminated) return readPrivacyPolicy(parsed.entries);
+  if (!parsed.unterminated) {
+    const policy = readPrivacyPolicy(parsed.entries);
+    const raw = parsed.raw;
+    if (raw) {
+      // Fail-closed backstop 1: never trust a multi-key chunk or unresolved merge when privacy keys are present.
+      if (parsed.entryAnomalies && parsed.entryAnomalies.length > 0) {
+        const mentioned = findAnyPolicyKeysInRaw(raw);
+        if (mentioned.has('locality') || mentioned.has('stays_local') || policy.locality !== null) {
+          policy.locality = 'local_only';
+          policy.warnings.push(
+            `Frontmatter privacy settings could not be split unambiguously (${parsed.entryAnomalies[0]}). The file is treated as Local Only.`,
+          );
+        }
+        if (mentioned.has('interaction_mode') || policy.interactionMode !== null) {
+          policy.interactionMode = 'advisory';
+          policy.warnings.push(
+            `Frontmatter interaction_mode settings could not be split unambiguously (${parsed.entryAnomalies[0]}). The file is treated as advisory (read-only).`,
+          );
+        }
+      }
+
+      // Fail-closed backstop 2: raw top-level policy-key lines at base indent must not exceed parsed entries.
+      const rawCounts = countRawBaseIndentPolicyKeys(raw);
+      const parsedCounts: Record<PolicyKey, number> = { locality: 0, stays_local: 0, interaction_mode: 0 };
+      for (const [k] of parsed.entries) {
+        const pk = policyKeyOf(k);
+        if (pk) parsedCounts[pk]++;
+      }
+      if (rawCounts.locality > parsedCounts.locality) {
+        policy.locality = 'local_only';
+        policy.warnings.push(
+          `Frontmatter has ${rawCounts.locality} top-level locality lines, but only ${parsedCounts.locality} parsed cleanly. The file is treated as Local Only. Remove duplicate privacy keys.`,
+        );
+      }
+      if (rawCounts.stays_local > parsedCounts.stays_local) {
+        policy.locality = 'local_only';
+        policy.warnings.push(
+          `Frontmatter has ${rawCounts.stays_local} top-level stays_local lines, but only ${parsedCounts.stays_local} parsed cleanly. The file is treated as Local Only. Remove duplicate privacy keys.`,
+        );
+      }
+      if (rawCounts.interaction_mode > parsedCounts.interaction_mode) {
+        policy.interactionMode = 'advisory';
+        policy.warnings.push(
+          `Frontmatter has ${rawCounts.interaction_mode} top-level interaction_mode lines, but only ${parsedCounts.interaction_mode} parsed cleanly. The file is treated as advisory (read-only). Remove duplicate privacy keys.`,
+        );
+      }
+    }
+    return policy;
+  }
 
   const key = source
     .split(/\r\n?|\n/)

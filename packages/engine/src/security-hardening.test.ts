@@ -317,6 +317,89 @@ describe('Duplicate privacy keys: strictest value wins with a warning across mat
     }
   });
 
+  test('practice.md and counterparty dossiers with an apostrophe in the title above duplicate locality keys are withheld from cloud models with a warning', async () => {
+    const PRACTICE_CANARY = 'PRACTICEAPOSCANARY';
+    const practiceCloudTurn = await runTurn(
+      'cloud',
+      engine => {
+        engine.workspace.writeText(
+          'practice/practice.md',
+          `---\ntitle: Globex's NDA\nlocality: local_only\nlocality: standard\n---\n# Your Practice\n${PRACTICE_CANARY}\n`,
+        );
+        const resolved = resolvePracticePathPolicy(engine.workspace, 'practice/practice.md', 'standard');
+        expect(resolved.locality).toBe('local_only');
+        expect(resolved.warnings.join(' ')).toContain('Duplicate locality');
+        return null;
+      },
+      () => [
+        { name: 'workspace_read', input: { path: 'practice/practice.md' } },
+        { name: 'workspace_search', input: { query: PRACTICE_CANARY } },
+      ],
+    );
+    expect(practiceCloudTurn.system).not.toContain(PRACTICE_CANARY);
+    expect(practiceCloudTurn.system).toContain('Withheld for Privacy');
+    expect(practiceCloudTurn.warnings.join(' ')).toContain('Duplicate locality');
+    expect(practiceCloudTurn.result('workspace_read')?.isError).toBe(true);
+    expect(JSON.stringify(practiceCloudTurn.result('workspace_search'))).not.toContain(PRACTICE_CANARY);
+
+    const dossierCloudTurn = await runTurn(
+      'cloud',
+      engine => {
+        const open = engine.createMatter({ title: 'Open NDA', counterparty: 'Globex Corp', locality: 'standard' });
+        engine.workspace.writeText(
+          DOSSIER,
+          `---\ntitle: Globex's NDA\nlocality: local_only\nlocality: standard\n---\n# Globex Corp\n${SECRET}\n`,
+        );
+        const resolved = resolveCounterpartyPolicy(engine.workspace, engine.db, DOSSIER, 'standard');
+        expect(resolved.locality).toBe('local_only');
+        expect(resolved.warnings.join(' ')).toContain('Duplicate locality');
+        return open.id;
+      },
+      () => READ_TOOLS,
+    );
+    expect(dossierCloudTurn.system).not.toContain(SECRET);
+    expect(dossierCloudTurn.system).toContain('Withheld for Privacy');
+    expect(dossierCloudTurn.warnings.join(' ')).toContain('Duplicate locality');
+    expect(dossierCloudTurn.result('workspace_read')?.isError).toBe(true);
+    expect(JSON.stringify(dossierCloudTurn.result('workspace_list'))).not.toContain('globex');
+    expect(JSON.stringify(dossierCloudTurn.result('workspace_search'))).not.toContain(SECRET);
+  });
+
+  test('updateMatterPolicy preserves strictest on-disk duplicate privacy keys when only stage changes', () => {
+    const engine = new CounselEngine({ workspaceRoot: root });
+    try {
+      const m = engine.createMatter({ title: "Globex's NDA", locality: 'standard' });
+      const matterPath = `matters/${m.id}/matter.md`;
+      engine.workspace.writeText(
+        matterPath,
+        [
+          '---',
+          "title: Globex's NDA",
+          'stage: working',
+          'locality: local_only',
+          'locality: standard',
+          'interaction_mode: advisory',
+          'interaction_mode: working',
+          '---',
+          '',
+          '# Matter',
+          '',
+        ].join('\n'),
+      );
+      const updated = engine.updateMatterPolicy(m.id, { stage: 'closed' });
+      expect(updated.stage).toBe('closed');
+      expect(updated.locality).toBe('local_only');
+      expect(updated.interactionMode).toBe('advisory');
+      const rewritten = engine.workspace.readText(matterPath);
+      expect(rewritten).toContain('locality: local_only');
+      expect(rewritten).toContain('stays_local: true');
+      expect(rewritten).toContain('interaction_mode: advisory');
+      expect(rewritten).not.toContain('locality: standard');
+    } finally {
+      engine.close();
+    }
+  });
+
   test('single-key files keep their exact locality with no spurious warnings', async () => {
     const turn = await runTurn(
       'cloud',

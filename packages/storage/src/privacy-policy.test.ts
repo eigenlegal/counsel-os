@@ -180,6 +180,113 @@ describe('H3: privacy frontmatter fails closed', () => {
     }
   });
 
+  test('apostrophes, inch marks, open brackets, list items, continuation lines, tagged/anchored block scalars, flow maps, explicit keys, and merges cannot hide duplicate privacy keys (both orders)', () => {
+    const prefixes = [
+      ["apostrophe in plain scalar", "title: Globex's NDA"],
+      ["inch mark in plain scalar", 'title: 5" pipe supply'],
+      ["open bracket in plain scalar", 'title: NDA [draft'],
+      ["open brace in plain scalar", 'title: NDA {draft'],
+      ["indented list item with apostrophe", "items:\n  - Acme's"],
+      ["same-indent list item with apostrophe", "items:\n- Acme's"],
+      ["continuation line with apostrophe", "title:\n  Bob's deal"],
+      ["multiline plain scalar with apostrophe", "title: Acme\n  Bob's deal"],
+      ["tagged block scalar with apostrophe and bracket", "note: !!str |\n  Acme's [draft\n  5\" pipe"],
+      ["anchored block scalar with apostrophe and bracket", "note: &a |\n  Acme's [draft\n  5\" pipe"],
+      ["tagged+anchored folded scalar", "note: &a !!str >-\n  Acme's {draft"],
+      ["nested block scalar with unclosed quote", 'meta:\n  note: |\n    "unclosed in nested block'],
+      ["flow sequence value with apostrophe", "tags: [Acme's]"],
+      ["nested flow map value with apostrophe", "meta: {owner: Acme's}"],
+    ] as const;
+
+    for (const [label, prefix] of prefixes) {
+      for (const [order, dup] of [
+        ['local_only first', 'locality: local_only\nlocality: standard'],
+        ['standard first', 'locality: standard\nlocality: local_only'],
+      ] as const) {
+        const policy = parseDocumentPrivacyPolicy(`---\n${prefix}\n${dup}\n---\nBody`);
+        expect([label, order, policy.locality]).toEqual([label, order, 'local_only']);
+        expect(policy.warnings.length).toBeGreaterThanOrEqual(1);
+        expect(policy.warnings.join(' ')).toContain('Duplicate locality');
+      }
+
+      for (const [order, dup] of [
+        ['true first', 'stays_local: true\nstays_local: false'],
+        ['false first', 'stays_local: false\nstays_local: true'],
+      ] as const) {
+        const policy = parseDocumentPrivacyPolicy(`---\n${prefix}\n${dup}\n---\nBody`);
+        expect([label, order, policy.locality]).toEqual([label, order, 'local_only']);
+        expect(policy.warnings.length).toBeGreaterThanOrEqual(1);
+        expect(policy.warnings.join(' ')).toContain('Duplicate stays_local');
+      }
+
+      for (const [order, dup] of [
+        ['advisory first', 'interaction_mode: advisory\ninteraction_mode: working'],
+        ['working first', 'interaction_mode: working\ninteraction_mode: advisory'],
+      ] as const) {
+        const policy = parseDocumentPrivacyPolicy(`---\n${prefix}\n${dup}\n---\nBody`);
+        expect([label, order, policy.interactionMode]).toEqual([label, order, 'advisory']);
+        expect(policy.warnings.length).toBeGreaterThanOrEqual(1);
+        expect(policy.warnings.join(' ')).toContain('Duplicate interaction_mode');
+      }
+    }
+
+    const advancedLocalityCases: ReadonlyArray<readonly [string, string]> = [
+      ['flow map with apostrophe (local first)', "{title: Acme's, locality: local_only, locality: standard}"],
+      ['flow map with apostrophe (standard first)', "{title: Acme's, locality: standard, locality: local_only}"],
+      ['flow map with inch mark (local first)', '{title: 5" pipe, locality: local_only, locality: standard}'],
+      ['flow map with inch mark (standard first)', '{title: 5" pipe, locality: standard, locality: local_only}'],
+      ['anchored flow map (local first)', '&a {locality: local_only, locality: standard}'],
+      ['anchored flow map (standard first)', '&a {locality: standard, locality: local_only}'],
+      ['tagged flow map with apostrophe', "!!map {title: Acme's, locality: local_only, locality: standard}"],
+      ['explicit keys (local first)', '? locality\n: local_only\n? locality\n: standard'],
+      ['explicit keys (standard first)', '? locality\n: standard\n? locality\n: local_only'],
+      ['explicit then normal key', '? locality\n: local_only\nlocality: standard'],
+      ['normal then explicit key', 'locality: standard\n? locality\n: local_only'],
+      ['merge supplying local_only above standard', 'base: &b\n  locality: local_only\n<<: *b\nlocality: standard'],
+      ['merge supplying local_only below standard', 'base: &b\n  locality: local_only\nlocality: standard\n<<: *b'],
+      ['merge sequence [*b, *a] (standard then local)', 'a: &a\n  locality: local_only\nb: &b\n  locality: standard\n<<: [*b, *a]'],
+      ['merge sequence [*a, *b] (local then standard)', 'a: &a\n  locality: local_only\nb: &b\n  locality: standard\n<<: [*a, *b]'],
+      ['merge with duplicate inside block anchor', 'base: &b\n  locality: local_only\n  locality: standard\n<<: *b'],
+      ['merge with duplicate inside flow anchor', 'base: &b { locality: local_only, locality: standard }\n<<: *b'],
+      ['merge supplying stays_local conflict', 'base: &b\n  stays_local: true\n<<: *b\nlocality: standard'],
+      ['inline merge above standard', '<<: { locality: local_only }\nlocality: standard'],
+      ['inline merge below standard', 'locality: standard\n<<: { locality: local_only }'],
+      ['flow root merge anchor (merge first)', '{ a: &a { locality: local_only }, <<: *a, locality: standard }'],
+      ['flow root merge anchor (standard first)', '{ a: &a { locality: local_only }, locality: standard, <<: *a }'],
+      ['alias value local_only first', 'x: &x local_only\nlocality: *x\nlocality: standard'],
+      ['alias value standard first', 'x: &x local_only\nlocality: standard\nlocality: *x'],
+      ['backstop: unclosed quote spanning policy lines', 'title: "unclosed\nlocality: local_only\nlocality: standard"'],
+      ['backstop: unclosed flow map with policy lines', '{title: "unclosed, locality: local_only, locality: standard }'],
+      ['backstop: unresolved merge alongside standard locality', '<<: *missing\nlocality: standard'],
+    ];
+
+    for (const [label, fm] of advancedLocalityCases) {
+      const policy = parseDocumentPrivacyPolicy(`---\n${fm}\n---\nBody`);
+      expect([label, policy.locality]).toEqual([label, 'local_only']);
+      expect([label, policy.warnings.length > 0]).toEqual([label, true]);
+    }
+  });
+
+  test('single-key files with apostrophes, inch marks, brackets, tags/anchors, explicit keys, or clean merges emit no warnings', () => {
+    for (const [frontmatter, expected] of [
+      ["title: Globex's NDA\nlocality: standard", 'standard'],
+      ['title: 5" pipe supply\nlocality: standard', 'standard'],
+      ['title: NDA [draft\nlocality: standard', 'standard'],
+      ['title: NDA {draft\nlocality: standard', 'standard'],
+      ["items:\n  - Acme's\nlocality: standard", 'standard'],
+      ["title:\n  Bob's deal\nlocality: standard", 'standard'],
+      ["note: !!str |\n  locality: local_only\n  Acme's [draft\nlocality: standard", 'standard'],
+      ["note: &a |\n  locality: local_only\n  Acme's\nlocality: standard", 'standard'],
+      ["{title: Acme's, meta: {locality: local_only}, locality: standard}", 'standard'],
+      ['? locality\n: standard', 'standard'],
+      ['base: &b\n  locality: local_only\n<<: *b', 'local_only'],
+      ["a: &a\n  title: Acme's\n<<: *a\nlocality: standard", 'standard'],
+    ] as const) {
+      const policy = parseDocumentPrivacyPolicy(`---\n${frontmatter}\n---\nBody`);
+      expect([frontmatter, policy.locality, policy.warnings]).toEqual([frontmatter, expected, []]);
+    }
+  });
+
   describe('matter policy', () => {
     let root: string;
     beforeEach(() => {

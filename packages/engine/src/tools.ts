@@ -71,6 +71,7 @@ import {
   recordExecutedContract,
   recordProvenanceReceipt,
   stricterLocality,
+  stricterMode,
   sweepDocket,
   verifyMatterProvenance,
   withoutPolicyKeys,
@@ -442,10 +443,12 @@ function preserveMatterPolicyFrontmatter(
   authoritative: MatterPolicy,
 ): string {
   const { frontmatter: nextFm, body } = parseFrontmatter(nextText);
+  const existingPolicy = parseDocumentPrivacyPolicy(existingText);
   const merged = withoutPolicyKeys(nextFm, 'stays_local', 'locality', 'interaction_mode');
-  const locality = stricterLocality(authoritative.locality, parseDocLocalityFromFrontmatter(existingText) ?? 'standard');
+  const locality = stricterLocality(authoritative.locality, existingPolicy.locality ?? 'standard');
+  const interactionMode = stricterMode(authoritative.interactionMode, existingPolicy.interactionMode ?? 'working');
   merged['locality'] = locality;
-  merged['interaction_mode'] = authoritative.interactionMode;
+  merged['interaction_mode'] = interactionMode;
   if (locality === 'local_only') merged['stays_local'] = true;
   const yaml = Bun.YAML.stringify(merged).trimEnd();
   return `---\n${yaml}\n---\n${body.startsWith('\n') ? body : `\n${body}`}`;

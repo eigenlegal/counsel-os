@@ -117,15 +117,277 @@ export interface ParsedFrontmatter {
   body: string;
   /** True when the text opens a frontmatter block that never closes. */
   unterminated?: true;
+  /** Raw YAML block inside the `---` fences (omitted when no frontmatter or unterminated). */
+  raw?: string;
+  /** Integrity anomalies detected while splitting top-level entries (e.g. multi-key chunk or unresolved merge). */
+  entryAnomalies?: string[];
+}
+
+/** Strips leading whitespace and YAML node properties (`&anchor`, `!tag`, `!<verbatim>`) from a node start. */
+function stripLeadingYamlProperties(text: string): string {
+  let rest = text.trimStart();
+  while (rest.length > 0) {
+    if (rest[0] === '&') {
+      const m = /^&[^\s,[\]{}]+(?:\s+|$)/.exec(rest);
+      if (!m) break;
+      rest = rest.slice(m[0].length).trimStart();
+    } else if (rest[0] === '!') {
+      const m = /^!(?:<[^>]+>|[^\s,[\]{}]*)(?:\s+|$)/.exec(rest);
+      if (!m) break;
+      rest = rest.slice(m[0].length).trimStart();
+    } else {
+      break;
+    }
+  }
+  return rest;
+}
+
+/** Strips leading blank lines, comment lines, and YAML node properties before a root value. */
+function stripLeadingYamlCommentsAndProperties(text: string): string {
+  let rest = text;
+  while (true) {
+    const before = rest;
+    rest = rest.trimStart();
+    if (rest.startsWith('#')) {
+      const nl = rest.indexOf('\n');
+      rest = nl === -1 ? '' : rest.slice(nl + 1);
+      continue;
+    }
+    rest = stripLeadingYamlProperties(rest);
+    if (rest === before) break;
+  }
+  return rest;
+}
+
+interface DelimState {
+  quote: '"' | "'" | null;
+  flowDepth: number;
+  expectTokenStart: boolean;
+}
+
+const CLOSED_DELIM_STATE: DelimState = { quote: null, flowDepth: 0, expectTokenStart: false };
+
+function isDelimOpen(state: DelimState): boolean {
+  return state.quote !== null || state.flowDepth > 0;
+}
+
+/**
+ * Advances quote and flow-collection state across a single YAML line fragment.
+ * Only treats `'`, `"`, `[`, `{` as delimiters when at a valid YAML token start
+ * (or `[` / `{` inside an already-open flow collection), never inside plain scalars.
+ */
+function scanDelimitedLine(text: string, initial: DelimState): DelimState {
+  let { quote, flowDepth, expectTokenStart } = initial;
+  let justClosedQuote = false;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i]!;
+    if (quote === '"') {
+      if (ch === '\\') i++;
+      else if (ch === '"') {
+        quote = null;
+        expectTokenStart = false;
+        justClosedQuote = true;
+      }
+      continue;
+    }
+    if (quote === "'") {
+      if (ch === "'" && text[i + 1] === "'") i++;
+      else if (ch === "'") {
+        quote = null;
+        expectTokenStart = false;
+        justClosedQuote = true;
+      }
+      continue;
+    }
+    if (ch === ' ' || ch === '\t' || ch === '\r') continue;
+    if (ch === '#' && (i === 0 || text[i - 1] === ' ' || text[i - 1] === '\t')) {
+      break;
+    }
+    if (flowDepth === 0 && !expectTokenStart) {
+      // Closed top-level quoted scalar or plain scalar: remaining characters on this line cannot open delimiters.
+      break;
+    }
+    if (expectTokenStart && (ch === '&' || ch === '!')) {
+      if (ch === '!' && text[i + 1] === '<') {
+        const close = text.indexOf('>', i + 2);
+        i = close === -1 ? text.length : close;
+      } else {
+        while (i + 1 < text.length && !/[\s,[\]{}]/.test(text[i + 1]!)) i++;
+      }
+      justClosedQuote = false;
+      continue;
+    }
+    if ((ch === '"' || ch === "'") && expectTokenStart) {
+      quote = ch;
+      expectTokenStart = false;
+      justClosedQuote = false;
+      continue;
+    }
+    if ((ch === '[' || ch === '{') && (flowDepth > 0 || expectTokenStart)) {
+      flowDepth++;
+      expectTokenStart = true;
+      justClosedQuote = false;
+      continue;
+    }
+    if ((ch === ']' || ch === '}') && flowDepth > 0) {
+      flowDepth--;
+      expectTokenStart = false;
+      justClosedQuote = false;
+      continue;
+    }
+    if (ch === ',' && flowDepth > 0) {
+      expectTokenStart = true;
+      justClosedQuote = false;
+      continue;
+    }
+    if (
+      ch === ':' &&
+      flowDepth > 0 &&
+      (justClosedQuote || i + 1 === text.length || /[\s,[\]{}"']/.test(text[i + 1]!))
+    ) {
+      expectTokenStart = true;
+      justClosedQuote = false;
+      continue;
+    }
+    expectTokenStart = false;
+    justClosedQuote = false;
+  }
+  return { quote, flowDepth, expectTokenStart };
+}
+
+/** Strips a YAML inline comment (outside valid quoted strings) from a single line fragment. */
+function stripInlineComment(text: string): string {
+  let quote: '"' | "'" | null = null;
+  let flowDepth = 0;
+  let expectTokenStart = true;
+  let justClosedQuote = false;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i]!;
+    if (quote === '"') {
+      if (ch === '\\') i++;
+      else if (ch === '"') {
+        quote = null;
+        expectTokenStart = false;
+        justClosedQuote = true;
+      }
+      continue;
+    }
+    if (quote === "'") {
+      if (ch === "'" && text[i + 1] === "'") i++;
+      else if (ch === "'") {
+        quote = null;
+        expectTokenStart = false;
+        justClosedQuote = true;
+      }
+      continue;
+    }
+    if (ch === ' ' || ch === '\t') continue;
+    if (ch === '#' && (i === 0 || text[i - 1] === ' ' || text[i - 1] === '\t')) {
+      return text.slice(0, i);
+    }
+    if (expectTokenStart && (ch === '&' || ch === '!')) {
+      if (ch === '!' && text[i + 1] === '<') {
+        const close = text.indexOf('>', i + 2);
+        i = close === -1 ? text.length : close;
+      } else {
+        while (i + 1 < text.length && !/[\s,[\]{}]/.test(text[i + 1]!)) i++;
+      }
+      justClosedQuote = false;
+      continue;
+    }
+    if ((ch === '"' || ch === "'") && expectTokenStart) {
+      quote = ch;
+      expectTokenStart = false;
+      justClosedQuote = false;
+      continue;
+    }
+    if ((ch === '[' || ch === '{') && (flowDepth > 0 || expectTokenStart)) {
+      flowDepth++;
+      expectTokenStart = true;
+      justClosedQuote = false;
+      continue;
+    }
+    if ((ch === ']' || ch === '}') && flowDepth > 0) {
+      flowDepth--;
+      expectTokenStart = false;
+      justClosedQuote = false;
+      continue;
+    }
+    if (ch === ',' && flowDepth > 0) {
+      expectTokenStart = true;
+      justClosedQuote = false;
+      continue;
+    }
+    if (
+      ch === ':' &&
+      flowDepth > 0 &&
+      (justClosedQuote || i + 1 === text.length || /[\s,[\]{}"']/.test(text[i + 1]!))
+    ) {
+      expectTokenStart = true;
+      justClosedQuote = false;
+      continue;
+    }
+    expectTokenStart = false;
+    justClosedQuote = false;
+  }
+  return text;
+}
+
+/** Inspects a YAML value fragment after `key:` (or continuation prefix) for block scalar or delimited value start. */
+function inspectValueStart(valueFragment: string): { isBlockScalar: boolean; delimState: DelimState } {
+  const noComment = stripInlineComment(valueFragment).trim();
+  const strippedNoComment = stripLeadingYamlProperties(noComment);
+  if (/^[|>][+-]?\d*[+-]?$/.test(strippedNoComment)) {
+    return { isBlockScalar: true, delimState: CLOSED_DELIM_STATE };
+  }
+  const stripped = stripLeadingYamlProperties(valueFragment.trimStart());
+  const first = stripped[0];
+  if (first === '"' || first === "'" || first === '[' || first === '{') {
+    return {
+      isBlockScalar: false,
+      delimState: scanDelimitedLine(stripped, { quote: null, flowDepth: 0, expectTokenStart: true }),
+    };
+  }
+  return { isBlockScalar: false, delimState: CLOSED_DELIM_STATE };
+}
+
+/** Inspects an indented/continuation/list-item line for a nested block scalar or delimited value start. */
+function inspectContinuationLine(line: string): { isBlockScalar: boolean; delimState: DelimState } {
+  let s = line.trimStart();
+  if (!s || s.startsWith('#')) return { isBlockScalar: false, delimState: CLOSED_DELIM_STATE };
+  // Strip one or more block sequence prefixes (`- ` / `-\t`).
+  while (s.startsWith('- ') || s.startsWith('-\t')) {
+    s = s.slice(2).trimStart();
+  }
+  if (s === '-') return { isBlockScalar: false, delimState: CLOSED_DELIM_STATE };
+  // Strip explicit key/value indicator (`? ` or `: `).
+  if (s === '?' || s === ':') return { isBlockScalar: false, delimState: CLOSED_DELIM_STATE };
+  if (s.startsWith('? ') || s.startsWith('?\t') || s.startsWith(': ') || s.startsWith(':\t')) {
+    s = s.slice(2).trimStart();
+  }
+  const colonIdx = findMappingColon(s);
+  if (colonIdx !== -1) {
+    return inspectValueStart(s.slice(colonIdx + 1));
+  }
+  return inspectValueStart(s);
 }
 
 /** Finds the colon separating a YAML mapping key from its value on a single line, or `-1`. */
 function findMappingColon(trimmed: string): number {
   if (!trimmed || trimmed.startsWith('#')) return -1;
   if (trimmed === '-' || trimmed.startsWith('- ') || trimmed.startsWith('-\t')) return -1;
-  const first = trimmed[0];
+  if (trimmed === '?' || trimmed.startsWith('? ') || trimmed.startsWith('?\t')) return -1;
+  if (trimmed === ':' || trimmed.startsWith(': ') || trimmed.startsWith(':\t')) return -1;
+
+  // Skip leading YAML properties (`&anchor`, `!tag`) on the key if present.
+  let offset = 0;
+  const afterProps = stripLeadingYamlProperties(trimmed);
+  if (afterProps.length < trimmed.length) {
+    offset = trimmed.length - afterProps.length;
+  }
+  const first = trimmed[offset];
   if (first === '"' || first === "'") {
-    for (let i = 1; i < trimmed.length; i++) {
+    for (let i = offset + 1; i < trimmed.length; i++) {
       const ch = trimmed[i]!;
       if (first === '"' && ch === '\\') {
         i++;
@@ -146,65 +408,60 @@ function findMappingColon(trimmed: string): number {
     }
     return -1;
   }
-  let inFlow = 0;
-  for (let i = 0; i < trimmed.length; i++) {
+  if (first === '[' || first === '{') {
+    let inFlow = 0;
+    let quote: '"' | "'" | null = null;
+    let expectTokenStart = true;
+    for (let i = offset; i < trimmed.length; i++) {
+      const ch = trimmed[i]!;
+      if (quote === '"') {
+        if (ch === '\\') i++;
+        else if (ch === '"') {
+          quote = null;
+          expectTokenStart = false;
+        }
+        continue;
+      }
+      if (quote === "'") {
+        if (ch === "'" && trimmed[i + 1] === "'") i++;
+        else if (ch === "'") {
+          quote = null;
+          expectTokenStart = false;
+        }
+        continue;
+      }
+      if (ch === ' ' || ch === '\t') continue;
+      if ((ch === '"' || ch === "'") && expectTokenStart) {
+        quote = ch;
+        expectTokenStart = false;
+      } else if (ch === '[' || ch === '{') {
+        inFlow++;
+        expectTokenStart = true;
+      } else if ((ch === ']' || ch === '}') && inFlow > 0) {
+        inFlow--;
+        expectTokenStart = false;
+      } else if (ch === ',' && inFlow > 0) {
+        expectTokenStart = true;
+      } else if (inFlow === 0 && ch === ':' && (i + 1 === trimmed.length || trimmed[i + 1] === ' ' || trimmed[i + 1] === '\t')) {
+        return i > 0 ? i : -1;
+      } else if (inFlow === 0 && ch === '#' && i > 0 && (trimmed[i - 1] === ' ' || trimmed[i - 1] === '\t')) {
+        return -1;
+      } else {
+        expectTokenStart = false;
+      }
+    }
+    return -1;
+  }
+  for (let i = offset; i < trimmed.length; i++) {
     const ch = trimmed[i]!;
-    if (ch === '[' || ch === '{') inFlow++;
-    else if ((ch === ']' || ch === '}') && inFlow > 0) inFlow--;
-    else if (inFlow === 0 && ch === ':' && (i + 1 === trimmed.length || trimmed[i + 1] === ' ' || trimmed[i + 1] === '\t')) {
+    if (ch === ':' && (i + 1 === trimmed.length || trimmed[i + 1] === ' ' || trimmed[i + 1] === '\t')) {
       return i > 0 ? i : -1;
-    } else if (inFlow === 0 && ch === '#' && i > 0 && (trimmed[i - 1] === ' ' || trimmed[i - 1] === '\t')) {
+    }
+    if (ch === '#' && i > 0 && (trimmed[i - 1] === ' ' || trimmed[i - 1] === '\t')) {
       return -1;
     }
   }
   return -1;
-}
-
-/** Strips a YAML inline comment (outside quotes) from a single line fragment. */
-function stripInlineComment(text: string): string {
-  let quote: '"' | "'" | null = null;
-  for (let i = 0; i < text.length; i++) {
-    const ch = text[i]!;
-    if (quote === '"') {
-      if (ch === '\\') i++;
-      else if (ch === '"') quote = null;
-    } else if (quote === "'") {
-      if (ch === "'" && text[i + 1] === "'") i++;
-      else if (ch === "'") quote = null;
-    } else if (ch === '"' || ch === "'") {
-      quote = ch;
-    } else if (ch === '#' && (i === 0 || text[i - 1] === ' ' || text[i - 1] === '\t')) {
-      return text.slice(0, i);
-    }
-  }
-  return text;
-}
-
-/** Tracks open quotes and flow collection nesting across a YAML value fragment. */
-function scanValueDelimiters(
-  text: string,
-  state: { quote: '"' | "'" | null; flowDepth: number },
-): { quote: '"' | "'" | null; flowDepth: number } {
-  let { quote, flowDepth } = state;
-  for (let i = 0; i < text.length; i++) {
-    const ch = text[i]!;
-    if (quote === '"') {
-      if (ch === '\\') i++;
-      else if (ch === '"') quote = null;
-    } else if (quote === "'") {
-      if (ch === "'" && text[i + 1] === "'") i++;
-      else if (ch === "'") quote = null;
-    } else if (ch === '"' || ch === "'") {
-      quote = ch;
-    } else if (ch === '#' && (i === 0 || text[i - 1] === ' ' || text[i - 1] === '\t')) {
-      break;
-    } else if (ch === '[' || ch === '{') {
-      flowDepth++;
-    } else if ((ch === ']' || ch === '}') && flowDepth > 0) {
-      flowDepth--;
-    }
-  }
-  return { quote, flowDepth };
 }
 
 /** Fallback simple `key: value` parser for a single line when `Bun.YAML.parse` fails. */
@@ -212,7 +469,7 @@ function parseSimpleKeyValueLine(line: string): [string, string] | null {
   const trimmed = line.trim();
   const colonIdx = findMappingColon(trimmed);
   if (colonIdx === -1) return null;
-  const rawKey = trimmed.slice(0, colonIdx).trim();
+  const rawKey = stripLeadingYamlProperties(trimmed.slice(0, colonIdx).trim()).trim();
   const key =
     (rawKey.startsWith('"') && rawKey.endsWith('"')) || (rawKey.startsWith("'") && rawKey.endsWith("'"))
       ? rawKey.slice(1, -1)
@@ -225,105 +482,312 @@ function parseSimpleKeyValueLine(line: string): [string, string] | null {
 }
 
 /** Extracts top-level entries from a YAML flow mapping `{ ... }`, preserving duplicate keys. */
-function parseFlowMappingEntries(trimmed: string): Array<[string, unknown]> {
-  const inner = trimmed.slice(1, -1);
-  const parts: string[] = [];
-  let start = 0;
+function parseFlowMappingEntries(
+  flowText: string,
+  anomalies: string[],
+): Array<[string, unknown]> {
   let quote: '"' | "'" | null = null;
   let depth = 0;
-  for (let i = 0; i < inner.length; i++) {
-    const ch = inner[i]!;
+  let expectTokenStart = true;
+  let justClosedQuote = false;
+  let start = 1;
+  let closed = false;
+  const parts: string[] = [];
+
+  for (let i = 1; i < flowText.length; i++) {
+    const ch = flowText[i]!;
     if (quote === '"') {
       if (ch === '\\') i++;
-      else if (ch === '"') quote = null;
-    } else if (quote === "'") {
-      if (ch === "'" && inner[i + 1] === "'") i++;
-      else if (ch === "'") quote = null;
-    } else if (ch === '"' || ch === "'") {
-      quote = ch;
-    } else if (ch === '#' && (i === 0 || inner[i - 1] === ' ' || inner[i - 1] === '\t' || inner[i - 1] === '\n')) {
-      const nl = inner.indexOf('\n', i);
-      if (nl === -1) break;
-      i = nl;
-    } else if (ch === '[' || ch === '{') {
-      depth++;
-    } else if ((ch === ']' || ch === '}') && depth > 0) {
-      depth--;
-    } else if (ch === ',' && depth === 0) {
-      parts.push(inner.slice(start, i));
-      start = i + 1;
+      else if (ch === '"') {
+        quote = null;
+        expectTokenStart = false;
+        justClosedQuote = true;
+      }
+      continue;
     }
+    if (quote === "'") {
+      if (ch === "'" && flowText[i + 1] === "'") i++;
+      else if (ch === "'") {
+        quote = null;
+        expectTokenStart = false;
+        justClosedQuote = true;
+      }
+      continue;
+    }
+    if (ch === ' ' || ch === '\t' || ch === '\r' || ch === '\n') continue;
+    if (ch === '#' && (i === 0 || flowText[i - 1] === ' ' || flowText[i - 1] === '\t' || flowText[i - 1] === '\n')) {
+      const nl = flowText.indexOf('\n', i);
+      if (nl === -1) {
+        parts.push(flowText.slice(start, i));
+        start = flowText.length;
+        break;
+      }
+      i = nl;
+      continue;
+    }
+    if (expectTokenStart && (ch === '&' || ch === '!')) {
+      if (ch === '!' && flowText[i + 1] === '<') {
+        const close = flowText.indexOf('>', i + 2);
+        i = close === -1 ? flowText.length : close;
+      } else {
+        while (i + 1 < flowText.length && !/[\s,[\]{}]/.test(flowText[i + 1]!)) i++;
+      }
+      justClosedQuote = false;
+      continue;
+    }
+    if ((ch === '"' || ch === "'") && expectTokenStart) {
+      quote = ch;
+      expectTokenStart = false;
+      justClosedQuote = false;
+      continue;
+    }
+    if (ch === '[' || ch === '{') {
+      depth++;
+      expectTokenStart = true;
+      justClosedQuote = false;
+      continue;
+    }
+    if (ch === ']' || ch === '}') {
+      if (depth === 0 && ch === '}') {
+        parts.push(flowText.slice(start, i));
+        closed = true;
+        break;
+      }
+      if (depth > 0) depth--;
+      expectTokenStart = false;
+      justClosedQuote = false;
+      continue;
+    }
+    if (ch === ',' && depth === 0) {
+      parts.push(flowText.slice(start, i));
+      start = i + 1;
+      expectTokenStart = true;
+      justClosedQuote = false;
+      continue;
+    }
+    if (ch === ',' && depth > 0) {
+      expectTokenStart = true;
+      justClosedQuote = false;
+      continue;
+    }
+    if (
+      ch === ':' &&
+      (justClosedQuote || i + 1 === flowText.length || /[\s,[\]{}"']/.test(flowText[i + 1]!))
+    ) {
+      expectTokenStart = true;
+      justClosedQuote = false;
+      continue;
+    }
+    expectTokenStart = false;
+    justClosedQuote = false;
   }
-  parts.push(inner.slice(start));
+
+  if (!closed) {
+    if (start < flowText.length) parts.push(flowText.slice(start));
+    anomalies.push('Flow mapping in frontmatter is not cleanly closed.');
+  }
 
   const entries: Array<[string, unknown]> = [];
+  const anchorBodies = new Map<string, string>();
+  const priorParts: string[] = [];
+
   for (const rawPart of parts) {
     const part = rawPart.trim();
     if (!part) continue;
+    const colonIdx = findMappingColon(part);
+    const keyHint = colonIdx !== -1 ? stripLeadingYamlProperties(part.slice(0, colonIdx).trim()).trim() : null;
+    const isMerge = keyHint === '<<';
+
+    if (isMerge && colonIdx !== -1) {
+      let resolvedMerge = false;
+      const valueRest = part.slice(colonIdx + 1).trim();
+      const mergeVal = stripLeadingYamlProperties(stripInlineComment(valueRest).trim());
+      if (mergeVal.startsWith('{')) {
+        entries.push(...parseFlowMappingEntries(mergeVal, anomalies));
+        resolvedMerge = true;
+      } else {
+        const singleAlias = /^\*([^\s,[\]{}]+)$/.exec(mergeVal);
+        if (singleAlias?.[1] && anchorBodies.has(singleAlias[1])) {
+          entries.push(...parseFlowMappingEntries(anchorBodies.get(singleAlias[1])!, anomalies));
+          resolvedMerge = true;
+        } else {
+          const rewritten = `__counsel_merge__: ${valueRest}`;
+          let mergeObj: Record<string, unknown> | null = null;
+          try {
+            const direct = Bun.YAML.parse(`{ ${rewritten} }`);
+            if (direct && typeof direct === 'object' && !Array.isArray(direct)) {
+              mergeObj = direct as Record<string, unknown>;
+            }
+          } catch {
+            mergeObj = parseChunkWithAnchorContext(rewritten, priorParts);
+          }
+          const resolvedVal = mergeObj?.['__counsel_merge__'];
+          if (Array.isArray(resolvedVal)) {
+            for (const item of resolvedVal) {
+              if (item && typeof item === 'object' && !Array.isArray(item)) {
+                for (const entry of Object.entries(item as Record<string, unknown>)) entries.push(entry);
+                resolvedMerge = true;
+              }
+            }
+          } else if (resolvedVal && typeof resolvedVal === 'object') {
+            for (const entry of Object.entries(resolvedVal as Record<string, unknown>)) entries.push(entry);
+            resolvedMerge = true;
+          }
+        }
+      }
+      if (!resolvedMerge) {
+        anomalies.push('YAML merge key ("<<") in flow frontmatter could not be resolved unambiguously.');
+      }
+      continue;
+    }
+
+    recordAnchorBody(part, anchorBodies);
+
+    let parsedObj: Record<string, unknown> | null = null;
     try {
       const obj = Bun.YAML.parse(`{ ${part} }`);
       if (obj && typeof obj === 'object' && !Array.isArray(obj)) {
-        for (const entry of Object.entries(obj as Record<string, unknown>)) entries.push(entry);
-        continue;
+        parsedObj = obj as Record<string, unknown>;
       }
     } catch {
-      /* fall back to line extraction */
+      parsedObj = parseChunkWithAnchorContext(part, priorParts);
     }
+
+    priorParts.push(part);
+
+    if (parsedObj !== null) {
+      const partEntries = Object.entries(parsedObj);
+      if (partEntries.length > 1) {
+        anomalies.push('A single flow mapping entry parsed into multiple keys.');
+      }
+      for (const entry of partEntries) entries.push(entry);
+      continue;
+    }
+
     const simple = parseSimpleKeyValueLine(part);
     if (simple) entries.push(simple);
+    else anomalies.push('Unparseable flow mapping entry in frontmatter.');
   }
   return entries;
+}
+
+/** Indents every line of `block` by `spaces` spaces (preserving empty lines). */
+function indentBlock(block: string, spaces: number): string {
+  const pad = ' '.repeat(spaces);
+  return block
+    .split('\n')
+    .map(line => (line.length > 0 ? `${pad}${line}` : line))
+    .join('\n');
+}
+
+/** Evaluates a dedented YAML chunk with prior chunks in a sequence context so `*alias` references resolve. */
+function parseChunkWithAnchorContext(
+  targetDedented: string,
+  priorDedentedChunks: string[],
+): Record<string, unknown> | null {
+  if (priorDedentedChunks.length === 0) return null;
+  const ctxItems = priorDedentedChunks
+    .map(chunk => {
+      const indented = indentBlock(chunk, 4);
+      const firstNonEmpty = indented.replace(/^ {4}/, '  - ');
+      return firstNonEmpty;
+    })
+    .join('\n');
+  const wrapped = `__counsel_ctx__:\n${ctxItems}\n__counsel_target__:\n${indentBlock(targetDedented, 2)}\n`;
+  try {
+    const parsed = Bun.YAML.parse(wrapped);
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      const target = (parsed as Record<string, unknown>)['__counsel_target__'];
+      if (target && typeof target === 'object' && !Array.isArray(target)) {
+        return target as Record<string, unknown>;
+      }
+    }
+  } catch {
+    /* ignore */
+  }
+  return null;
+}
+
+/** Records any top-level anchor (`&name`) mapping body defined on a dedented chunk for merge expansion. */
+function recordAnchorBody(dedented: string, anchorBodies: Map<string, string>): void {
+  const lines = dedented.split('\n');
+  const firstLine = lines[0] ?? '';
+  const colonIdx = findMappingColon(firstLine.trimStart());
+  if (colonIdx === -1) return;
+  const trimmedFirst = firstLine.trimStart();
+  const valuePart = trimmedFirst.slice(colonIdx + 1);
+  const anchorMatch = /(?:^|\s)&([^\s,[\]{}]+)/.exec(valuePart);
+  if (!anchorMatch?.[1]) return;
+  const anchorName = anchorMatch[1];
+  const afterAnchor = stripLeadingYamlProperties(
+    stripInlineComment(valuePart.slice(anchorMatch.index + anchorMatch[0].length)).trim(),
+  );
+  if (afterAnchor.startsWith('{')) {
+    const restLines = lines.slice(1).join('\n');
+    anchorBodies.set(anchorName, restLines ? `${afterAnchor}\n${restLines}` : afterAnchor);
+  } else if (afterAnchor === '' && lines.length > 1) {
+    anchorBodies.set(anchorName, lines.slice(1).join('\n'));
+  }
 }
 
 /**
  * Extracts all top-level `[key, value]` entries from a YAML frontmatter block in source order.
  * Unlike `Bun.YAML.parse(raw)` alone, this preserves exact duplicate keys (e.g. two `locality:`
- * lines) so the privacy policy reader can enforce the strictest value and warn.
+ * lines), explicit keys (`? key`), anchored/tagged values, and merge keys (`<<: *b`) so the
+ * privacy policy reader can enforce the strictest value and warn.
  */
 function parseTopLevelYamlEntries(
   raw: string,
   parsedWhole: Record<string, unknown> | null,
+  anomalies: string[],
+  depth = 0,
 ): Array<[string, unknown]> {
+  if (depth > 4) {
+    anomalies.push('YAML merge nesting depth exceeded.');
+    return [];
+  }
   const lines = raw.split('\n');
   const firstMeaningfulIdx = lines.findIndex(line => !/^[ \t]*(?:#.*)?$/.test(line));
   if (firstMeaningfulIdx === -1) return [];
 
-  // Handle top-level flow mapping `{ locality: local_only, locality: standard }`.
-  const nonComment = lines
-    .slice(firstMeaningfulIdx)
-    .map(line => stripInlineComment(line))
-    .join('\n')
-    .trim();
-  if (nonComment.startsWith('{') && nonComment.endsWith('}')) {
-    return parseFlowMappingEntries(nonComment);
+  // Handle top-level flow mapping, including anchored/tagged flow maps (`&a { ... }`, `!!map { ... }`).
+  const restAfterLeading = stripLeadingYamlCommentsAndProperties(lines.slice(firstMeaningfulIdx).join('\n'));
+  if (restAfterLeading.startsWith('{')) {
+    return parseFlowMappingEntries(restAfterLeading, anomalies);
   }
 
   const baseIndent = /^ */.exec(lines[firstMeaningfulIdx]!)![0].length;
-  const chunks: Array<{ keyHint: string | null; lines: string[] }> = [];
-  let current: { keyHint: string | null; lines: string[] } | null = null;
-  let inBlockScalar = false;
-  let delimState: { quote: '"' | "'" | null; flowDepth: number } = { quote: null, flowDepth: 0 };
+  interface YamlChunk {
+    keyHint: string | null;
+    lines: string[];
+    isMerge: boolean;
+    isExplicitKey: boolean;
+  }
+  const chunks: YamlChunk[] = [];
+  let current: YamlChunk | null = null;
+  let blockScalarMinIndent: number | null = null;
+  let delimState: DelimState = CLOSED_DELIM_STATE;
 
   for (let i = firstMeaningfulIdx; i < lines.length; i++) {
     const line = lines[i]!;
     const isBlank = /^[ \t]*$/.test(line);
     const indent = /^ */.exec(line)![0].length;
 
-    if (!inBlockScalar && delimState.quote === null && delimState.flowDepth === 0) {
+    if (blockScalarMinIndent === null && !isDelimOpen(delimState)) {
       if (indent === 0 && /^\.\.\.[ \t]*(?:#.*)?$/.test(line)) break;
     }
 
-    if (inBlockScalar) {
-      if (isBlank || indent > baseIndent) {
+    if (blockScalarMinIndent !== null) {
+      if (isBlank || indent > blockScalarMinIndent) {
         current?.lines.push(line);
         continue;
       }
-      inBlockScalar = false;
+      blockScalarMinIndent = null;
     }
 
-    if (delimState.quote !== null || delimState.flowDepth > 0) {
+    if (isDelimOpen(delimState)) {
       current?.lines.push(line);
-      delimState = scanValueDelimiters(line, delimState);
+      delimState = scanDelimitedLine(line, delimState);
       continue;
     }
 
@@ -334,18 +798,44 @@ function parseTopLevelYamlEntries(
 
     if (indent <= baseIndent) {
       const trimmed = line.trim();
+      // Explicit YAML mapping key (`? locality`) starts a new top-level chunk.
+      if (trimmed === '?' || trimmed.startsWith('? ') || trimmed.startsWith('?\t')) {
+        if (current) chunks.push(current);
+        const keySpec = stripInlineComment(trimmed.slice(1)).trim();
+        const cleanedKey = stripLeadingYamlProperties(keySpec).replace(/^["']|["']$/g, '');
+        current = {
+          keyHint: cleanedKey || null,
+          lines: [line],
+          isMerge: cleanedKey === '<<',
+          isExplicitKey: true,
+        };
+        const inspected = inspectValueStart(trimmed.slice(1));
+        if (inspected.isBlockScalar) {
+          blockScalarMinIndent = indent;
+          delimState = CLOSED_DELIM_STATE;
+        } else {
+          delimState = inspected.delimState;
+        }
+        continue;
+      }
+
       const colonIdx = findMappingColon(trimmed);
       if (colonIdx !== -1) {
         if (current) chunks.push(current);
         const simple = parseSimpleKeyValueLine(trimmed);
-        current = { keyHint: simple?.[0] ?? null, lines: [line] };
-        const valuePart = trimmed.slice(colonIdx + 1);
-        const valueNoComment = stripInlineComment(valuePart).trim();
-        if (/^[|>][+-]?\d*[+-]?$/.test(valueNoComment)) {
-          inBlockScalar = true;
-          delimState = { quote: null, flowDepth: 0 };
+        const keyHint = simple?.[0] ?? null;
+        current = {
+          keyHint,
+          lines: [line],
+          isMerge: keyHint === '<<',
+          isExplicitKey: false,
+        };
+        const inspected = inspectValueStart(trimmed.slice(colonIdx + 1));
+        if (inspected.isBlockScalar) {
+          blockScalarMinIndent = baseIndent;
+          delimState = CLOSED_DELIM_STATE;
         } else {
-          delimState = scanValueDelimiters(valuePart, { quote: null, flowDepth: 0 });
+          delimState = inspected.delimState;
         }
         continue;
       }
@@ -353,7 +843,13 @@ function parseTopLevelYamlEntries(
 
     if (current) {
       current.lines.push(line);
-      delimState = scanValueDelimiters(line, delimState);
+      const inspected = inspectContinuationLine(line);
+      if (inspected.isBlockScalar) {
+        blockScalarMinIndent = indent;
+        delimState = CLOSED_DELIM_STATE;
+      } else {
+        delimState = inspected.delimState;
+      }
     }
   }
   if (current) chunks.push(current);
@@ -365,26 +861,118 @@ function parseTopLevelYamlEntries(
     }
   }
 
-  const entries: Array<[string, unknown]> = [];
-  for (const chunk of chunks) {
-    const dedented = chunk.lines
+  const dedentedChunks = chunks.map(chunk =>
+    chunk.lines
       .map((line, idx) => {
         const stripped = baseIndent > 0 && line.startsWith(' '.repeat(baseIndent)) ? line.slice(baseIndent) : line;
         return idx === 0 ? stripped.replace(/^\t+/, '') : stripped;
       })
-      .join('\n');
+      .join('\n'),
+  );
+
+  const anchorBodies = new Map<string, string>();
+  const priorNonMergeChunks: string[] = [];
+  const entries: Array<[string, unknown]> = [];
+
+  for (let idx = 0; idx < chunks.length; idx++) {
+    const chunk = chunks[idx]!;
+    const dedented = dedentedChunks[idx]!;
+
+    if (chunk.isMerge) {
+      let resolvedMerge = false;
+      const firstLine = dedented.split('\n')[0] ?? '';
+      const colonIdx = findMappingColon(firstLine.trimStart());
+      const valueRest =
+        colonIdx !== -1
+          ? [firstLine.trimStart().slice(colonIdx + 1), ...dedented.split('\n').slice(1)].join('\n').trim()
+          : '';
+      const strippedVal = stripLeadingYamlProperties(stripInlineComment(valueRest).trim());
+
+      // Case 1: Inline flow mapping `<<: { locality: local_only, locality: standard }`.
+      if (strippedVal.startsWith('{')) {
+        entries.push(...parseFlowMappingEntries(strippedVal, anomalies));
+        resolvedMerge = true;
+      } else {
+        // Case 2: Single alias `<<: *b` whose anchor body we captured directly (preserves duplicates inside `&b`).
+        const singleAlias = /^\*([^\s,[\]{}]+)$/.exec(strippedVal);
+        if (singleAlias?.[1] && anchorBodies.has(singleAlias[1])) {
+          entries.push(...parseTopLevelYamlEntries(anchorBodies.get(singleAlias[1])!, null, anomalies, depth + 1));
+          resolvedMerge = true;
+        } else {
+          // Case 3: Sequence of aliases/maps `<<: [*a, *b]` or `- *a\n- *b`, or nested anchor.
+          const aliasMatches = [...valueRest.matchAll(/\*([^\s,[\]{}]+)/g)]
+            .map(m => m[1]!)
+            .filter(name => anchorBodies.has(name));
+          if (aliasMatches.length > 0 && /^\s*(?:\[|-)/.test(strippedVal)) {
+            // Check whether every item in the sequence is a known anchor body.
+            const rewritten = dedented.replace(/^([ \t]*)<<([ \t]*):/, '$1__counsel_merge__$2:');
+            const parsedMerge = parseChunkWithAnchorContext(rewritten, priorNonMergeChunks);
+            const mergeVal = parsedMerge?.['__counsel_merge__'];
+            if (Array.isArray(mergeVal) && mergeVal.length === aliasMatches.length) {
+              for (const name of aliasMatches) {
+                entries.push(...parseTopLevelYamlEntries(anchorBodies.get(name)!, null, anomalies, depth + 1));
+              }
+              resolvedMerge = true;
+            }
+          }
+          if (!resolvedMerge) {
+            const rewritten = dedented.replace(/^([ \t]*)<<([ \t]*):/, '$1__counsel_merge__$2:');
+            let mergeObj: Record<string, unknown> | null = null;
+            try {
+              const direct = Bun.YAML.parse(rewritten);
+              if (direct && typeof direct === 'object' && !Array.isArray(direct)) {
+                mergeObj = direct as Record<string, unknown>;
+              }
+            } catch {
+              mergeObj = parseChunkWithAnchorContext(rewritten, priorNonMergeChunks);
+            }
+            const mergeVal = mergeObj?.['__counsel_merge__'];
+            if (Array.isArray(mergeVal)) {
+              for (const item of mergeVal) {
+                if (item && typeof item === 'object' && !Array.isArray(item)) {
+                  for (const entry of Object.entries(item as Record<string, unknown>)) entries.push(entry);
+                  resolvedMerge = true;
+                }
+              }
+            } else if (mergeVal && typeof mergeVal === 'object') {
+              for (const entry of Object.entries(mergeVal as Record<string, unknown>)) entries.push(entry);
+              resolvedMerge = true;
+            }
+          }
+        }
+      }
+
+      if (!resolvedMerge) {
+        anomalies.push('YAML merge key ("<<") in frontmatter could not be resolved unambiguously.');
+      }
+      continue;
+    }
+
+    recordAnchorBody(dedented, anchorBodies);
+
+    let parsedObj: Record<string, unknown> | null = null;
     try {
       const parsedChunk = Bun.YAML.parse(dedented);
       if (parsedChunk && typeof parsedChunk === 'object' && !Array.isArray(parsedChunk)) {
-        const chunkEntries = Object.entries(parsedChunk as Record<string, unknown>);
-        if (chunkEntries.length > 0) {
-          for (const entry of chunkEntries) entries.push(entry);
-          continue;
-        }
+        parsedObj = parsedChunk as Record<string, unknown>;
       }
     } catch {
-      /* fall through to whole-document lookup (for aliases) or line-by-line fallback */
+      parsedObj = parseChunkWithAnchorContext(dedented, priorNonMergeChunks);
     }
+
+    priorNonMergeChunks.push(dedented);
+
+    if (parsedObj !== null) {
+      const chunkEntries = Object.entries(parsedObj);
+      if (chunkEntries.length > 1) {
+        anomalies.push('A single YAML frontmatter chunk parsed into multiple top-level keys.');
+      }
+      if (chunkEntries.length > 0) {
+        for (const entry of chunkEntries) entries.push(entry);
+        continue;
+      }
+    }
+
     if (
       parsedWhole !== null &&
       chunk.keyHint !== null &&
@@ -394,6 +982,7 @@ function parseTopLevelYamlEntries(
       entries.push([chunk.keyHint, parsedWhole[chunk.keyHint]]);
       continue;
     }
+
     for (const line of chunk.lines) {
       const simple = parseSimpleKeyValueLine(line);
       if (simple) entries.push(simple);
@@ -433,13 +1022,18 @@ export function parseFrontmatter(text: string): ParsedFrontmatter {
   } catch {
     /* fall through to per-entry / line extraction */
   }
-  const entries = parseTopLevelYamlEntries(raw, parsedWhole);
+  const entryAnomalies: string[] = [];
+  const entries = parseTopLevelYamlEntries(raw, parsedWhole, entryAnomalies);
+  const meta = {
+    raw,
+    ...(entryAnomalies.length > 0 ? { entryAnomalies } : {}),
+  };
   if (parsedWhole !== null) {
-    return { frontmatter: parsedWhole, entries, body };
+    return { frontmatter: parsedWhole, entries, body, ...meta };
   }
   const frontmatter: Record<string, unknown> = {};
   for (const [k, v] of entries) frontmatter[k] = v;
-  return { frontmatter, entries, body };
+  return { frontmatter, entries, body, ...meta };
 }
 
 /**
