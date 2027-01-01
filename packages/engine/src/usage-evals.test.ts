@@ -1165,4 +1165,38 @@ describe('usage-derived evals', () => {
     await runEvalSuite({ suite: loadEvalSuite(workspace).suite!, drivers: [cloud2], workspace, db, caseIds: [c1.id, c2.id] });
     expect(cloud2.recordedRequests).toHaveLength(0);
   });
+
+  test('PRIVACY: corrupt approval source_context_json fails closed and older SQLite approvals migrate cleanly', async () => {
+    const { Database } = await import('bun:sqlite');
+    const legacyDir = mkdtempSync(join(tmpdir(), 'counsel-legacy-db-'));
+    try {
+      const dbPath = join(legacyDir, 'state.db');
+      const raw = new Database(dbPath);
+      raw.exec(`
+        CREATE TABLE matters (id TEXT PRIMARY KEY, title TEXT NOT NULL, stage TEXT NOT NULL DEFAULT 'working', locality TEXT NOT NULL DEFAULT 'standard', interaction_mode TEXT NOT NULL DEFAULT 'working', counterparty TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+        CREATE TABLE threads (id TEXT PRIMARY KEY, matter_id TEXT, title TEXT NOT NULL DEFAULT 'New', task TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+        CREATE TABLE runs (id TEXT PRIMARY KEY, parent_run_id TEXT, thread_id TEXT NOT NULL, status TEXT NOT NULL, provider_id TEXT, task TEXT NOT NULL, route_reason TEXT, policy_locality TEXT NOT NULL, input_tokens INTEGER NOT NULL DEFAULT 0, output_tokens INTEGER NOT NULL DEFAULT 0, cost_usd REAL, error TEXT, started_at TEXT NOT NULL, finished_at TEXT);
+        CREATE TABLE thread_events (seq INTEGER PRIMARY KEY AUTOINCREMENT, thread_id TEXT NOT NULL, run_id TEXT, type TEXT NOT NULL, payload_json TEXT NOT NULL, created_at TEXT NOT NULL);
+        CREATE TABLE approvals (id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, run_id TEXT, kind TEXT NOT NULL, status TEXT NOT NULL, target_path TEXT, rationale TEXT NOT NULL, proposed_content TEXT, expected_version TEXT, created_at TEXT NOT NULL, decided_at TEXT);
+        INSERT INTO matters VALUES ('alpha', 'Alpha', 'working', 'standard', 'working', NULL, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');
+        INSERT INTO threads VALUES ('t-old', 'alpha', 'Old', NULL, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');
+        INSERT INTO approvals VALUES ('a-old', 't-old', NULL, 'practice_update', 'approved', 'practice/practice.md', 'Old slip', '- Cap is 12 months', NULL, '2026-01-01T00:00:00Z', '2026-01-01T00:01:00Z');
+      `);
+      raw.close();
+
+      const migrated = new StateDb(dbPath);
+      const ev = migrated.getApprovalEvidence('a-old');
+      expect(ev?.approval.id).toBe('a-old');
+      expect(ev?.sourceContext).toBeNull();
+
+      // Corrupt source_context_json must fail closed to local_only on read.
+      const corruptWriter = new Database(dbPath);
+      corruptWriter.query(`UPDATE approvals SET source_context_json = ? WHERE id = ?`).run('{not-valid-json', 'a-old');
+      corruptWriter.close();
+      expect(migrated.getApprovalEvidence('a-old')?.sourceContext).toEqual({ floor: 'local_only' });
+      migrated.close();
+    } finally {
+      rmSync(legacyDir, { recursive: true, force: true });
+    }
+  });
 });

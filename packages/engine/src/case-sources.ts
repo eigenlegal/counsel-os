@@ -224,6 +224,37 @@ export function resolveCaseSources(input: ResolveCaseSourcesInput): CaseSources 
           }
         }
 
+        if (payload.name === 'learn_from_sent_doc' && ev.type === 'tool_result' && !payload.isError) {
+          const out = payload.output as {
+            sourceMatterIds?: unknown;
+            sourcePaths?: unknown;
+            benchmarkLocality?: unknown;
+          } | null;
+          if (!out || typeof out !== 'object') {
+            floor = 'local_only';
+          } else {
+            if (Array.isArray(out.sourceMatterIds)) {
+              for (const mid of out.sourceMatterIds) {
+                if (typeof mid === 'string' && mid.trim()) matterIds.add(foldSegment(mid.trim()));
+                else floor = 'local_only';
+              }
+            } else {
+              floor = 'local_only';
+            }
+            if (out.sourcePaths !== undefined) {
+              if (Array.isArray(out.sourcePaths)) {
+                for (const sp of out.sourcePaths) {
+                  if (typeof sp === 'string' && sp.trim()) recordPath(sp);
+                  else floor = 'local_only';
+                }
+              } else {
+                floor = 'local_only';
+              }
+            }
+            floor = stricterLocality(floor, parseLocalityOrFailClosed(out.benchmarkLocality));
+          }
+        }
+
         walkPayload(payload, (key, str) => {
           if (key === 'matterId') {
             const trimmed = str.trim();

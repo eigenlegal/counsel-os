@@ -12,7 +12,13 @@ import {
   type RestraintReport,
   type RoundsResult,
 } from '@counsel-os/documents';
-import { foldSegment, sha256Bytes, type StateDb, type WorkspaceStore } from '@counsel-os/storage';
+import {
+  foldSegment,
+  sha256Bytes,
+  type ApprovalSourceContext,
+  type StateDb,
+  type WorkspaceStore,
+} from '@counsel-os/storage';
 import { resolveCaseSources } from './case-sources';
 import { EVAL_SUITE_PATH, generateEvalSuite, loadEvalSuite, resolvePracticeLocality } from './evals';
 import { resolveMatterPolicyLive, resolveSourcePathLocality } from './locality';
@@ -553,6 +559,13 @@ export interface SentDocLearningReport {
   sourcePaths?: string[];
   snapshotThreadId?: string | null;
   locality: MatterLocality;
+  /**
+   * Fail-closed locality for benchmark cases and Review Slip provenance derived from this report.
+   * When the AI draft has no snapshot `threadId` (older snapshots, direct RPC redlines, or un-tracked `aiDraftPath`),
+   * this is `'local_only'` so benchmark cases never leak untracked source matters, while `locality` /
+   * `canProposePracticeUpdate` stays based on the known files.
+   */
+  benchmarkLocality: MatterLocality;
   /** False when the source matter is stricter than Practice (e.g. local_only -> standard practice.md) (C2). */
   canProposePracticeUpdate: boolean;
   practiceBlockedReason?: string;
@@ -564,6 +577,19 @@ export interface SentDocLearningReport {
   practiceBulletSuggestion: string;
   goldenEvalCase: EvalCase | null;
   restraint: RestraintReport;
+}
+
+/** Builds the approval source context to persist on a Review Slip created from a Word edit report. */
+export function sentDocApprovalSourceContext(report: SentDocLearningReport): ApprovalSourceContext {
+  return {
+    matterIds: report.sourceMatterIds,
+    paths: [
+      report.lawyerFinalPath,
+      ...(report.basePath ? [report.basePath] : []),
+      ...(report.sourcePaths ?? []),
+    ],
+    floor: report.benchmarkLocality,
+  };
 }
 
 function extractDistinctiveTerms(text: string): string[] {
@@ -622,6 +648,13 @@ export function analyzeSentDocDelta(opts: {
   if (aiNorm) {
     aiBytes = workspace.readBytes(aiNorm);
     aiLabel = basename(aiNorm);
+    const aiSnap = getRedlineSnapshot(workspace, aiNorm);
+    if (aiSnap) {
+      snapshotThreadId = aiSnap.entry.threadId ?? null;
+      if (!resolvedBasePath && aiSnap.entry.basePath) {
+        resolvedBasePath = workspace.resolveSafe(aiSnap.entry.basePath).normalized;
+      }
+    }
   } else {
     const snap = getRedlineSnapshot(workspace, finalNorm);
     if (snap) {
@@ -643,17 +676,20 @@ export function analyzeSentDocDelta(opts: {
   // C3: Derive source matter IDs from ALL involved file paths — never trust caller-supplied matterId alone!
   const involvedPaths = [finalNorm, ...(aiNorm ? [aiNorm] : []), ...(resolvedBasePath ? [resolvedBasePath] : [])];
   const sourceMatterSet = new Set<string>();
+  const sourcePathSet = new Set<string>();
   for (const p of involvedPaths) {
     const info = workspace.classifyPath(p);
     if (info.kind === 'matter' && info.matterId) {
       sourceMatterSet.add(assertCanonicalMatterId(workspace, info.matterId));
+    } else {
+      sourcePathSet.add(p);
     }
   }
   if (sourceMatterSet.size === 0 && opts.matterId) {
     sourceMatterSet.add(assertCanonicalMatterId(workspace, opts.matterId));
   }
   let sourceMatterIds = [...sourceMatterSet];
-  let sourcePaths: string[] = [];
+  let sourcePaths = [...sourcePathSet];
   const primaryMatterId = sourceMatterIds[0] ?? '';
 
   // Compute strictest live locality across ALL source matters (fail closed to local_only if no source matter!)
@@ -680,6 +716,10 @@ export function analyzeSentDocDelta(opts: {
   for (const p of sourcePaths) {
     strictest = stricterLocality(strictest, resolveSourcePathLocality(workspace, db, p, wsLocality));
   }
+  // Without a snapshot threadId (older snapshots, direct RPC/UI redlines, or un-tracked aiDraftPath),
+  // we cannot prove which other matters or dossiers contributed -> benchmark cases fail closed to local_only,
+  // while `locality` / `canProposePracticeUpdate` stays based on the known files.
+  const benchmarkLocality: MatterLocality = snapshotThreadId ? strictest : 'local_only';
 
   // C2: Never allow a stricter-locality matter to propose edits into a weaker-locality `practice/practice.md`!
   const practiceLocality = resolvePracticeLocality(workspace, wsLocality);
@@ -779,7 +819,7 @@ export function analyzeSentDocDelta(opts: {
         sourceLabel: 'Learned from Sent Doc',
         sourceMatterIds,
         ...(sourcePaths.length > 0 ? { sourcePaths } : {}),
-        locality: strictest,
+        locality: benchmarkLocality,
         prompt: `Propose surgical counter-language for ${topOverride.section} aligned with our negotiation posture on this type of agreement. Focus on commercial precision without over-redlining.`,
         contextDocument: (topOverride.aiProposed || topOverride.lawyerFinal).slice(0, 1200),
         checks: [
@@ -809,6 +849,7 @@ export function analyzeSentDocDelta(opts: {
     ...(sourcePaths.length > 0 ? { sourcePaths } : {}),
     snapshotThreadId,
     locality: strictest,
+    benchmarkLocality,
     canProposePracticeUpdate,
     ...(practiceBlockedReason ? { practiceBlockedReason } : {}),
     aiDraftLabel: aiLabel,
@@ -835,13 +876,19 @@ export async function addCustomEvalCase(opts: {
   const wsLocality = opts.workspaceLocality ?? 'standard';
   const parsed = EvalCase.parse({ ...opts.evalCase, source: 'custom' });
 
-  // Enforce strictest locality across wsLocality + declared locality + every sourceMatterId (C3, L3)
+  // Enforce strictest locality across wsLocality + declared locality + every sourceMatterId and sourcePath (C3, L3)
   let enforcedLocality = stricterLocality(parsed.locality, wsLocality);
   if (parsed.sourceMatterIds && parsed.sourceMatterIds.length > 0) {
     for (const mid of parsed.sourceMatterIds) {
       const live = resolveMatterPolicyLive(opts.db, opts.workspace, mid, wsLocality);
       enforcedLocality = stricterLocality(enforcedLocality, live.locality);
     }
+  }
+  for (const sp of parsed.sourcePaths ?? []) {
+    enforcedLocality = stricterLocality(
+      enforcedLocality,
+      resolveSourcePathLocality(opts.workspace, opts.db, sp, wsLocality),
+    );
   }
   const validated: EvalCase = { ...parsed, locality: enforcedLocality };
 

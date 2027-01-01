@@ -98,6 +98,7 @@ import {
   resolveMatterPolicyLive,
   runEvalSuite,
   runPlaybookExtraction,
+  sentDocApprovalSourceContext,
   sessionReferencesMatter,
 } from '@counsel-os/engine';
 import {
@@ -1189,6 +1190,7 @@ export async function dispatchRpc(
             rationale: `Learn ${report.overrideCount} manual Word edit${report.overrideCount === 1 ? '' : 's'} into Your Practice.`,
             proposedContent,
             expectedVersion,
+            sourceContext: sentDocApprovalSourceContext(report),
           });
           broadcast({ event: 'approval.created', payload: approval });
         }

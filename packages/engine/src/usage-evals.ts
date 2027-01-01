@@ -395,14 +395,17 @@ function readCorrection(
           ? resolveCounterpartyLocality(workspace, db, approval.targetPath, wsLocality)
           : 'local_only'
       : wsLocality;
+    const extraSources = slip.sourceContext;
+    const mergedFloor = stricterLocality(targetFloor, extraSources?.floor ?? 'standard');
     const sources = resolveCaseSources({
       db,
       workspace,
       wsLocality,
       threadId: approval.threadId,
       requireThread: true,
-      matterIds: judgmentMatters,
-      ...(rejectedNewFile ? { floor: targetFloor } : { paths: [approval.targetPath] }),
+      matterIds: [...judgmentMatters, ...(extraSources?.matterIds ?? [])],
+      paths: [...(rejectedNewFile ? [] : [approval.targetPath]), ...(extraSources?.paths ?? [])],
+      floor: mergedFloor,
     });
     return {
       rejectedText: rejected ? change.added : change.removed,
@@ -436,7 +439,7 @@ function readCorrection(
       requireThread: true,
       matterIds: [...report.sourceMatterIds, ...judgmentMatters],
       paths: [judgment.artifactPath, ...(report.basePath ? [report.basePath] : []), ...(report.sourcePaths ?? [])],
-      floor: report.locality,
+      floor: report.benchmarkLocality,
     });
     return {
       rejectedText: report.overrides.map(o => o.aiProposed).filter(Boolean).join('\n'),
@@ -698,13 +701,16 @@ function buildAcceptedSlipCase(
   if (added.length < 30) return null;
   const checks = buildGroundedChecks(added, added);
   if (checks.length < 2) return null;
+  const extraSources = slip.sourceContext;
   const sources = resolveCaseSources({
     db,
     workspace,
     wsLocality,
     threadId: slip.approval.threadId,
     requireThread: true,
-    paths: [targetPath],
+    matterIds: extraSources?.matterIds ?? [],
+    paths: [targetPath, ...(extraSources?.paths ?? [])],
+    ...(extraSources?.floor ? { floor: extraSources.floor } : {}),
   });
   return buildUsageCase(
     db,

@@ -4,6 +4,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { EvalCase, EvalRunReport, EvalSettings, EvalSuite } from '@counsel-os/contracts';
 import { applyRedlines, createSampleMutualNdaDocx, openDocx } from '@counsel-os/documents';
+import { buildDocx } from '@counsel-os/documents/testing';
+import { getRedlineSnapshot, recordGeneratedRedlineSnapshot } from '@counsel-os/engine';
 import { memoryStore, saveVaultManifest } from '@counsel-os/platform';
 import { FakeDriver } from '@counsel-os/providers';
 import { startDaemon, type RunningDaemon } from './index';
@@ -237,4 +239,223 @@ describe('Daemon usage evals: auto-capture, multi-model targets, and privacy', (
       gateway.stop(true);
     }
   });
+
+  for (const caller of ['matters.learnFromEdit', 'learn_from_sent_doc'] as const) {
+    for (const decision of ['reject', 'edit', 'approve'] as const) {
+      test(`PRIVACY (P1-I): Review Slip from Word edit in a different thread preserves redline sources (${caller}, ${decision})`, async () => {
+        const CANARY = 'SYNTHETIC-BETA-SUPERCAP-9M';
+        const { engine } = daemon;
+        const ws = engine.workspace;
+        ws.writeText('practice/practice.md', '# Your Practice\n\n- Keep language clear.\n');
+        const alpha = engine.createMatter({ title: 'Alpha Deal', locality: 'standard' });
+        const beta = engine.createMatter({ title: 'Beta Deal', locality: 'standard' });
+        const orig = `matters/${alpha.id}/originals/msa.docx`;
+        const betaDoc = `matters/${beta.id}/originals/b.md`;
+        ws.writeBytesExclusive(orig, buildDocx({ blocks: [{ runs: ['2. Liability Cap. Capped at three (3) months of Fees.'] }] }));
+        ws.writeText(betaDoc, `Liability is capped at nine (9) months of Fees with the ${CANARY} clause.`);
+
+        // Thread T1 in alpha reads beta and redlines alpha's MSA with beta's text.
+        const steps = [
+          {
+            toolCalls: [
+              { id: 'c1', name: 'document_read', input: { path: betaDoc } },
+              {
+                id: 'c2',
+                name: 'docx_apply_redlines',
+                input: {
+                  original: orig,
+                  items: [{ current: 'three (3) months of Fees', proposed: `nine (9) months of Fees with the ${CANARY} clause` }],
+                  track: true,
+                  author: 'Counsel OS',
+                },
+              },
+            ],
+            finalText: 'Applied redline.',
+          },
+        ];
+        const scripted = new FakeDriver(steps, { id: 'fake/cloud', capabilities: { locality: 'cloud', auth: 'apikey' } });
+        engine.router.register(scripted);
+        const t1 = engine.createThread({ title: 'T1', matterId: alpha.id });
+        for await (const ev of engine.runTurn({ threadId: t1.id, message: 'Apply the beta cap to this MSA.', task: 'redline' })) {
+          if (ev.type === 'tool_result') expect(ev.isError ?? false).toBe(false);
+        }
+        const outPath = (
+          engine.db.listEvents(t1.id).find(e => e.type === 'tool_result' && (e.payload as { name?: string }).name === 'docx_apply_redlines')!
+            .payload as { output: { output: string } }
+        ).output.output;
+
+        // Lawyer edits the redline in Word.
+        const pkg = openDocx(ws.readBytes(outPath));
+        applyRedlines(pkg, [{ current: 'nine (9) months', proposed: 'twelve (12) months' }], { track: false, defaultAuthor: 'Jordan Lee' });
+        await Bun.write(ws.resolveSafe(outPath).abs, pkg.save());
+
+        // Lawyer learns from the Word edit while a DIFFERENT thread T2 is open.
+        const t2 = engine.createThread({ title: 'T2', matterId: alpha.id });
+        if (caller === 'learn_from_sent_doc') {
+          const learnDriver = new FakeDriver(
+            [
+              {
+                toolCalls: [
+                  {
+                    id: 'd1',
+                    name: 'learn_from_sent_doc',
+                    input: { lawyerFinalPath: outPath, proposePracticeUpdate: true, saveToBenchmarks: false },
+                  },
+                ],
+                finalText: 'Captured your Word edit into a Review Slip.',
+              },
+            ],
+            { id: 'fake/cloud', capabilities: { locality: 'cloud', auth: 'apikey' } },
+          );
+          engine.router.register(learnDriver);
+          for await (const ev of engine.runTurn({ threadId: t2.id, message: 'Learn from my Word edits in this redline.', task: 'draft' })) {
+            if (ev.type === 'tool_result') expect(ev.isError ?? false).toBe(false);
+          }
+        } else {
+          const learned = await rpc<{ report: { sourceMatterIds: string[] } }>('matters.learnFromEdit', {
+            matterId: alpha.id,
+            lawyerFinalPath: outPath,
+            threadId: t2.id,
+            proposePracticeUpdate: true,
+            saveToBenchmarks: false,
+          });
+          expect(learned.ok).toBe(true);
+          expect(learned.result!.report.sourceMatterIds.sort()).toEqual([alpha.id, beta.id].sort());
+        }
+
+        const slip = engine.db.listApprovals('pending')[0]!;
+        expect(slip.threadId).toBe(t2.id);
+        expect(slip.proposedContent).toContain(CANARY);
+
+        // Decide the slip -> auto-capture creates the usage case carrying both alpha and beta.
+        const decided = await rpc<{ judgment: { id: string } }>(
+          'approvals.decide',
+          decision === 'edit'
+            ? {
+                id: slip.id,
+                decision: 'approve',
+                editedContent: '# Your Practice\n\n- Keep language clear.\n\n- Liability is limited to eighteen (18) months of fees with a confidentiality carveout.\n',
+              }
+            : { id: slip.id, decision },
+        );
+        expect(decided.ok).toBe(true);
+        const targetOrigins = new Set([`judgment:${decided.result!.judgment.id}`, `approval:${slip.id}`]);
+        const captured = await waitFor(async () => (await usage()).find(c => c.originId && targetOrigins.has(c.originId)));
+        expect(captured.sourceMatterIds?.sort()).toEqual([alpha.id, beta.id].sort());
+
+        // Lock beta -> cloud benchmark must not dispatch a single request containing beta's text.
+        const checkDriver = new FakeDriver([{ text: 'ok' }], { id: 'fake/cloud', capabilities: { locality: 'cloud', auth: 'apikey' } });
+        engine.router.register(checkDriver);
+        await rpc('matters.updatePolicy', { id: beta.id, locality: 'local_only' });
+        const report = await benchmark({ targets: [{ providerId: 'fake/cloud' }], caseIds: [captured.id] });
+        expect(report.results.map(r => r.status)).toEqual(['skipped_privacy']);
+        expect(checkDriver.recordedRequests).toHaveLength(0);
+      });
+    }
+  }
+
+  for (const decision of ['reject', 'edit', 'approve'] as const) {
+    test(`PRIVACY (P1-J): older snapshot without threadId fails closed for Review Slip (${decision}) and golden benchmark case`, async () => {
+      const CANARY = 'SYNTHETIC-LEGACY-BETA-CAP';
+      const { engine } = daemon;
+      const ws = engine.workspace;
+      ws.writeText('practice/practice.md', '# Your Practice\n\n- Keep language clear.\n');
+      const alpha = engine.createMatter({ title: 'Alpha Legacy', locality: 'standard' });
+      const beta = engine.createMatter({ title: 'Beta Legacy', locality: 'standard' });
+      const orig = `matters/${alpha.id}/originals/msa.docx`;
+      const betaDoc = `matters/${beta.id}/originals/b.md`;
+      ws.writeBytesExclusive(orig, buildDocx({ blocks: [{ runs: ['2. Liability Cap. Capped at three (3) months of Fees.'] }] }));
+      ws.writeText(betaDoc, `Liability is capped at nine (9) months of Fees with the ${CANARY} clause.`);
+
+      const scripted = new FakeDriver(
+        [
+          {
+            toolCalls: [
+              { id: 'c1', name: 'document_read', input: { path: betaDoc } },
+              {
+                id: 'c2',
+                name: 'docx_apply_redlines',
+                input: {
+                  original: orig,
+                  items: [{ current: 'three (3) months of Fees', proposed: `nine (9) months of Fees with the ${CANARY} clause` }],
+                  track: true,
+                  author: 'Counsel OS',
+                },
+              },
+            ],
+            finalText: 'Applied redline.',
+          },
+        ],
+        { id: 'fake/cloud', capabilities: { locality: 'cloud', auth: 'apikey' } },
+      );
+      engine.router.register(scripted);
+      const t1 = engine.createThread({ title: 'T1', matterId: alpha.id });
+      for await (const ev of engine.runTurn({ threadId: t1.id, message: 'Apply the beta cap to this MSA.', task: 'redline' })) {
+        if (ev.type === 'tool_result') expect(ev.isError ?? false).toBe(false);
+      }
+      const outPath = (
+        engine.db.listEvents(t1.id).find(e => e.type === 'tool_result' && (e.payload as { name?: string }).name === 'docx_apply_redlines')!
+          .payload as { output: { output: string } }
+      ).output.output;
+
+      // Simulate Word edit + rewrite snapshot without threadId (pre-PR snapshot format).
+      const snapBytes = ws.readBytes(outPath);
+      const pkg = openDocx(snapBytes);
+      applyRedlines(pkg, [{ current: 'nine (9) months', proposed: 'twelve (12) months' }], { track: false, defaultAuthor: 'Jordan Lee' });
+      await Bun.write(ws.resolveSafe(outPath).abs, pkg.save());
+      recordGeneratedRedlineSnapshot(ws, outPath, snapBytes, { matterId: alpha.id, basePath: orig });
+      expect(getRedlineSnapshot(ws, outPath)!.entry.threadId).toBeUndefined();
+
+      // Learn via chat tool with saveToBenchmarks:true (saves golden custom case + creates Review Slip).
+      const t2 = engine.createThread({ title: 'T2', matterId: alpha.id });
+      const learnDriver = new FakeDriver(
+        [
+          {
+            toolCalls: [
+              {
+                id: 'd1',
+                name: 'learn_from_sent_doc',
+                input: { lawyerFinalPath: outPath, proposePracticeUpdate: true, saveToBenchmarks: true },
+              },
+            ],
+            finalText: 'Captured your Word edit and saved a golden benchmark case.',
+          },
+        ],
+        { id: 'fake/cloud', capabilities: { locality: 'cloud', auth: 'apikey' } },
+      );
+      engine.router.register(learnDriver);
+      for await (const ev of engine.runTurn({ threadId: t2.id, message: 'Learn from my Word edits in this redline.', task: 'draft' })) {
+        if (ev.type === 'tool_result') expect(ev.isError ?? false).toBe(false);
+      }
+
+      // Older standard redline can still propose a Practice Review Slip (canProposePracticeUpdate stays true).
+      const slip = engine.db.listApprovals('pending')[0]!;
+      expect(slip.proposedContent).toContain(CANARY);
+
+      const decided = await rpc<{ judgment: { id: string } }>(
+        'approvals.decide',
+        decision === 'edit'
+          ? {
+              id: slip.id,
+              decision: 'approve',
+              editedContent: '# Your Practice\n\n- Keep language clear.\n\n- Liability is limited to eighteen (18) months of fees with a confidentiality carveout.\n',
+            }
+          : { id: slip.id, decision },
+      );
+      expect(decided.ok).toBe(true);
+
+      const targetOrigins = new Set([`judgment:${decided.result!.judgment.id}`, `approval:${slip.id}`]);
+      const slipCase = await waitFor(async () => (await usage()).find(c => c.originId && targetOrigins.has(c.originId)));
+      const goldenCase = (await rpc<{ suite: EvalSuite }>('evals.suite')).result!.suite.cases.find(c => c.source === 'custom')!;
+      expect(goldenCase).toBeDefined();
+      expect(slipCase.locality).toBe('local_only');
+      expect(goldenCase.locality).toBe('local_only');
+
+      const checkDriver = new FakeDriver([{ text: 'ok' }], { id: 'fake/cloud', capabilities: { locality: 'cloud', auth: 'apikey' } });
+      engine.router.register(checkDriver);
+      const report = await benchmark({ targets: [{ providerId: 'fake/cloud' }], caseIds: [slipCase.id, goldenCase.id] });
+      expect(report.results.map(r => r.status)).toEqual(['skipped_privacy', 'skipped_privacy']);
+      expect(checkDriver.recordedRequests).toHaveLength(0);
+    });
+  }
 });

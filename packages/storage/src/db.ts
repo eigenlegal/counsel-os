@@ -96,6 +96,13 @@ export interface AuthorityReceiptRecord {
   notes: string[];
 }
 
+/** Extra source provenance stored on a Review Slip when derived from another artifact (e.g. a Word redline). */
+export interface ApprovalSourceContext {
+  matterIds?: string[];
+  paths?: string[];
+  floor?: MatterLocality;
+}
+
 /** The three texts of a decided file proposal: the file before, what was proposed, and what the lawyer kept. */
 export interface ApprovalEvidence {
   approval: ApprovalRequest;
@@ -104,6 +111,43 @@ export interface ApprovalEvidence {
   proposedContent: string | null;
   /** `null` when the proposal was rejected. */
   finalContent: string | null;
+  /**
+   * Extra source provenance recorded when a Review Slip was derived from another artifact (such as a Word redline
+   * whose generating thread differs from the thread the slip is filed under). Fails closed on corrupt JSON.
+   */
+  sourceContext: ApprovalSourceContext | null;
+}
+
+function parseApprovalSourceContext(raw: string | null): ApprovalSourceContext | null {
+  if (raw === null) return null;
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return { floor: 'local_only' };
+    }
+    const obj = parsed as Record<string, unknown>;
+    const out: ApprovalSourceContext = {};
+    if (obj.matterIds !== undefined) {
+      if (!Array.isArray(obj.matterIds) || obj.matterIds.some(v => typeof v !== 'string')) {
+        return { floor: 'local_only' };
+      }
+      out.matterIds = obj.matterIds.filter(v => v.trim().length > 0);
+    }
+    if (obj.paths !== undefined) {
+      if (!Array.isArray(obj.paths) || obj.paths.some(v => typeof v !== 'string')) {
+        return { floor: 'local_only' };
+      }
+      out.paths = obj.paths.filter(v => v.trim().length > 0);
+    }
+    if (obj.floor !== undefined) {
+      const loc = MatterLocality.safeParse(obj.floor);
+      if (!loc.success) return { floor: 'local_only' };
+      out.floor = loc.data;
+    }
+    return out;
+  } catch {
+    return { floor: 'local_only' };
+  }
 }
 
 export interface EvalScoreRow {
@@ -345,7 +389,7 @@ export class StateDb {
       this.db.exec(`ALTER TABLE thread_events ADD COLUMN policy_locality TEXT`);
     }
     const approvalCols = this.db.query(`PRAGMA table_info(approvals)`).all() as Array<{ name: string }>;
-    for (const col of ['original_content', 'base_content']) {
+    for (const col of ['original_content', 'base_content', 'source_context_json']) {
       if (!approvalCols.some(c => c.name === col)) {
         this.db.exec(`ALTER TABLE approvals ADD COLUMN ${col} TEXT`);
       }
@@ -889,13 +933,14 @@ export class StateDb {
     rationale: string;
     proposedContent?: string;
     expectedVersion?: string | null;
+    sourceContext?: ApprovalSourceContext | null;
   }): ApprovalRequest {
     const id = randomUUID();
     const now = nowIso();
     this.db
       .query(
-        `INSERT INTO approvals (id, thread_id, run_id, kind, status, target_path, rationale, proposed_content, expected_version, created_at)
-         VALUES (?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?)`,
+        `INSERT INTO approvals (id, thread_id, run_id, kind, status, target_path, rationale, proposed_content, expected_version, source_context_json, created_at)
+         VALUES (?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         id,
@@ -906,6 +951,7 @@ export class StateDb {
         input.rationale,
         input.proposedContent ?? null,
         input.expectedVersion === undefined ? null : input.expectedVersion,
+        input.sourceContext ? JSON.stringify(input.sourceContext) : null,
         now,
       );
     return this.getApproval(id)!;
@@ -933,15 +979,19 @@ export class StateDb {
   getApprovalEvidence(id: string): ApprovalEvidence | null {
     const approval = this.getApproval(id);
     if (!approval || (approval.status !== 'approved' && approval.status !== 'rejected')) return null;
-    const row = this.db.query(`SELECT original_content, base_content FROM approvals WHERE id = ?`).get(id) as {
+    const row = this.db
+      .query(`SELECT original_content, base_content, source_context_json FROM approvals WHERE id = ?`)
+      .get(id) as {
       original_content: string | null;
       base_content: string | null;
+      source_context_json: string | null;
     };
     return {
       approval,
       baseContent: row.base_content,
       proposedContent: row.original_content ?? approval.proposedContent ?? null,
       finalContent: approval.status === 'approved' ? (approval.proposedContent ?? null) : null,
+      sourceContext: parseApprovalSourceContext(row.source_context_json),
     };
   }
 
