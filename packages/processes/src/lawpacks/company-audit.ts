@@ -566,6 +566,7 @@ export const COMPANY_AUDIT_LAWPACK: LawPack = {
       blocking: true,
       positionRelation: 'obligation',
       remediationGeneratorIds: ['gen-co-audit-remediation-plan', 'gen-co-remediation-consents'],
+      citedEvidence: facts => getCompanySemanticEnvelope(facts)?.data?.governance,
       run({ facts, norms, clocks, now }) {
         const normIds = normIdsByCitation(norms, ['CORP-GOV-01']);
         const docFacts = sourceDocFacts(facts);
@@ -752,6 +753,7 @@ export const COMPANY_AUDIT_LAWPACK: LawPack = {
       blocking: true,
       positionRelation: 'exposure',
       remediationGeneratorIds: ['gen-co-audit-remediation-plan', 'gen-co-ip-assignment-pack'],
+      citedEvidence: facts => getCompanySemanticEnvelope(facts)?.data?.ipChain,
       run({ facts, norms }) {
         const normIds = normIdsByCitation(norms, ['CORP-IP-02']);
         const docFacts = sourceDocFacts(facts);
@@ -909,6 +911,7 @@ export const COMPANY_AUDIT_LAWPACK: LawPack = {
       blocking: true,
       positionRelation: 'exposure',
       remediationGeneratorIds: ['gen-co-audit-remediation-plan'],
+      citedEvidence: facts => getCompanySemanticEnvelope(facts)?.data?.commercialContracts,
       run({ facts, norms, clocks }) {
         const normIds = normIdsByCitation(norms, ['CORP-COM-03']);
         const docFacts = sourceDocFacts(facts);
@@ -1134,6 +1137,7 @@ export const COMPANY_AUDIT_LAWPACK: LawPack = {
       blocking: true,
       positionRelation: 'obligation',
       remediationGeneratorIds: ['gen-co-audit-remediation-plan'],
+      citedEvidence: facts => getCompanySemanticEnvelope(facts)?.data?.privacyDpa,
       run({ facts, norms }) {
         const normIds = normIdsByCitation(norms, ['CORP-PRIV-04']);
         const docFacts = sourceDocFacts(facts);
@@ -1399,6 +1403,7 @@ export const COMPANY_AUDIT_LAWPACK: LawPack = {
           summary: 'Draft confirmatory present-tense IP assignment clause and signatory remediation checklist.',
           content,
           findingVerifierIds: ['verify-co-piia-ip-chain'],
+          clockIds: [],
           preconditions: [
             {
               id: 'pre:co-audit:ip_counsel_review',
@@ -1452,6 +1457,7 @@ export const COMPANY_AUDIT_LAWPACK: LawPack = {
           summary: 'Draft unanimous written consent to ratify governance actions and cure recordkeeping gaps.',
           content,
           findingVerifierIds: ['verify-co-governance-hygiene'],
+          clockIds: [],
           preconditions: [
             {
               id: 'pre:co-audit:board_approval',

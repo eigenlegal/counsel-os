@@ -67,8 +67,8 @@ Usage:
   counsel-os mcp approve <server-id> --config-hash <sha256> [--locality local|cloud] [--enterprise-approved] [--read-only] [--vault <id|name> | --workspace <dir>]
   counsel-os mcp revoke <server-id> [--vault <id|name> | --workspace <dir>]
   counsel-os ask [--vault <id|name> | --workspace <dir>] [--matter <id>] [--provider <vendor/model>] "<prompt>"
-  counsel-os run <process> --vault <id|name> --matter <id> [--run-id <id>] [--force-gate] [--json]
-  counsel-os process list|run|status|approve [--vault <id|name> | --workspace <dir>] [--matter <id>] [--json]
+  counsel-os run <process> --vault <id|name> --matter <id> [--provider <vendor/model>] [--run-id <id>] [--force-gate] [--json]
+  counsel-os process list|run|status|approve|decide [--vault <id|name> | --workspace <dir>] [--matter <id>] [--json]
   counsel-os docket [--vault <id|name> | --workspace <dir>] [--days <n>] [--json]
   counsel-os disengagements [--vault <id|name> | --workspace <dir>] [--task <taskClass>] [--matter <id>] [--days <n>] [--json]
   counsel-os eval generate [--vault <id|name> | --workspace <dir>] [--use-model] [--json]
@@ -256,6 +256,9 @@ export async function runCli(argv: string[]): Promise<number> {
         'force-gate': { type: 'boolean' },
         decision: { type: 'string' },
         act: { type: 'string' },
+        finding: { type: 'string' },
+        clock: { type: 'string' },
+        'corrected-date': { type: 'string' },
         'edited-content': { type: 'string' },
         'edited-file': { type: 'string' },
         category: { type: 'string' },
@@ -661,6 +664,7 @@ export async function runCli(argv: string[]): Promise<number> {
           processId,
           matterId: values.matter,
           ...(values['run-id'] ? { runId: values['run-id'] } : {}),
+          ...(values.provider ? { providerId: values.provider } : {}),
           forceGate: values['force-gate'] === true,
         });
         if (values.json) {
@@ -775,7 +779,44 @@ export async function runCli(argv: string[]): Promise<number> {
         return 0;
       }
 
-      console.error(`Unknown process subcommand: ${sub}. Use "list", "run", "status", or "approve".`);
+      if (sub === 'decide') {
+        const runId = subArgs[0]?.trim() || values['run-id']?.trim();
+        const decision = values.decision?.trim();
+        const targetId = values.finding ?? values.clock;
+        if (!runId || !targetId || (values.finding && values.clock)) {
+          console.error(
+            'process decide requires <runId> and one of --finding <id> or --clock <id>, with --decision approve|edit|reject',
+          );
+          return 2;
+        }
+        if (decision !== 'approve' && decision !== 'edit' && decision !== 'reject') {
+          console.error('process decide requires --decision approve|edit|reject');
+          return 2;
+        }
+        const result = runner.decideItem({
+          runId,
+          ...(values.matter ? { matterId: values.matter } : {}),
+          targetKind: values.finding ? 'finding' : 'clock',
+          targetId,
+          decision,
+          ...(values['edited-content'] ? { editedSummary: values['edited-content'] } : {}),
+          ...(values['corrected-date'] ? { correctedDeadline: values['corrected-date'] } : {}),
+          ...(values.category ? { disengagementCategory: DisengagementCategory.parse(values.category) } : {}),
+          ...(values.rationale ? { rationale: values.rationale } : {}),
+          ...(values['acknowledge-drift'] ? { acknowledgeDrift: true } : {}),
+          ...(values['actor-name'] ? { actor: { name: values['actor-name'].trim() } } : {}),
+        });
+        if (values.json) {
+          console.log(JSON.stringify(result, null, 2));
+        } else {
+          console.log(
+            `Recorded ${result.decision.outcome} on ${result.decision.targetKind} ${targetId} (judgment=${result.judgment.id})${result.clock ? ` -> deadline=${result.clock.computedDeadline}, dateConfirmed=${result.clock.metadata?.['dateConfirmed'] === true}` : ''}`,
+          );
+        }
+        return 0;
+      }
+
+      console.error(`Unknown process subcommand: ${sub}. Use "list", "run", "status", "approve", or "decide".`);
       return 2;
     } finally {
       kernel.close();

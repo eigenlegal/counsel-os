@@ -156,6 +156,11 @@ export interface VerifierCheckOutput {
 }
 
 export interface DeterministicVerifier extends DeterministicVerifierManifest {
+  /**
+   * Returns the grounded semantic data that this verifier reads. The runner collects every
+   * verbatim citation in it, verifies each quote again, and links the quotes to the finding.
+   */
+  citedEvidence?: (facts: readonly Fact[]) => unknown;
   run: (ctx: VerifierContext) => Promise<VerifierCheckOutput> | VerifierCheckOutput;
 }
 
@@ -197,6 +202,11 @@ export interface GeneratedRemediationArtifact {
   summary: string;
   content: string | Uint8Array;
   findingVerifierIds: string[];
+  /**
+   * Clocks whose deadlines are in `content`. The gate refuses the draft when one of them changes.
+   * When this is absent, the runner assumes all Clocks of the run.
+   */
+  clockIds?: string[];
   preconditions?: ActPrecondition[];
 }
 

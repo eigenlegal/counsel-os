@@ -7,6 +7,7 @@ import {
   discoverVendorModels,
   FakeDriver,
   isChatCapableModel,
+  isLocalServerReachable,
   normalizeOllamaBaseURL,
   probeProviders,
   ProviderRouter,
@@ -505,5 +506,28 @@ describe('@counsel-os/providers', () => {
     } finally {
       server.stop(true);
     }
+  });
+});
+
+describe('isLocalServerReachable', () => {
+  const driver = (vendor: string, baseURL?: string, locality: 'local' | 'cloud' = 'local') =>
+    Object.assign(new FakeDriver([], { capabilities: { locality } }), { vendor, baseURL });
+  const answers = (async () => new Response('', { status: 404 })) as unknown as typeof fetch;
+  const refuses = (async () => {
+    throw new Error('connection refused');
+  }) as unknown as typeof fetch;
+
+  test('reports if a loopback server answers, with any HTTP status', async () => {
+    const local = driver('ollama', 'http://127.0.0.1:11434');
+    expect(await isLocalServerReachable(local, { fetch: answers })).toBe(true);
+    expect(await isLocalServerReachable(local, { fetch: refuses })).toBe(false);
+  });
+
+  test('sends no request for a cloud model or a server on a different computer', async () => {
+    const forbidden = (async () => {
+      throw new Error('must not be called');
+    }) as unknown as typeof fetch;
+    expect(await isLocalServerReachable(driver('openai', undefined, 'cloud'), { fetch: forbidden })).toBeNull();
+    expect(await isLocalServerReachable(driver('custom', 'https://models.example.com'), { fetch: forbidden })).toBeNull();
   });
 });

@@ -164,6 +164,7 @@ import {
   createDirectDriver,
   createLoopbackNoProxyFetch,
   discoverVendorModels,
+  isLocalServerReachable,
   normalizeOllamaBaseURL,
   parseProviderId,
   probeProviders,
@@ -3525,12 +3526,26 @@ export async function dispatchRpc(
         });
       }
 
+      case 'process.preflight': {
+        const input = z
+          .object({
+            matterId: z.string().min(1),
+            providerId: z.string().min(1).optional(),
+          })
+          .parse(req.params ?? {});
+        const preflight = processRunner.preflight(input);
+        const driver = preflight.selected ? engine.router.get(preflight.selected.id) : undefined;
+        const localServerReachable = driver ? await isLocalServerReachable(driver) : null;
+        return ok({ ...preflight, localServerReachable });
+      }
+
       case 'process.run': {
         const input = z
           .object({
             processId: z.string().min(1),
             matterId: z.string().min(1),
             runId: z.string().min(1).optional(),
+            providerId: z.string().min(1).optional(),
             forceGate: z.boolean().optional(),
             stopAfterStage: ProcessStage.optional(),
             inputs: z.record(z.string(), z.unknown()).optional(),
@@ -3540,6 +3555,7 @@ export async function dispatchRpc(
           processId: input.processId,
           matterId: input.matterId,
           runId: input.runId,
+          providerId: input.providerId,
           forceGate: input.forceGate,
           stopAfterStage: input.stopAfterStage,
           inputs: input.inputs,
@@ -3610,6 +3626,27 @@ export async function dispatchRpc(
         for (const j of result.judgments) {
           broadcast({ event: 'kernel.judgment.recorded', payload: j });
         }
+        return ok(result);
+      }
+
+      case 'process.decide': {
+        const input = z
+          .object({
+            runId: z.string().min(1),
+            matterId: z.string().min(1).optional(),
+            targetKind: z.enum(['finding', 'clock']),
+            targetId: z.string().min(1),
+            decision: z.enum(['approve', 'edit', 'reject']),
+            editedSummary: z.string().max(2000).optional(),
+            correctedDeadline: z.string().max(40).optional(),
+            disengagementCategory: DisengagementCategory.optional(),
+            rationale: z.string().max(4000).optional(),
+            acknowledgeDrift: z.boolean().optional(),
+          })
+          .parse(req.params ?? {});
+        const result = processRunner.decideItem(input);
+        broadcast({ event: 'process.updated', payload: { run: result.run } });
+        broadcast({ event: 'kernel.judgment.recorded', payload: result.judgment });
         return ok(result);
       }
 
