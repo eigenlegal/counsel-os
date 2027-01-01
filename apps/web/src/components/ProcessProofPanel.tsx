@@ -2,7 +2,6 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   CheckCircle2,
-  Clock,
   Edit3,
   ExternalLink,
   FileCheck2,
@@ -15,12 +14,19 @@ import {
 import type { VaultKind, VaultManifest } from '@counsel-os/contracts';
 import type { CounselClient } from '../client';
 import {
+  useProcessPreflight,
   useProcessRunner,
   type DisengagementRateView,
   type ProcessRunSnapshot,
   type ProcessRunViewResponse,
   type ProcessSummaryView,
 } from '../useProcessRunner';
+import type { ItemDecisionInput } from './DecisionControls';
+import { DISENGAGEMENT_CATEGORY_OPTIONS } from './disengagementCategories';
+import { ProcessClocks } from './ProcessClocks';
+import { ProcessFindingCard } from './ProcessFindingCard';
+import { ProcessModelCheck } from './ProcessModelCheck';
+import { clockDateState, countFindings, didNotRun } from './processView';
 import { Badge, Button, Card, SelectField, Separator, Switch } from './ui/primitives';
 
 export interface ProcessMatterOption {
@@ -29,18 +35,6 @@ export interface ProcessMatterOption {
   locality: string;
   counterparty?: string | null;
 }
-
-export const DISENGAGEMENT_CATEGORY_OPTIONS: Array<{ value: string; label: string }> = [
-  { value: 'substantive_law', label: 'Substantive Law' },
-  { value: 'commercial_posture', label: 'Commercial Posture' },
-  { value: 'drafting_style', label: 'Drafting Style' },
-  { value: 'over_redlining', label: 'Over-Redlining' },
-  { value: 'factual_error', label: 'Factual Error' },
-  { value: 'missing_context', label: 'Missing Context' },
-  { value: 'policy_violation', label: 'Policy Violation' },
-  { value: 'formatting', label: 'Formatting' },
-  { value: 'other', label: 'Other' },
-];
 
 const STAGE_LABELS: ReadonlyArray<{ id: string; label: string }> = [
   { id: 'ingest_facts', label: 'Ingest Facts' },
@@ -113,6 +107,7 @@ export function formatGatePauseReason(reason?: string): string {
   }
 }
 
+/** Judged runs, not judgments: many decisions on one run do not show more autonomy. */
 export function computeAutonomyReadiness(stats: DisengagementRateView | null): {
   label: string;
   tone: 'local' | 'warning' | 'neutral' | 'danger';
@@ -125,11 +120,11 @@ export function computeAutonomyReadiness(stats: DisengagementRateView | null): {
       detail: 'Run compiled processes and decide L2 gates to measure Disengagements per 100 runs.',
     };
   }
-  if (stats.totalJudgments >= 5 && stats.per100Runs <= 5 && (stats.verifierPassRate ?? 1) >= 0.95) {
+  if (stats.judgedRuns >= 5 && stats.per100Runs <= 5 && (stats.verifierPassRate ?? 1) >= 0.95) {
     return {
       label: 'L3 Graduation Candidate',
       tone: 'local',
-      detail: `${stats.per100Runs.toFixed(1)} disengagements / 100 runs across ${stats.totalJudgments} judged runs.`,
+      detail: `${stats.per100Runs.toFixed(1)} disengagements / 100 runs across ${stats.judgedRuns} judged runs.`,
     };
   }
   if (stats.per100Runs <= 25) {
@@ -146,24 +141,34 @@ export function computeAutonomyReadiness(stats: DisengagementRateView | null): {
   };
 }
 
-function findingBadgeTone(status: string): 'local' | 'danger' | 'warning' | 'neutral' {
-  if (status === 'pass') return 'local';
-  if (status === 'fail') return 'danger';
-  if (status === 'warn') return 'warning';
-  return 'neutral';
-}
-
-function severityBadgeTone(severity: string): 'danger' | 'warning' | 'neutral' {
-  if (severity === 'critical' || severity === 'high') return 'danger';
-  if (severity === 'medium') return 'warning';
-  return 'neutral';
-}
-
 function runStatusBadgeTone(status: ProcessRunSnapshot['status']): 'local' | 'warning' | 'danger' | 'neutral' {
   if (status === 'completed') return 'local';
   if (status === 'awaiting_approval') return 'warning';
   if (status === 'failed' || status === 'rejected') return 'danger';
   return 'neutral';
+}
+
+function errorText(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
+}
+
+/** Shows the stage message and the elapsed time of a run in progress. */
+function RunProgress({ startedAt, message }: { startedAt: string; message: string }) {
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    const timer = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(timer);
+  }, []);
+  const seconds = Math.max(0, Math.floor((now - Date.parse(startedAt)) / 1000));
+  return (
+    <div className="process-progress" role="status" data-testid="run-progress">
+      <RefreshCw size={13} className="spin" aria-hidden="true" />
+      <span>{message}</span>
+      <span className="muted">
+        {Math.floor(seconds / 60)}:{String(seconds % 60).padStart(2, '0')}
+      </span>
+    </div>
+  );
 }
 
 export function ProcessProofPanel({
@@ -172,6 +177,8 @@ export function ProcessProofPanel({
   matters,
   initialMatterId,
   onOpenArtifact,
+  onOpenModelSettings,
+  preferredProviderId,
   onPendingCountChange,
 }: {
   client: CounselClient;
@@ -179,6 +186,9 @@ export function ProcessProofPanel({
   matters: readonly ProcessMatterOption[];
   initialMatterId: string | null;
   onOpenArtifact: (relPath: string) => void;
+  onOpenModelSettings: () => void;
+  /** The active model in the page header. */
+  preferredProviderId: string | null;
   onPendingCountChange?: (pendingCount: number) => void;
 }) {
   const [selectedMatterId, setSelectedMatterId] = useState<string>(
@@ -186,7 +196,9 @@ export function ProcessProofPanel({
   );
   const [selectedProcessId, setSelectedProcessId] = useState<string>('');
   const [forceGate, setForceGate] = useState<boolean>(false);
-  const [findingFilter, setFindingFilter] = useState<'all' | 'issues' | 'blocking'>('all');
+  const [findingFilter, setFindingFilter] = useState<'all' | 'issues' | 'not_run'>('all');
+  const [providerId, setProviderId] = useState<string | null>(null);
+  const [driftFound, setDriftFound] = useState<boolean>(false);
   const [notice, setNotice] = useState<string | null>(null);
   const [localError, setLocalError] = useState<string | null>(null);
 
@@ -212,7 +224,21 @@ export function ProcessProofPanel({
     runProcess,
     fetchRunStatus,
     approveGate,
+    decideItem,
   } = runner;
+
+  const selectedMatter = matters.find(m => m.id === selectedMatterId);
+  const {
+    preflight,
+    error: preflightError,
+    checking: checkingModel,
+    check: checkModel,
+  } = useProcessPreflight(client, {
+    matterId: selectedMatterId,
+    providerId,
+    preferredProviderId,
+    policyKey: `${vault?.id ?? ''}:${vault?.defaultLocality ?? ''}:${selectedMatter?.locality ?? ''}`,
+  });
 
   // Sync selected matter when jumping from a specific matter header
   useEffect(() => {
@@ -259,15 +285,21 @@ export function ProcessProofPanel({
     const preferred =
       (selectedMatterId ? runs.find(r => r.matterId === selectedMatterId) : null) ?? runs[0];
     if (preferred) {
-      void fetchRunStatus(preferred.runId, preferred.matterId);
+      fetchRunStatus(preferred.runId, preferred.matterId).catch(err => setLocalError(errorText(err)));
     }
   }, [activeRun, runs, selectedMatterId, fetchRunStatus]);
 
   // Reset per-run L2 editing/drift toggles only when switching runs
   useEffect(() => {
     setAcknowledgeDrift(false);
+    setDriftFound(false);
     setEditingActId(null);
   }, [activeRun?.run.runId]);
+
+  // A model that one matter permits can be blocked on the next matter.
+  useEffect(() => {
+    setProviderId(null);
+  }, [selectedMatterId, vault?.id]);
 
   // Load text previews for pending acts without disturbing active editing state
   useEffect(() => {
@@ -326,10 +358,10 @@ export function ProcessProofPanel({
   const filteredFindings = useMemo(() => {
     const all = activeRun?.run.matrix?.findings ?? [];
     if (findingFilter === 'issues') {
-      return all.filter(f => f.status === 'fail' || f.status === 'warn');
+      return all.filter(f => (f.status === 'fail' || f.status === 'warn') && !didNotRun(f));
     }
-    if (findingFilter === 'blocking') {
-      return all.filter(f => f.blocking && f.status === 'fail');
+    if (findingFilter === 'not_run') {
+      return all.filter(didNotRun);
     }
     return all;
   }, [activeRun, findingFilter]);
@@ -349,14 +381,63 @@ export function ProcessProofPanel({
         processId: selectedProcessId,
         matterId: selectedMatterId,
         forceGate,
+        // Send the model that the screen shows, so the run cannot use a different one.
+        ...(preflight?.selected ? { providerId: preflight.selected.id } : {}),
       });
       setNotice(
         view.run.status === 'awaiting_approval'
-          ? `Run ${view.run.runId} emitted Proof & Gap Matrix and paused at the L2 Safety Driver gate.`
-          : `Run ${view.run.runId} completed (${view.run.status}).`,
+          ? 'The Proof & Gap Matrix is ready. Review each item, then decide the L2 gate.'
+          : `The run stopped with status "${view.run.status.replaceAll('_', ' ')}".`,
       );
     } catch (err) {
-      setLocalError(err instanceof Error ? err.message : String(err));
+      setLocalError(errorText(err));
+      void checkModel();
+    }
+  }
+
+  function decisionErrorText(err: unknown): string {
+    const message = errorText(err);
+    if (!/drifted since ingestion/i.test(message)) return message;
+    setDriftFound(true);
+    return 'The source files changed after this run. Run the process again, or confirm above the gate that you reviewed the changes.';
+  }
+
+  async function handleItemDecision(
+    targetKind: 'finding' | 'clock',
+    targetId: string,
+    subject: string,
+    input: ItemDecisionInput,
+  ): Promise<string | null> {
+    if (!activeRun) return 'No run is selected.';
+    setDecidingKey(`${targetKind}:${targetId}`);
+    setNotice(null);
+    setLocalError(null);
+    try {
+      await decideItem({
+        runId: activeRun.run.runId,
+        matterId: activeRun.run.matterId,
+        targetKind,
+        targetId,
+        decision: input.decision,
+        ...(input.decision === 'edit'
+          ? targetKind === 'clock'
+            ? { correctedDeadline: input.value }
+            : { editedSummary: input.value }
+          : {}),
+        ...(input.disengagementCategory ? { disengagementCategory: input.disengagementCategory } : {}),
+        ...(input.rationale ? { rationale: input.rationale } : {}),
+        ...(acknowledgeDrift ? { acknowledgeDrift: true } : {}),
+      });
+      setNotice(
+        input.decision === 'approve'
+          ? `Recorded: ${subject}.`
+          : `Recorded a Disengagement (${input.decision === 'edit' ? 'edited' : 'rejected'}): ${subject}.`,
+      );
+      return null;
+    } catch (err) {
+      return decisionErrorText(err);
+    } finally {
+      setDecidingKey(null);
     }
   }
 
@@ -372,7 +453,8 @@ export function ProcessProofPanel({
     setLocalError(null);
     try {
       const actKey = opts.actId ?? '__gate__';
-      const category = categoryByAct[actKey] || undefined;
+      // The same default that the category list shows.
+      const category = categoryByAct[actKey] ?? 'substantive_law';
       const rationale = rationaleByAct[actKey]?.trim() || undefined;
       const res = await approveGate({
         runId: opts.run.runId,
@@ -380,7 +462,7 @@ export function ProcessProofPanel({
         decision: opts.decision,
         ...(opts.actId ? { actId: opts.actId } : {}),
         ...(opts.editedContent !== undefined ? { editedContent: opts.editedContent } : {}),
-        ...(opts.decision !== 'approve' && category ? { disengagementCategory: category } : {}),
+        ...(opts.decision !== 'approve' ? { disengagementCategory: category } : {}),
         ...(rationale ? { rationale } : {}),
         ...(acknowledgeDrift ? { acknowledgeDrift: true } : {}),
       });
@@ -389,13 +471,30 @@ export function ProcessProofPanel({
         `Recorded L2 decision "${res.outcome}" (${res.judgments.length} judgment${res.judgments.length === 1 ? '' : 's'}) -> run status: ${res.run.status}.`,
       );
     } catch (err) {
-      setLocalError(err instanceof Error ? err.message : String(err));
+      setLocalError(decisionErrorText(err));
     } finally {
       setDecidingKey(null);
     }
   }
 
   const combinedError = localError || runnerError;
+  // The user can be far below the message when a gate decision fails.
+  const errorRef = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (combinedError) errorRef.current?.scrollIntoView({ block: 'nearest' });
+  }, [combinedError]);
+  const isRunning = activeRun?.run.status === 'running';
+  const itemDecisions = activeRun?.run.itemDecisions ?? [];
+  const extraction = activeRun?.run.semanticExtraction;
+  const counts = countFindings(activeRun?.run.matrix?.findings ?? []);
+  const unconfirmedClocks = (activeRun?.clocks ?? []).filter(c => clockDateState(c) === 'unconfirmed').length;
+  const canRun =
+    !loading &&
+    Boolean(selectedMatterId && selectedProcessId) &&
+    selectedProcessSupported &&
+    (preflight !== null || preflightError !== null) &&
+    preflight?.code !== 'requested_provider_blocked' &&
+    preflight?.code !== 'requested_provider_unknown';
   const matterTitleById = useMemo(
     () => new Map(matters.map(m => [m.id, m.title])),
     [matters],
@@ -425,13 +524,15 @@ export function ProcessProofPanel({
       </div>
 
       {combinedError && (
-        <Card tone="danger" className="process-alert-card">
-          <AlertTriangle size={15} />
-          <span>{combinedError}</span>
-        </Card>
+        <div ref={errorRef}>
+          <Card tone="danger" className="process-alert-card" role="alert">
+            <AlertTriangle size={15} />
+            <span>{combinedError}</span>
+          </Card>
+        </div>
       )}
       {notice && (
-        <Card tone="forest" className="process-alert-card">
+        <Card tone="forest" className="process-alert-card" role="status">
           <CheckCircle2 size={15} />
           <span>{notice}</span>
         </Card>
@@ -455,7 +556,11 @@ export function ProcessProofPanel({
           </div>
           <div className="disengagement-kpi-grid">
             <div className="disengagement-kpi">
-              <span className="disengagement-kpi-label">Judgments</span>
+              <span className="disengagement-kpi-label">Judged Runs</span>
+              <span className="disengagement-kpi-val">{disengagementStats?.judgedRuns ?? 0}</span>
+            </div>
+            <div className="disengagement-kpi">
+              <span className="disengagement-kpi-label">Decisions</span>
               <span className="disengagement-kpi-val">{disengagementStats?.totalJudgments ?? 0}</span>
             </div>
             <div className="disengagement-kpi">
@@ -488,6 +593,7 @@ export function ProcessProofPanel({
                 <tr>
                   <th>Task Class</th>
                   <th>Runs</th>
+                  <th>Decisions</th>
                   <th>Accepted</th>
                   <th>Edited</th>
                   <th>Rejected</th>
@@ -500,6 +606,7 @@ export function ProcessProofPanel({
                     <td>
                       <code>{row.taskClass}</code>
                     </td>
+                    <td>{row.judgedRuns}</td>
                     <td>{row.totalJudgments}</td>
                     <td>{row.acceptedAsIs}</td>
                     <td>{row.edited}</td>
@@ -564,7 +671,7 @@ export function ProcessProofPanel({
             </label>
             <Button
               variant="primary"
-              disabled={loading || !selectedMatterId || !selectedProcessId || !selectedProcessSupported}
+              disabled={!canRun}
               title={
                 !selectedProcessSupported && selectedProcess && vault
                   ? `${selectedProcess.processId} requires a ${(selectedProcess.supportedVaultKinds ?? []).join(' or ')} vault (current vault is ${vault.kind})`
@@ -573,10 +680,22 @@ export function ProcessProofPanel({
               onClick={() => void handleRunProcess()}
             >
               <Play size={13} />
-              {loading ? 'Running…' : 'Run Process'}
+              {isRunning ? 'Running…' : preflight && !preflight.selected ? 'Run Without a Model' : 'Run Process'}
             </Button>
           </div>
         </div>
+
+        {selectedMatterId && (
+          <ProcessModelCheck
+            preflight={preflight}
+            checking={checkingModel}
+            error={preflightError}
+            providerId={providerId}
+            onProviderChange={setProviderId}
+            onCheckAgain={() => void checkModel()}
+            onOpenModelSettings={onOpenModelSettings}
+          />
+        )}
 
         {selectedProcess && !selectedProcessSupported && vault && (
           <div className="muted" style={{ marginTop: 8, fontSize: 12.5, color: 'var(--warn-fg, #b45309)' }}>
@@ -624,11 +743,15 @@ export function ProcessProofPanel({
                   key={r.runId}
                   type="button"
                   className={`process-run-pill ${isSelected ? 'is-selected' : ''}`}
-                  onClick={() => void fetchRunStatus(r.runId, r.matterId)}
+                  onClick={() => {
+                    setNotice(null);
+                    setLocalError(null);
+                    fetchRunStatus(r.runId, r.matterId).catch(err => setLocalError(errorText(err)));
+                  }}
                 >
                   <div className="process-run-pill-top">
                     <strong>{r.processId}</strong>
-                    <Badge tone={runStatusBadgeTone(r.status)}>{r.status.replace('_', ' ')}</Badge>
+                    <Badge tone={runStatusBadgeTone(r.status)}>{r.status.replaceAll('_', ' ')}</Badge>
                   </div>
                   <div className="muted" style={{ fontSize: 11.5 }}>
                     {matterTitleById.get(r.matterId) ?? r.matterId} · {r.runId.slice(0, 14)}
@@ -655,7 +778,7 @@ export function ProcessProofPanel({
               </div>
               <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
                 <Badge tone={runStatusBadgeTone(activeRun.run.status)}>
-                  {activeRun.run.status.replace('_', ' ')}
+                  {activeRun.run.status.replaceAll('_', ' ')}
                 </Badge>
                 <Badge tone="neutral">{activeRun.run.factIds?.length ?? 0} facts</Badge>
                 <Badge tone="neutral">{activeRun.run.normIds?.length ?? 0} norms</Badge>
@@ -677,7 +800,70 @@ export function ProcessProofPanel({
                 );
               })}
             </div>
+            {isRunning && (
+              <RunProgress
+                startedAt={activeRun.run.createdAt}
+                message={
+                  activeRun.run.currentStage === 'ingest_facts'
+                    ? activeRun.run.requestedProviderId
+                      ? `${activeRun.run.requestedProviderId} reads the documents. A large matter or a local model can take some minutes.`
+                      : 'The run reads the documents.'
+                    : 'The run checks the extracted facts.'
+                }
+              />
+            )}
+            {activeRun.run.status === 'failed' && activeRun.run.error && (
+              <div className="process-model-check is-warning" role="alert">
+                <AlertTriangle size={15} aria-hidden="true" />
+                <div>
+                  <strong>The run failed</strong>
+                  <div className="muted">{activeRun.run.error}</div>
+                </div>
+              </div>
+            )}
+            {extraction?.status === 'ok' && (
+              <div className="muted" style={{ fontSize: 12.5 }}>
+                Read by <strong>{extraction.providerId ?? 'the configured model'}</strong>
+                {extraction.modelLocality && ` (${extraction.modelLocality})`}.
+                {extraction.groundingIssueCount > 0 &&
+                  ` ${extraction.groundingIssueCount} model claim(s) did not match the source text and need review.`}
+              </div>
+            )}
+            {extraction && extraction.status !== 'ok' && (
+              <div className="process-model-check is-warning" data-testid="extraction-not-run" role="status">
+                <AlertTriangle size={15} aria-hidden="true" />
+                <div className="process-grow">
+                  <strong>
+                    {extraction.status === 'error'
+                      ? 'The model gave no usable result'
+                      : 'No model read the documents in this run'}
+                  </strong>
+                  <div className="muted">
+                    {extraction.reason} The legal checks show “Not Run”. They are not passes. Correct the model setup,
+                    then run the process again.
+                  </div>
+                </div>
+                <Button size="sm" variant="primary" onClick={onOpenModelSettings}>
+                  Set Up a Model
+                </Button>
+              </div>
+            )}
           </Card>
+
+          {(driftFound || activeRun.run.gate?.reason === 'evidence_drifted') && (
+            <Card tone="warm" className="process-alert-card">
+              <label className="process-drift-check">
+                <input
+                  type="checkbox"
+                  checked={acknowledgeDrift}
+                  onChange={e => setAcknowledgeDrift(e.target.checked)}
+                />
+                <span>
+                  The source files changed after this run. I reviewed the changes, and I want to decide on this run.
+                </span>
+              </label>
+            </Card>
+          )}
 
           {/* ── 1-Click L2 Safety Driver Gate Controls ─────────────────── */}
           {activeRun.run.status === 'awaiting_approval' && activeRun.run.gate && (
@@ -702,17 +888,10 @@ export function ProcessProofPanel({
                 </div>
               </div>
 
-              {activeRun.run.gate.reason === 'evidence_drifted' && (
-                <label className="process-drift-check">
-                  <input
-                    type="checkbox"
-                    checked={acknowledgeDrift}
-                    onChange={e => setAcknowledgeDrift(e.target.checked)}
-                  />
-                  <span>
-                    I have reviewed the modified source evidence and explicitly acknowledge evidence drift for this decision.
-                  </span>
-                </label>
+              {unconfirmedClocks > 0 && (
+                <div className="muted" style={{ fontSize: 12.5 }}>
+                  {unconfirmedClocks} deadline date(s) still need confirmation below. This gate does not confirm them.
+                </div>
               )}
 
               <Separator />
@@ -812,6 +991,7 @@ export function ProcessProofPanel({
                               size="sm"
                               variant="primary"
                               disabled={Boolean(decidingKey)}
+                              aria-label={`Approve: ${act.title ?? act.id}`}
                               onClick={() =>
                                 void handleGateDecision({
                                   run: activeRun.run,
@@ -826,6 +1006,7 @@ export function ProcessProofPanel({
                             <Button
                               size="sm"
                               variant="secondary"
+                              aria-label={`${isEditing ? 'Cancel edit' : 'Edit'}: ${act.title ?? act.id}`}
                               disabled={!editable || Boolean(decidingKey)}
                               title={
                                 editable
@@ -851,6 +1032,7 @@ export function ProcessProofPanel({
                               size="sm"
                               variant="danger"
                               disabled={Boolean(decidingKey)}
+                              aria-label={`Reject: ${act.title ?? act.id}`}
                               onClick={() =>
                                 void handleGateDecision({
                                   run: activeRun.run,
@@ -864,6 +1046,12 @@ export function ProcessProofPanel({
                             </Button>
                           </div>
                         </div>
+
+                        {!editable && primaryArtifact && (
+                          <div className="muted" style={{ fontSize: 12.5 }}>
+                            To edit this file, open it in its own application. Then reject this draft or approve it.
+                          </div>
+                        )}
 
                         {previewText && !isEditing && (
                           <pre className="process-artifact-preview">
@@ -943,6 +1131,19 @@ export function ProcessProofPanel({
             </Card>
           )}
 
+          {activeRun.clocks.length > 0 && (
+            <ProcessClocks
+              clocks={activeRun.clocks}
+              findings={activeRun.run.matrix?.findings ?? []}
+              decisions={itemDecisions}
+              disabled={Boolean(decidingKey) || isRunning}
+              onDecide={(clock, input) =>
+                handleItemDecision('clock', clock.id, `${clock.triggerEvent} (${clock.computedDeadline})`, input)
+              }
+              onOpenSource={onOpenArtifact}
+            />
+          )}
+
           {/* ── Cited Proof & Gap Matrix ───────────────────────────────── */}
           {activeRun.run.matrix && (
             <Card className="process-matrix-card" data-testid="proof-gap-matrix">
@@ -950,13 +1151,12 @@ export function ProcessProofPanel({
                 <div>
                   <div className="process-section-kicker">Cited Proof &amp; Gap Matrix</div>
                   <div className="process-matrix-stats">
-                    <Badge tone="local">{activeRun.run.matrix.summary.passed} passed</Badge>
-                    <Badge tone={activeRun.run.matrix.summary.failed > 0 ? 'danger' : 'neutral'}>
-                      {activeRun.run.matrix.summary.failed} failed
+                    <Badge tone={counts.passed > 0 ? 'local' : 'neutral'}>{counts.passed} passed</Badge>
+                    <Badge tone={counts.gaps > 0 ? 'danger' : 'neutral'}>{counts.gaps} {counts.gaps === 1 ? 'gap' : 'gaps'}</Badge>
+                    <Badge tone={counts.needsReview > 0 ? 'warning' : 'neutral'}>
+                      {counts.needsReview} need review
                     </Badge>
-                    <Badge tone={activeRun.run.matrix.summary.warned > 0 ? 'warning' : 'neutral'}>
-                      {activeRun.run.matrix.summary.warned} warned
-                    </Badge>
+                    <Badge tone={counts.notRun > 0 ? 'warning' : 'neutral'}>{counts.notRun} not run</Badge>
                     {activeRun.run.matrix.summary.blockingFailures > 0 && (
                       <Badge tone="danger">
                         {activeRun.run.matrix.summary.blockingFailures} blocking
@@ -981,15 +1181,14 @@ export function ProcessProofPanel({
                       variant={findingFilter === 'issues' ? 'primary' : 'ghost'}
                       onClick={() => setFindingFilter('issues')}
                     >
-                      Gaps &amp; Warnings (
-                      {activeRun.run.matrix.summary.failed + activeRun.run.matrix.summary.warned})
+                      Gaps &amp; Review ({counts.gaps + counts.needsReview})
                     </Button>
                     <Button
                       size="sm"
-                      variant={findingFilter === 'blocking' ? 'primary' : 'ghost'}
-                      onClick={() => setFindingFilter('blocking')}
+                      variant={findingFilter === 'not_run' ? 'primary' : 'ghost'}
+                      onClick={() => setFindingFilter('not_run')}
                     >
-                      Blocking ({activeRun.run.matrix.summary.blockingFailures})
+                      Not Run ({counts.notRun})
                     </Button>
                   </div>
                   <Button
@@ -1022,135 +1221,16 @@ export function ProcessProofPanel({
                   </div>
                 ) : (
                   filteredFindings.map(finding => (
-                    <div key={finding.id} className="process-finding-card">
-                      <div className="process-finding-top">
-                        <div className="process-finding-title-group">
-                          <Badge tone={findingBadgeTone(finding.status)}>
-                            {finding.status.toUpperCase()}
-                          </Badge>
-                          <Badge tone={severityBadgeTone(finding.severity)}>
-                            {finding.severity.toUpperCase()}
-                          </Badge>
-                          {finding.blocking && finding.status === 'fail' && (
-                            <Badge tone="danger">BLOCKING</Badge>
-                          )}
-                          <strong style={{ fontSize: 14 }}>{finding.title}</strong>
-                        </div>
-                        <span className="muted" style={{ fontSize: 11.5 }}>
-                          <code>{finding.verifierId}</code> · Receipt{' '}
-                          <code>{finding.provenanceReceiptHash.slice(0, 10)}</code>
-                        </span>
-                      </div>
-
-                      <p className="process-finding-summary">{finding.summary}</p>
-
-                      <div className="process-citations-grid">
-                        <div>
-                          <div className="process-cite-label">Governing Norms</div>
-                          <div className="process-cite-chips">
-                            {finding.norms && finding.norms.length > 0 ? (
-                              finding.norms.map(n => (
-                                <Badge key={n.id} tone="enterprise" title={n.title ?? n.citation}>
-                                  {n.citation} · {n.jurisdiction}
-                                </Badge>
-                              ))
-                            ) : finding.normIds.length > 0 ? (
-                              finding.normIds.map(id => (
-                                <Badge key={id} tone="neutral">
-                                  {id}
-                                </Badge>
-                              ))
-                            ) : (
-                              <span className="muted" style={{ fontSize: 12 }}>
-                                None
-                              </span>
-                            )}
-                          </div>
-                        </div>
-
-                        <div>
-                          <div className="process-cite-label">Cited Facts / Evidence</div>
-                          <div className="process-cite-chips">
-                            {finding.facts && finding.facts.length > 0 ? (
-                              finding.facts.slice(0, 4).map(f => (
-                                <Badge key={f.id} tone="neutral" title={`${f.sourceUri} (${f.sha256.slice(0, 12)})`}>
-                                  {f.sourceUri.split('/').pop()} · {f.sha256.slice(0, 8)}
-                                </Badge>
-                              ))
-                            ) : finding.factIds.length > 0 ? (
-                              finding.factIds.slice(0, 4).map(id => (
-                                <Badge key={id} tone="neutral">
-                                  {id}
-                                </Badge>
-                              ))
-                            ) : (
-                              <span className="muted" style={{ fontSize: 12 }}>
-                                None
-                              </span>
-                            )}
-                            {(finding.facts?.length ?? finding.factIds.length) > 4 && (
-                              <span className="muted" style={{ fontSize: 11.5 }}>
-                                +{(finding.facts?.length ?? finding.factIds.length) - 4} more
-                              </span>
-                            )}
-                          </div>
-                        </div>
-
-                        {finding.clockIds && finding.clockIds.length > 0 && (() => {
-                          const unconfirmedClockIds = new Set(
-                            Array.isArray(finding.evidence?.['unconfirmedClocks'])
-                              ? (finding.evidence!['unconfirmedClocks'] as Array<{ id?: string }>)
-                                  .map(c => c.id)
-                                  .filter((id): id is string => typeof id === 'string')
-                              : [],
-                          );
-                          return (
-                            <div>
-                              <div className="process-cite-label">Kernel Clocks</div>
-                              <div className="process-cite-chips">
-                                {finding.clockIds.map(cid => (
-                                  <Badge
-                                    key={cid}
-                                    tone="warning"
-                                    title={
-                                      unconfirmedClockIds.has(cid)
-                                        ? 'Date parsed from document text — confirm this date'
-                                        : undefined
-                                    }
-                                  >
-                                    <Clock size={11} />
-                                    {cid.split(':').slice(-2).join(':')}
-                                    {unconfirmedClockIds.has(cid) ? ' · confirm this date' : ''}
-                                  </Badge>
-                                ))}
-                              </div>
-                            </div>
-                          );
-                        })()}
-
-                        {finding.remediationActs.length > 0 && (
-                          <div>
-                            <div className="process-cite-label">Remediation Acts</div>
-                            <div className="process-cite-chips">
-                              {finding.remediationActs.map(act => (
-                                <Badge
-                                  key={act.actId}
-                                  tone={
-                                    act.status === 'executed'
-                                      ? 'local'
-                                      : act.status === 'rejected'
-                                        ? 'danger'
-                                        : 'warning'
-                                  }
-                                >
-                                  {act.title ?? act.kind} ({act.status})
-                                </Badge>
-                              ))}
-                            </div>
-                          </div>
-                        )}
-                      </div>
-                    </div>
+                    <ProcessFindingCard
+                      key={finding.id}
+                      finding={finding}
+                      decision={
+                        itemDecisions.find(d => d.targetKind === 'finding' && d.targetId === finding.id) ?? null
+                      }
+                      disabled={Boolean(decidingKey) || activeRun.run.status === 'running'}
+                      onDecide={input => handleItemDecision('finding', finding.id, finding.title, input)}
+                      onOpenSource={onOpenArtifact}
+                    />
                   ))
                 )}
               </div>

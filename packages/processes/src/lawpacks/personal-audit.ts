@@ -768,6 +768,7 @@ export const PERSONAL_AUDIT_LAWPACK: LawPack = {
       blocking: true,
       positionRelation: 'obligation',
       remediationGeneratorIds: ['gen-pers-audit-action-plan'],
+      citedEvidence: facts => getPersonalSemanticEnvelope(facts)?.data?.lease,
       run({ facts, norms, clocks }) {
         const normIds = normIdsByCitation(norms, ['PERS-LEASE-01']);
         const docFacts = sourceDocFacts(facts);
@@ -882,6 +883,7 @@ export const PERSONAL_AUDIT_LAWPACK: LawPack = {
       blocking: true,
       positionRelation: 'exposure',
       remediationGeneratorIds: ['gen-pers-audit-action-plan', 'gen-pers-83b-checklist'],
+      citedEvidence: facts => getPersonalSemanticEnvelope(facts)?.data?.employmentEquity,
       run({ facts, norms, clocks, now }) {
         const nowIso = now.toISOString().slice(0, 10);
         const normIds = normIdsByCitation(norms, ['PERS-EMP-02']);
@@ -1297,6 +1299,7 @@ export const PERSONAL_AUDIT_LAWPACK: LawPack = {
       blocking: false,
       positionRelation: 'exposure',
       remediationGeneratorIds: ['gen-pers-audit-action-plan'],
+      citedEvidence: facts => getPersonalSemanticEnvelope(facts)?.data?.insurance,
       run({ facts, norms, clocks }) {
         const normIds = normIdsByCitation(norms, ['PERS-INS-03']);
         const docFacts = sourceDocFacts(facts);
@@ -1400,6 +1403,7 @@ export const PERSONAL_AUDIT_LAWPACK: LawPack = {
       blocking: false,
       positionRelation: 'obligation',
       remediationGeneratorIds: ['gen-pers-audit-action-plan'],
+      citedEvidence: facts => getPersonalSemanticEnvelope(facts)?.data?.estate,
       run({ facts, norms }) {
         const normIds = normIdsByCitation(norms, ['PERS-ESTATE-04']);
         const docFacts = sourceDocFacts(facts);

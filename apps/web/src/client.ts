@@ -404,10 +404,30 @@ export class CounselClient {
     matterId: string;
     runId?: string;
     forceGate?: boolean;
+    providerId?: string;
     stopAfterStage?: string;
     inputs?: Record<string, unknown>;
   }): Promise<T> {
     return this.call<T>('process.run', params);
+  }
+
+  preflightProcess<T = unknown>(params: { matterId: string; providerId?: string }): Promise<T> {
+    return this.call<T>('process.preflight', params);
+  }
+
+  decideProcessItem<T = unknown>(params: {
+    runId: string;
+    matterId?: string;
+    targetKind: 'finding' | 'clock';
+    targetId: string;
+    decision: 'approve' | 'edit' | 'reject';
+    editedSummary?: string;
+    correctedDeadline?: string;
+    disengagementCategory?: string;
+    rationale?: string;
+    acknowledgeDrift?: boolean;
+  }): Promise<T> {
+    return this.call<T>('process.decide', params);
   }
 
   getProcessStatus<T = unknown>(params: {

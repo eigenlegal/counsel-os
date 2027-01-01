@@ -338,6 +338,7 @@ export interface UpsertActInput {
 export interface RecordJudgmentInput {
   id?: string;
   proposalId: string;
+  runId?: string;
   matterId?: string;
   taskClass: string;
   verifierResults?: VerifierResult[];
@@ -1281,6 +1282,7 @@ export class KernelStore {
     const record = JudgmentRecord.parse({
       id,
       proposalId: input.proposalId,
+      ...(input.runId ? { runId: input.runId } : {}),
       ...(matterId ? { matterId } : {}),
       taskClass: input.taskClass,
       verifierResults: input.verifierResults ?? [],

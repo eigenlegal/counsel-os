@@ -14,6 +14,7 @@ import { basename, extname, join } from 'node:path';
 import { z } from 'zod';
 import {
   AutonomyCeiling,
+  findingCoverage,
   MatterLocality,
   PrivacyViolationError,
   type VaultManifest,
@@ -30,17 +31,18 @@ import {
   DisengagementCategory,
   KernelEntityId,
   KernelMatterId,
+  JudgmentOutcome,
   KernelStore,
   MAX_POSITION_FACT_IDS,
   type Act,
   type Actor,
   type Clock,
   type Fact,
-  type JudgmentOutcome,
   type JudgmentRecord,
   type MatterKernelPolicy,
   type Norm,
   type Position,
+  type UpsertClockInput,
   type UpsertFactInput,
   type VerifierResult,
 } from '@counsel-os/kernel';
@@ -80,11 +82,15 @@ import {
   PartnerConnectorRegistry,
   type PartnerConnectorPlugin,
 } from './partner-connector';
+import { collectFindingCitations } from './finding-citations';
+import { computeProcessPreflight, type ProcessPreflight } from './preflight';
+import { parseDateToIso } from './lawpacks/shared';
 import {
   actToRemediationLink,
   buildFactLinks,
   buildNormLinks,
   IngestionIssue,
+  ProofGapCitation,
   ProofGapFinding,
   ProofGapMatrix,
   renderProofGapMatrixMarkdown,
@@ -154,6 +160,7 @@ export const ProcessEventType = z.enum([
   'stage.completed',
   'gate.paused',
   'gate.decided',
+  'item.decided',
   'run.auto_executed',
   'run.completed',
   'run.rejected',
@@ -184,6 +191,7 @@ export const StoredVerifierOutcome = z
     factIds: z.array(KernelEntityId),
     normIds: z.array(KernelEntityId),
     clockIds: z.array(KernelEntityId).default([]),
+    citations: z.array(ProofGapCitation).default([]),
     positionId: KernelEntityId.optional(),
     evidence: z.record(z.string(), z.unknown()).optional(),
   })
@@ -196,6 +204,32 @@ export const StoredVerifierOutcome = z
     'Verifier outcome contradiction: status "fail" requires passed=false.',
   );
 export type StoredVerifierOutcome = z.infer<typeof StoredVerifierOutcome>;
+
+/** One Actor decision on a finding or a Clock. A later decision on the same item replaces it. */
+export const ProcessItemDecision = z.object({
+  targetKind: z.enum(['finding', 'clock']),
+  targetId: KernelEntityId,
+  decision: z.enum(['approve', 'edit', 'reject']),
+  outcome: JudgmentOutcome,
+  judgmentId: KernelEntityId,
+  actorId: KernelEntityId,
+  decidedAt: z.string().min(1),
+  disengagementCategory: DisengagementCategory.optional(),
+  rationale: z.string().optional(),
+  editedSummary: z.string().optional(),
+  correctedDeadline: z.string().optional(),
+});
+export type ProcessItemDecision = z.infer<typeof ProcessItemDecision>;
+
+/** The model that read the documents of a run, and the result of that read. */
+export const ProcessSemanticExtraction = z.object({
+  status: z.enum(['ok', 'not_run', 'error']),
+  providerId: z.string().optional(),
+  modelLocality: z.enum(['local', 'cloud']).optional(),
+  reason: z.string().optional(),
+  groundingIssueCount: z.number().int().nonnegative().default(0),
+});
+export type ProcessSemanticExtraction = z.infer<typeof ProcessSemanticExtraction>;
 
 export const ProcessRunRecord = z.object({
   version: z.literal(1).default(1),
@@ -226,6 +260,9 @@ export const ProcessRunRecord = z.object({
   matrix: ProofGapMatrix.nullable().default(null),
   gate: ProcessGateState.nullable().default(null),
   judgmentIds: z.array(KernelEntityId).default([]),
+  itemDecisions: z.array(ProcessItemDecision).default([]),
+  requestedProviderId: z.string().min(1).optional(),
+  semanticExtraction: ProcessSemanticExtraction.nullable().default(null),
   error: z.string().nullable().default(null),
   inputs: z.record(z.string(), z.unknown()).optional(),
   createdAt: z.string().min(1),
@@ -265,6 +302,8 @@ export interface RunProcessInput {
   forceGate?: boolean;
   /** Optional stage boundary for staged/resumable execution. */
   stopAfterStage?: ProcessStage;
+  /** Model that must read the documents. The run stops before dispatch when privacy policy blocks it. */
+  providerId?: string;
   /** Optional structured inputs passed to fact ingestion, verifiers, and generators. */
   inputs?: Record<string, unknown>;
 }
@@ -303,10 +342,35 @@ export interface ApproveGateResult {
   rejectedActs: Act[];
 }
 
+export interface DecideItemInput {
+  runId: string;
+  matterId?: string;
+  targetKind: 'finding' | 'clock';
+  targetId: string;
+  decision: 'approve' | 'edit' | 'reject';
+  /** The Actor's own assessment. Required to edit a finding. */
+  editedSummary?: string;
+  /** The correct date. Required to edit a Clock. */
+  correctedDeadline?: string;
+  disengagementCategory?: DisengagementCategory;
+  rationale?: string;
+  acknowledgeDrift?: boolean;
+  actor?: ApproveGateInput['actor'];
+}
+
+export interface DecideItemResult {
+  run: ProcessRunRecord;
+  decision: ProcessItemDecision;
+  judgment: JudgmentRecord;
+  clock?: Clock;
+}
+
 export interface ProcessRunView {
   run: ProcessRunRecord;
   events: ProcessEvent[];
   acts: Act[];
+  /** Live Kernel Clocks. The matrix is a snapshot, but a Clock can be confirmed after it. */
+  clocks: Clock[];
   judgments: JudgmentRecord[];
 }
 
@@ -457,6 +521,32 @@ function canonicalJson(value: unknown): string {
     .filter(k => obj[k] !== undefined)
     .sort();
   return `{${keys.map(k => `${JSON.stringify(k)}:${canonicalJson(obj[k])}`).join(',')}}`;
+}
+
+/** Clock metadata that records an Actor's decision on a date. */
+const CLOCK_CONFIRMATION_KEYS = [
+  'dateConfirmed',
+  'requiresDateConfirmation',
+  'dateConfirmedByActorId',
+  'dateConfirmedAt',
+  'dateRejected',
+  'extractedDeadline',
+  'confirmedSourceSha256',
+] as const;
+
+/** Reads the extraction result that a LawPack stored in its `fact:semantic:*` Fact. */
+function summarizeSemanticExtraction(facts: readonly Fact[]): ProcessSemanticExtraction | null {
+  const stored = facts.find(f => f.id.startsWith('fact:semantic:') && f.data?.['semanticExtraction'])?.data?.[
+    'semanticExtraction'
+  ] as (Omit<ProcessSemanticExtraction, 'groundingIssueCount'> & { groundingIssues?: unknown[] }) | undefined;
+  if (!stored) return null;
+  return ProcessSemanticExtraction.parse({
+    status: stored.status,
+    providerId: stored.providerId,
+    modelLocality: stored.modelLocality,
+    reason: stored.reason,
+    groundingIssueCount: stored.groundingIssues?.length ?? 0,
+  });
 }
 
 const MAX_FINDING_TITLE_CHARS = 240;
@@ -1651,6 +1741,9 @@ export class ProcessRunner {
       const act = this.kernel.getAct(actId);
       if (act) acts.push(act);
     }
+    const clocks = loaded.run.clockIds
+      .map(id => this.kernel.getClock(id))
+      .filter((c): c is Clock => c !== null);
     const judgments: JudgmentRecord[] = [];
     for (const jId of loaded.run.judgmentIds) {
       const j = this.kernel.getJudgment(jId);
@@ -1660,6 +1753,7 @@ export class ProcessRunner {
       run: loaded.run,
       events: loaded.events,
       acts,
+      clocks,
       judgments,
     };
   }
@@ -1706,7 +1800,25 @@ export class ProcessRunner {
     });
   }
 
-  private resolveAllowedProvider(effectiveLocality: MatterLocality): ProviderDriver | undefined {
+  /** Shows which model a run on this matter will use. It does not send data to a model. */
+  preflight(input: { matterId: string; providerId?: string }): ProcessPreflight {
+    const matterId = this.resolveMatterId(input.matterId);
+    const vaultManifest = this.resolveVaultManifest();
+    const policy = this.resolveMatterPolicy(matterId, vaultManifest);
+    return computeProcessPreflight({
+      matterId,
+      effectiveLocality: stricterLocality(policy.locality, vaultManifest.defaultLocality),
+      requestedProviderId: input.providerId,
+      router: this.providerRouter,
+      provider: this.provider,
+      explicitExtractor: this.explicitSemanticExtractor,
+    });
+  }
+
+  private resolveAllowedProvider(
+    effectiveLocality: MatterLocality,
+    requestedId?: string,
+  ): ProviderDriver | undefined {
     if (this.provider) {
       const caps = (this.provider as Partial<ProviderDriver>).capabilities;
       if (!caps || (caps.locality !== 'local' && caps.locality !== 'cloud')) {
@@ -1718,7 +1830,7 @@ export class ProcessRunner {
     }
     if (this.providerRouter && this.providerRouter.list().length > 0) {
       try {
-        return this.providerRouter.route({ locality: effectiveLocality }).driver;
+        return this.providerRouter.route({ requestedId, locality: effectiveLocality }).driver;
       } catch {
         return undefined;
       }
@@ -1729,11 +1841,12 @@ export class ProcessRunner {
   private resolveSemanticExtractor(
     matterId: string,
     guard: Pick<ActiveRun, 'controller' | 'locality'>,
+    requestedProviderId?: string,
   ): SemanticExtractor | undefined {
     const extractor =
       this.explicitSemanticExtractor ??
       (this.providerRouter
-        ? new ProviderSemanticExtractor({ router: this.providerRouter })
+        ? new ProviderSemanticExtractor({ router: this.providerRouter, requestedProviderId })
         : this.provider
           ? new ProviderSemanticExtractor({ provider: this.provider })
           : undefined);
@@ -2515,6 +2628,7 @@ export class ProcessRunner {
           inputs: input.inputs ?? {},
           forceGate: input.forceGate === true,
           stopAfterStage: input.stopAfterStage ?? null,
+          providerId: input.providerId ?? null,
         });
     assertVaultKindSupported(processDef, this.resolveVaultManifest());
     // Check before a request can join a run in progress and read its result.
@@ -2635,6 +2749,15 @@ export class ProcessRunner {
         assertVaultKindSupported(processDef, vaultManifest);
         const actorRef: ProvenanceActorRef = actorRefFromVaultManifest(vaultManifest);
 
+        if (input.providerId) {
+          // Stop before any run file or model call when the selected model is not permitted.
+          const check = this.preflight({ matterId, providerId: input.providerId });
+          if (check.code === 'requested_provider_blocked') {
+            throw new PrivacyViolationError(`Model "${input.providerId}" cannot be used. ${check.reason}`);
+          }
+          if (check.code === 'requested_provider_unknown') throw new Error(check.reason);
+        }
+
         let run: ProcessRunRecord;
         let events: ProcessEvent[];
 
@@ -2674,6 +2797,9 @@ export class ProcessRunner {
             return this.getRunStatus(run.runId, matterId)!;
           }
           run.error = null;
+          if (input.providerId && !run.completedStages.includes('ingest_facts')) {
+            run.requestedProviderId = input.providerId;
+          }
         } else {
           const now = this.nowIso();
           run = ProcessRunRecord.parse({
@@ -2690,6 +2816,7 @@ export class ProcessRunner {
             completedStages: [],
             actorId: actor.id,
             ...(input.inputs ? { inputs: input.inputs } : {}),
+            ...(input.providerId ? { requestedProviderId: input.providerId } : {}),
             createdAt: now,
             updatedAt: now,
             completedAt: null,
@@ -2722,7 +2849,7 @@ export class ProcessRunner {
             const live = this.authorizeMatter(matterId);
             ({ vaultManifest, matterPolicy, actor } = live);
             guard.locality = stricterLocality(guard.locality, live.effectiveLocality);
-            const semanticExtractor = this.resolveSemanticExtractor(matterId, guard);
+            const semanticExtractor = this.resolveSemanticExtractor(matterId, guard, run.requestedProviderId);
 
             if (stage === 'ingest_facts') {
               await this.executeIngestFacts(
@@ -2996,14 +3123,17 @@ export class ProcessRunner {
               ? rawGoverningNormId
               : scopeNormIdForMatter(rawGoverningNormId, run.matterId);
         }
+        const confirmed = this.confirmedClockDate(clkInput, discovered.sourceFileDigests);
         const clk = this.kernel.upsertClock({
           ...clkInput,
+          ...(confirmed ? { computedDeadline: confirmed.computedDeadline } : {}),
           matterId: run.matterId,
           jurisdiction: clkInput.jurisdiction ?? rule.jurisdiction,
           consequenceSeverity: clkInput.consequenceSeverity ?? rule.consequenceSeverity,
           ...(scopedGoverningNormId ? { governingNormId: scopedGoverningNormId } : {}),
           metadata: {
             ...(clkInput.metadata ?? {}),
+            ...(confirmed?.metadata ?? {}),
             clockRuleId: rule.id,
             lawPackId: pack.id,
             processId: processDef.id,
@@ -3064,6 +3194,7 @@ export class ProcessRunner {
       }
     }
 
+    run.semanticExtraction = summarizeSemanticExtraction(facts);
     run.factIds = facts.map(f => f.id);
     run.sourceFileDigests = sourceFileDigests;
     run.factDigests = factDigests;
@@ -3076,6 +3207,7 @@ export class ProcessRunner {
       ...(retiredFactIds.length > 0 ? { retiredFactIds } : {}),
       clockCount: run.clockIds.length,
       clockIds: run.clockIds,
+      ...(run.semanticExtraction ? { semanticExtraction: run.semanticExtraction } : {}),
       ...(retiredClockIds.length > 0 ? { retiredClockIds } : {}),
       skippedFileCount: ingestionIssues.length,
       ...(ingestionIssues.length > 0 ? { ingestionIssues } : {}),
@@ -3224,6 +3356,7 @@ export class ProcessRunner {
     const knownNormIds = new Set(norms.map(n => n.id));
     const knownClockIds = new Set(clocks.map(c => c.id));
     const clocksById = new Map<string, Clock>(clocks.map(c => [c.id, c]));
+    const factsById = new Map<string, Fact>(facts.map(f => [f.id, f]));
     const normAliases = run.normIdAliases ?? {};
 
     const outcomes: StoredVerifierOutcome[] = [];
@@ -3319,6 +3452,11 @@ export class ProcessRunner {
         }
       }
 
+      const cited = collectFindingCitations(verifier.citedEvidence?.(facts), factsById);
+      if (cited.rejected > 0) {
+        finalEvidence = { ...(finalEvidence ?? {}), rejectedCitationCount: cited.rejected };
+      }
+
       const severity = check.severity ?? verifier.severity;
       const relation = check.positionRelation ?? verifier.positionRelation;
       const position: Position = this.kernel.upsertPosition({
@@ -3348,6 +3486,7 @@ export class ProcessRunner {
           factIds: check.factIds,
           normIds: resolvedNormIds,
           clockIds: resolvedClockIds,
+          citations: cited.citations,
           positionId: position.id,
           ...(finalEvidence ? { evidence: finalEvidence } : {}),
         }),
@@ -3474,6 +3613,7 @@ export class ProcessRunner {
       factIds: o.factIds,
       normIds: o.normIds,
       clockIds: o.clockIds,
+      citations: o.citations,
       positionId: o.positionId,
       remediationActs: [] as ReturnType<typeof actToRemediationLink>[],
       evidence: o.evidence,
@@ -3492,6 +3632,7 @@ export class ProcessRunner {
       factIds: [] as string[],
       normIds: [] as string[],
       clockIds: [] as string[],
+      citations: [] as ProofGapCitation[],
       positionId: undefined as string | undefined,
       remediationActs: [] as ReturnType<typeof actToRemediationLink>[],
       evidence: {
@@ -3520,6 +3661,7 @@ export class ProcessRunner {
         factIds: [] as string[],
         normIds: [entry.norm.id],
         clockIds: [] as string[],
+        citations: [] as ProofGapCitation[],
         positionId: undefined as string | undefined,
         remediationActs: [] as ReturnType<typeof actToRemediationLink>[],
         evidence: {
@@ -3582,6 +3724,7 @@ export class ProcessRunner {
         facts: buildFactLinks(rf.factIds, factsById),
         normIds: rf.normIds,
         norms: buildNormLinks(rf.normIds, normsById),
+        citations: rf.citations,
         clockIds: rf.clockIds,
         ...(rf.positionId ? { positionId: rf.positionId } : {}),
         remediationActs: [],
@@ -3680,7 +3823,7 @@ export class ProcessRunner {
       matterPolicy.locality,
       vaultManifest.defaultLocality,
     );
-    const allowedProvider = this.resolveAllowedProvider(effectiveLocality);
+    const allowedProvider = this.resolveAllowedProvider(effectiveLocality, run.requestedProviderId);
     const modelLocality: 'local' | 'cloud' = allowedProvider
       ? allowedProvider.capabilities.locality
       : 'local';
@@ -3933,6 +4076,7 @@ export class ProcessRunner {
         existingJudgment ??
         this.kernel.recordJudgment({
           proposalId,
+          runId: run.runId,
           matterId: run.matterId,
           taskClass: processDef.taskClass,
           verifierResults,
@@ -3976,6 +4120,7 @@ export class ProcessRunner {
           existingJudgment ??
           this.kernel.recordJudgment({
             proposalId,
+            runId: run.runId,
             matterId: run.matterId,
             taskClass: processDef.taskClass,
             verifierResults,
@@ -4033,6 +4178,202 @@ export class ProcessRunner {
       judgmentIds,
     });
     return false;
+  }
+
+  /** Uses the named Actor of a decision, or the default Actor of the vault. */
+  private resolveDecisionActor(actor: ApproveGateInput['actor'], vaultManifest: VaultManifest): Actor {
+    if (!actor) return this.kernel.ensureVaultActor(vaultManifest);
+    return this.kernel.upsertActor({
+      id: actor.id,
+      name: actor.name,
+      kind: actor.kind ?? 'counsel',
+      capacity: actor.capacity,
+      jurisdiction: actor.jurisdiction,
+      delegatedAuthority: ['approval_gate'],
+    });
+  }
+
+  /**
+   * Returns the date that an Actor confirmed on an earlier run. The confirmation applies only while
+   * the source file and the extracted date are the same. Otherwise the date needs a new confirmation.
+   */
+  private confirmedClockDate(
+    produced: UpsertClockInput,
+    digests: Readonly<Record<string, string>>,
+  ): { computedDeadline: string; metadata: Record<string, unknown> } | null {
+    const prior = produced.id ? this.kernel.getClock(produced.id) : null;
+    const meta = prior?.metadata;
+    if (!prior || meta?.['dateConfirmed'] !== true) return null;
+    const sourceSha = produced.sourceRef ? digests[produced.sourceRef.uri] : undefined;
+    if (!sourceSha || meta['confirmedSourceSha256'] !== sourceSha) return null;
+    if (meta['extractedDeadline'] !== produced.computedDeadline) return null;
+    const kept: Record<string, unknown> = {};
+    for (const key of CLOCK_CONFIRMATION_KEYS) if (meta[key] !== undefined) kept[key] = meta[key];
+    return { computedDeadline: prior.computedDeadline, metadata: kept };
+  }
+
+  /**
+   * Records one Actor decision on one finding or one Clock, as a Judgment in the Disengagement Ledger.
+   * It does not decide the L2 gate. An Actor can change a decision: the ledger keeps the last
+   * decision, and the event log of the run keeps all of them.
+   */
+  decideItem(input: DecideItemInput): DecideItemResult {
+    const safeRunId = KernelEntityId.parse(input.runId);
+    if (ACTIVE_RUN_KEYS.has(`${this.workspace.root}:${safeRunId}`)) {
+      throw new Error(`Process run "${safeRunId}" is currently executing; retry when it stops.`);
+    }
+    const crossLock = acquireCrossProcessLockSync(this.workspace.root, safeRunId, 'approveGate');
+    try {
+      this.syncKernelSafely();
+      const loaded = this.loadRun(safeRunId, input.matterId ? this.resolveMatterId(input.matterId) : undefined);
+      if (!loaded) throw new Error(`Process run "${input.runId}" not found.`);
+      const { run, events } = loaded;
+      if (!run.matrix || !['awaiting_approval', 'completed', 'rejected'].includes(run.status)) {
+        throw new Error(`Process run "${run.runId}" is in status "${run.status}" and has no items to decide.`);
+      }
+
+      const isFinding = input.targetKind === 'finding';
+      const finding = isFinding ? run.matrix.findings.find(f => f.id === input.targetId) : undefined;
+      const clock =
+        !isFinding && run.clockIds.includes(input.targetId) ? this.kernel.getClock(input.targetId) : null;
+      if (isFinding ? !finding : !clock) {
+        throw new Error(`${isFinding ? 'Finding' : 'Clock'} "${input.targetId}" is not in process run "${run.runId}".`);
+      }
+
+      // Validate the complete decision before any write.
+      const editedSummary = input.editedSummary?.trim();
+      let correctedDeadline: string | undefined;
+      if (input.decision === 'edit') {
+        if (finding && !editedSummary) {
+          throw new Error('Decision "edit" on a finding requires editedSummary.');
+        }
+        if (clock) {
+          correctedDeadline = parseDateToIso(input.correctedDeadline ?? '') ?? undefined;
+          if (!correctedDeadline) {
+            throw new Error('Decision "edit" on a Clock requires correctedDeadline as a valid date (YYYY-MM-DD).');
+          }
+          if (correctedDeadline === clock.computedDeadline) {
+            throw new Error(`The corrected date is the same as the current date (${correctedDeadline}). Confirm it instead.`);
+          }
+        }
+      }
+      if (finding && input.decision === 'approve') {
+        const coverage = findingCoverage(finding);
+        if (coverage === 'not_run' || coverage === 'error') {
+          throw new Error(
+            `The check for "${finding.title}" did not run, so there is no result to approve. Record your own assessment, or run the process again.`,
+          );
+        }
+      }
+      if (clock && clock.status === 'superseded' && clock.metadata?.['dateRejected'] !== true) {
+        throw new Error(`Clock "${clock.id}" was replaced by a later run. Decide it on the latest run.`);
+      }
+      const drifted = input.decision === 'reject' ? [] : this.detectEvidenceDrift(run);
+      if (drifted.length > 0 && input.acknowledgeDrift !== true) {
+        throw new Error(
+          `Source evidence drifted since ingestion (${drifted.join(', ')}). Re-run the process on current evidence, or pass acknowledgeDrift: true to explicitly proceed.`,
+        );
+      }
+
+      const actor = this.resolveDecisionActor(input.actor, this.resolveVaultManifest());
+      const now = this.nowIso();
+      const outcome: JudgmentOutcome =
+        input.decision === 'approve' ? 'accepted_as_is' : input.decision === 'edit' ? 'edited' : 'rejected';
+      const disengagementCategory =
+        outcome === 'accepted_as_is' ? undefined : (input.disengagementCategory ?? 'factual_error');
+      const rationale = input.rationale?.trim() || undefined;
+
+      const subject = finding
+        ? `Finding "${finding.title}"`
+        : `Clock "${clock!.triggerEvent}" (${clock!.computedDeadline})`;
+      const change = editedSummary && input.decision === 'edit'
+        ? ` Corrected assessment: ${editedSummary}`
+        : correctedDeadline
+          ? ` Corrected date: ${correctedDeadline}.`
+          : '';
+      const driftNote = drifted.length > 0 ? ` [Actor acknowledged source evidence drift: ${drifted.join(', ')}]` : '';
+
+      const rawProposalId = `${run.runId}:${input.targetId}`;
+      const proposalId =
+        rawProposalId.length <= 160
+          ? rawProposalId
+          : `${run.runId}:${input.targetKind}:${createHash('sha256').update(input.targetId, 'utf8').digest('hex').slice(0, 32)}`;
+      // The same Judgment id is used again, so a changed decision or a retry never counts two times.
+      const previous = this.findJudgmentByProposalId(proposalId, run.matterId);
+      const judgment = this.kernel.recordJudgment({
+        ...(previous ? { id: previous.id } : {}),
+        proposalId,
+        runId: run.runId,
+        matterId: run.matterId,
+        taskClass: run.taskClass,
+        verifierResults: this.verifierResultsForJudgment(run),
+        decidedByActorId: actor.id,
+        autonomyLevel: 'L2',
+        outcome,
+        ...(disengagementCategory ? { disengagementCategory } : {}),
+        diffSummary: clipText(
+          `${subject}: ${outcome.replaceAll('_', ' ')} by ${actor.name}.${change}${rationale ? ` Rationale: ${rationale}` : ''}${driftNote}`,
+          4000,
+        ),
+        artifactPath: run.matrix.matrixArtifactPath,
+        receiptHash: run.matrix.matrixReceiptHash,
+      });
+
+      let updatedClock: Clock | undefined;
+      if (clock) {
+        const confirmed = input.decision !== 'reject';
+        const meta: Record<string, unknown> = { ...(clock.metadata ?? {}) };
+        const extractedDeadline =
+          typeof meta['extractedDeadline'] === 'string' ? meta['extractedDeadline'] : clock.computedDeadline;
+        for (const key of CLOCK_CONFIRMATION_KEYS) delete meta[key];
+        const sourceSha = clock.sourceRef ? run.sourceFileDigests[clock.sourceRef.uri] : undefined;
+        updatedClock = this.kernel.upsertClock({
+          ...clock,
+          computedDeadline: correctedDeadline ?? clock.computedDeadline,
+          // A rejected date leaves the open docket. A later run proposes it again.
+          status: !confirmed ? 'superseded' : clock.status === 'superseded' ? 'open' : clock.status,
+          metadata: {
+            ...meta,
+            extractedDeadline,
+            dateConfirmed: confirmed,
+            requiresDateConfirmation: !confirmed,
+            ...(confirmed
+              ? {
+                  dateConfirmedByActorId: actor.id,
+                  dateConfirmedAt: now,
+                  ...(sourceSha ? { confirmedSourceSha256: sourceSha } : {}),
+                }
+              : { dateRejected: true }),
+          },
+        });
+      }
+
+      const decision = ProcessItemDecision.parse({
+        targetKind: input.targetKind,
+        targetId: input.targetId,
+        decision: input.decision,
+        outcome,
+        judgmentId: judgment.id,
+        actorId: actor.id,
+        decidedAt: now,
+        ...(disengagementCategory ? { disengagementCategory } : {}),
+        ...(rationale ? { rationale } : {}),
+        ...(finding && input.decision === 'edit' ? { editedSummary } : {}),
+        ...(correctedDeadline ? { correctedDeadline } : {}),
+      });
+      run.itemDecisions = [
+        ...run.itemDecisions.filter(d => d.targetKind !== input.targetKind || d.targetId !== input.targetId),
+        decision,
+      ];
+      run.judgmentIds = [...new Set([...run.judgmentIds, judgment.id])];
+      this.appendEvent(run, events, 'item.decided', undefined, {
+        ...decision,
+        ...(drifted.length > 0 ? { acknowledgedDrift: drifted } : {}),
+      });
+      return { run, decision, judgment, ...(updatedClock ? { clock: updatedClock } : {}) };
+    } finally {
+      releaseCrossProcessLock(crossLock);
+    }
   }
 
   /**
@@ -4240,6 +4581,7 @@ export class ProcessRunner {
           existingJudgment ??
           this.kernel.recordJudgment({
             proposalId,
+            runId: run.runId,
             matterId: run.matterId,
             taskClass: run.taskClass,
             verifierResults,
@@ -4352,6 +4694,7 @@ export class ProcessRunner {
 
           const judgment = this.kernel.recordJudgment({
             proposalId,
+            runId: run.runId,
             matterId: run.matterId,
             taskClass: run.taskClass,
             verifierResults,
@@ -4509,30 +4852,6 @@ export class ProcessRunner {
       }
       run.status = finalRunStatus;
       run.completedAt = now;
-
-      // Once a human actor accepts the run at the L2 gate, mark text-parsed Clocks from this run as confirmed.
-      if (finalRunStatus === 'completed') {
-        for (const clockId of run.clockIds) {
-          const clk = this.kernel.getClock(clockId);
-          if (!clk) continue;
-          if (
-            (clk.metadata?.['dateSource'] === 'document_text' ||
-              clk.metadata?.['requiresDateConfirmation'] === true) &&
-            clk.metadata?.['dateConfirmed'] !== true
-          ) {
-            this.kernel.upsertClock({
-              ...clk,
-              metadata: {
-                ...(clk.metadata ?? {}),
-                dateConfirmed: true,
-                requiresDateConfirmation: false,
-                dateConfirmedByActorId: actor.id,
-                dateConfirmedAt: now,
-              },
-            });
-          }
-        }
-      }
 
       this.appendEvent(run, events, 'gate.decided', 'gate_or_execute', {
         actorId: actor.id,

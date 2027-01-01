@@ -1047,6 +1047,10 @@ export const COMMERCIAL_DEAL_LAWPACK: LawPack = {
       blocking: true,
       positionRelation: 'exposure',
       remediationGeneratorIds: ['gen-deal-redline-docx', 'gen-deal-obligation-package'],
+      citedEvidence: facts => {
+        const data = getDealSemanticEnvelope(facts)?.data;
+        return data && { redTriggers: data.redTriggers, yellowTriggers: data.yellowTriggers };
+      },
       run({ facts, norms }) {
         const normIds = normIdsByCitation(norms, ['DEAL-COM-01']);
         const telemetry = getDealMechanicalTelemetry(facts);
@@ -1402,6 +1406,7 @@ export const COMMERCIAL_DEAL_LAWPACK: LawPack = {
       blocking: true,
       positionRelation: 'obligation',
       remediationGeneratorIds: ['gen-deal-obligation-package'],
+      citedEvidence: facts => getDealSemanticEnvelope(facts)?.data?.obligations,
       run({ facts, norms, clocks }) {
         const normIds = normIdsByCitation(norms, ['DEAL-COM-04']);
         const envelope = getDealSemanticEnvelope(facts);

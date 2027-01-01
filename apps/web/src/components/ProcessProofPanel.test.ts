@@ -95,6 +95,7 @@ describe('ProcessProofPanel helpers', () => {
       taskClass: 'all',
       window: { from: null, to: '2026-06-15T00:00:00.000Z', days: null },
       totalJudgments: 20,
+      judgedRuns: 20,
       acceptedAsIs: 20,
       edited: 0,
       rejected: 0,

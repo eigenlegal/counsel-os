@@ -232,6 +232,35 @@ describe('CLI <-> Daemon Compiled Process parity (`counsel-os run` & `counsel-os
     expect(approved.actor.name).toBe('Taylor Kim');
   });
 
+  test('CLI `process decide` records a decision on one finding without the daemon', async () => {
+    const vaultArgs = ['--vault', 'synth-vault', '--matter', 'm-cli-parity', '--json'];
+    const runRes = await captureCli(['run', 'synthetic.compliance_review', ...vaultArgs]);
+    const { run } = JSON.parse(runRes.stdout) as {
+      run: { runId: string; matrix: { findings: Array<{ id: string }> } };
+    };
+    const findingId = run.matrix.findings[0]!.id;
+
+    const decided = await captureCli([
+      'process',
+      'decide',
+      run.runId,
+      '--finding',
+      findingId,
+      '--decision',
+      'reject',
+      '--category',
+      'factual_error',
+      ...vaultArgs,
+    ]);
+    expect(decided.code).toBe(0);
+    expect(JSON.parse(decided.stdout)).toMatchObject({
+      decision: { targetKind: 'finding', targetId: findingId, outcome: 'rejected', disengagementCategory: 'factual_error' },
+    });
+
+    const noTarget = await captureCli(['process', 'decide', run.runId, '--decision', 'approve', ...vaultArgs]);
+    expect(noTarget.code).not.toBe(0);
+  });
+
   test('enforces identical stricter-wins StateDb matter policy across CLI and Daemon in an L3 vault', async () => {
     const l3VaultDir = mkdtempSync(join(tmpdir(), 'counsel-cli-proc-l3-'));
     try {

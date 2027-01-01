@@ -156,6 +156,11 @@ export interface VerifierCheckOutput {
 }
 
 export interface DeterministicVerifier extends DeterministicVerifierManifest {
+  /**
+   * Returns the grounded semantic data that this verifier reads. The runner collects every
+   * verbatim citation in it, verifies each quote again, and links the quotes to the finding.
+   */
+  citedEvidence?: (facts: readonly Fact[]) => unknown;
   run: (ctx: VerifierContext) => Promise<VerifierCheckOutput> | VerifierCheckOutput;
 }
 

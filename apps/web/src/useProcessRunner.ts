@@ -1,5 +1,5 @@
-import { useCallback, useEffect, useState } from 'react';
-import type { VaultKind } from '@counsel-os/contracts';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import type { MatterLocality, VaultKind } from '@counsel-os/contracts';
 import type { CounselClient } from './client';
 
 export interface ProcessSummaryView {
@@ -34,12 +34,91 @@ export interface ProofGapNormLinkView {
   verificationStatus: string;
 }
 
+export interface ProofGapCitationView {
+  factId: string;
+  sourceUri: string;
+  label: string;
+  quote: string;
+  before: string;
+  after: string;
+  location?: string;
+  claim?: string;
+}
+
+export interface ProcessItemDecisionView {
+  targetKind: 'finding' | 'clock';
+  targetId: string;
+  decision: 'approve' | 'edit' | 'reject';
+  outcome: string;
+  judgmentId: string;
+  actorId: string;
+  decidedAt: string;
+  disengagementCategory?: string;
+  rationale?: string;
+  editedSummary?: string;
+  correctedDeadline?: string;
+}
+
+export interface ProcessClockView {
+  id: string;
+  triggerEvent: string;
+  computedDeadline: string;
+  consequenceSeverity: string;
+  status: string;
+  description?: string;
+  metadata?: Record<string, unknown>;
+}
+
+export interface ProcessPreflightView {
+  matterId: string;
+  effectiveLocality: MatterLocality;
+  code: 'ready' | 'no_provider' | 'no_allowed_provider' | 'requested_provider_blocked' | 'requested_provider_unknown';
+  selected?: { id: string; locality: 'local' | 'cloud' };
+  reason?: string;
+  providers: Array<{
+    id: string;
+    vendor: string;
+    locality: 'local' | 'cloud';
+    allowed: boolean;
+    blockedReason?: string;
+  }>;
+  /** False when the local model server does not answer. Null when the check does not apply. */
+  localServerReachable: boolean | null;
+}
+
 export interface ProofGapIngestionIssueView {
   path: string;
   kind: string;
   message: string;
   extension?: string;
   byteLength?: number;
+}
+
+export interface ProcessFindingView {
+  id: string;
+  verifierId: string;
+  verifierName: string;
+  title: string;
+  summary: string;
+  status: string;
+  severity: string;
+  blocking: boolean;
+  factIds: string[];
+  facts?: ProofGapFactLinkView[];
+  normIds: string[];
+  norms?: ProofGapNormLinkView[];
+  clockIds?: string[];
+  citations?: ProofGapCitationView[];
+  remediationActs: Array<{
+    actId: string;
+    kind: string;
+    title?: string;
+    status: string;
+    artifactPaths: string[];
+    receiptHash?: string;
+  }>;
+  provenanceReceiptHash: string;
+  evidence?: Record<string, unknown>;
 }
 
 export interface ProcessRunSnapshot {
@@ -58,6 +137,15 @@ export interface ProcessRunSnapshot {
   clockIds?: string[];
   positionIds?: string[];
   verifierPolicyPassed: boolean | null;
+  itemDecisions?: ProcessItemDecisionView[];
+  requestedProviderId?: string;
+  semanticExtraction?: {
+    status: 'ok' | 'not_run' | 'error';
+    providerId?: string;
+    modelLocality?: 'local' | 'cloud';
+    reason?: string;
+    groundingIssueCount: number;
+  } | null;
   matrix: {
     matrixArtifactPath: string;
     matrixMarkdownPath: string;
@@ -78,31 +166,7 @@ export interface ProcessRunSnapshot {
         info: number;
       };
     };
-    findings: Array<{
-      id: string;
-      verifierId: string;
-      verifierName: string;
-      title: string;
-      summary: string;
-      status: string;
-      severity: string;
-      blocking: boolean;
-      factIds: string[];
-      facts?: ProofGapFactLinkView[];
-      normIds: string[];
-      norms?: ProofGapNormLinkView[];
-      clockIds?: string[];
-      remediationActs: Array<{
-        actId: string;
-        kind: string;
-        title?: string;
-        status: string;
-        artifactPaths: string[];
-        receiptHash?: string;
-      }>;
-      provenanceReceiptHash: string;
-      evidence?: Record<string, unknown>;
-    }>;
+    findings: ProcessFindingView[];
   } | null;
   gate: {
     status: 'pending' | 'auto_executed' | 'approved' | 'edited' | 'partially_approved' | 'rejected';
@@ -157,6 +221,7 @@ export interface ProcessRunViewResponse {
     executedByActorId?: string;
     disengagementRef?: string;
   }>;
+  clocks: ProcessClockView[];
   judgments: Array<{
     id: string;
     outcome: string;
@@ -176,6 +241,7 @@ export interface DisengagementRateView {
     days: number | null;
   };
   totalJudgments: number;
+  judgedRuns: number;
   acceptedAsIs: number;
   edited: number;
   rejected: number;
@@ -188,6 +254,7 @@ export interface DisengagementRateView {
   byTaskClass: Array<{
     taskClass: string;
     totalJudgments: number;
+    judgedRuns: number;
     acceptedAsIs: number;
     edited: number;
     rejected: number;
@@ -213,6 +280,10 @@ export function useProcessRunner(
   const [disengagementStats, setDisengagementStats] = useState<DisengagementRateView | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  /** The run that this window started. It identifies the live events before the RPC returns. */
+  const startedRef = useRef<{ processId: string; matterId: string } | null>(null);
+  const activeRunIdRef = useRef<string | null>(null);
+  activeRunIdRef.current = activeRun?.run.runId ?? null;
 
   const refreshDisengagementStats = useCallback(async () => {
     if (!client) return;
@@ -257,6 +328,7 @@ export function useProcessRunner(
       matterId?: string;
       runId?: string;
       forceGate?: boolean;
+      providerId?: string;
       inputs?: Record<string, unknown>;
     }): Promise<ProcessRunViewResponse> => {
       if (!client) throw new Error('Daemon client is not connected.');
@@ -264,12 +336,14 @@ export function useProcessRunner(
       if (!matterId) throw new Error('matterId is required to execute a compiled process.');
       setLoading(true);
       setError(null);
+      startedRef.current = { processId: params.processId, matterId };
       try {
         const view = await client.runProcess<ProcessRunViewResponse>({
           processId: params.processId,
           matterId,
           runId: params.runId,
           forceGate: params.forceGate,
+          providerId: params.providerId,
           inputs: params.inputs,
         });
         setActiveRun(view);
@@ -281,6 +355,7 @@ export function useProcessRunner(
         setError(msg);
         throw err;
       } finally {
+        startedRef.current = null;
         setLoading(false);
       }
     },
@@ -345,6 +420,26 @@ export function useProcessRunner(
     [client, opts.matterId, refreshDisengagementStats],
   );
 
+  const decideItem = useCallback(
+    async (params: {
+      runId: string;
+      matterId: string;
+      targetKind: 'finding' | 'clock';
+      targetId: string;
+      decision: 'approve' | 'edit' | 'reject';
+      editedSummary?: string;
+      correctedDeadline?: string;
+      disengagementCategory?: string;
+      rationale?: string;
+      acknowledgeDrift?: boolean;
+    }): Promise<void> => {
+      if (!client) throw new Error('Daemon client is not connected.');
+      await client.decideProcessItem(params);
+      await Promise.all([fetchRunStatus(params.runId, params.matterId), refreshDisengagementStats()]);
+    },
+    [client, fetchRunStatus, refreshDisengagementStats],
+  );
+
   useEffect(() => {
     if (!client) return;
     void refresh();
@@ -359,13 +454,29 @@ export function useProcessRunner(
       if (!updated) return;
       if (opts.matterId && updated.matterId !== opts.matterId) return;
       setRuns(prev => [updated, ...prev.filter(r => r.runId !== updated.runId)]);
-      setActiveRun(prev => (prev && prev.run.runId === updated.runId ? { ...prev, run: updated } : prev));
+      const started = startedRef.current;
+      const isNewRun =
+        started !== null &&
+        updated.status === 'running' &&
+        updated.processId === started.processId &&
+        updated.matterId === started.matterId;
+      setActiveRun(prev => {
+        if (prev?.run.runId === updated.runId) return { ...prev, run: updated };
+        // Show the live progress of a run that this window started.
+        return isNewRun ? { run: updated, events: [], acts: [], clocks: [], judgments: [] } : prev;
+      });
       if (notif.event === 'process.updated') {
         void refreshDisengagementStats();
+        // The notification has no Acts or Clocks, so read the complete view.
+        if (activeRunIdRef.current === updated.runId) {
+          fetchRunStatus(updated.runId, updated.matterId).catch(() => {
+            /* The run record above is already current. */
+          });
+        }
       }
     });
     return unsub;
-  }, [client, opts.matterId, refresh, refreshDisengagementStats]);
+  }, [client, opts.matterId, refresh, refreshDisengagementStats, fetchRunStatus]);
 
   return {
     processes,
@@ -379,5 +490,58 @@ export function useProcessRunner(
     runProcess,
     fetchRunStatus,
     approveGate,
+    decideItem,
   };
+}
+
+/** Asks the daemon which model a run on this matter will use. It never sends document text. */
+export function useProcessPreflight(
+  client: CounselClient | null,
+  params: {
+    matterId: string;
+    /** The model that the user selected for this run, or null for the automatic choice. */
+    providerId: string | null;
+    /** The model in the page header. The automatic choice uses it when the matter permits it. */
+    preferredProviderId: string | null;
+    policyKey: string;
+  },
+) {
+  const [preflight, setPreflight] = useState<ProcessPreflightView | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [checking, setChecking] = useState(false);
+  const requestRef = useRef(0);
+
+  const check = useCallback(async () => {
+    const request = ++requestRef.current;
+    if (!client || !params.matterId) {
+      setPreflight(null);
+      return;
+    }
+    setChecking(true);
+    setError(null);
+    try {
+      const ask = (providerId: string | null) =>
+        client.preflightProcess<ProcessPreflightView>({
+          matterId: params.matterId,
+          ...(providerId ? { providerId } : {}),
+        });
+      let res = await ask(params.providerId ?? params.preferredProviderId);
+      if (!params.providerId && params.preferredProviderId && !res.selected) res = await ask(null);
+      if (request === requestRef.current) setPreflight(res);
+    } catch (err) {
+      if (request !== requestRef.current) return;
+      setPreflight(null);
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      if (request === requestRef.current) setChecking(false);
+    }
+  }, [client, params.matterId, params.providerId, params.preferredProviderId]);
+
+  // A different matter or policy makes the old answer wrong, so clear it first.
+  useEffect(() => {
+    setPreflight(null);
+    void check();
+  }, [check, params.policyKey]);
+
+  return { preflight, error, checking, check };
 }
