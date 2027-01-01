@@ -6,6 +6,7 @@ import {
   normalizeOllamaBaseURL,
   VENDOR_CATALOG,
 } from './catalog';
+import type { ProviderDriver } from './types';
 
 export interface ProbeOptions {
   secrets?: SecretStore;
@@ -129,6 +130,27 @@ async function probeOllama(base: string, doFetch: typeof fetch, timeoutMs: numbe
       .map(id => ({ id, label: id }));
   } catch {
     return null;
+  }
+}
+
+/**
+ * Checks that the local server of a driver answers. It sends no document text.
+ * Returns null when the check does not apply: a cloud model, or a driver without a loopback address.
+ */
+export async function isLocalServerReachable(
+  driver: Pick<ProviderDriver, 'vendor' | 'baseURL' | 'capabilities'>,
+  opts: { fetch?: typeof fetch; timeoutMs?: number } = {},
+): Promise<boolean | null> {
+  if (driver.capabilities.locality !== 'local') return null;
+  const url = driver.baseURL ?? VENDOR_CATALOG.find(v => v.prefix === driver.vendor)?.defaultBaseURL;
+  if (!url || !isLoopbackURL(url)) return null;
+  const doFetch = opts.fetch ?? createLoopbackNoProxyFetch();
+  try {
+    // Any HTTP answer shows that the server runs. The status does not matter here.
+    await doFetch(url, { signal: AbortSignal.timeout(opts.timeoutMs ?? 1200) });
+    return true;
+  } catch {
+    return false;
   }
 }
 

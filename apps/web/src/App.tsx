@@ -3435,6 +3435,8 @@ export function App({ client }: { client: CounselClient }) {
                 matters={matters}
                 initialMatterId={activeMatterId}
                 onOpenArtifact={relPath => void handleOpenOrDownload(relPath)}
+                onOpenModelSettings={() => setSurface('models')}
+                preferredProviderId={selectedProvider || null}
                 onPendingCountChange={setPendingProcessGatesCount}
               />
             )}

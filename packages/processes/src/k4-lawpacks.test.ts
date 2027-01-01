@@ -357,7 +357,9 @@ describe('K4/K5 Compiled Processes (audit.company, deal.commercial, audit.person
     expect(rate.acceptedAsIs).toBe(1);
     expect(rate.edited).toBe(1);
     expect(rate.rejected).toBe(1);
-    expect(rate.per100Runs).toBeCloseTo(66.67, 1);
+    // All three judgments are on one run, so the rate is 2 disengagements for 1 run.
+    expect(rate.judgedRuns).toBe(1);
+    expect(rate.per100Runs).toBe(200);
 
     const prov = verifyMatterProvenance(companyVault.workspace, 'm-series-a-audit');
     expect(prov.parseError).toBeUndefined();

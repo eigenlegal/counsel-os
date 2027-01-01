@@ -1047,6 +1047,10 @@ export const COMMERCIAL_DEAL_LAWPACK: LawPack = {
       blocking: true,
       positionRelation: 'exposure',
       remediationGeneratorIds: ['gen-deal-redline-docx', 'gen-deal-obligation-package'],
+      citedEvidence: facts => {
+        const data = getDealSemanticEnvelope(facts)?.data;
+        return data && { redTriggers: data.redTriggers, yellowTriggers: data.yellowTriggers };
+      },
       run({ facts, norms }) {
         const normIds = normIdsByCitation(norms, ['DEAL-COM-01']);
         const telemetry = getDealMechanicalTelemetry(facts);
@@ -1402,6 +1406,7 @@ export const COMMERCIAL_DEAL_LAWPACK: LawPack = {
       blocking: true,
       positionRelation: 'obligation',
       remediationGeneratorIds: ['gen-deal-obligation-package'],
+      citedEvidence: facts => getDealSemanticEnvelope(facts)?.data?.obligations,
       run({ facts, norms, clocks }) {
         const normIds = normIdsByCitation(norms, ['DEAL-COM-04']);
         const envelope = getDealSemanticEnvelope(facts);
@@ -1574,6 +1579,7 @@ export const COMMERCIAL_DEAL_LAWPACK: LawPack = {
             : `Applied ${applied.applied.length} tracked-change redline(s) with ${applied.stats.comments} margin comment(s) to ${basename(primaryPath)}.`,
           content: savedBytes,
           findingVerifierIds: ['verify-deal-governed-intake', 'verify-deal-brackets-and-qa'],
+          clockIds: [],
           preconditions: [
             {
               id: 'pre:deal:counsel_redline_review',

@@ -34,6 +34,23 @@ export const ProofGapNormLink = z.object({
 });
 export type ProofGapNormLink = z.infer<typeof ProofGapNormLink>;
 
+/**
+ * A verbatim quote that supports a finding. The runner verified the quote against the source Fact.
+ * `before` and `after` are the source text around the quote, for display.
+ */
+export const ProofGapCitation = z.object({
+  factId: KernelEntityId,
+  sourceUri: z.string().min(1),
+  label: z.string().min(1),
+  quote: z.string().min(1),
+  before: z.string().default(''),
+  after: z.string().default(''),
+  location: z.string().optional(),
+  /** Path of the extracted claim, such as `governance.filingDeadlines`. */
+  claim: z.string().optional(),
+});
+export type ProofGapCitation = z.infer<typeof ProofGapCitation>;
+
 export const ProofGapRemediationActLink = z.object({
   actId: KernelEntityId,
   kind: z.string(),
@@ -64,6 +81,7 @@ export const ProofGapFinding = z
     facts: z.array(ProofGapFactLink),
     normIds: z.array(KernelEntityId),
     norms: z.array(ProofGapNormLink),
+    citations: z.array(ProofGapCitation).default([]),
     clockIds: z.array(KernelEntityId).default([]),
     positionId: KernelEntityId.optional(),
     remediationActs: z.array(ProofGapRemediationActLink).default([]),
@@ -242,6 +260,7 @@ export function renderProofGapMatrixMarkdown(input: {
     normIds: string[];
     remediationActs: ProofGapRemediationActLink[];
     provenanceReceiptHash?: string;
+    citations?: readonly ProofGapCitation[];
     evidence?: Record<string, unknown>;
   }>;
 }): string {
@@ -293,6 +312,9 @@ export function renderProofGapMatrixMarkdown(input: {
     lines.push(`- **Summary:** ${f.summary}`);
     lines.push(`- **Linked Facts:** ${f.factIds.length > 0 ? f.factIds.map(id => `\`${id}\``).join(', ') : 'none'}`);
     lines.push(`- **Linked Norms:** ${f.normIds.length > 0 ? f.normIds.map(id => `\`${id}\``).join(', ') : 'none'}`);
+    for (const c of f.citations ?? []) {
+      lines.push(`- **Verbatim Quote (${escapeCell(c.label)}):** "${escapeCell(c.quote)}"`);
+    }
     if (f.remediationActs.length > 0) {
       lines.push(
         `- **Candidate Remediation Acts:** ${f.remediationActs.map(a => `\`${a.actId}\` (${a.kind}, ${a.status})`).join(', ')}`,

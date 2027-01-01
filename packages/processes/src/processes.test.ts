@@ -1451,6 +1451,25 @@ describe('@counsel-os/processes ProcessRunner & LawPack runtime', () => {
     expect(drifted.run.gate?.reason).toBe('evidence_drifted');
   });
 
+  test('an L3 run does not execute a draft with a deadline that changed after the draft', async () => {
+    const runner = makeCustomRunner(makeTwoActPack(), makeVaultManifest({ autonomyCeiling: 'L3' }));
+    const request = { processId: 'synthetic.compliance_review', stopAfterStage: 'draft_remediations' as const };
+    seedMatter('m-same-date', CLEAN_CONTRACT);
+    const same = await runner.run({ ...request, matterId: 'm-same-date' });
+    const executed = await runner.run({ processId: request.processId, matterId: 'm-same-date', runId: same.run.runId });
+    expect(executed.run.gate?.status).toBe('auto_executed');
+
+    seedMatter('m-new-date', CLEAN_CONTRACT);
+    const staged = await runner.run({ ...request, matterId: 'm-new-date' });
+    kernel.upsertClock({ ...staged.clocks[0]!, computedDeadline: '2026-01-02' });
+    const paused = await runner.run({ processId: request.processId, matterId: 'm-new-date', runId: staged.run.runId });
+    expect(paused.run.status).toBe('awaiting_approval');
+    expect(paused.run.gate).toMatchObject({
+      reason: 'draft_dates_changed',
+      rationale: expect.stringContaining('2026-01-02'),
+    });
+  });
+
   test('records consistent readyToSign=false on both proof-gap-matrix.md and proof-gap-matrix.json receipts when ingestion issues exist', async () => {
     seedMatter('m-rcpt-gates', CLEAN_CONTRACT);
     workspace.writeBytesExclusive('matters/m-rcpt-gates/corrupt.pdf', new TextEncoder().encode('%PDF-1.4 broken'));

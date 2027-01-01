@@ -318,6 +318,8 @@ export type DisengagementCategory = z.infer<typeof DisengagementCategory>;
 export const JudgmentRecord = z.object({
   id: KernelEntityId,
   proposalId: z.string().trim().min(1).max(160),
+  /** The process run that made the proposal. One run can receive many judgments. */
+  runId: KernelEntityId.optional(),
   matterId: KernelMatterId.optional(),
   taskClass: z.string().trim().min(1).max(120),
   verifierResults: z.array(VerifierResult).max(64).default([]),
@@ -342,6 +344,7 @@ export interface DisengagementWindow {
 export interface TaskClassDisengagementBreakdown {
   taskClass: string;
   totalJudgments: number;
+  judgedRuns: number;
   acceptedAsIs: number;
   edited: number;
   rejected: number;
@@ -358,11 +361,18 @@ export interface DisengagementRateSummary {
     days: number | null;
   };
   totalJudgments: number;
+  /** Distinct process runs with a judgment. A judgment without a `runId` is its own run. */
+  judgedRuns: number;
   acceptedAsIs: number;
   edited: number;
   rejected: number;
   disengagements: number;
+  /** Share of judgments that are disengagements (0..1). */
   disengagementRate: number;
+  /**
+   * Disengagements for each 100 judged runs. It can be more than 100, because one run can have many
+   * disengagements. Approvals do not reduce it: more decisions on one run are not more runs.
+   */
   per100Runs: number;
   verifierPassRate: number | null;
   byCategory: Record<string, number>;
@@ -463,7 +473,11 @@ export function disengagementRate(
   let passedVerifierChecks = 0;
   const byAutonomyLevel = { L2: 0, L3: 0 };
   const rawCategories = new Map<string, number>();
-  const buckets = new Map<string, { acceptedAsIs: number; edited: number; rejected: number }>();
+  const judgedRunKeys = new Set<string>();
+  const buckets = new Map<
+    string,
+    { acceptedAsIs: number; edited: number; rejected: number; runKeys: Set<string> }
+  >();
 
   for (const r of filtered) {
     if (r.outcome === 'accepted_as_is') acceptedAsIs += 1;
@@ -484,9 +498,12 @@ export function disengagementRate(
 
     let bucket = buckets.get(r.taskClass);
     if (!bucket) {
-      bucket = { acceptedAsIs: 0, edited: 0, rejected: 0 };
+      bucket = { acceptedAsIs: 0, edited: 0, rejected: 0, runKeys: new Set() };
       buckets.set(r.taskClass, bucket);
     }
+    const runKey = r.runId ? `run:${r.runId}` : `judgment:${r.id}`;
+    judgedRunKeys.add(runKey);
+    bucket.runKeys.add(runKey);
     if (r.outcome === 'accepted_as_is') bucket.acceptedAsIs += 1;
     else if (r.outcome === 'edited') bucket.edited += 1;
     else if (r.outcome === 'rejected') bucket.rejected += 1;
@@ -495,7 +512,8 @@ export function disengagementRate(
   const totalJudgments = filtered.length;
   const disengagements = edited + rejected;
   const rate = totalJudgments === 0 ? 0 : roundMetric(disengagements / totalJudgments, 6);
-  const per100Runs = totalJudgments === 0 ? 0 : roundMetric((disengagements / totalJudgments) * 100, 2);
+  const judgedRuns = judgedRunKeys.size;
+  const per100Runs = judgedRuns === 0 ? 0 : roundMetric((disengagements / judgedRuns) * 100, 2);
   const verifierPassRate =
     totalVerifierChecks === 0 ? null : roundMetric(passedVerifierChecks / totalVerifierChecks, 6);
 
@@ -512,12 +530,13 @@ export function disengagementRate(
       return {
         taskClass: tc,
         totalJudgments: total,
+        judgedRuns: b.runKeys.size,
         acceptedAsIs: b.acceptedAsIs,
         edited: b.edited,
         rejected: b.rejected,
         disengagements: dis,
         disengagementRate: total === 0 ? 0 : roundMetric(dis / total, 6),
-        per100Runs: total === 0 ? 0 : roundMetric((dis / total) * 100, 2),
+        per100Runs: b.runKeys.size === 0 ? 0 : roundMetric((dis / b.runKeys.size) * 100, 2),
       };
     });
 
@@ -529,6 +548,7 @@ export function disengagementRate(
       days: resolvedDays,
     },
     totalJudgments,
+    judgedRuns,
     acceptedAsIs,
     edited,
     rejected,
