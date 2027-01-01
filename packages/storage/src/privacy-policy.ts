@@ -173,6 +173,18 @@ export function readPrivacyPolicy(
   return policy;
 }
 
+/** Decodes YAML double-quoted escapes (e.g. `\u006c`) inside a captured key body. */
+function decodeDoubleQuotedInner(inner: string): string {
+  if (!inner.includes('\\')) return inner;
+  try {
+    const parsed = Bun.YAML.parse(`"${inner}"`);
+    if (typeof parsed === 'string') return parsed;
+  } catch {
+    /* ignore malformed escape */
+  }
+  return inner;
+}
+
 /** Extracts a policy key from a raw top-level block YAML line without relying on the delimiter scanner. */
 function extractRawLinePolicyKey(trimmed: string): PolicyKey | undefined {
   if (!trimmed || trimmed.startsWith('#')) return undefined;
@@ -182,7 +194,11 @@ function extractRawLinePolicyKey(trimmed: string): PolicyKey | undefined {
       trimmed,
     );
   if (explicit) {
-    const rawKey = (explicit[1] ?? explicit[2] ?? explicit[3] ?? '').trim();
+    const rawKey = (
+      explicit[1] !== undefined
+        ? decodeDoubleQuotedInner(explicit[1])
+        : (explicit[2]?.replace(/''/g, "'") ?? explicit[3] ?? '')
+    ).trim();
     return rawKey ? policyKeyOf(rawKey) : undefined;
   }
   const standard =
@@ -190,7 +206,11 @@ function extractRawLinePolicyKey(trimmed: string): PolicyKey | undefined {
       trimmed,
     );
   if (standard) {
-    const rawKey = (standard[1] ?? standard[2] ?? standard[3] ?? '').trim();
+    const rawKey = (
+      standard[1] !== undefined
+        ? decodeDoubleQuotedInner(standard[1])
+        : (standard[2]?.replace(/''/g, "'") ?? standard[3] ?? '')
+    ).trim();
     return rawKey ? policyKeyOf(rawKey) : undefined;
   }
   return undefined;
@@ -219,7 +239,9 @@ function findAnyPolicyKeysInRaw(raw: string): Set<PolicyKey> {
   const found = new Set<PolicyKey>();
   const re = /(?:^|[{,\n])[ \t]*(?:\?[ \t]+)?(?:(?:&[^\s,[\]{}]+|!(?:<[^>]+>|[^\s,[\]{}]*))[ \t]+)*(?:"([^"\\]*(?:\\.[^"\\]*)*)"|'([^']*(?:''[^']*)*)'|([A-Za-z][A-Za-z0-9_ \t-]*?))[ \t]*(?::(?=[ \t\r\n,}\]]|$)|(?=[ \t]*(?:#|$|\r|\n)))/g;
   for (const m of raw.matchAll(re)) {
-    const name = (m[1] ?? m[2] ?? m[3] ?? '').trim();
+    const name = (
+      m[1] !== undefined ? decodeDoubleQuotedInner(m[1]) : (m[2]?.replace(/''/g, "'") ?? m[3] ?? '')
+    ).trim();
     const key = name ? policyKeyOf(name) : undefined;
     if (key) found.add(key);
   }
@@ -278,6 +300,45 @@ export function parseDocumentPrivacyPolicy(text: string): DocumentPrivacyPolicy 
         policy.warnings.push(
           `Frontmatter has ${rawCounts.interaction_mode} top-level interaction_mode lines, but only ${parsedCounts.interaction_mode} parsed cleanly. The file is treated as advisory (read-only). Remove duplicate privacy keys.`,
         );
+      }
+
+      // Fail-closed backstop 3: when Bun.YAML.parse did not return a mapping (e.g. missing space
+      // after `:`, malformed YAML, or multi-document `...`), scan every raw line with the
+      // permissive key:value fallback so malformed frontmatter is never looser than line scanning.
+      if (parsed.yamlFallback) {
+        const fallbackEntries: Array<[string, string]> = [];
+        for (const line of raw.split('\n')) {
+          const m = /^\s*["']?([A-Za-z0-9_ -]+?)["']?\s*:\s*(.*)$/.exec(line);
+          if (m) {
+            const k = m[1]!.trim();
+            if (k) fallbackEntries.push([k, m[2]!.trim().replace(/^["']|["']$/g, '')]);
+          }
+        }
+        const fallback = readPrivacyPolicy(fallbackEntries);
+        let tightened = false;
+        if (
+          fallback.locality !== null &&
+          (policy.locality === null || LOCALITY_RANK[fallback.locality] > LOCALITY_RANK[policy.locality])
+        ) {
+          policy.locality = fallback.locality;
+          tightened = true;
+        }
+        if (
+          fallback.interactionMode !== null &&
+          (policy.interactionMode === null || MODE_RANK[fallback.interactionMode] > MODE_RANK[policy.interactionMode])
+        ) {
+          policy.interactionMode = fallback.interactionMode;
+          tightened = true;
+        }
+        const warningsBefore = policy.warnings.length;
+        for (const w of fallback.warnings) {
+          if (!policy.warnings.includes(w)) policy.warnings.push(w);
+        }
+        if (tightened && policy.warnings.length === warningsBefore) {
+          policy.warnings.push(
+            'Frontmatter YAML could not be parsed cleanly; applied the strictest privacy setting found on raw lines.',
+          );
+        }
       }
     }
     return policy;

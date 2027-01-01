@@ -258,11 +258,38 @@ describe('H3: privacy frontmatter fails closed', () => {
       ['backstop: unclosed quote spanning policy lines', 'title: "unclosed\nlocality: local_only\nlocality: standard"'],
       ['backstop: unclosed flow map with policy lines', '{title: "unclosed, locality: local_only, locality: standard }'],
       ['backstop: unresolved merge alongside standard locality', '<<: *missing\nlocality: standard'],
+      ['explicit block-scalar key above standard', '? |-\n  locality\n: local_only\nlocality: standard'],
+      ['flow explicit key above standard', '{? locality : local_only, locality: standard}'],
+      ['unicode-escaped key after unclosed quote', 'title: "unclosed\n"\\u006cocality": local_only\nlocality: standard'],
     ];
 
     for (const [label, fm] of advancedLocalityCases) {
       const policy = parseDocumentPrivacyPolicy(`---\n${fm}\n---\nBody`);
       expect([label, policy.locality]).toEqual([label, 'local_only']);
+      expect([label, policy.warnings.length > 0]).toEqual([label, true]);
+    }
+  });
+
+  test('malformed YAML frontmatter (no space after colon, prose before indented key, multi-document `...`) never resolves looser than raw line parsing and warns', () => {
+    for (const [label, fm, expectedLocality, expectedMode] of [
+      ['title + locality:local_only', 'title: Synthetic\nlocality:local_only', 'local_only', null],
+      ['standalone locality:local_only', 'locality:local_only', 'local_only', null],
+      ['title + stays_local:true', 'title: Synthetic\nstays_local:true', 'local_only', null],
+      ['standalone stays_local:true', 'stays_local:true', 'local_only', null],
+      ['locality:enterprise_only', 'locality:enterprise_only', 'enterprise_only', null],
+      ['title + locality:enterprise_only', 'title: Synthetic\nlocality:enterprise_only', 'enterprise_only', null],
+      ['interaction_mode:advisory', 'interaction_mode:advisory', null, 'advisory'],
+      ['title + interaction_mode:advisory', 'title: Synthetic\ninteraction_mode:advisory', null, 'advisory'],
+      ['stays_local:true above locality: standard', 'stays_local:true\nlocality: standard', 'local_only', null],
+      ['locality: standard above stays_local:true', 'locality: standard\nstays_local:true', 'local_only', null],
+      ['indented policy line below non-mapping line', 'My practice\n  locality: local_only', 'local_only', null],
+      ['multi-doc ... with local_only second', 'locality: standard\n...\nlocality: local_only', 'local_only', null],
+      ['multi-doc ... with local_only first', 'locality: local_only\n...\nlocality: standard', 'local_only', null],
+      ['duplicate no-space locality (local first)', 'locality:local_only\nlocality:standard', 'local_only', null],
+      ['duplicate no-space locality (standard first)', 'locality:standard\nlocality:local_only', 'local_only', null],
+    ] as const) {
+      const policy = parseDocumentPrivacyPolicy(`---\n${fm}\n---\nBody`);
+      expect([label, policy.locality, policy.interactionMode]).toEqual([label, expectedLocality, expectedMode]);
       expect([label, policy.warnings.length > 0]).toEqual([label, true]);
     }
   });

@@ -119,6 +119,8 @@ export interface ParsedFrontmatter {
   unterminated?: true;
   /** Raw YAML block inside the `---` fences (omitted when no frontmatter or unterminated). */
   raw?: string;
+  /** True when `Bun.YAML.parse(raw)` threw or did not return a mapping object. */
+  yamlFallback?: true;
   /** Integrity anomalies detected while splitting top-level entries (e.g. multi-key chunk or unresolved merge). */
   entryAnomalies?: string[];
 }
@@ -464,6 +466,18 @@ function findMappingColon(trimmed: string): number {
   return -1;
 }
 
+/** Decodes a double-quoted YAML scalar string (including `\uXXXX` / `\xXX` escapes). */
+function decodeYamlDoubleQuoted(rawQuoted: string): string {
+  if (!rawQuoted.includes('\\')) return rawQuoted.slice(1, -1);
+  try {
+    const parsed = Bun.YAML.parse(rawQuoted);
+    if (typeof parsed === 'string') return parsed;
+  } catch {
+    /* fall through to raw slice */
+  }
+  return rawQuoted.slice(1, -1);
+}
+
 /** Fallback simple `key: value` parser for a single line when `Bun.YAML.parse` fails. */
 function parseSimpleKeyValueLine(line: string): [string, string] | null {
   const trimmed = line.trim();
@@ -471,9 +485,11 @@ function parseSimpleKeyValueLine(line: string): [string, string] | null {
   if (colonIdx === -1) return null;
   const rawKey = stripLeadingYamlProperties(trimmed.slice(0, colonIdx).trim()).trim();
   const key =
-    (rawKey.startsWith('"') && rawKey.endsWith('"')) || (rawKey.startsWith("'") && rawKey.endsWith("'"))
-      ? rawKey.slice(1, -1)
-      : rawKey;
+    rawKey.startsWith('"') && rawKey.endsWith('"')
+      ? decodeYamlDoubleQuoted(rawKey)
+      : rawKey.startsWith("'") && rawKey.endsWith("'")
+        ? rawKey.slice(1, -1).replace(/''/g, "'")
+        : rawKey;
   if (!key) return null;
   const value = stripInlineComment(trimmed.slice(colonIdx + 1))
     .trim()
@@ -656,6 +672,9 @@ function parseFlowMappingEntries(
     priorParts.push(part);
 
     if (parsedObj !== null) {
+      if (Object.hasOwn(parsedObj, '[object Object]')) {
+        anomalies.push('Frontmatter contains a complex YAML key that could not be parsed cleanly.');
+      }
       const partEntries = Object.entries(parsedObj);
       if (partEntries.length > 1) {
         anomalies.push('A single flow mapping entry parsed into multiple keys.');
@@ -963,6 +982,9 @@ function parseTopLevelYamlEntries(
     priorNonMergeChunks.push(dedented);
 
     if (parsedObj !== null) {
+      if (Object.hasOwn(parsedObj, '[object Object]')) {
+        anomalies.push('Frontmatter contains a complex YAML key that could not be parsed cleanly.');
+      }
       const chunkEntries = Object.entries(parsedObj);
       if (chunkEntries.length > 1) {
         anomalies.push('A single YAML frontmatter chunk parsed into multiple top-level keys.');
@@ -1026,6 +1048,7 @@ export function parseFrontmatter(text: string): ParsedFrontmatter {
   const entries = parseTopLevelYamlEntries(raw, parsedWhole, entryAnomalies);
   const meta = {
     raw,
+    ...(parsedWhole === null ? { yamlFallback: true as const } : {}),
     ...(entryAnomalies.length > 0 ? { entryAnomalies } : {}),
   };
   if (parsedWhole !== null) {
@@ -1033,6 +1056,12 @@ export function parseFrontmatter(text: string): ParsedFrontmatter {
   }
   const frontmatter: Record<string, unknown> = {};
   for (const [k, v] of entries) frontmatter[k] = v;
+  for (const line of raw.split('\n')) {
+    const m = /^\s*["']?([A-Za-z0-9_-]+)["']?\s*:\s*(.*)$/.exec(line);
+    if (m && !Object.hasOwn(frontmatter, m[1]!)) {
+      frontmatter[m[1]!] = m[2]!.trim().replace(/^["']|["']$/g, '');
+    }
+  }
   return { frontmatter, entries, body, ...meta };
 }
 
