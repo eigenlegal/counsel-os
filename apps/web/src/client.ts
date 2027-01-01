@@ -1,3 +1,4 @@
+import { PROCESS_RUN_RPC_TIMEOUT_MS } from '@counsel-os/contracts/timeouts';
 import type {
   AutonomyCeiling,
   CredentialScope,
@@ -251,13 +252,15 @@ export class CounselClient {
   }
 
   async call<T = unknown>(method: RpcMethod, params?: unknown): Promise<T> {
+    const timeoutMs =
+      method === 'process.run' ? Math.max(this.rpcTimeoutMs, PROCESS_RUN_RPC_TIMEOUT_MS) : this.rpcTimeoutMs;
     if (this.ws && this.ws.readyState === WebSocket.OPEN && this.status === 'connected') {
       const id = `req-${++this.reqCounter}`;
       return new Promise<T>((resolve, reject) => {
         const timer = setTimeout(() => {
           this.pending.delete(id);
           reject(new Error(`RPC request "${method}" timed out.`));
-        }, this.rpcTimeoutMs);
+        }, timeoutMs);
         this.pending.set(id, { resolve: v => resolve(v as T), reject, timer });
         try {
           this.ws!.send(JSON.stringify({ id, method, params }));
@@ -275,7 +278,7 @@ export class CounselClient {
         'Content-Type': 'application/json',
       },
       body: JSON.stringify({ id: `http-${++this.reqCounter}`, method, params }),
-      signal: AbortSignal.timeout(this.rpcTimeoutMs),
+      signal: AbortSignal.timeout(timeoutMs),
     });
     const data = (await res.json()) as RpcResponse;
     if (!data.ok) throw new Error(data.message);

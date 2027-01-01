@@ -171,6 +171,9 @@ export type PositionStatus = z.infer<typeof PositionStatus>;
 export const PositionSeverity = z.enum(['critical', 'high', 'medium', 'low', 'info']);
 export type PositionSeverity = z.infer<typeof PositionSeverity>;
 
+/** Most facts that one Position can link. A finding can cite more, and it keeps the complete list. */
+export const MAX_POSITION_FACT_IDS = 64;
+
 export const Position = z.object({
   id: KernelEntityId,
   matterId: KernelMatterId.optional(),
@@ -179,7 +182,7 @@ export const Position = z.object({
   counterActorId: KernelEntityId.optional(),
   summary: z.string().trim().min(1).max(1000),
   normIds: z.array(KernelEntityId).max(64).default([]),
-  factIds: z.array(KernelEntityId).max(64).default([]),
+  factIds: z.array(KernelEntityId).max(MAX_POSITION_FACT_IDS).default([]),
   status: PositionStatus.default('active'),
   severity: PositionSeverity.default('medium'),
   createdAt: z.string().min(1),

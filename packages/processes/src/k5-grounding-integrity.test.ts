@@ -361,6 +361,44 @@ describe('K5 grounding integrity 2: the governed intake verdict comes from groun
     }
   });
 
+  test('a GREEN verdict with a grounded redline of the same agreement needs review', async () => {
+    const { view, act } = await runDealDocx([EXPOSING], doc => [proposal(citeDocumentQuote(doc, EXPOSING))]);
+    expect(act).toBeDefined();
+    const f = findingOf(view, 'verify-deal-governed-intake');
+    expect(f.status).toBe('warn');
+    expect(f.evidence?.['verdict']).toBe('NEEDS_REVIEW');
+    expect(f.summary).toContain('"unlimited liability"');
+  });
+
+  test('a GREEN verdict with a redline that grounding rejects needs review', async () => {
+    const SAFE = 'Liability is capped at fees paid.';
+    const rejected: Array<(doc: SemanticDocumentInput) => ExtractedRedlineProposal> = [
+      doc => proposal(fabricated(doc)),
+      doc => proposal(citeDocumentQuote(doc, SAFE)),
+      doc => proposal(fabricated(doc), { isProtectiveNegation: true }),
+      doc => proposal(citeDocumentQuote(doc, SAFE), { isProtectiveNegation: true }),
+    ];
+    for (const make of rejected) {
+      const { view } = await runDealDocx([EXPOSING, SAFE], doc => [make(doc)]);
+      const f = findingOf(view, 'verify-deal-governed-intake');
+      expect(f.evidence?.['verdict']).toBe('NEEDS_REVIEW');
+      expect(f.summary).toMatch(/without a grounded clause: "unlimited liability"/);
+    }
+    const other = await runDealDocx(
+      [SAFE],
+      (_, docs) => [proposal(citeDocumentQuote(docOf(docs, 'sow.md'), EXPOSING))],
+      { 'sow.md': EXPOSING },
+    );
+    expect(findingOf(other.view, 'verify-deal-governed-intake').evidence?.['verdict']).toBe('NEEDS_REVIEW');
+  });
+
+  test('a GREEN verdict with only a grounded protective marker still gives PASS', async () => {
+    const { view } = await runDealDocx([PROTECTIVE], doc => [
+      proposal(citeDocumentQuote(doc, PROTECTIVE), { isProtectiveNegation: true }),
+    ]);
+    expect(findingOf(view, 'verify-deal-governed-intake').status).toBe('pass');
+  });
+
   test('a supported GREEN verdict still gives PASS and reports an empty grounding issue list', async () => {
     const { view } = await runDealText('Liability is capped at fees paid.', () => ({}));
     const f = findingOf(view, 'verify-deal-governed-intake');
@@ -1027,6 +1065,60 @@ describe('K5 bounded extraction and findings', () => {
     const pending = new ProviderSemanticExtractor({ provider: hung }).extract({ ...request, signal: caller.signal });
     caller.abort(new Error('caller stopped'));
     expect((await pending).reason).toMatch(/caller stopped/);
+  });
+
+  test('endless white space from a constrained decoder gives one retry without the constraint', async () => {
+    const outputSchema = z.object({ ok: z.boolean() });
+    const makeDriver = (retryText?: string) => {
+      const constrained: boolean[] = [];
+      const signals: AbortSignal[] = [];
+      const base = new FakeDriver([{}]);
+      const driver: ProviderDriver = {
+        id: 'fake/whitespace',
+        vendor: 'fake',
+        kind: 'direct',
+        capabilities: base.capabilities,
+        async *runTurn(req) {
+          constrained.push(req.outputSchema !== undefined);
+          signals.push(req.signal);
+          if (req.outputSchema || retryText === undefined) {
+            yield { type: 'text', text: '{ "ok":' };
+            while (!req.signal.aborted) yield { type: 'text', text: ' \n  ' };
+            return;
+          }
+          expect(req.system).toContain('"boolean"');
+          yield { type: 'text', text: retryText };
+          yield { type: 'done', output: retryText, usage: { inputTokens: 1, outputTokens: 1 } };
+        },
+      };
+      return { driver, constrained, signals };
+    };
+    const request = {
+      taskId: 't',
+      lawPackId: 'l',
+      processId: 'p',
+      matterId: 'm',
+      matterLocality: 'local_only' as const,
+      documents: [{ factId: 'f', sourceUri: 'matters/m/a.md', label: 'a.md', content: 'Synthetic.' }],
+      instructions: 'i',
+      schemaDescription: 's',
+      outputSchema,
+    };
+
+    const good = makeDriver('```json\n{ "ok": true }\n```');
+    const result = await new ProviderSemanticExtractor({ provider: good.driver }).extract(request);
+    expect(result).toMatchObject({ status: 'ok', data: { ok: true } });
+    expect(good.constrained).toEqual([true, false]);
+    expect(good.signals[0]!.aborted).toBe(true);
+
+    const invalid = makeDriver('{ "ok": "maybe" }');
+    expect((await new ProviderSemanticExtractor({ provider: invalid.driver }).extract(request)).status).toBe('error');
+
+    const endless = makeDriver();
+    const failed = await new ProviderSemanticExtractor({ provider: endless.driver }).extract(request);
+    expect(failed.status).toBe('error');
+    expect(failed.reason).toMatch(/white space/);
+    expect(endless.constrained.length).toBe(2);
   });
 
   test('many long grounded triggers do not stop the run', async () => {

@@ -1,4 +1,5 @@
 import { basename } from 'node:path';
+import { scanTextBrackets } from '@counsel-os/documents';
 import type { Clock, Fact, Norm, UpsertFactInput } from '@counsel-os/kernel';
 import type { VerifierCheckOutput } from '../lawpack';
 import {
@@ -435,6 +436,42 @@ export function normIdsByCitation(norms: readonly Norm[], citations: readonly st
 /** Returns a readable short filename label for a Fact's source URI. */
 export function factFileLabel(fact: Pick<Fact, 'id' | 'sourceRef'>): string {
   return basename(fact.sourceRef.uri || fact.id);
+}
+
+export interface FileBrackets {
+  sourceUri: string;
+  file: string;
+  count: number;
+  /** The document chunks that contain a bracket. */
+  factIds: string[];
+}
+
+/**
+ * Scans every chunk of every source file for unresolved drafting brackets and groups the result by
+ * file. Ingestion divides a long file into many Facts, so a scan of one Fact is not a file scan.
+ */
+export function scanBracketsByFile(docFacts: readonly Fact[]): FileBrackets[] {
+  const byUri = new Map<string, FileBrackets>();
+  for (const f of docFacts) {
+    const { count } = scanTextBrackets(f.content, f.sourceRef.uri);
+    if (count === 0) continue;
+    const entry = byUri.get(f.sourceRef.uri) ?? {
+      sourceUri: f.sourceRef.uri,
+      file: factFileLabel(f),
+      count: 0,
+      factIds: [],
+    };
+    entry.count += count;
+    entry.factIds.push(f.id);
+    byUri.set(f.sourceRef.uri, entry);
+  }
+  return [...byUri.values()];
+}
+
+/** Returns `ids` with each of `first` at the start. Ids that are not in `ids` are ignored. */
+export function orderFactIds(ids: readonly string[], first: ReadonlyArray<string | undefined>): string[] {
+  const known = new Set(ids);
+  return [...new Set([...first.filter((id): id is string => id !== undefined && known.has(id)), ...ids])];
 }
 
 /**

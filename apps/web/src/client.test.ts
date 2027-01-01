@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { PROCESS_RUN_RPC_TIMEOUT_MS, SEMANTIC_EXTRACTION_TIMEOUT_MS } from '@counsel-os/contracts';
 import { startDaemon, type RunningDaemon } from '@counsel-os/daemon';
 import { memoryStore } from '@counsel-os/platform';
 import { FakeDriver } from '@counsel-os/providers';
@@ -108,6 +109,47 @@ describe('@counsel-os/web CounselClient', () => {
       expect(processEvents).toContain('process.updated');
     } finally {
       client.disconnect();
+    }
+  });
+
+  test('process.run waits longer than the default RPC timeout over WebSocket and HTTP, and a repeat joins the run', async () => {
+    let calls = 0;
+    const slowRoot = mkdtempSync(join(tmpdir(), 'counsel-v2-web-slow-'));
+    const slow = await startDaemon({
+      workspaceRoot: slowRoot,
+      drivers: [],
+      secrets: memoryStore(),
+      semanticExtractor: {
+        id: 'stub/slow',
+        kind: 'stub',
+        canRunForLocality: () => ({ allowed: true }),
+        extract: async () => {
+          calls += 1;
+          await new Promise(r => setTimeout(r, 900));
+          return { status: 'error', reason: 'synthetic slow provider' };
+        },
+      },
+    });
+    const conn = { url: slow.url, wsUrl: slow.wsUrl, token: slow.token };
+    const ws = new CounselClient(conn, 300);
+    const http = new CounselClient(conn, 300);
+    try {
+      await ws.connect();
+      const matter = await ws.call<{ id: string }>('matters.create', { title: 'Synthetic Slow Matter' });
+      slow.engine.workspace.writeText(`matters/${matter.id}/msa.md`, 'Synthetic agreement.');
+      const request = { processId: 'audit.personal', matterId: matter.id };
+      const views = await Promise.all([
+        ws.runProcess<{ run: { runId: string; status: string } }>(request),
+        http.runProcess<{ run: { runId: string; status: string } }>(request),
+      ]);
+      expect(views.map(v => v.run.status)).toEqual(['awaiting_approval', 'awaiting_approval']);
+      expect(views[0]!.run.runId).toBe(views[1]!.run.runId);
+      expect(calls).toBe(1);
+      expect(PROCESS_RUN_RPC_TIMEOUT_MS).toBeGreaterThan(SEMANTIC_EXTRACTION_TIMEOUT_MS);
+    } finally {
+      ws.disconnect();
+      await slow.stop();
+      rmSync(slowRoot, { recursive: true, force: true });
     }
   });
 

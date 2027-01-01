@@ -36,10 +36,12 @@ import {
 import {
   addDaysIso,
   addYearsIso,
+  clipText,
   collectSemanticDocuments,
   computeNoticeDeadlineIso,
   factFileLabel,
   normIdsByCitation,
+  orderFactIds,
   parseDateToIso,
   resolveExtractedNoticeWindows,
   safeSlug,
@@ -186,6 +188,12 @@ function pickPrimaryDealPath(
   return files[0] ?? null;
 }
 
+/** Names the first three clauses, and the number of the others. */
+function quotedList(texts: readonly string[]): string {
+  const shown = texts.slice(0, 3).map(t => `"${clipText(t, 80)}"`).join(', ');
+  return texts.length > 3 ? `${shown} (+${texts.length - 3} more)` : shown;
+}
+
 /**
  * Derives the intake verdict from grounded evidence. The model verdict can make the result
  * stricter, but it can never clear a grounded trigger or an incomplete assessment.
@@ -194,6 +202,7 @@ function deriveIntakeVerdict(
   raw: CommercialDealExtraction,
   redTriggers: CommercialDealExtraction['redTriggers'],
   yellowTriggers: CommercialDealExtraction['yellowTriggers'],
+  redlines: { toChange: readonly string[]; ungrounded: readonly string[] },
 ): Pick<GroundedCommercialDeal, 'intakeVerdict' | 'modelIntakeVerdict' | 'intakeReviewReasons'> {
   const reasons: string[] = [];
   const dropped =
@@ -201,6 +210,15 @@ function deriveIntakeVerdict(
   if (dropped > 0) reasons.push(`${dropped} reported trigger(s) had no grounded quote`);
   if (raw.checksEvaluated === 0) reasons.push('the model evaluated 0 checks');
   for (const limitation of raw.assessmentLimitations) reasons.push(`limitation: ${limitation}`);
+  // GREEN says that no clause needs a change. A proposed redline says the opposite.
+  if (raw.intakeVerdict === 'GREEN') {
+    if (redlines.toChange.length > 0) {
+      reasons.push(`the model also proposed a redline of ${quotedList(redlines.toChange)}`);
+    }
+    if (redlines.ungrounded.length > 0) {
+      reasons.push(`the model proposed redline(s) without a grounded clause: ${quotedList(redlines.ungrounded)}`);
+    }
+  }
 
   let verdict: DerivedIntakeVerdict = raw.intakeVerdict;
   if (redTriggers.length > 0) verdict = 'RED';
@@ -242,22 +260,31 @@ function groundCommercialDealExtraction(
   // A proposal can change only text that its own quote contains, in the primary agreement.
   // A protective marker only prevents edits. It stays even when its quote is not grounded, and
   // `planGroundedRedlines` then makes no text edit, because the protected clause is not known.
+  const ungroundedRedlines = new Set<string>();
   const redlineProposals = raw.redlineProposals
     .flatMap(prop => {
       const cited = ledger.citedItems('redlineProposal', [prop]);
+      if (cited.length === 0) ungroundedRedlines.add(prop.current);
       return cited.length === 0 && prop.isProtectiveNegation ? [prop] : cited;
     })
     .filter(prop => {
-      if (prop.isProtectiveNegation) return true;
+      if (prop.isProtectiveNegation) {
+        if (findBoundedOccurrences(prop.citation.quote, prop.current).length === 0) {
+          ungroundedRedlines.add(prop.current);
+        }
+        return true;
+      }
       if (prop.citation.sourceUri !== primaryPath) {
         ledger.reject(
           'redlineProposal',
           `"${prop.current.slice(0, 60)}" cites ${prop.citation.sourceUri}, not the primary agreement ${primaryPath}.`,
         );
+        ungroundedRedlines.add(prop.current);
         return false;
       }
       if (findBoundedOccurrences(prop.citation.quote, prop.current).length === 0) {
         ledger.reject('redlineProposal', `"${prop.current.slice(0, 60)}" is not in its own cited quote.`);
+        ungroundedRedlines.add(prop.current);
         return false;
       }
       return true;
@@ -266,7 +293,10 @@ function groundCommercialDealExtraction(
   return {
     grounded: {
       ...raw,
-      ...deriveIntakeVerdict(raw, redTriggers, yellowTriggers),
+      ...deriveIntakeVerdict(raw, redTriggers, yellowTriggers, {
+        toChange: redlineProposals.filter(p => !p.isProtectiveNegation).map(p => p.current),
+        ungrounded: [...ungroundedRedlines],
+      }),
       redTriggers,
       yellowTriggers,
       obligations: {
@@ -316,6 +346,31 @@ function sourceDocFacts(facts: readonly Fact[]): Fact[] {
   return facts.filter(
     f => !f.id.startsWith(DEAL_SEMANTIC_FACT_PREFIX) && !f.id.startsWith(DEAL_MECHANICAL_FACT_PREFIX),
   );
+}
+
+/** All fact ids. The analysis facts are first, then the cited chunks, then the primary agreement. */
+function dealFactIds(facts: readonly Fact[]): string[] {
+  const primaryPath = getDealMechanicalTelemetry(facts)?.primaryPath;
+  const data = getDealSemanticEnvelope(facts)?.data;
+  const ob = data?.obligations;
+  const cited = [
+    ...(data?.redTriggers ?? []).map(t => t.citation),
+    ...(data?.yellowTriggers ?? []).map(t => t.citation),
+    ...(data?.redlineProposals ?? []).map(p => p.citation),
+    ob?.governingLawCitation,
+    ob?.liabilityCapCitation,
+    ob?.paymentCitation,
+    ob?.confidentialityCitation,
+    ...[ob?.expirationDates, ob?.effectiveDates, ob?.invoiceDates, ob?.paymentDueDates].flatMap(
+      dates => dates?.map(d => d.citation) ?? [],
+    ),
+  ];
+  const docIds = new Set(sourceDocFacts(facts).map(f => f.id));
+  return orderFactIds(facts.map(f => f.id), [
+    ...facts.filter(f => !docIds.has(f.id)).map(f => f.id),
+    ...cited.map(c => c?.factId),
+    ...facts.filter(f => docIds.has(f.id) && f.sourceRef.uri === primaryPath).map(f => f.id),
+  ]);
 }
 
 type RepresentedSide = 'vendor' | 'customer';
@@ -876,7 +931,7 @@ export const COMMERCIAL_DEAL_LAWPACK: LawPack = {
         const telemetry = getDealMechanicalTelemetry(facts);
         const envelope = getDealSemanticEnvelope(facts);
         const docFacts = sourceDocFacts(facts);
-        const factIds = facts.map(f => f.id);
+        const factIds = dealFactIds(facts);
 
         if (!telemetry) {
           return {
@@ -998,7 +1053,7 @@ export const COMMERCIAL_DEAL_LAWPACK: LawPack = {
       run({ facts, norms }) {
         const normIds = normIdsByCitation(norms, ['DEAL-COM-02']);
         const telemetry = getDealMechanicalTelemetry(facts);
-        const factIds = facts.map(f => f.id);
+        const factIds = dealFactIds(facts);
 
         if (!telemetry) {
           return {
@@ -1100,7 +1155,7 @@ export const COMMERCIAL_DEAL_LAWPACK: LawPack = {
       run({ facts, norms }) {
         const normIds = normIdsByCitation(norms, ['DEAL-COM-03']);
         const telemetry = getDealMechanicalTelemetry(facts);
-        const factIds = facts.map(f => f.id);
+        const factIds = dealFactIds(facts);
 
         if (!telemetry) {
           return {
@@ -1230,7 +1285,7 @@ export const COMMERCIAL_DEAL_LAWPACK: LawPack = {
         const normIds = normIdsByCitation(norms, ['DEAL-COM-04']);
         const envelope = getDealSemanticEnvelope(facts);
         const docFacts = sourceDocFacts(facts);
-        const factIds = facts.map(f => f.id);
+        const factIds = dealFactIds(facts);
         const clockIds = clocks.map(c => c.id);
 
         if (!envelope || envelope.status !== 'ok' || !envelope.data) {

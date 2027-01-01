@@ -25,6 +25,7 @@ import {
   KernelEntityId,
   KernelMatterId,
   KernelStore,
+  MAX_POSITION_FACT_IDS,
   type Act,
   type Actor,
   type Clock,
@@ -495,6 +496,12 @@ function splitTextIntoChunks(
           if (spIdx >= minBreak) {
             end = spIdx + 1;
           }
+          // Do not cut a drafting placeholder such as "[INSERT FEE]": neither part is a bracket pair.
+          const openIdx = text.lastIndexOf('[', end - 1);
+          const closeIdx = openIdx >= minBreak ? text.indexOf(']', openIdx) : -1;
+          if (closeIdx >= end && !text.slice(openIdx, closeIdx).includes('\n')) {
+            end = openIdx;
+          }
         }
       }
     }
@@ -721,6 +728,16 @@ async function withRunLock<T>(lockKey: string, fn: () => Promise<T>): Promise<T>
     }
   }
 }
+
+interface ActiveRun {
+  runId: string;
+  /** The canonical request, or null for a resumed run, whose inputs are in its own record. */
+  request: string | null;
+  view: Promise<ProcessRunView>;
+}
+
+/** Runs in progress in this OS process, by workspace, process, and matter. */
+const ACTIVE_RUNS = new Map<string, ActiveRun>();
 
 function summarizeTextDiff(original: string, edited: string): string {
   const origLines = original.replace(/\r\n/g, '\n').split('\n');
@@ -2566,6 +2583,9 @@ export class ProcessRunner {
 
   /**
    * Starts a new compiled process run OR resumes an existing run from its event-sourced log.
+   *
+   * One process has at most one run in progress for each matter. An identical request joins the run
+   * in progress, so a client that lost its connection can ask again without a second model call.
    */
   async run(input: RunProcessInput): Promise<ProcessRunView> {
     const resolved = this.lawPacks.getProcess(input.processId);
@@ -2575,11 +2595,55 @@ export class ProcessRunner {
     const { pack, process: processDef } = resolved;
     const matterId = this.resolveMatterId(input.matterId);
     const runId = input.runId ? KernelEntityId.parse(input.runId) : `proc-${randomUUID().slice(0, 12)}`;
+    const activeKey = JSON.stringify([this.workspace.root, processDef.id, matterId]);
+    const request = input.runId
+      ? null
+      : canonicalJson({
+          inputs: input.inputs ?? {},
+          forceGate: input.forceGate === true,
+          stopAfterStage: input.stopAfterStage ?? null,
+        });
+    const active = ACTIVE_RUNS.get(activeKey);
+    if (active && active.runId !== runId) {
+      if (request !== null && request === active.request) return active.view;
+      throw new Error(
+        `Process "${processDef.id}" is already running for matter "${matterId}" (run "${active.runId}"). Wait for that run to stop, then try again.`,
+      );
+    }
+
+    const entry: ActiveRun = {
+      runId,
+      request,
+      view: this.executeRun(input, pack, processDef, matterId, runId),
+    };
+    ACTIVE_RUNS.set(activeKey, entry);
+    try {
+      return await entry.view;
+    } finally {
+      if (ACTIVE_RUNS.get(activeKey) === entry) ACTIVE_RUNS.delete(activeKey);
+    }
+  }
+
+  private async executeRun(
+    input: RunProcessInput,
+    pack: LawPack,
+    processDef: ProcessDefinition,
+    matterId: string,
+    runId: string,
+  ): Promise<ProcessRunView> {
     const lockKey = `${this.workspace.root}:${runId}`;
 
     return withRunLock(lockKey, async () => {
       const crossLock = await acquireCrossProcessLockAsync(this.workspace.root, runId, 'run');
+      let matterLock: CrossProcessLockHandle | undefined;
       try {
+        // Another OS process, such as the CLI, can also run this process on this matter.
+        matterLock = await acquireCrossProcessLockAsync(
+          this.workspace.root,
+          `${processDef.id}@${matterId}`,
+          'run',
+          0,
+        );
         if (input.runId) {
           this.syncKernelSafely();
         }
@@ -2722,6 +2786,7 @@ export class ProcessRunner {
 
         return this.getRunStatus(run.runId, matterId)!;
       } finally {
+        if (matterLock) releaseCrossProcessLock(matterLock);
         releaseCrossProcessLock(crossLock);
       }
     });
@@ -3250,7 +3315,8 @@ export class ProcessRunner {
         relation,
         subjectActorId: actor.id,
         summary: clipKeepingDateGuidance(`${check.title}: ${finalSummary}`, 1000),
-        factIds: check.factIds,
+        // Verifiers put the cited facts first. The finding keeps the complete list.
+        factIds: check.factIds.slice(0, MAX_POSITION_FACT_IDS),
         normIds: resolvedNormIds,
         status: check.status === 'pass' ? 'satisfied' : check.status === 'fail' ? 'breached' : 'active',
         severity,

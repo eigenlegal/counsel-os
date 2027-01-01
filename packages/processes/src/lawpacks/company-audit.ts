@@ -1,5 +1,4 @@
 import { z } from 'zod';
-import { scanTextBrackets } from '@counsel-os/documents';
 import type { Fact, UpsertClockInput, UpsertFactInput } from '@counsel-os/kernel';
 import type { LawPack } from '../lawpack';
 import {
@@ -21,9 +20,11 @@ import {
   daysBetweenIso,
   factFileLabel,
   normIdsByCitation,
+  orderFactIds,
   parseDateToIso,
   resolveExtractedNoticeWindows,
   safeSlug,
+  scanBracketsByFile,
   semanticAnalysisMissing,
   semanticAnalysisNotRunOutput,
   textDerivedClockMeta,
@@ -916,15 +917,9 @@ export const COMPANY_AUDIT_LAWPACK: LawPack = {
         const envelope = getCompanySemanticEnvelope(facts);
 
         // Deterministic mechanical check: bracket scanning ALWAYS runs even when no LLM is configured.
-        let allDocsBracketCount = 0;
-        const bracketedFactIds: string[] = [];
-        for (const f of docFacts) {
-          const count = scanTextBrackets(f.content, f.sourceRef.uri).count;
-          if (count > 0) {
-            allDocsBracketCount += count;
-            bracketedFactIds.push(f.id);
-          }
-        }
+        const bracketedFiles = scanBracketsByFile(docFacts);
+        const allDocsBracketCount = bracketedFiles.reduce((sum, b) => sum + b.count, 0);
+        const bracketedFactIds = bracketedFiles.flatMap(b => b.factIds);
 
         if (!envelope || envelope.status !== 'ok' || !envelope.data) {
           if (allDocsBracketCount > 0) {
@@ -960,33 +955,55 @@ export const COMPANY_AUDIT_LAWPACK: LawPack = {
         const factById = new Map(facts.map(f => [f.id, f]));
         const reviewNote = groundingReviewNote(issuesForDomain(envelope.groundingIssues, 'commercialContract'));
 
+        // The model selects the contracts, but it cannot remove a mechanical result. A bracket in any
+        // part of a contract file is a red flag, and a bracket in any other file needs review.
+        const contractUris = new Set(
+          contracts.map(c => factById.get(c.factId)?.sourceRef.uri).filter(uri => uri !== undefined),
+        );
+        const bracketCount = bracketedFiles
+          .filter(b => contractUris.has(b.sourceUri))
+          .reduce((sum, b) => sum + b.count, 0);
+        const otherBracketedFiles = bracketedFiles.filter(b => !contractUris.has(b.sourceUri));
+        const otherBracketNote =
+          otherBracketedFiles.length > 0
+            ? `Unresolved drafting [bracket(s)] in file(s) not classified as contracts: ${otherBracketedFiles
+                .map(b => `${b.file} (${b.count})`)
+                .join(', ')}`
+            : '';
+        const bracketEvidence = {
+          bracketCount,
+          otherFileBracketCount: allDocsBracketCount - bracketCount,
+          bracketedFiles: bracketedFiles.map(({ sourceUri, count }) => ({ sourceUri, count })),
+        };
+
         if (contracts.length === 0) {
           return {
             passed: false,
             status: 'warn',
             severity: 'medium',
             title: 'No Commercial Contracts Located for Review',
-            summary: `No material commercial agreement documents were identified in the data room under CORP-COM-03.${reviewNote ? ` ${reviewNote}.` : ''}`,
-            factIds: docFacts.map(f => f.id),
+            summary: `No material commercial agreement documents were identified in the data room under CORP-COM-03.${otherBracketNote ? ` ${otherBracketNote}.` : ''}${reviewNote ? ` ${reviewNote}.` : ''}`,
+            factIds: orderFactIds(docFacts.map(f => f.id), bracketedFactIds),
             normIds,
             clockIds: renewalClockIds,
             evidence: {
               commercialContractCount: 0,
               renewalClockCount: renewalClockIds.length,
-              bracketCount: allDocsBracketCount,
+              ...bracketEvidence,
               groundingIssues: envelope.groundingIssues,
               providerId: envelope.providerId,
             },
           };
         }
 
-        const scopedFactIds = [...new Set(contracts.map(c => c.factId).filter(id => factById.has(id)))];
+        const scopedFactIds = [
+          ...new Set([...bracketedFactIds, ...contracts.map(c => c.factId).filter(id => factById.has(id))]),
+        ];
         const redFlags: string[] = [];
         const reviewWarnings: string[] = [];
         let hasUncapped = false;
         let hasMfnOrExclusivity = false;
         let hasCocTrap = false;
-        let bracketCount = 0;
         const missingRenewalClockFiles: string[] = [];
         const incompleteCommercialFiles: string[] = [];
 
@@ -998,9 +1015,6 @@ export const COMPANY_AUDIT_LAWPACK: LawPack = {
           if (c.hasUncappedLiability) hasUncapped = true;
           if (c.hasMfnOrExclusivity) hasMfnOrExclusivity = true;
           if (c.hasChangeOfControlTrap) hasCocTrap = true;
-
-          // Mechanical bracket scanner on this contract's text
-          bracketCount += scanTextBrackets(f.content, f.sourceRef.uri).count;
 
           // Per-contract auto-renewal Clock verification (deterministic)
           const factClocks = renewalClocks.filter(clk => clk.metadata?.['sourceFactId'] === f.id);
@@ -1026,6 +1040,7 @@ export const COMPANY_AUDIT_LAWPACK: LawPack = {
           }
         }
 
+        if (otherBracketNote) reviewWarnings.push(otherBracketNote);
         if (reviewNote) reviewWarnings.push(reviewNote);
 
         const missingRenewalClock = missingRenewalClockFiles.length > 0;
@@ -1045,7 +1060,7 @@ export const COMPANY_AUDIT_LAWPACK: LawPack = {
             status: 'fail',
             severity: hasUncapped || hasMfnOrExclusivity || hasCocTrap ? 'high' : 'medium',
             title: 'Commercial Contract Red Flags Identified',
-            summary: `${redFlags.length} commercial risk(s) under CORP-COM-03: ${redFlags.join('; ')}.`,
+            summary: `${redFlags.length} commercial risk(s) under CORP-COM-03: ${redFlags.join('; ')}.${otherBracketNote ? ` ${otherBracketNote}.` : ''}`,
             factIds: scopedFactIds.length > 0 ? scopedFactIds : docFacts.map(f => f.id),
             normIds,
             clockIds: renewalClockIds,
@@ -1053,7 +1068,7 @@ export const COMPANY_AUDIT_LAWPACK: LawPack = {
               hasUncapped,
               hasMfnOrExclusivity,
               hasCocTrap,
-              bracketCount,
+              ...bracketEvidence,
               missingRenewalClock,
               missingRenewalClockFiles,
               redFlags,
@@ -1081,7 +1096,7 @@ export const COMPANY_AUDIT_LAWPACK: LawPack = {
             clockIds: renewalClockIds,
             evidence: {
               renewalClockCount: renewalClockIds.length,
-              bracketCount: 0,
+              ...bracketEvidence,
               reviewWarnings,
               incompleteCommercialFiles,
               groundingIssues: envelope.groundingIssues,
@@ -1102,7 +1117,7 @@ export const COMPANY_AUDIT_LAWPACK: LawPack = {
           evidence: {
             commercialContractCount: contracts.length,
             renewalClockCount: renewalClockIds.length,
-            bracketCount: 0,
+            ...bracketEvidence,
             proseConfirmOnly: true,
             providerId: envelope.providerId,
           },

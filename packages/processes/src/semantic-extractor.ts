@@ -1,5 +1,5 @@
 import { z, type ZodError, type ZodType } from 'zod';
-import { MatterLocality, type RunEvent } from '@counsel-os/contracts';
+import { SEMANTIC_EXTRACTION_TIMEOUT_MS, type MatterLocality } from '@counsel-os/contracts';
 import {
   isProviderAllowedByLocality,
   ProviderRouter,
@@ -360,7 +360,18 @@ export interface ProviderSemanticExtractorOptions {
 }
 
 /** Large local models can be slow, so the limit is generous. It exists to stop a hung provider. */
-export const DEFAULT_EXTRACTION_TIMEOUT_MS = 10 * 60_000;
+export const DEFAULT_EXTRACTION_TIMEOUT_MS = SEMANTIC_EXTRACTION_TIMEOUT_MS;
+
+/**
+ * A model with a constrained decoder can send white space with no end, because JSON permits it
+ * between tokens. No correct result has this much white space in one place.
+ */
+const MAX_WHITESPACE_RUN_CHARS = 1_000;
+
+type ExtractionTurn =
+  | { kind: 'done'; candidate: unknown }
+  | { kind: 'failed'; reason: string }
+  | { kind: 'runaway_whitespace' };
 
 /**
  * Production provider-agnostic `SemanticExtractor` wired to Counsel OS's existing
@@ -483,49 +494,17 @@ export class ProviderSemanticExtractor implements SemanticExtractor {
     });
     aborted.catch(() => {});
 
-    let events: AsyncIterator<RunEvent> | undefined;
     try {
-      let streamedText = '';
-      let doneOutput: unknown;
-      let hasDone = false;
-
-      events = driver
-        .runTurn({
-          system: buildExtractionSystemPrompt(request),
-          messages: [{ role: 'user', content: buildExtractionUserMessage(request) }],
-          tools: [],
-          outputSchema: request.outputSchema,
-          ...(this.maxTokens ? { maxTokens: this.maxTokens } : {}),
-          maxToolSteps: 1,
-          signal,
-        })
-        [Symbol.asyncIterator]();
-      for (;;) {
-        const step = await Promise.race([events.next(), aborted]);
-        if (step.done) break;
-        const ev = step.value;
-        if (ev.type === 'text') {
-          streamedText += ev.text;
-        } else if (ev.type === 'error') {
-          return fail(`Semantic extraction provider error (${driver.id}): ${ev.message}`);
-        } else if (ev.type === 'done') {
-          hasDone = true;
-          doneOutput = ev.output;
-        }
+      let turn = await this.readTurn(driver, request, { signal, aborted, constrained: true });
+      if (turn.kind === 'runaway_whitespace') {
+        turn = await this.readTurn(driver, request, { signal, aborted, constrained: false });
       }
-
-      if (!hasDone) {
-        return fail(`Semantic extraction provider (${driver.id}) ended without producing output.`);
+      if (turn.kind === 'runaway_whitespace') {
+        return fail(`Semantic extraction provider (${driver.id}) sent only white space instead of a result.`);
       }
+      if (turn.kind === 'failed') return fail(turn.reason);
 
-      let candidate: unknown = doneOutput;
-      if (typeof candidate === 'string') {
-        candidate = parseJsonFromModelText(candidate);
-      } else if (candidate === undefined && streamedText.trim().length > 0) {
-        candidate = parseJsonFromModelText(streamedText);
-      }
-
-      const validated = request.outputSchema.safeParse(candidate);
+      const validated = request.outputSchema.safeParse(turn.candidate);
       if (!validated.success) {
         return fail(
           `Semantic extraction output failed schema validation (${driver.id}): ${summarizeSchemaError(validated.error)}`,
@@ -544,8 +523,64 @@ export class ProviderSemanticExtractor implements SemanticExtractor {
       );
     } finally {
       clearTimeout(timer);
-      // Release the provider stream. Do not wait: a hung driver never settles.
-      void Promise.resolve(events?.return?.()).catch(() => {});
+    }
+  }
+
+  /**
+   * Reads one model turn. `constrained` sends the schema to the provider, which can limit the
+   * decoder to it. Otherwise the schema is only in the prompt. `extract` validates both results.
+   */
+  private async readTurn<T>(
+    driver: ProviderDriver,
+    request: SemanticExtractionRequest<T>,
+    opts: { signal: AbortSignal; aborted: Promise<never>; constrained: boolean },
+  ): Promise<ExtractionTurn> {
+    const stop = new AbortController();
+    const system = buildExtractionSystemPrompt(request);
+    const events = driver
+      .runTurn({
+        system: opts.constrained
+          ? system
+          : `${system}\n\n## JSON Schema\n${JSON.stringify(z.toJSONSchema(request.outputSchema, { io: 'input' }))}`,
+        messages: [{ role: 'user', content: buildExtractionUserMessage(request) }],
+        tools: [],
+        ...(opts.constrained ? { outputSchema: request.outputSchema } : {}),
+        ...(this.maxTokens ? { maxTokens: this.maxTokens } : {}),
+        maxToolSteps: 1,
+        signal: AbortSignal.any([opts.signal, stop.signal]),
+      })
+      [Symbol.asyncIterator]();
+    try {
+      let streamedText = '';
+      let whitespaceRun = 0;
+      let done: { output: unknown } | undefined;
+      for (;;) {
+        const step = await Promise.race([events.next(), opts.aborted]);
+        if (step.done) break;
+        const ev = step.value;
+        if (ev.type === 'text') {
+          streamedText += ev.text;
+          const trailing = ev.text.length - ev.text.trimEnd().length;
+          whitespaceRun = trailing === ev.text.length ? whitespaceRun + trailing : trailing;
+          if (whitespaceRun > MAX_WHITESPACE_RUN_CHARS) return { kind: 'runaway_whitespace' };
+        } else if (ev.type === 'error') {
+          return { kind: 'failed', reason: `Semantic extraction provider error (${driver.id}): ${ev.message}` };
+        } else if (ev.type === 'done') {
+          done = { output: ev.output };
+        }
+      }
+      if (!done) {
+        return {
+          kind: 'failed',
+          reason: `Semantic extraction provider (${driver.id}) ended without producing output.`,
+        };
+      }
+      const raw = done.output === undefined && streamedText.trim() ? streamedText : done.output;
+      return { kind: 'done', candidate: typeof raw === 'string' ? parseJsonFromModelText(raw) : raw };
+    } finally {
+      // Stop the provider stream. Do not wait: a hung driver never settles.
+      stop.abort();
+      void Promise.resolve(events.return?.()).catch(() => {});
     }
   }
 }

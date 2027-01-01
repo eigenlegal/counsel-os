@@ -353,7 +353,8 @@ function citedFactIdsOrAll(
  */
 interface NormalizedFiling {
   id: string;
-  sourceFactId: string;
+  /** The file, not the chunk: a long file has one Fact for each part. */
+  sourceUri: string;
   sourceLabel: string;
   filingDate: string | null;
   isDatelessReceipt: boolean;
@@ -439,7 +440,7 @@ function filingClearanceBlocker(
   )) {
     const isDuplicate = distinct.some(
       d =>
-        d.sourceFactId === f.sourceFactId &&
+        d.sourceUri === f.sourceUri &&
         d.filingDate === f.filingDate &&
         (!f.referencedGrantVerified || d.referencedGrantDate === f.referencedGrantDate),
     );
@@ -920,6 +921,8 @@ export const PERSONAL_AUDIT_LAWPACK: LawPack = {
           docFacts,
         );
 
+        const uriOf = (c: SemanticCitation) => factById.get(c.factId)?.sourceRef.uri ?? c.sourceUri;
+
         // Normalize ONLY affirmative, past-tense, IRS-recipient grounded filings
         const validFilings: NormalizedFiling[] = [];
         let fIdx = 0;
@@ -932,7 +935,7 @@ export const PERSONAL_AUDIT_LAWPACK: LawPack = {
             : null;
           validFilings.push({
             id: `${f.citation.factId}:83b:${fIdx}`,
-            sourceFactId: f.citation.factId,
+            sourceUri: uriOf(f.citation),
             sourceLabel: sf ? factFileLabel(sf) : f.citation.sourceUri,
             filingDate: f.filingRawDate ? parseDateToIso(f.filingRawDate) : null,
             isDatelessReceipt: f.isDatelessReceipt || !f.filingRawDate,
@@ -1007,7 +1010,7 @@ export const PERSONAL_AUDIT_LAWPACK: LawPack = {
           }
 
           const inDocFilings = validFilings.filter(
-            f => !f.isStandaloneReceipt && f.sourceFactId === grant.citation.factId && f.filingDate !== null,
+            f => !f.isStandaloneReceipt && f.sourceUri === uriOf(grant.citation) && f.filingDate !== null,
           );
           const inDocMatched = inDocFilings.filter(f => filingMatchesGrant(f, gd));
 
@@ -1161,7 +1164,7 @@ export const PERSONAL_AUDIT_LAWPACK: LawPack = {
 
           const hasDatelessForGrant = datelessReceipts.some(
             rf =>
-              rf.sourceFactId === grant.citation.factId ||
+              rf.sourceUri === uriOf(grant.citation) ||
               rf.referencedGrantDate === grantDate,
           );
           if (hasDatelessForGrant) {
