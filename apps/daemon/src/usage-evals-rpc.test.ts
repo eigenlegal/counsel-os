@@ -176,7 +176,11 @@ describe('Daemon usage evals: auto-capture, multi-model targets, and privacy', (
     await rpc('evals.syncFromUsage');
     await rpc('evals.generate', {});
     expect(await usage()).toHaveLength(0);
-    await rpc('evals.generate', { restoreDeleted: true });
+    // Restoring deleted cases still works when auto-capture is turned off, and reports the restored count.
+    await rpc('evals.settings', { autoCapture: false });
+    const restored = await rpc<{ suite: EvalSuite; restoredCount: number }>('evals.generate', { restoreDeleted: true });
+    expect(restored.result!.restoredCount).toBe(1);
+    expect(restored.result!.suite.dismissedIds).toBeUndefined();
     expect(await usage()).toHaveLength(1);
     expect((await rpc('evals.deleteCase', { caseId: 'none' })).code).toBe('not_found');
   });

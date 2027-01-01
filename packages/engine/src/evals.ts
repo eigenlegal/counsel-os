@@ -29,6 +29,7 @@ import {
   resolveCounterpartyLocality,
   resolveMatterPolicyLive,
   resolvePracticePathLocality,
+  resolveSourcePathLocality,
 } from './locality';
 import { selectUsageCases, synthesizeUsageEvalCases, type UsageKernelSource } from './usage-evals';
 
@@ -988,7 +989,7 @@ export interface GenerateEvalSuiteOptions {
  */
 export async function generateEvalSuite(
   opts: GenerateEvalSuiteOptions,
-): Promise<EvalSuite & { modelCasesAdded: number }> {
+): Promise<EvalSuite & { modelCasesAdded: number; restoredCount: number }> {
   const wsLocality: MatterLocality = opts.workspaceLocality ?? 'standard';
   const practiceLocality = resolvePracticeLocality(opts.workspace, wsLocality);
   const practiceText = opts.workspace.exists('practice/practice.md')
@@ -1015,14 +1016,21 @@ export async function generateEvalSuite(
     }
   }
 
+  const autoCapture = loadEvalSettings(opts.workspace).autoCapture;
+  const wantAllUsage = opts.includeUsage ?? autoCapture;
+  // When restoring deleted cases while auto-capture is off, synthesize usage candidates so
+  // previously-dismissed usage cases can come back without auto-capturing new un-dismissed work.
+  const wantUsageForRestore = Boolean(opts.restoreDeleted) && opts.includeUsage !== false && !wantAllUsage;
   const freshUsage =
-    (opts.includeUsage ?? loadEvalSettings(opts.workspace).autoCapture) && opts.db
+    (wantAllUsage || wantUsageForRestore) && opts.db
       ? synthesizeUsageEvalCases(opts.workspace, opts.db, opts.kernel ?? null, { workspaceLocality: wsLocality }).cases
       : [];
 
+  let restoredCount = 0;
   // Read the saved suite only now: a capture can add cases while the model call above runs.
   const suite = mutateEvalSuite(opts.workspace, existing => {
     const saved = existing?.cases ?? [];
+    const previouslyDismissed = new Set(existing?.dismissedIds ?? []);
     const dismissedIds = opts.restoreDeleted ? [] : (existing?.dismissedIds ?? []);
     const dismissed = new Set(dismissedIds);
     // Preserve custom user cases & disabled states from existing valid suite (M3)
@@ -1031,16 +1039,30 @@ export async function generateEvalSuite(
       .filter(c => !dismissed.has(c.id))
       .map(c => ({ ...c, enabled: !disabledIds.has(c.id) }));
     const custom = saved.filter(c => c.source === 'custom');
-    const usage = mergeUsageCases(saved, freshUsage, dismissed);
+    const usageCandidates = wantAllUsage
+      ? freshUsage
+      : freshUsage.filter(
+          c => previouslyDismissed.has(c.id) || (c.originId !== undefined && previouslyDismissed.has(c.originId)),
+        );
+    const usage = mergeUsageCases(saved, usageCandidates, dismissed);
+    const nextCases = [...generated, ...usage.cases, ...custom];
+    if (opts.restoreDeleted) {
+      const savedIds = new Set(saved.map(c => c.id));
+      restoredCount = nextCases.filter(
+        c =>
+          !savedIds.has(c.id) &&
+          (previouslyDismissed.has(c.id) || (c.originId !== undefined && previouslyDismissed.has(c.originId))),
+      ).length;
+    }
     return {
       version: 1,
       generatedAt: new Date().toISOString(),
       practiceHash,
-      cases: [...generated, ...usage.cases, ...custom],
+      cases: nextCases,
       ...(dismissedIds.length > 0 ? { dismissedIds } : {}),
     };
   })!;
-  return { ...suite, modelCasesAdded: modelGenerated.length };
+  return { ...suite, modelCasesAdded: modelGenerated.length, restoredCount };
 }
 
 /**
@@ -1158,17 +1180,23 @@ export function setEvalCaseEnabled(workspace: WorkspaceStore, caseId: string, en
   );
 }
 
-/** Deletes one case and remembers its id and origin, so a refresh or sync does not add it again. */
+/** True for cases that refresh or sync can re-create, so deletion must remember them. */
+function isRestorableSource(source: EvalCase['source']): boolean {
+  return source !== 'custom' && source !== 'model_generated';
+}
+
+/** Deletes one case. For auto-generated and usage cases, remembers its id and origin so refresh or sync does not add it again. */
 export function deleteEvalCase(workspace: WorkspaceStore, caseId: string): EvalSuite | null {
   return mutateEvalSuite(workspace, suite => {
     const target = suite?.cases.find(c => c.id === caseId);
     if (!suite || !target) return null;
+    const dismissedIds = isRestorableSource(target.source)
+      ? [...new Set([...(suite.dismissedIds ?? []), target.id, ...(target.originId ? [target.originId] : [])])]
+      : (suite.dismissedIds ?? []);
     return {
       ...suite,
       cases: suite.cases.filter(c => c.id !== caseId),
-      dismissedIds: [
-        ...new Set([...(suite.dismissedIds ?? []), target.id, ...(target.originId ? [target.originId] : [])]),
-      ],
+      ...(dismissedIds.length > 0 ? { dismissedIds } : {}),
     };
   });
 }
@@ -1355,24 +1383,6 @@ export interface RunEvalSuiteOptions {
   }) => void;
 }
 
-/** Live locality of one source file. A file outside the known folders has no policy -> fail closed. */
-function resolveSourcePathLocality(
-  workspace: WorkspaceStore,
-  db: StateDb,
-  path: string,
-  wsLocality: MatterLocality,
-): MatterLocality {
-  try {
-    const { kind, matterId } = workspace.classifyPath(path);
-    if (kind === 'practice') return resolvePracticePathLocality(workspace, path, wsLocality);
-    if (kind === 'counterparty') return resolveCounterpartyLocality(workspace, db, path, wsLocality);
-    if (kind === 'matter' && matterId) return resolveMatterPolicyLive(db, workspace, matterId, wsLocality).locality;
-  } catch {
-    /* fail closed below */
-  }
-  return 'local_only';
-}
-
 /**
  * Resolves live locality for an EvalCase right before dispatch so a stale `suite.json`
  * can NEVER leak a newly-restricted counterparty dossier or Practice doc to a cloud model (C1).
@@ -1405,12 +1415,12 @@ export function resolveLiveCaseLocality(
       const live = resolveMatterPolicyLive(db, workspace, mid, wsLocality);
       loc = stricterLocality(loc, live.locality);
     }
-    for (const path of evalCase.sourcePaths ?? []) {
-      loc = stricterLocality(loc, resolveSourcePathLocality(workspace, db, path, wsLocality));
-    }
   } else if (evalCase.source === 'custom' && evalCase.id.startsWith('learned-')) {
     // Legacy learned case without sourceMatterIds -> fail closed to local_only (C3)
     return 'local_only';
+  }
+  for (const path of evalCase.sourcePaths ?? []) {
+    loc = stricterLocality(loc, resolveSourcePathLocality(workspace, db, path, wsLocality));
   }
   return loc;
 }

@@ -821,7 +821,7 @@ export async function addCustomEvalCase(opts: {
       db: opts.db,
       workspaceLocality: wsLocality,
     });
-    const { modelCasesAdded: _, ...clean } = generated;
+    const { modelCasesAdded: _m, restoredCount: _r, ...clean } = generated;
     suite = clean;
   }
   const nextCases = suite.cases.filter(c => c.id !== validated.id);

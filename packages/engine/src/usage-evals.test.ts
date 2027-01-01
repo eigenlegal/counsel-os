@@ -3,8 +3,9 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { EvalSuite, type EvalCase, type MatterLocality } from '@counsel-os/contracts';
-import { FakeDriver, type ProviderDriver, type TurnRequest } from '@counsel-os/providers';
+import { createDirectDriver, FakeDriver, type ProviderDriver, type TurnRequest } from '@counsel-os/providers';
 import { StateDb, WorkspaceStore } from '@counsel-os/storage';
+import { CounselEngine } from './engine';
 import {
   deleteEvalCase,
   EVAL_LAST_RUN_PATH,
@@ -529,5 +530,291 @@ describe('usage-derived evals', () => {
     addMatter('alpha');
     completeRun('alpha', 'north');
     expect(synthesizeUsageEvalCases(workspace, db, null).cases).toHaveLength(1);
+  });
+
+  test('PRIVACY: repeated, empty, or missing tool-call ids and non-knowledge reads never drop a source', async () => {
+    addMatter('alpha');
+    addMatter('beta');
+    const docA = 'Section 4. Termination. Customer can terminate after ninety (90) days of written notice.';
+    const docB = 'Section 9. Indemnification. BETACANARY provides indemnification for infringement up to $250,000 in total.';
+    const answer =
+      'Section 4 lets Customer terminate after 90 days of notice. Section 9 limits indemnification to $250,000. ' +
+      'The indemnification limit is low for an infringement claim. Ask for a higher limit, and make the termination right mutual.';
+
+    // 1. Repeated tool-call ids: beta read first, alpha read second, both with id "call_0".
+    const t1 = db.createThread({ matterId: 'alpha' });
+    const r1 = db.createRun({ threadId: t1.id, task: 'review', providerId: 'fake/x', policyLocality: 'standard' });
+    db.appendEvent(t1.id, 'user', { content: 'Compare both agreements and report the material terms.' }, r1.id);
+    for (const [path, text] of [
+      ['matters/beta/originals/b.md', docB],
+      ['matters/alpha/originals/a.md', docA],
+    ] as const) {
+      db.appendEvent(t1.id, 'tool_call', { type: 'tool_call', id: 'call_0', name: 'document_read', input: { path } }, r1.id);
+      db.appendEvent(t1.id, 'tool_result', { type: 'tool_result', id: 'call_0', name: 'document_read', output: { path, text } }, r1.id);
+    }
+    db.appendEvent(t1.id, 'assistant', { content: answer }, r1.id, 'standard');
+    db.updateRun(r1.id, { status: 'completed', finishedAt: new Date((clock += 60_000)).toISOString() });
+
+    // 2. Empty ids + read outside known folders (inbox/b.md) -> must fail closed immediately.
+    const t2 = db.createThread({ matterId: 'alpha' });
+    const r2 = db.createRun({ threadId: t2.id, task: 'review', providerId: 'fake/x', policyLocality: 'standard' });
+    db.appendEvent(t2.id, 'user', { content: 'Compare the inbox agreement with alpha and report the material terms.' }, r2.id);
+    db.appendEvent(t2.id, 'tool_call', { type: 'tool_call', id: '', name: 'document_read', input: { path: 'inbox/b.md' } }, r2.id);
+    db.appendEvent(t2.id, 'tool_result', { type: 'tool_result', id: '', name: 'document_read', output: { path: 'inbox/b.md', text: docB } }, r2.id);
+    db.appendEvent(t2.id, 'assistant', { content: answer }, r2.id, 'standard');
+    db.updateRun(r2.id, { status: 'completed', finishedAt: new Date((clock += 60_000)).toISOString() });
+
+    // 3. Successful read with no known path on call or result -> must fail closed to local_only.
+    const t3 = db.createThread({ matterId: 'alpha' });
+    const r3 = db.createRun({ threadId: t3.id, task: 'review', providerId: 'fake/x', policyLocality: 'standard' });
+    db.appendEvent(t3.id, 'user', { content: 'Summarize the attached agreement and report the material terms.' }, r3.id);
+    db.appendEvent(t3.id, 'tool_call', { type: 'tool_call', id: 'c1', name: 'document_read', input: {} }, r3.id);
+    db.appendEvent(t3.id, 'tool_result', { type: 'tool_result', id: 'c1', name: 'document_read', output: { text: docB } }, r3.id);
+    db.appendEvent(t3.id, 'assistant', { content: answer }, r3.id, 'standard');
+    db.updateRun(r3.id, { status: 'completed', finishedAt: new Date((clock += 60_000)).toISOString() });
+
+    await sync();
+    const byOrigin = new Map(usageCases().map(c => [c.originId, c]));
+    const repeatedCase = byOrigin.get(runOriginId(r1.id))!;
+    const inboxCase = byOrigin.get(runOriginId(r2.id))!;
+    const unknownPathCase = byOrigin.get(runOriginId(r3.id))!;
+
+    expect(repeatedCase.sourceMatterIds!.sort()).toEqual(['alpha', 'beta']);
+    expect(inboxCase.locality).toBe('local_only');
+    expect(unknownPathCase.locality).toBe('local_only');
+
+    // Lock beta after capture: repeatedCase must also be blocked from cloud.
+    workspace.writeText('matters/beta/matter.md', '---\nstays_local: true\n---\n# beta\n');
+    const cloud = new SpyDriver('openai/gpt-5', 'cloud');
+    await bench([cloud]);
+    expect(cloud.recordedRequests).toHaveLength(0);
+    expect(cloud.sent()).not.toContain('BETACANARY');
+  });
+
+  test('PRIVACY: end-to-end direct driver with repeated tool-call ids keeps all source matters', async () => {
+    const e2eRoot = mkdtempSync(join(tmpdir(), 'counsel-v2-e2e-ids-'));
+    let step = 0;
+    let callPaths: string[] = [];
+    const server = Bun.serve({
+      port: 0,
+      hostname: '127.0.0.1',
+      fetch() {
+        const n = step++;
+        const delta =
+          n < 2
+            ? {
+                role: 'assistant',
+                tool_calls: [
+                  {
+                    index: 0,
+                    id: 'call_0',
+                    type: 'function',
+                    function: { name: 'document_read', arguments: JSON.stringify({ path: callPaths[n] }) },
+                  },
+                ],
+              }
+            : {
+                role: 'assistant',
+                content:
+                  'Section 4 lets Customer terminate after 90 days of notice. Section 9 limits indemnification to $250,000. ' +
+                  'The indemnification limit is low for an infringement claim. Ask for a higher limit, and make the termination right mutual.',
+              };
+        const base = { id: 'x', object: 'chat.completion.chunk', created: 1, model: 'm' };
+        const body =
+          [
+            { ...base, choices: [{ index: 0, delta, finish_reason: null }] },
+            {
+              ...base,
+              choices: [{ index: 0, delta: {}, finish_reason: n < 2 ? 'tool_calls' : 'stop' }],
+              usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 },
+            },
+          ]
+            .map(c => `data: ${JSON.stringify(c)}\n\n`)
+            .join('') + 'data: [DONE]\n\n';
+        return new Response(body, { headers: { 'content-type': 'text/event-stream' } });
+      },
+    });
+    const driver = createDirectDriver('openai-compatible/m', {
+      baseURL: `http://127.0.0.1:${server.port}/v1`,
+      apiKey: 'synthetic',
+    });
+    const engine = new CounselEngine({ workspaceRoot: e2eRoot, drivers: [driver] });
+    try {
+      const a = engine.createMatter({ title: 'alpha', locality: 'standard' });
+      const b = engine.createMatter({ title: 'beta', locality: 'standard' });
+      callPaths = [`matters/${b.id}/originals/b.md`, `matters/${a.id}/originals/a.md`];
+      engine.workspace.writeText(callPaths[1]!, 'Section 4. Termination. Customer can terminate after ninety (90) days of written notice.');
+      engine.workspace.writeText(callPaths[0]!, 'Section 9. Indemnification. BETACANARY provides indemnification for infringement up to $250,000 in total.');
+      const thread = engine.createThread({ title: 'T', matterId: a.id });
+      for await (const _ev of engine.runTurn({
+        threadId: thread.id,
+        message: 'Review and compare both agreements and report the material terms.',
+        task: 'review',
+      })) {
+        /* drain */
+      }
+      await syncUsageEvals({ workspace: engine.workspace, db: engine.db, kernel: null });
+      const captured = loadEvalSuite(engine.workspace).suite!.cases.find(c => c.source === 'usage_run')!;
+      expect(captured.sourceMatterIds!.sort()).toEqual([a.id, b.id].sort());
+
+      engine.db.updateMatterPolicy(b.id, { locality: 'local_only' });
+      const cloud = new SpyDriver('openai/gpt-5', 'cloud');
+      await runEvalSuite({
+        suite: loadEvalSuite(engine.workspace).suite!,
+        drivers: [cloud],
+        workspace: engine.workspace,
+        db: engine.db,
+        caseIds: [captured.id],
+      });
+      expect(cloud.recordedRequests).toHaveLength(0);
+      expect(cloud.sent()).not.toContain('BETACANARY');
+    } finally {
+      engine.close();
+      server.stop(true);
+      rmSync(e2eRoot, { recursive: true, force: true });
+    }
+  });
+
+  test('PRIVACY: relative, duplicate-slash, parent-normalized, and mixed-case matter paths are all captured', async () => {
+    addMatter('alpha');
+    addMatter('beta');
+    workspace.writeText('matters/beta/originals/b.md', 'BETACANARY');
+
+    const variants = [
+      './matters/beta/originals/b.md',
+      'matters//beta/originals/b.md',
+      'practice/../matters/beta/originals/b.md',
+      'Matters/Beta/originals/b.md',
+    ];
+    for (let i = 0; i < variants.length; i++) {
+      const readPath = variants[i]!;
+      const t = db.createThread({ matterId: 'alpha' });
+      db.appendEvent(t.id, 'tool_call', { type: 'tool_call', id: 'x', name: 'workspace_read', input: { path: readPath } });
+      db.appendEvent(t.id, 'tool_result', {
+        type: 'tool_result',
+        id: 'x',
+        name: 'workspace_read',
+        output: { path: readPath, content: 'BETACANARY' },
+      });
+      const a = db.createApproval({
+        threadId: t.id,
+        kind: 'practice_update',
+        targetPath: `practice/library/v-${i}.md`,
+        rationale: 'Synthetic',
+        proposedContent: `Vendor liability is limited to six (6) months under BETACANARY rule ${i}.`,
+        expectedVersion: null,
+      });
+      db.decideApproval(a.id, 'approve', workspace, { editedContent: FINAL });
+      judge({ proposalId: a.id, matterId: 'alpha' });
+    }
+
+    await sync();
+    const cases = usageCases();
+    expect(cases).toHaveLength(variants.length);
+    for (const c of cases) {
+      expect(c.sourceMatterIds!.sort()).toEqual(['alpha', 'beta']);
+    }
+    workspace.writeText('matters/beta/matter.md', '---\nstays_local: true\n---\n# beta\n');
+    const cloud = new SpyDriver('openai/gpt-5', 'cloud');
+    await bench([cloud]);
+    expect(cloud.recordedRequests).toHaveLength(0);
+    expect(cloud.sent()).not.toContain('BETACANARY');
+  });
+
+  test('PRIVACY: an earlier turn reading another matter locks a later run in the same thread', async () => {
+    addMatter('alpha');
+    addMatter('beta');
+    const thread = db.createThread({ matterId: 'alpha' });
+
+    // Turn 1 reads beta.
+    const r1 = db.createRun({ threadId: thread.id, task: 'review', providerId: 'fake/x', policyLocality: 'standard' });
+    db.appendEvent(thread.id, 'user', { content: 'Read the beta agreement first.' }, r1.id);
+    db.appendEvent(thread.id, 'tool_call', { type: 'tool_call', id: 't1', name: 'document_read', input: { path: './matters/beta/originals/b.md' } }, r1.id);
+    db.appendEvent(thread.id, 'tool_result', {
+      type: 'tool_result',
+      id: 't1',
+      name: 'document_read',
+      output: { path: './matters/beta/originals/b.md', text: 'Section 9. BETACANARY cap is $250,000.' },
+    }, r1.id);
+    db.appendEvent(thread.id, 'assistant', { content: 'Read beta.' }, r1.id, 'standard');
+    db.updateRun(r1.id, { status: 'completed', finishedAt: new Date((clock += 60_000)).toISOString() });
+
+    // Turn 2 quotes beta in the user message with no tool calls of its own.
+    const r2 = db.createRun({ threadId: thread.id, task: 'review', providerId: 'fake/x', policyLocality: 'standard' });
+    db.appendEvent(thread.id, 'user', {
+      content: 'Analyze this clause from the earlier turn: Section 9 limits BETACANARY indemnification for infringement to $250,000 and Section 4 sets 90 days notice.',
+    }, r2.id);
+    db.appendEvent(thread.id, 'assistant', {
+      content:
+        'Section 9 limits BETACANARY indemnification to $250,000 and Section 4 requires 90 days notice. ' +
+        'That infringement indemnification limit is too low for enterprise exposure; counter with a higher cap and mutual termination notice.',
+    }, r2.id, 'standard');
+    db.updateRun(r2.id, { status: 'completed', finishedAt: new Date((clock += 60_000)).toISOString() });
+
+    await sync();
+    const c = usageCases().find(x => x.originId === runOriginId(r2.id))!;
+    expect(c.sourceMatterIds!.sort()).toEqual(['alpha', 'beta']);
+
+    workspace.writeText('matters/beta/matter.md', '---\nstays_local: true\n---\n# beta\n');
+    const cloud = new SpyDriver('openai/gpt-5', 'cloud');
+    await bench([cloud]);
+    expect(cloud.recordedRequests).toHaveLength(0);
+    expect(cloud.sent()).not.toContain('BETACANARY');
+  });
+
+  test('PRIVACY: a renamed or deleted source practice file fails closed to local_only', async () => {
+    addMatter('alpha');
+    decideSlip('alpha', DRAFT, { edited: FINAL }, 'practice/library/caps.md');
+    await sync();
+    const [c] = usageCases();
+    expect(c!.sourcePaths).toContain('practice/library/caps.md');
+    expect(c!.locality).toBe('standard');
+
+    // Rename caps.md to caps2.md and mark the new file stays_local: true.
+    rmSync(join(root, 'practice/library/caps.md'));
+    workspace.writeText('practice/library/caps2.md', `---\nstays_local: true\n---\n${FINAL}`);
+
+    const cloud = new SpyDriver('openai/gpt-5', 'cloud');
+    const report = await bench([cloud]);
+    expect(cloud.recordedRequests).toHaveLength(0);
+    expect(report.results.every(r => r.status === 'skipped_privacy' && r.locality === 'local_only')).toBe(true);
+  });
+
+  test('restoreDeleted restores deleted usage cases even with auto-capture off without capturing new work, and deleting custom cases does not pollute dismissedIds', async () => {
+    addMatter('alpha');
+    const first = decideSlip('alpha', DRAFT, { edited: FINAL }, 'practice/library/p1.md');
+    await sync();
+    const [captured] = usageCases();
+    expect(captured!.originId).toBe(judgmentOriginId(first.id));
+
+    deleteEvalCase(workspace, captured!.id);
+    saveEvalSettings(workspace, { autoCapture: false });
+
+    // New work while auto-capture is off should NOT be auto-captured on restore.
+    const second = decideSlip('alpha', DRAFT, { edited: FINAL }, 'practice/library/p2.md');
+
+    const restored = await generateEvalSuite({ workspace, db, kernel, restoreDeleted: true });
+    expect(restored.restoredCount).toBe(1);
+    expect(restored.dismissedIds).toBeUndefined();
+    expect(restored.cases.some(c => c.originId === judgmentOriginId(first.id))).toBe(true);
+    expect(restored.cases.some(c => c.originId === judgmentOriginId(second.id))).toBe(false);
+
+    // Deleting a custom case should not add to dismissedIds because custom cases cannot be restored.
+    const suite = loadEvalSuite(workspace).suite!;
+    const customCase: EvalCase = {
+      id: 'custom-one',
+      title: 'My Custom Case',
+      task: 'review',
+      source: 'custom',
+      sourceLabel: 'Custom',
+      locality: 'standard',
+      prompt: 'Check this synthetic clause.',
+      checks: [{ id: 'c1', label: 'c1', kind: 'any_of_terms', terms: ['clause'], weight: 1 }],
+      enabled: true,
+    };
+    workspace.writeText(EVAL_SUITE_PATH, JSON.stringify({ ...suite, cases: [...suite.cases, customCase] }));
+    const afterDelete = deleteEvalCase(workspace, 'custom-one')!;
+    expect(afterDelete.cases.some(c => c.id === 'custom-one')).toBe(false);
+    expect(afterDelete.dismissedIds).toBeUndefined();
   });
 });

@@ -373,6 +373,25 @@ export function ModelBenchmarks({
     }
   }
 
+  async function handleRestoreDeleted() {
+    setError(null);
+    setNotice(null);
+    try {
+      const res = await client.call<{ suite: EvalSuite; restoredCount?: number }>('evals.generate', {
+        restoreDeleted: true,
+      });
+      setSuite(res.suite);
+      const count = res.restoredCount ?? 0;
+      setNotice(
+        count > 0
+          ? `Restored ${count} deleted ${count === 1 ? 'case' : 'cases'}.`
+          : 'No deleted cases were available to restore.',
+      );
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    }
+  }
+
   async function handleAutoCapture(autoCapture: boolean) {
     setError(null);
     try {
@@ -577,7 +596,7 @@ export function ModelBenchmarks({
                     size="sm"
                     variant="ghost"
                     disabled={Boolean(activeRunId)}
-                    onClick={() => void changeSuite('evals.generate', { restoreDeleted: true }, 'Deleted cases restored.')}
+                    onClick={() => void handleRestoreDeleted()}
                   >
                     Restore deleted cases
                   </Button>
@@ -1008,10 +1027,17 @@ export function ModelBenchmarks({
         }}
         title="Delete this benchmark case?"
         description={
-          <>
-            &ldquo;{pendingDelete?.title}&rdquo; leaves the suite, and a refresh does not add it again. To keep the case
-            but not run it, turn it off.
-          </>
+          pendingDelete && (pendingDelete.source === 'custom' || pendingDelete.source === 'model_generated') ? (
+            <>
+              &ldquo;{pendingDelete.title}&rdquo; will be permanently removed from the suite. To keep the case but not
+              run it, turn it off instead.
+            </>
+          ) : (
+            <>
+              &ldquo;{pendingDelete?.title}&rdquo; leaves the suite, and a refresh does not add it again. To keep the
+              case but not run it, turn it off.
+            </>
+          )
         }
         confirmLabel="Delete Case"
         confirmVariant="danger"

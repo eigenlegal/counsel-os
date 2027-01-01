@@ -1563,8 +1563,9 @@ export async function dispatchRpc(
           workspaceLocality: engine.getWorkspaceLocality(),
           kernel,
         });
+        const { modelCasesAdded: _m, restoredCount: _r, ...suite } = generated;
         return ok({
-          suite: presentEvalSuite(engine, generated),
+          suite: presentEvalSuite(engine, suite),
           practiceOutdated: false,
           settings: loadEvalSettings(engine.workspace),
         });
@@ -1603,9 +1604,9 @@ export async function dispatchRpc(
           kernel,
           ...(generatorDriver ? { generatorDriver } : {}),
         });
-        const { modelCasesAdded, ...suite } = generated;
+        const { modelCasesAdded, restoredCount, ...suite } = generated;
         broadcastSuite(suite);
-        return ok({ suite: presentEvalSuite(engine, suite), practiceOutdated: false, modelCasesAdded });
+        return ok({ suite: presentEvalSuite(engine, suite), practiceOutdated: false, modelCasesAdded, restoredCount });
       }
 
       case 'evals.lastRun': {

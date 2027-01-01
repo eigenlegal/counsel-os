@@ -2,6 +2,7 @@ import { extname } from 'node:path';
 import type { EvalCase, EvalCheck, MatterLocality, TaskId } from '@counsel-os/contracts';
 import {
   foldSegment,
+  normalizeWorkspacePath,
   parseFrontmatter,
   sha256Bytes,
   sha256Text,
@@ -12,7 +13,7 @@ import {
   type StoredThreadEvent,
 } from '@counsel-os/storage';
 import { termMatches } from './evals';
-import { resolveMatterPolicyLive } from './locality';
+import { resolveMatterPolicyLive, resolveSourcePathLocality } from './locality';
 import { analyzeSentDocDelta } from './rounds';
 
 /** Newest captured corrections that stay in the suite. Edited and disabled cases do not count. */
@@ -288,8 +289,57 @@ interface CaseSources {
   floor: MatterLocality;
 }
 
-/** A complete JSON string value that is a path. Prose such as "matters/issues" inside a document does not match. */
-const KNOWLEDGE_PATH_RE = /"((?:practice|counterparties|matters)\/[^"\\]+)"/gi;
+const KNOWLEDGE_PREFIXES = ['matters/', 'practice/', 'counterparties/'];
+const PATH_FIELD_KEYS = new Set([
+  'path',
+  'paths',
+  'targetPath',
+  'filePath',
+  'sourcePath',
+  'draftPath',
+  'lawyerFinalPath',
+  'artifactPath',
+  'artifactPaths',
+  'original',
+  'originalPath',
+  'revisedPath',
+  'outputPath',
+  'output',
+]);
+
+function walkPayload(
+  value: unknown,
+  onString: (key: string | null, str: string) => void,
+  parentKey: string | null = null,
+): void {
+  if (typeof value === 'string') {
+    onString(parentKey, value);
+    return;
+  }
+  if (Array.isArray(value)) {
+    for (const item of value) walkPayload(item, onString, parentKey);
+    return;
+  }
+  if (value && typeof value === 'object') {
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      walkPayload(v, onString, k);
+    }
+  }
+}
+
+function readPathField(obj: unknown): string | null {
+  if (!obj || typeof obj !== 'object') return null;
+  const path = (obj as { path?: unknown }).path;
+  return typeof path === 'string' && path.trim() ? path : null;
+}
+
+function normalizePathOrRaw(rawPath: string): string {
+  try {
+    return normalizeWorkspacePath(rawPath);
+  } catch {
+    return rawPath;
+  }
+}
 
 /**
  * Finds every matter and knowledge file that a thread touched, from its tool calls and results. A listing
@@ -298,27 +348,87 @@ const KNOWLEDGE_PATH_RE = /"((?:practice|counterparties|matters)\/[^"\\]+)"/gi;
 function collectThreadSources(db: StateDb, workspace: WorkspaceStore, threadId: string): CaseSources {
   const matterIds = new Set<string>();
   const paths = new Set<string>();
+  let floor = db.strictestThreadLocality(threadId);
   const thread = db.getThread(threadId);
   if (thread?.matterId) matterIds.add(foldSegment(thread.matterId));
 
+  // Track read-tool calls in FIFO order per (runId, toolName, callId) so repeated or empty ids never drop a path.
+  const pendingReads = new Map<string, Array<string | null>>();
+
+  const recordReadPath = (rawPath: string): void => {
+    try {
+      const normalized = normalizeWorkspacePath(rawPath);
+      const info = workspace.classifyPath(normalized);
+      if (info.kind === 'matter' && info.matterId) matterIds.add(info.matterId);
+      else paths.add(normalized);
+    } catch {
+      // Unparseable or out-of-workspace path on a read tool -> fail closed.
+      floor = 'local_only';
+    }
+  };
+
   for (const ev of db.listEvents(threadId)) {
     if (ev.type !== 'tool_call' && ev.type !== 'tool_result') continue;
-    const payload = ev.payload as { name?: string } | null;
-    if (payload?.name === 'workspace_list') continue;
-    const json = JSON.stringify(payload) ?? '';
-    for (const m of json.matchAll(/"matterId":"([^"\\]+)"/g)) matterIds.add(foldSegment(m[1]!));
-    for (const m of json.matchAll(KNOWLEDGE_PATH_RE)) {
-      try {
-        const path = m[1]!;
-        const info = workspace.classifyPath(path);
-        if (info.kind === 'matter' && info.matterId) matterIds.add(info.matterId);
-        else if ((info.kind === 'practice' || info.kind === 'counterparty') && workspace.exists(path)) paths.add(path);
-      } catch {
-        /* text that only looks like a path */
+    const payload = ev.payload as {
+      id?: string;
+      name?: string;
+      input?: unknown;
+      output?: unknown;
+      isError?: boolean;
+    } | null;
+    if (!payload || payload.name === 'workspace_list') continue;
+
+    if (payload.name && READ_TOOLS.has(payload.name)) {
+      const key = `${ev.runId ?? ''}\0${payload.name}\0${payload.id ?? ''}`;
+      if (ev.type === 'tool_call') {
+        const callPath = readPathField(payload.input);
+        if (callPath) recordReadPath(callPath);
+        const queue = pendingReads.get(key) ?? [];
+        queue.push(callPath);
+        pendingReads.set(key, queue);
+      } else {
+        const queue = pendingReads.get(key);
+        const callPath = queue && queue.length > 0 ? queue.shift()! : null;
+        const resultPath = readPathField(payload.output);
+        if (resultPath) recordReadPath(resultPath);
+        if (!payload.isError && !callPath && !resultPath) {
+          // A successful read with no known path cannot be tracked for policy changes -> fail closed.
+          floor = 'local_only';
+        }
       }
     }
+
+    walkPayload(payload, (key, str) => {
+      if (key === 'matterId') {
+        const trimmed = str.trim();
+        if (trimmed) matterIds.add(foldSegment(trimmed));
+        return;
+      }
+      if (!str || str.length > 2048 || str.includes('\n') || str.includes('\r')) return;
+      let normalized: string;
+      try {
+        normalized = normalizeWorkspacePath(str);
+      } catch {
+        return;
+      }
+      const folded = normalized.normalize('NFKC').toLowerCase();
+      if (!KNOWLEDGE_PREFIXES.some(prefix => folded.startsWith(prefix))) return;
+      try {
+        const info = workspace.classifyPath(normalized);
+        if (info.kind === 'matter' && info.matterId) {
+          matterIds.add(info.matterId);
+        } else if (
+          (info.kind === 'practice' || info.kind === 'counterparty') &&
+          ((key !== null && PATH_FIELD_KEYS.has(key)) || workspace.exists(normalized))
+        ) {
+          paths.add(normalized);
+        }
+      } catch {
+        /* string that only looks like a path */
+      }
+    });
   }
-  return { matterIds: [...matterIds], paths: [...paths], floor: db.strictestThreadLocality(threadId) };
+  return { matterIds: [...matterIds], paths: [...paths], floor };
 }
 
 function buildUsageCase(
@@ -335,6 +445,9 @@ function buildUsageCase(
   let locality = sources.matterIds.length === 0 ? 'local_only' : stricterLocality(sources.floor, wsLocality);
   for (const id of sources.matterIds) {
     locality = stricterLocality(locality, resolveMatterPolicyLive(db, workspace, id, wsLocality).locality);
+  }
+  for (const path of sources.paths) {
+    locality = stricterLocality(locality, resolveSourcePathLocality(workspace, db, path, wsLocality));
   }
   const { originId, capturedAt, contextDocument, ...rest } = draft;
   const evalCase: EvalCase = {
@@ -429,7 +542,7 @@ function readCorrection(
       sources: {
         ...sources,
         matterIds: [...new Set([...sources.matterIds, ...ownMatter.matterIds])],
-        paths: [...new Set([...sources.paths, approval.targetPath])],
+        paths: [...new Set([...sources.paths, normalizePathOrRaw(approval.targetPath)])],
       },
     };
   }
@@ -619,13 +732,12 @@ function buildRunCase(
   const answer = contentOf('assistant');
   if (request.length < 20 || answer.length < 200) return null;
 
-  const paths = new Map<string, string>();
   let readText = '';
   for (const ev of events) {
-    const p = ev.payload as { id?: string; name?: string; input?: { path?: unknown }; output?: unknown; isError?: boolean };
-    if (!p?.name || !READ_TOOLS.has(p.name)) continue;
-    if (ev.type === 'tool_call' && p.id && typeof p.input?.path === 'string') paths.set(p.id, p.input.path);
-    if (ev.type === 'tool_result' && !p.isError) readText += `${readToolText(p.output)}\n`;
+    if (ev.type !== 'tool_result') continue;
+    const p = ev.payload as { name?: string; output?: unknown; isError?: boolean };
+    if (!p?.name || !READ_TOOLS.has(p.name) || p.isError) continue;
+    readText += `${readToolText(p.output)}\n`;
   }
 
   const source = `${request}\n${readText}`;
@@ -633,14 +745,7 @@ function buildRunCase(
   // One weak check cannot tell two models apart.
   if (checks.length < 2) return null;
 
-  const thread = db.getThread(run.threadId);
-  const matterIds = new Set<string>(thread?.matterId ? [foldSegment(thread.matterId)] : []);
-  const sourcePaths: string[] = [];
-  for (const path of paths.values()) {
-    const info = workspace.classifyPath(path);
-    if (info.kind === 'matter' && info.matterId) matterIds.add(info.matterId);
-    else sourcePaths.push(path);
-  }
+  const threadSources = collectThreadSources(db, workspace, run.threadId);
   const context = distillContext(
     readText,
     checks.flatMap(c => c.terms),
@@ -650,9 +755,9 @@ function buildRunCase(
     workspace,
     wsLocality,
     {
-      matterIds: [...matterIds],
-      paths: sourcePaths,
-      floor: stricterLocality(run.policyLocality, db.strictestThreadLocality(run.threadId)),
+      matterIds: threadSources.matterIds,
+      paths: threadSources.paths,
+      floor: stricterLocality(run.policyLocality, threadSources.floor),
     },
     {
       title: `Your work — ${request.replace(/\s+/g, ' ').slice(0, 80)}`,
@@ -691,7 +796,7 @@ function buildAcceptedSlipCase(
     db,
     workspace,
     wsLocality,
-    { ...sources, paths: [...new Set([...sources.paths, targetPath])] },
+    { ...sources, paths: [...new Set([...sources.paths, normalizePathOrRaw(targetPath)])] },
     {
       title: `Accepted entry — ${targetPath}`,
       task: 'review',

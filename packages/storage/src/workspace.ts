@@ -12,6 +12,8 @@ import {
 import { dirname, extname, join, relative, sep } from 'node:path';
 import { normalizeWorkspacePath, writeFileAtomic } from '@counsel-os/platform';
 
+export { normalizeWorkspacePath };
+
 export class WorkspaceConflictError extends Error {
   readonly code = 'workspace_conflict';
   constructor(
