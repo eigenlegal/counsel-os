@@ -496,10 +496,16 @@ export function planGroundedRedlines(
     if (!p.isProtectiveNegation) continue;
     const spans = locateQuote(paragraphs, p.citation.quote).flat();
     protectedSpans.push(...spans);
-    if (spans.length === 0) {
+    // The marker must name text inside its own quote. If not, the protected clause is not known.
+    const isLocated = spans.some(s =>
+      findBoundedOccurrences(paragraphs[s.paragraph]!.text, p.current).some(
+        at => at >= s.start && at + p.current.length <= s.end,
+      ),
+    );
+    if (!isLocated) {
       hasUnlocatedProtectedClause = true;
       rejected.push(
-        `protective clause "${p.current.slice(0, 60)}" was not located in the .docx, so no text edit was made.`,
+        `protective clause "${p.current.slice(0, 60)}" was not located in its cited quote, so no text edit was made.`,
       );
     }
   }

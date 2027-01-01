@@ -291,6 +291,16 @@ describe('K5 grounding integrity 1: a redline edits only the clause that its cit
     });
   }
 
+  test('a protective marker that quotes a different clause still prevents the text edit', async () => {
+    const { revised, act, view } = await runDealDocx([PROTECTIVE, EXPOSING], doc => [
+      proposal(citeDocumentQuote(doc, PROTECTIVE), { isProtectiveNegation: true, current: EXPOSING }),
+      proposal(citeDocumentQuote(doc, EXPOSING)),
+    ]);
+    expect(act?.title).toMatch(/Review Comments/);
+    expect(revised).toEqual([PROTECTIVE, EXPOSING]);
+    expect(issuesOf(findingOf(view, 'verify-deal-governed-intake')).join(' ')).toMatch(/protective clause/);
+  });
+
   test('does not accept part of a word as the current text', async () => {
     const { act } = await runDealDocx([EXPOSING], doc => [
       proposal(citeDocumentQuote(doc, EXPOSING), { current: 'limited liability' }),
