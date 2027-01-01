@@ -6,6 +6,7 @@ import {
   DEFAULT_RECORD_NEGATION_RE,
   addDaysIso,
   addYearsIso,
+  computeNoticeDeadlineIso,
   daysBetweenIso,
   extractLabeledDates,
   extractNoticeWindow,
@@ -24,12 +25,22 @@ const SECTION_83B_NEGATION_OR_UNCONFIRMED_RE =
   /\b(?:not|never|unfiled|unsubmitted|pending|hasn't|haven't|didn't|did\s+not|have\s+not|has\s+not|failed\s+to|forgot\s+to|missed|yet\s+to|still\s+need|no\s+(?:record|proof|receipt)|unconfirmed|unsigned|draft|blank|template|cannot\s+locate|can't\s+locate|unable\s+to\s+locate|late\s+filing|untimely)\b/i;
 
 const SECTION_83B_MODAL_OR_INSTRUCTIONAL_RE =
-  /\b(?:must\s+be|shall\s+be|should\s+be|may\s+be|can\s+be|will\s+be|would\s+be|could\s+be|might\s+be|to\s+be|needs?\s+to\s+be|has\s+to\s+be|ought\s+to\s+be|is\s+to\s+be|must\s+file|shall\s+file|should\s+file|may\s+file|will\s+file|would\s+file|need\s+to\s+file|needs\s+to\s+file|plan(?:s|ning)?\s+to\s+file|intend(?:s|ing)?\s+to\s+file|responsible\s+for|sole\s+responsibility|within\s+(?:30|thirty(?:\s*\(30\))?)\s+(?:calendar\s+)?days|if\s+(?:you|purchaser|recipient|grantee|employee|filed|submitted)|for\s+example|e\.g\.|hypothetical|valid\s+only\s+(?:when|if)|effective\s+only\s+(?:when|if)|only\s+(?:when|if)\s+(?:filed|submitted|mailed|postmarked)|when\s+filed|once\s+filed|unless\s+filed|is\s+valid\s+only|requires?\s+filing|to\s+qualify|in\s+order\s+to|eligible\s+to\s+file|option\s+to\s+file|consult\s+(?:your\s+)?tax|instructions?\s+for)\b/i;
+  /\b(?:must\s+be|shall\s+be|should\s+be|may\s+be|can\s+be|will\s+be|would\s+be|could\s+be|might\s+be|to\s+be|needs?\s+to\s+be|has\s+to\s+be|ought\s+to\s+be|is\s+to\s+be|must\s+file|shall\s+file|should\s+file|may\s+file|can\s+file|could\s+file|might\s+file|will\s+file|would\s+file|to\s+file|need\s+to\s+file|needs\s+to\s+file|plan(?:s|ning)?\s+to\s+file|intend(?:s|ing)?\s+to\s+file|responsible\s+for|sole\s+responsibility|within\s+(?:30|thirty(?:\s*\(30\))?)\s+(?:calendar\s+)?days|if\s+(?:you|purchaser|recipient|grantee|employee|filed|submitted)|for\s+example|e\.g\.|hypothetical|valid\s+only\s+(?:when|if)|effective\s+only\s+(?:when|if)|only\s+(?:when|if)\s+(?:filed|submitted|mailed|postmarked)|when\s+filed|once\s+filed|unless\s+filed|is\s+valid\s+only|requires?\s+filing|to\s+qualify|in\s+order\s+to|eligible\s+to\s+file|option\s+to\s+file|consult\s+(?:your\s+)?tax|instructions?\s+for)\b/i;
+
+/**
+ * Requires explicit IRS / Internal Revenue Service as recipient or issuing authority.
+ * Mailing/sending an 83(b) form to Purchaser/Employee/Company does NOT satisfy this check.
+ */
+const SECTION_83B_IRS_RECIPIENT_RE =
+  /\b(?:(?:filed|submitted|mailed|sent|delivered|transmitted|postmarked)\b[^.!?\n]{0,80}\b(?:with|to)\s+(?:the\s+)?(?:irs|internal\s+revenue\s+service)|(?:with|to)\s+(?:the\s+)?(?:irs|internal\s+revenue\s+service)\b[^.!?\n]{0,60}\b(?:filed|submitted|mailed|sent|delivered|transmitted|postmarked)|(?:irs|internal\s+revenue\s+service)\s+(?:filing\s+)?(?:receipt|stamp|stamped|confirmation|service\s+center))\b/i;
 
 const SECTION_83B_PAST_EVIDENCE_RE = new RegExp(
-  `(?:(?:timely\\s+)?(?:filed|submitted|mailed|postmarked|sent\\s+to\\s+(?:the\\s+)?irs)\\b[^.!?\\n]{0,90}\\b(?:on\\s+${COMMON_DATE_FRAGMENT}|via\\s+(?:usps\\s+)?certified\\s+mail|certified\\s+mail\\s+receipt|return\\s+receipt|postmark\\s+receipt|irs\\s+stamp|confirmation\\s+(?:number|#)|tracking\\s+(?:number|#))|\\b(?:certified\\s+mail\\s+receipt|return\\s+receipt|stamped\\s+postmark|irs\\s+(?:filing\\s+)?receipt|proof\\s+of\\s+(?:timely\\s+)?filing)\\b|\\b(?:was|has\\s+been)\\s+(?:timely\\s+)?(?:filed|submitted|mailed|postmarked)\\s+(?:with\\s+(?:the\\s+)?irs|on\\s+${COMMON_DATE_FRAGMENT}|via\\s+(?:usps\\s+)?certified\\s+mail)|\\b(?:filing|filed|submission|mailing|postmark(?:ed)?)\\s+date\\s*[:\\-]\\s*${COMMON_DATE_FRAGMENT}|\\bdate\\s+(?:filed|submitted|mailed|postmarked)\\s*[:\\-]\\s*${COMMON_DATE_FRAGMENT})`,
+  `(?:(?:timely\\s+)?(?:filed|submitted|mailed|postmarked|sent)\\b[^.!?\\n]{0,90}\\b(?:on\\s+${COMMON_DATE_FRAGMENT}|via\\s+(?:usps\\s+)?certified\\s+mail|certified\\s+mail\\s+receipt|return\\s+receipt|postmark\\s+receipt|irs\\s+stamp|confirmation\\s+(?:number|#)|tracking\\s+(?:number|#))|\\b(?:certified\\s+mail\\s+receipt|return\\s+receipt|stamped\\s+postmark|irs\\s+(?:filing\\s+)?receipt|proof\\s+of\\s+(?:timely\\s+)?filing)\\b|\\b(?:was|has\\s+been)\\s+(?:timely\\s+)?(?:filed|submitted|mailed|postmarked)\\s+(?:with|to)\\s+(?:the\\s+)?(?:irs|internal\\s+revenue\\s+service)|\\b(?:filing|filed|submission|mailing|postmark(?:ed)?)\\s+date\\s*[:\\-]\\s*${COMMON_DATE_FRAGMENT}|\\bdate\\s+(?:filed|submitted|mailed|postmarked)\\s*[:\\-]\\s*${COMMON_DATE_FRAGMENT})`,
   'i',
 );
+
+const SECTION_83B_DATELESS_RECEIPT_RE =
+  /\b(?:certified\s+mail\s+receipt|return\s+receipt|stamped\s+postmark|irs\s+(?:filing\s+)?receipt|proof\s+of\s+(?:timely\s+)?filing)\b/i;
 
 const FILING_DATE_PATTERNS = [
   new RegExp(`(?:filed|submitted|mailed|postmarked|sent)[^.!?\\n]{0,90}?\\bon\\s+(${COMMON_DATE_FRAGMENT})`, 'gi'),
@@ -38,58 +49,162 @@ const FILING_DATE_PATTERNS = [
   new RegExp(`date\\s+(?:filed|submitted|mailed|postmarked)\\s*[:\\-]\\s*(${COMMON_DATE_FRAGMENT})`, 'gi'),
 ];
 
+const SENTENCE_GRANT_DATE_BEFORE_RE = new RegExp(
+  `(${COMMON_DATE_FRAGMENT})\\s+(?:equity\\s+|stock\\s+|restricted\\s+stock\\s+|rsa\\s+|option\\s+)?(?:grant|award|purchase)\\b`,
+  'gi',
+);
+const SENTENCE_GRANT_DATE_AFTER_RE = new RegExp(
+  `\\b(?:grant|award|purchase)\\s+(?:dated|of|on|made\\s+on|from)\\s+(${COMMON_DATE_FRAGMENT})`,
+  'gi',
+);
+const SENTENCE_GRANT_YEAR_RE =
+  /\b(19\d{2}|20\d{2})\s+(?:equity\s+|stock\s+|restricted\s+stock\s+|rsa\s+|option\s+)?(?:grant|award)\b/gi;
+
+export interface Section83bFilingEvidence {
+  id: string;
+  sourceFactId: string;
+  sourceLabel: string;
+  filingDate: string;
+  referencedGrantDates: string[];
+  referencedGrantYears: string[];
+}
+
+function extractGrantReferences(text: string): { dates: string[]; years: string[] } {
+  const dates = new Set<string>(extractLabeledDates(text, GRANT_DATE_LABEL));
+  const years = new Set<string>();
+
+  for (const re of [SENTENCE_GRANT_DATE_BEFORE_RE, SENTENCE_GRANT_DATE_AFTER_RE]) {
+    re.lastIndex = 0;
+    let m: RegExpExecArray | null;
+    while ((m = re.exec(text)) !== null) {
+      const iso = m[1] ? parseDateToIso(m[1]) : null;
+      if (iso) dates.add(iso);
+    }
+  }
+
+  SENTENCE_GRANT_YEAR_RE.lastIndex = 0;
+  let ym: RegExpExecArray | null;
+  while ((ym = SENTENCE_GRANT_YEAR_RE.exec(text)) !== null) {
+    if (ym[1]) years.add(ym[1]);
+  }
+
+  return { dates: [...dates].sort(), years: [...years].sort() };
+}
+
+function filingMatchesGrant(filing: Section83bFilingEvidence, grantDate: string): boolean {
+  if (filing.referencedGrantDates.length > 0 && !filing.referencedGrantDates.includes(grantDate)) {
+    return false;
+  }
+  if (filing.referencedGrantYears.length > 0 && !filing.referencedGrantYears.includes(grantDate.slice(0, 4))) {
+    return false;
+  }
+  return true;
+}
+
 /**
  * Returns true ONLY when `text` contains affirmative past-tense proof of an IRS § 83(b) filing
- * (e.g. "filed on <date>", "certified mail receipt", "timely filed ... via certified mail on <date>").
- * Rejects modal/future/conditional/instructional language ("must be filed", "is valid only when filed",
- * "responsible for", "within 30 days") and negations ("not filed", "pending", "unfiled").
+ * sent/filed WITH THE IRS (e.g. "filed with the IRS on <date>", "IRS filing receipt").
+ * Rejects forms merely mailed to Purchaser/Employee/Company, modal/instructional language, and negations.
  */
 export function hasAffirmative83bFilingEvidence(text: string): boolean {
   const docMentions83b = /(?:\b83\(b\)(?!\w)|\bsection\s+83\(b\))/i.test(text);
+  const docHasIrsRecipient = SECTION_83B_IRS_RECIPIENT_RE.test(text);
   for (const sentence of splitSentences(text)) {
     const mentions83b = /(?:\b83\(b\)(?!\w)|\bsection\s+83\(b\)|\belection\b)/i.test(sentence);
     const isLabeledFilingLine =
       docMentions83b &&
+      docHasIrsRecipient &&
       /\b(?:(?:filing|filed|submission|mailing|postmark(?:ed)?)\s+date|date\s+(?:filed|submitted|mailed|postmarked))\s*[:\-]/i.test(
         sentence,
       );
     if (!mentions83b && !isLabeledFilingLine) continue;
     if (SECTION_83B_NEGATION_OR_UNCONFIRMED_RE.test(sentence)) continue;
     if (SECTION_83B_MODAL_OR_INSTRUCTIONAL_RE.test(sentence)) continue;
-    if (SECTION_83B_PAST_EVIDENCE_RE.test(sentence)) return true;
+    if (!isLabeledFilingLine && !SECTION_83B_IRS_RECIPIENT_RE.test(sentence)) continue;
+    if (SECTION_83B_PAST_EVIDENCE_RE.test(sentence) || isLabeledFilingLine) return true;
   }
   return false;
 }
 
 /**
- * Extracts canonical `YYYY-MM-DD` IRS § 83(b) filing dates from affirmative, non-negated,
- * non-instructional sentences (or labeled filing-date lines in an 83(b) receipt document).
+ * Extracts structured IRS § 83(b) filing evidence entries, each carrying its canonical filing date
+ * and any grant date/year explicitly named in the sentence (or parent receipt file).
  */
-export function extractAffirmative83bFilingDates(text: string): string[] {
-  const dates = new Set<string>();
+export function extractAffirmative83bFilings(
+  text: string,
+  sourceFactId = 'inline',
+  sourceLabel = 'inline',
+  inheritDocGrantRefs = false,
+): Section83bFilingEvidence[] {
+  const entries: Section83bFilingEvidence[] = [];
   const docMentions83b = /(?:\b83\(b\)(?!\w)|\bsection\s+83\(b\))/i.test(text);
+  const docHasIrsRecipient = SECTION_83B_IRS_RECIPIENT_RE.test(text);
+  const docRefs = inheritDocGrantRefs ? extractGrantReferences(text) : { dates: [], years: [] };
+  let idx = 0;
+
   for (const sentence of splitSentences(text)) {
     const mentions83b = /(?:\b83\(b\)(?!\w)|\bsection\s+83\(b\)|\belection\b)/i.test(sentence);
     const isLabeledFilingLine =
       docMentions83b &&
+      docHasIrsRecipient &&
       /\b(?:(?:filing|filed|submission|mailing|postmark(?:ed)?)\s+date|date\s+(?:filed|submitted|mailed|postmarked))\s*[:\-]/i.test(
         sentence,
       );
     if (!mentions83b && !isLabeledFilingLine) continue;
     if (SECTION_83B_NEGATION_OR_UNCONFIRMED_RE.test(sentence)) continue;
     if (SECTION_83B_MODAL_OR_INSTRUCTIONAL_RE.test(sentence)) continue;
+    if (!isLabeledFilingLine && !SECTION_83B_IRS_RECIPIENT_RE.test(sentence)) continue;
     if (!SECTION_83B_PAST_EVIDENCE_RE.test(sentence) && !isLabeledFilingLine) continue;
 
+    const sentenceRefs = extractGrantReferences(sentence);
+    const referencedGrantDates =
+      sentenceRefs.dates.length > 0 ? sentenceRefs.dates : docRefs.dates;
+    const referencedGrantYears =
+      sentenceRefs.years.length > 0 ? sentenceRefs.years : docRefs.years;
+
+    const sentenceDates = new Set<string>();
     for (const pattern of FILING_DATE_PATTERNS) {
       pattern.lastIndex = 0;
       let m: RegExpExecArray | null;
       while ((m = pattern.exec(sentence)) !== null) {
         const iso = m[1] ? parseDateToIso(m[1]) : null;
-        if (iso) dates.add(iso);
+        if (iso) sentenceDates.add(iso);
       }
     }
+
+    for (const filingDate of [...sentenceDates].sort()) {
+      idx += 1;
+      entries.push({
+        id: `${sourceFactId}:83b:${idx}:${filingDate}`,
+        sourceFactId,
+        sourceLabel,
+        filingDate,
+        referencedGrantDates,
+        referencedGrantYears,
+      });
+    }
   }
-  return [...dates].sort();
+  return entries;
+}
+
+/**
+ * Extracts canonical `YYYY-MM-DD` IRS § 83(b) filing dates from affirmative, non-negated,
+ * non-instructional IRS filing sentences.
+ */
+export function extractAffirmative83bFilingDates(text: string): string[] {
+  return [...new Set(extractAffirmative83bFilings(text).map(e => e.filingDate))].sort();
+}
+
+function hasDateless83bReceiptMention(text: string): boolean {
+  const docMentions83b = /(?:\b83\(b\)(?!\w)|\bsection\s+83\(b\))/i.test(text);
+  for (const sentence of splitSentences(text)) {
+    const mentions83b = /(?:\b83\(b\)(?!\w)|\bsection\s+83\(b\)|\belection\b)/i.test(sentence);
+    if (!mentions83b && !docMentions83b) continue;
+    if (SECTION_83B_NEGATION_OR_UNCONFIRMED_RE.test(sentence)) continue;
+    if (SECTION_83B_MODAL_OR_INSTRUCTIONAL_RE.test(sentence)) continue;
+    if (SECTION_83B_DATELESS_RECEIPT_RE.test(sentence)) return true;
+  }
+  return false;
 }
 
 function hasExplicit83bNegation(text: string): boolean {
@@ -392,10 +507,10 @@ export const PERSONAL_AUDIT_LAWPACK: LawPack = {
           );
           if (endDates.length === 0) continue;
           const notice = extractNoticeWindow(f.content, 60);
-          const noticeDays = notice.days;
           for (const endDate of endDates) {
-            const deadline = addDaysIso(endDate, -noticeDays);
-            if (!deadline) continue;
+            const computed = computeNoticeDeadlineIso(endDate, notice);
+            if (!computed) continue;
+            const { deadline, effectiveDays: noticeDays } = computed;
             const id = `clk:${matterId}:pers-lease-opt-out:${deadline}`;
             if (seen.has(id)) continue;
             seen.add(id);
@@ -587,29 +702,54 @@ export const PERSONAL_AUDIT_LAWPACK: LawPack = {
           corpus,
         );
 
-        // Evaluate IRC § 83(b) filing evidence PER GRANT / PER FACT with strict statutory date-window validation:
-        // Require a parsed filing date satisfying `grantDate <= filingDate <= grantDate + 30`.
-        // Late filing (> grantDate + 30) = FAIL (critical). Missing grant date or missing filing date = NEVER pass.
+        // Evaluate IRC § 83(b) filing evidence PER GRANT with strict statutory date-window validation:
+        // - Require explicit IRS recipient evidence (`filed/mailed/submitted with/to the IRS`).
+        // - Require a parsed filing date satisfying `grantDate <= filingDate <= grantDate + 30`.
+        // - Reject filings whose sentence/receipt names a DIFFERENT grant date or year.
+        // - Enforce 1:1 matching: one filing clears AT MOST one grant; an unlinked receipt that
+        //   could match >1 grant warns instead of clearing either.
         const equity83bFacts = scopedFacts.filter(f =>
           /(?:\b83\(b\)(?!\w)|\brestricted\s+stock\b|\bearly[\s-]exercise\b|\brsa\b)/i.test(f.content),
         );
-        const receiptFacts = scopedFacts
-          .filter(f => hasAffirmative83bFilingEvidence(f.content))
-          .map(f => ({
-            factId: f.id,
-            content: f.content,
-            referencedGrantDates: extractLabeledDates(f.content, GRANT_DATE_LABEL),
-            filingDates: extractAffirmative83bFilingDates(f.content),
-          }));
+
+        const isStandaloneReceiptFact = (content: string): boolean => {
+          const hasReceiptEvidence =
+            hasAffirmative83bFilingEvidence(content) || hasDateless83bReceiptMention(content);
+          if (!hasReceiptEvidence) return false;
+          const isGrantAgreement =
+            /\b(?:restricted\s+stock\s+(?:purchase\s+)?agreement|stock\s+purchase\s+agreement|stock\s+option\s+agreement|offer\s+letter|employment\s+agreement|equity\s+grant\s+agreement|vesting\s+schedule|vesting\s+commencement|cliff\s+date|early[\s-]exercise\s+agreement)\b/i.test(
+              content,
+            );
+          if (isGrantAgreement) return false;
+          const mentionsReceiptHeader =
+            /\b(?:filing\s+receipt|irs\s+(?:filing\s+)?receipt|certified\s+mail\s+receipt|return\s+receipt)\b/i.test(
+              content,
+            );
+          if (mentionsReceiptHeader) return true;
+          return !/\b(?:restricted\s+stock|early[\s-]exercise|equity\s+grant|stock\s+purchase)\b/i.test(content);
+        };
+
+        const receiptEntries: Section83bFilingEvidence[] = [];
+        const datelessReceiptFacts: Array<{ factId: string; label: string; referencedGrantDates: string[] }> = [];
+
+        for (const f of scopedFacts) {
+          if (!isStandaloneReceiptFact(f.content)) continue;
+          const label = factFileLabel(f);
+          const filings = extractAffirmative83bFilings(f.content, f.id, label, true);
+          if (filings.length > 0) {
+            receiptEntries.push(...filings);
+          } else if (hasDateless83bReceiptMention(f.content) || hasAffirmative83bFilingEvidence(f.content)) {
+            datelessReceiptFacts.push({
+              factId: f.id,
+              label,
+              referencedGrantDates: extractGrantReferences(f.content).dates,
+            });
+          }
+        }
 
         const grantUnits: EquityGrantUnit[] = [];
         for (const f of equity83bFacts) {
-          // Skip standalone receipt files that have no grant terms of their own when computing required grants
-          const isStandaloneReceipt =
-            !/\b(?:restricted\s+stock|early[\s-]exercise|grant\s+date|purchase\s+date|equity\s+grant|stock\s+purchase)\b/i.test(
-              f.content,
-            ) && hasAffirmative83bFilingEvidence(f.content);
-          if (isStandaloneReceipt) continue;
+          if (isStandaloneReceiptFact(f.content)) continue;
           grantUnits.push(...splitEquityGrantUnits(f.id, factFileLabel(f), f.content));
         }
 
@@ -619,6 +759,18 @@ export const PERSONAL_AUDIT_LAWPACK: LawPack = {
         const unconfirmed83bGrants: string[] = [];
         const timely83bGrants: Array<{ label: string; grantDate: string; filingDate: string; daysElapsed: number }> = [];
 
+        interface PendingGrantUnit {
+          unit: EquityGrantUnit;
+          grantDate: string;
+          windowEnd: string;
+          inDocFilings: Section83bFilingEvidence[];
+          inDocMatchedFilings: Section83bFilingEvidence[];
+        }
+
+        const pendingUnits: PendingGrantUnit[] = [];
+        const consumedReceiptIds = new Set<string>();
+
+        // Pass 1: In-document IRS filings and explicitly grant-linked standalone receipt filings (1:1)
         for (const unit of grantUnits) {
           if (!unit.grantDate) {
             if (hasExplicit83bNegation(unit.text)) {
@@ -637,67 +789,146 @@ export const PERSONAL_AUDIT_LAWPACK: LawPack = {
             continue;
           }
 
-          const inDocFilingDates = extractAffirmative83bFilingDates(unit.text);
-          const matchingReceiptDates: string[] = [];
-          const explicitlyLinkedReceiptDates: string[] = [];
-          let hasDatelessReceiptForGrant = false;
+          const inDocFilings = extractAffirmative83bFilings(unit.text, unit.factId, unit.label, false);
+          const inDocMatchedFilings = inDocFilings.filter(f => filingMatchesGrant(f, unit.grantDate!));
 
-          for (const rf of receiptFacts) {
-            if (rf.factId === unit.factId) continue;
-            const explicitlyMatchesGrant = rf.referencedGrantDates.includes(unit.grantDate);
-            const belongsToDifferentGrant =
-              rf.referencedGrantDates.length > 0 && !explicitlyMatchesGrant;
-            if (belongsToDifferentGrant) continue;
-
-            if (rf.filingDates.length === 0) {
-              if (explicitlyMatchesGrant) hasDatelessReceiptForGrant = true;
-              continue;
-            }
-            for (const fd of rf.filingDates) {
-              matchingReceiptDates.push(fd);
-              if (explicitlyMatchesGrant) explicitlyLinkedReceiptDates.push(fd);
-            }
-          }
-
-          const allCandidateDates = [...new Set([...inDocFilingDates, ...matchingReceiptDates])].sort();
-          const timelyDate = allCandidateDates.find(fd => fd >= unit.grantDate! && fd <= windowEnd);
-          if (timelyDate) {
+          // 1a. Timely in-document IRS filing
+          const timelyInDoc = inDocMatchedFilings.find(
+            f => f.filingDate >= unit.grantDate! && f.filingDate <= windowEnd,
+          );
+          if (timelyInDoc) {
             timely83bGrants.push({
               label: unit.label,
               grantDate: unit.grantDate,
-              filingDate: timelyDate,
-              daysElapsed: daysBetweenIso(unit.grantDate, timelyDate) ?? 0,
+              filingDate: timelyInDoc.filingDate,
+              daysElapsed: daysBetweenIso(unit.grantDate, timelyInDoc.filingDate) ?? 0,
             });
             continue;
           }
 
-          // Check for LATE filings (date strictly after grantDate + 30) in this unit or an explicitly linked receipt
-          const lateCandidateDates = [...new Set([...inDocFilingDates, ...explicitlyLinkedReceiptDates])]
-            .filter(fd => fd > windowEnd)
-            .sort();
-          if (lateCandidateDates.length > 0) {
-            const lateDate = lateCandidateDates[0]!;
-            const elapsed = daysBetweenIso(unit.grantDate, lateDate);
+          // 1b. Timely explicitly-linked standalone receipt (names this grantDate; consumed 1:1)
+          const timelyExplicitReceipt = receiptEntries.find(
+            r =>
+              !consumedReceiptIds.has(r.id) &&
+              r.sourceFactId !== unit.factId &&
+              r.referencedGrantDates.includes(unit.grantDate!) &&
+              r.filingDate >= unit.grantDate! &&
+              r.filingDate <= windowEnd,
+          );
+          if (timelyExplicitReceipt) {
+            consumedReceiptIds.add(timelyExplicitReceipt.id);
+            timely83bGrants.push({
+              label: unit.label,
+              grantDate: unit.grantDate,
+              filingDate: timelyExplicitReceipt.filingDate,
+              daysElapsed: daysBetweenIso(unit.grantDate, timelyExplicitReceipt.filingDate) ?? 0,
+            });
+            continue;
+          }
+
+          // 1c. Late in-document or explicitly-linked receipt filing (> grantDate + 30)
+          const lateInDoc = inDocMatchedFilings.find(f => f.filingDate > windowEnd);
+          const lateExplicitReceipt = receiptEntries.find(
+            r =>
+              !consumedReceiptIds.has(r.id) &&
+              r.sourceFactId !== unit.factId &&
+              r.referencedGrantDates.includes(unit.grantDate!) &&
+              r.filingDate > windowEnd,
+          );
+          const lateFiling = lateInDoc ?? lateExplicitReceipt;
+          if (lateFiling) {
+            if (lateExplicitReceipt) consumedReceiptIds.add(lateExplicitReceipt.id);
+            const elapsed = daysBetweenIso(unit.grantDate, lateFiling.filingDate);
             late83bGrants.push(
-              `${unit.label} (filed ${lateDate}${elapsed !== null ? `, ${elapsed} days after grant ${unit.grantDate}` : ''}; missed fatal 30-day deadline ${windowEnd})`,
+              `${unit.label} (filed ${lateFiling.filingDate}${elapsed !== null ? `, ${elapsed} days after grant ${unit.grantDate}` : ''}; missed fatal 30-day deadline ${windowEnd})`,
+            );
+            continue;
+          }
+
+          pendingUnits.push({
+            unit,
+            grantDate: unit.grantDate,
+            windowEnd,
+            inDocFilings,
+            inDocMatchedFilings,
+          });
+        }
+
+        // Pass 2: Unlinked standalone receipts (name NO grant date or year).
+        // One receipt can clear AT MOST ONE grant; if >1 pending grant's window contains the receipt date,
+        // WARN on all matching grants rather than letting one receipt silently clear multiple grants.
+        const resolvedInPass2 = new Set<PendingGrantUnit>();
+        const unlinkedReceipts = receiptEntries.filter(
+          r =>
+            !consumedReceiptIds.has(r.id) &&
+            r.referencedGrantDates.length === 0 &&
+            r.referencedGrantYears.length === 0,
+        );
+
+        for (const r of unlinkedReceipts) {
+          const matching = pendingUnits.filter(
+            p =>
+              !resolvedInPass2.has(p) &&
+              r.sourceFactId !== p.unit.factId &&
+              r.filingDate >= p.grantDate &&
+              r.filingDate <= p.windowEnd,
+          );
+          if (matching.length === 0) continue;
+
+          consumedReceiptIds.add(r.id);
+          if (matching.length === 1) {
+            const p = matching[0]!;
+            resolvedInPass2.add(p);
+            timely83bGrants.push({
+              label: p.unit.label,
+              grantDate: p.grantDate,
+              filingDate: r.filingDate,
+              daysElapsed: daysBetweenIso(p.grantDate, r.filingDate) ?? 0,
+            });
+          } else {
+            for (const p of matching) {
+              resolvedInPass2.add(p);
+              unconfirmed83bGrants.push(
+                `${p.unit.label} (unlinked IRS receipt ${r.sourceLabel} dated ${r.filingDate} names no grant and matches ${matching.length} grants; one filing clears only one grant — confirm which grant was filed)`,
+              );
+            }
+          }
+        }
+
+        // Pass 3: Classify remaining unresolved grant units
+        for (const p of pendingUnits) {
+          if (resolvedInPass2.has(p)) continue;
+          const { unit, grantDate, windowEnd, inDocFilings, inDocMatchedFilings } = p;
+
+          // Filings in-doc that explicitly named a different grant date/year cannot clear this grant
+          const rejectedOtherGrantFilings = inDocFilings.filter(f => !filingMatchesGrant(f, grantDate));
+          if (rejectedOtherGrantFilings.length > 0 && inDocMatchedFilings.length === 0) {
+            unfiled83bGrants.push(
+              `${unit.label} (IRS filing on ${rejectedOtherGrantFilings.map(f => f.filingDate).join(', ')} references a different grant; no timely IRS election confirmed for ${grantDate})`,
             );
             continue;
           }
 
           // Only filing dates strictly BEFORE this grantDate belong to an earlier grant, not this grant
           const hasOnlyEarlierGrantDates =
-            inDocFilingDates.length > 0 && inDocFilingDates.every(fd => fd < unit.grantDate!);
+            inDocMatchedFilings.length > 0 && inDocMatchedFilings.every(f => f.filingDate < grantDate);
           if (hasOnlyEarlierGrantDates) {
             unfiled83bGrants.push(
-              `${unit.label} (only earlier filing date ${inDocFilingDates.join(', ')} found before grant date ${unit.grantDate}; no timely election for this grant)`,
+              `${unit.label} (only earlier filing date ${inDocMatchedFilings.map(f => f.filingDate).join(', ')} found before grant date ${grantDate}; no timely election for this grant)`,
             );
             continue;
           }
 
-          // Past-tense filing claim or receipt without ANY parseable filing date -> warn/unconfirmed (NEVER pass)
-          if (hasAffirmative83bFilingEvidence(unit.text) || hasDatelessReceiptForGrant) {
+          // Dateless IRS filing claim or dateless certified mail receipt explicitly for this grant -> warn (NEVER pass)
+          const hasDatelessReceiptForGrant = datelessReceiptFacts.some(
+            rf => rf.factId !== unit.factId && rf.referencedGrantDates.includes(grantDate),
+          );
+          if (
+            (hasAffirmative83bFilingEvidence(unit.text) && inDocFilings.length === 0) ||
+            hasDatelessReceiptForGrant
+          ) {
             unconfirmed83bGrants.push(
-              `${unit.label} (filing mentioned without a parseable filing date to confirm within ${unit.grantDate}..${windowEnd})`,
+              `${unit.label} (filing or receipt mentioned without a parseable IRS filing date to confirm within ${grantDate}..${windowEnd})`,
             );
             continue;
           }
@@ -790,8 +1021,14 @@ export const PERSONAL_AUDIT_LAWPACK: LawPack = {
           passed: true,
           status: 'pass',
           severity: 'info',
-          title: 'Employment, Equity & § 83(b) Window Verified',
-          summary: `Employment and equity records verified${timelyDetail} with ${empClockIds.length} tracked tax/vesting clock(s) under PERS-EMP-02.`,
+          title:
+            timely83bGrants.length > 0
+              ? 'Filing date found within window - confirm'
+              : 'Employment & Equity Records Reviewed - Confirm Originals',
+          summary:
+            timely83bGrants.length > 0
+              ? `IRS § 83(b) filing date found within 30-day window${timelyDetail} — confirm original signed election and USPS certified mail postmark receipt (${empClockIds.length} tracked tax/vesting clock(s) under PERS-EMP-02).`
+              : `Employment and equity records reviewed with ${empClockIds.length} tracked tax/vesting clock(s) under PERS-EMP-02 — confirm signed originals.`,
           factIds,
           normIds,
           clockIds: empClockIds,

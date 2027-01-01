@@ -7,6 +7,7 @@ import {
   DEFAULT_RECORD_NEGATION_RE,
   addDaysIso,
   assessDocumentEvidence,
+  computeNoticeDeadlineIso,
   daysBetweenIso,
   detectPartialCoverage,
   extractLabeledDates,
@@ -200,11 +201,11 @@ export const COMPANY_AUDIT_LAWPACK: LawPack = {
           );
           if (dates.length === 0) continue;
           const notice = extractNoticeWindow(f.content, 30);
-          const noticeDays = notice.days;
           const slug = safeSlug(factFileLabel(f), 20);
           for (const exp of dates) {
-            const deadline = addDaysIso(exp, -noticeDays);
-            if (!deadline) continue;
+            const computed = computeNoticeDeadlineIso(exp, notice);
+            if (!computed) continue;
+            const { deadline, effectiveDays: noticeDays } = computed;
             const id = `clk:${matterId}:co-renewal:${slug}:${deadline}`;
             if (seen.has(id)) continue;
             seen.add(id);
@@ -427,17 +428,19 @@ export const COMPANY_AUDIT_LAWPACK: LawPack = {
           };
         }
 
+        // Prose-only evidence in audit.company is capped at WARN ("found, confirm") so keyword
+        // scanning on free text never renders a green PASS without counsel confirmation.
         return {
-          passed: true,
-          status: 'pass',
-          severity: 'info',
-          title: 'Corporate Governance Records Evidenced',
+          passed: false,
+          status: 'warn',
+          severity: 'low',
+          title: 'Corporate Governance Records Found — Confirm Originals',
           summary:
-            'Charter, bylaws, board consents, capitalization records, and filing standing evidenced in data-room records under CORP-GOV-01 (confirm executed originals at L2 review).',
+            'Charter, bylaws, board consents, capitalization records, and filing standing found in prose under CORP-GOV-01 — confirm executed originals at L2 review.',
           factIds,
           normIds,
           clockIds: filingClockIds,
-          evidence: { hasCharter, hasBylaws, hasBoardConsent, hasCapTable },
+          evidence: { hasCharter, hasBylaws, hasBoardConsent, hasCapTable, proseConfirmOnly: true },
         };
       },
     },
@@ -507,7 +510,7 @@ export const COMPANY_AUDIT_LAWPACK: LawPack = {
         const hasPiiaEvidence = executedPiiaCount > 0 && !hasPartialCoverage;
         const hasWeakFutureAssignmentOnly = !hasPresentTenseAssignment && hasWeakFutureAssignment;
         const hasMissingSignatory =
-          /\b(?:missing\s+(?:piia|ip\s+assignment|signature)|no\s+(?:signed\s+|executed\s+)?(?:piia|ip\s+assignment)|(?:piia|ip\s+assignment)\s*(?:[:\-]|\s+(?:is|are))?\s*(?:missing|unsigned|unexecuted|pending|not\s+(?:signed|executed))|(?:has|have)\s+not\s+(?:yet\s+)?(?:signed|executed)\s+(?:a\s+|an\s+|the\s+|his\s+|her\s+|their\s+)?(?:piia|ciiaa|ip\s+assignment|inventions?\s+assignment)|unsigned\s+(?:contractor|employee|founder)\s+(?:piia|ip\s+assignment)|nobody\s+(?:has\s+)?(?:executed|signed)|no\s+one\s+(?:has\s+)?(?:executed|signed))\b/i.test(
+          /\b(?:missing\s+(?:piia|ip\s+assignment|signature)|no\s+(?:signed\s+|executed\s+)?(?:piia|ip\s+assignment)|(?:piia|ip\s+assignment)\s*(?:[:\-]|\s+(?:is|are))?\s*(?:missing|unsigned|unexecuted|pending|not\s+(?:signed|executed))|(?:has|have)\s+not\s+(?:yet\s+)?(?:signed|executed)\s+(?:a\s+|an\s+|the\s+|his\s+|her\s+|their\s+)?(?:piia|ciiaa|ip\s+assignment|inventions?\s+assignment)|(?:has|have)\s+yet\s+to\s+(?:sign|execute)\s+(?:a\s+|an\s+|the\s+|his\s+|her\s+|their\s+)?(?:piia|ciiaa|ip\s+assignment|inventions?\s+assignment)|(?:refus(?:ed|es|ing)|declin(?:ed|es|ing))\s+to\s+(?:sign|execute)\s+(?:a\s+|an\s+|the\s+|his\s+|her\s+|their\s+)?(?:piia|ciiaa|ip\s+assignment|inventions?\s+assignment)|except\s+(?:for\s+)?(?:(?:\d+|one|two|three|four|five|six|seven|eight|nine|ten|a\s+few|several|certain|the)\s+)?(?:founders?|employees?|engineers?|contractors?|consultants?|developers?|staff|team\s+members?)|unsigned\s+(?:contractor|employee|founder)\s+(?:piia|ip\s+assignment)|nobody\s+(?:has\s+)?(?:executed|signed)|no\s+one\s+(?:has\s+)?(?:executed|signed))\b/i.test(
             corpus,
           );
         const hasPriorInventionConflict =
@@ -589,16 +592,18 @@ export const COMPANY_AUDIT_LAWPACK: LawPack = {
           };
         }
 
+        // Prose-only evidence in audit.company is capped at WARN ("found, confirm") so free-text
+        // coverage gaps or unlisted exceptions never display as a green PASS.
         return {
-          passed: true,
-          status: 'pass',
-          severity: 'info',
-          title: 'PIIA & IP Chain-of-Title Evidenced',
+          passed: false,
+          status: 'warn',
+          severity: 'low',
+          title: 'PIIA & IP Assignment Prose Found — Confirm Complete Roster',
           summary:
-            'PIIA/IP assignment records with present-tense assignment language and no missing-signatory flags evidenced under CORP-IP-02 (confirm executed originals at L2 review).',
+            'PIIA/IP assignment prose with present-tense language found under CORP-IP-02 — confirm executed originals cover 100% of founders, employees, and contractors at L2 review.',
           factIds,
           normIds,
-          evidence: { hasPiiaEvidence, executedPiiaCount, hasPresentTenseAssignment },
+          evidence: { hasPiiaEvidence, executedPiiaCount, hasPresentTenseAssignment, proseConfirmOnly: true },
         };
       },
     },
@@ -777,16 +782,22 @@ export const COMPANY_AUDIT_LAWPACK: LawPack = {
           };
         }
 
+        // Prose-only evidence in audit.company is capped at WARN ("found, confirm").
         return {
-          passed: true,
-          status: 'pass',
-          severity: 'info',
-          title: 'Commercial Contract Portfolio Clear',
-          summary: `Reviewed ${scopedFacts.length} commercial agreement(s) with bounded liability, ${renewalClockIds.length} renewal clock(s), and zero open red flags under CORP-COM-03.`,
+          passed: false,
+          status: 'warn',
+          severity: 'low',
+          title: 'Commercial Contract Terms Found — Confirm Portfolio',
+          summary: `Reviewed ${scopedFacts.length} commercial agreement(s) in prose with liability cap language and ${renewalClockIds.length} renewal clock(s) under CORP-COM-03 — confirm complete executed terms at L2 review.`,
           factIds: scopedFacts.map(f => f.id),
           normIds,
           clockIds: renewalClockIds,
-          evidence: { commercialContractCount: scopedFacts.length, renewalClockCount: renewalClockIds.length, bracketCount: 0 },
+          evidence: {
+            commercialContractCount: scopedFacts.length,
+            renewalClockCount: renewalClockIds.length,
+            bracketCount: 0,
+            proseConfirmOnly: true,
+          },
         };
       },
     },
@@ -946,16 +957,17 @@ export const COMPANY_AUDIT_LAWPACK: LawPack = {
           };
         }
 
+        // Prose-only evidence in audit.company is capped at WARN ("found, confirm").
         return {
-          passed: true,
-          status: 'pass',
-          severity: 'info',
-          title: 'Privacy & DPA Baseline Evidenced',
+          passed: false,
+          status: 'warn',
+          severity: 'low',
+          title: 'Privacy & DPA Terms Found — Confirm Executed Copies',
           summary:
-            'DPA, subprocessor schedule, <= 72-hour incident notification, and AI data governance evidenced in data-room records under CORP-PRIV-04 (confirm executed originals at L2 review).',
+            'DPA, subprocessor schedule, <= 72-hour incident notification, and AI data terms found in prose under CORP-PRIV-04 — confirm executed originals at L2 review.',
           factIds,
           normIds,
-          evidence: { hasDpa, hasSubprocessorPolicy, has72hBreachNotice },
+          evidence: { hasDpa, hasSubprocessorPolicy, has72hBreachNotice, proseConfirmOnly: true },
         };
       },
     },
@@ -969,7 +981,11 @@ export const COMPANY_AUDIT_LAWPACK: LawPack = {
       artifactKind: 'memo',
       actKind: 'company_audit_remediation_plan',
       generate({ runId, matterId, actor, norms, clocks, verifierResults }) {
-        const gaps = verifierResults.filter(v => v.output.status === 'fail' || v.output.status === 'warn');
+        const gaps = verifierResults.filter(
+          v =>
+            (v.output.status === 'fail' || v.output.status === 'warn') &&
+            v.output.evidence?.['proseConfirmOnly'] !== true,
+        );
         if (gaps.length === 0) return null;
 
         const normMap = new Map(norms.map(n => [n.id, n]));
@@ -1037,7 +1053,10 @@ export const COMPANY_AUDIT_LAWPACK: LawPack = {
       actKind: 'ip_chain_remediation_draft',
       generate({ runId, matterId, actor, verifierResults }) {
         const ipGap = verifierResults.find(
-          v => v.verifier.id === 'verify-co-piia-ip-chain' && (v.output.status === 'fail' || v.output.status === 'warn'),
+          v =>
+            v.verifier.id === 'verify-co-piia-ip-chain' &&
+            (v.output.status === 'fail' || v.output.status === 'warn') &&
+            v.output.evidence?.['proseConfirmOnly'] !== true,
         );
         if (!ipGap) return null;
 
@@ -1087,7 +1106,8 @@ export const COMPANY_AUDIT_LAWPACK: LawPack = {
         const govGap = verifierResults.find(
           v =>
             v.verifier.id === 'verify-co-governance-hygiene' &&
-            (v.output.status === 'fail' || v.output.status === 'warn'),
+            (v.output.status === 'fail' || v.output.status === 'warn') &&
+            v.output.evidence?.['proseConfirmOnly'] !== true,
         );
         if (!govGap) return null;
 

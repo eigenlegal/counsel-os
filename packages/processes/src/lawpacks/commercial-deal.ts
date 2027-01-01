@@ -25,6 +25,7 @@ import type { LawPack } from '../lawpack';
 import {
   addDaysIso,
   addYearsIso,
+  computeNoticeDeadlineIso,
   extractLabeledDates,
   extractNoticeWindow,
   factFileLabel,
@@ -171,9 +172,12 @@ function buildMatchSpec(location: string, paraText: string, absStart: number, ab
 const REDLINE_ANY_NEGATION_RE =
   /\b(?:not|no|none|neither|nor|nothing|never|without|cannot|can't|won't|don't|doesn't|prohibit(?:s|ed|ing)?|forbid(?:s|den|ding)?|bar(?:s|red|ring)?|disclaim(?:s|ed|ing)?|waiv(?:e|es|ed|ing)|excluding)\b/i;
 
-/** Strict known affirmative liability pattern eligible for automatic tracked-change text rewrite. */
-const REDLINE_STRICT_AFFIRMATIVE_LIABILITY_RE =
-  /\b(?:vendor|supplier|provider|company|customer|client|party|each\s+party|either\s+party|contractor|licensor|licensee)\s+(?:assumes?|accepts?|shall\s+have|will\s+have|has|bears?|is\s+subject\s+to)\s+(?:unlimited|uncapped)\s+liability\b/i;
+/** Strict known affirmative liability patterns scoped by obligated side. */
+const REDLINE_VENDOR_LIABILITY_RE =
+  /\b(?:vendor|supplier|provider|contractor|licensor)\s+(?:assumes?|accepts?|shall\s+have|will\s+have|has|bears?|is\s+subject\s+to)\s+(?:unlimited|uncapped)\s+liability\b/i;
+
+const REDLINE_CUSTOMER_LIABILITY_RE =
+  /\b(?:customer|client|licensee|buyer|subscriber)\s+(?:assumes?|accepts?|shall\s+have|will\s+have|has|bears?|is\s+subject\s+to)\s+(?:unlimited|uncapped)\s+liability\b/i;
 
 const REDLINE_LIABILITY_CARVEOUT_RE =
   /\b(?:caps?\s+do\s+not\s+apply|does\s+not\s+apply|excluded\s+from\s+(?:the\s+)?(?:liability\s+)?cap|except|carve-?out|indemnif|gross\s+negligence|willful\s+misconduct|fraud|breach\s+of\s+confidentiality|data\s+breach|ip\s+infringement|supercap)\b/i;
@@ -190,22 +194,42 @@ const REDLINE_NON_OPT_OUT_NOTICE_RE =
 const REDLINE_PROHIBITIVE_NOTICE_NEGATION_RE =
   /\b(?:may\s+not|shall\s+not|will\s+not|cannot|can't|without|never|neither|nothing)\b/i;
 
+const REDLINE_VENDOR_GIVES_NOTICE_RE =
+  /\b(?:vendor|supplier|provider|contractor|licensor)\s+(?:shall|must|will|may)\s+(?:give|provide|deliver|send)\b/i;
+
+const REDLINE_CUSTOMER_GIVES_NOTICE_RE =
+  /\b(?:customer|client|licensee|buyer|subscriber)\s+(?:shall|must|will|may)\s+(?:give|provide|deliver|send)\b/i;
+
+const REDLINE_MUTUAL_NOTICE_RE =
+  /\b(?:either\s+party|each\s+party|a\s+party)\s+(?:shall|must|will|may)?\s*(?:give|gives|provide|provides|deliver|delivers|send|sends|notify|notifies)\b/i;
+
 const REDLINE_LONG_NOTICE_FORWARD_RE =
-  /\b((?:sixty|ninety|one\s+hundred\s+(?:and\s+)?twenty|one\s+hundred\s+(?:and\s+)?eighty)\s*(?:\(\s*\d{2,3}\s*\)\s*)?(?:calendar\s+|business\s+)?days?|(?:6\d|7\d|8\d|9\d|1\d\d)\s*(?:\(\s*\d{2,3}\s*\)\s*)?(?:calendar\s+|business\s+)?days?)(?=(?:'|’|\s)?\s+(?:prior\s+|advance\s+)?(?:written\s+)?(?:notice|opt-?out|non-?renewal|before\s+(?:the\s+)?(?:expiration|expiry|renewal)|prior\s+to\s+(?:the\s+)?(?:expiration|expiry|renewal)))/gi;
+  /\b((?:sixty|ninety|one\s+hundred\s+(?:and\s+)?(?:twenty|fifty|eighty))\s*(?:\(\s*\d{2,3}\s*\)\s*)?[\s-]+(?:calendar[\s-]+|business[\s-]+)?days?|(?:6\d|7\d|8\d|9\d|1\d\d)\s*(?:\(\s*\d{2,3}\s*\)\s*)?[\s-]+(?:calendar[\s-]+|business[\s-]+)?days?|(?:two|three|four|five|six|nine|twelve|[2-9]|1[0-2])\s*(?:\(\s*\d{1,2}\s*\)\s*)?[\s-]+(?:calendar[\s-]+)?months?)(?=(?:'|’|\s)?\s+(?:prior\s+|advance\s+)?(?:written\s+)?(?:notice|opt-?out|non-?renewal|in\s+advance|before\s+(?:the\s+)?(?:expiration|expiry|renewal)|prior\s+to\s+(?:the\s+)?(?:expiration|expiry|renewal)))/gi;
 
 const REDLINE_LONG_NOTICE_REVERSE_RE =
-  /(?:non-?renewal\s+notice|opt-?out\s+notice|notice\s+of\s+non-?renewal)\s+(?:of\s+|at\s+least\s+)?((?:sixty|ninety|one\s+hundred\s+(?:and\s+)?twenty|one\s+hundred\s+(?:and\s+)?eighty)\s*(?:\(\s*\d{2,3}\s*\)\s*)?(?:calendar\s+|business\s+)?days?|(?:6\d|7\d|8\d|9\d|1\d\d)\s*(?:\(\s*\d{2,3}\s*\)\s*)?(?:calendar\s+|business\s+)?days?)/gi;
+  /(?:non-?renewal\s+notice|opt-?out\s+notice|notice\s+of\s+non-?renewal)\s+(?:of\s+|at\s+least\s+)?((?:sixty|ninety|one\s+hundred\s+(?:and\s+)?(?:twenty|fifty|eighty))\s*(?:\(\s*\d{2,3}\s*\)\s*)?[\s-]+(?:calendar[\s-]+|business[\s-]+)?days?|(?:6\d|7\d|8\d|9\d|1\d\d)\s*(?:\(\s*\d{2,3}\s*\)\s*)?[\s-]+(?:calendar[\s-]+|business[\s-]+)?days?|(?:two|three|four|five|six|nine|twelve|[2-9]|1[0-2])\s*(?:\(\s*\d{1,2}\s*\)\s*)?[\s-]+(?:calendar[\s-]+)?months?)/gi;
 
-/** Strict known affirmative residual-knowledge grant eligible for tracked text replacement. */
-const REDLINE_STRICT_AFFIRMATIVE_RESIDUAL_RE =
-  /\b(?:counterparty|vendor|recipient|receiving\s+party|provider|supplier|party|parties)\s+(?:retains?|shall\s+retain|may\s+retain)\s+(?:residual\s+knowledge|unaided\s+memory)\b/i;
+/** Strict known affirmative residual-knowledge grants scoped by retaining party. */
+const REDLINE_VENDOR_RETAINS_RESIDUAL_RE =
+  /\b(?:counterparty|vendor|supplier|provider|recipient|receiving\s+party)\s+(?:retains?|shall\s+retain|may\s+retain)\s+(?:residual\s+knowledge|unaided\s+memory)\b/i;
+
+const REDLINE_CUSTOMER_RETAINS_RESIDUAL_RE =
+  /\b(?:customer|client|licensee|buyer|subscriber)\s+(?:retains?|shall\s+retain|may\s+retain)\s+(?:residual\s+knowledge|unaided\s+memory)\b/i;
+
+type RepresentedSide = 'vendor' | 'customer';
+
+function parseRepresentedSide(inputs?: Record<string, unknown>): RepresentedSide | null {
+  const raw = typeof inputs?.['representedSide'] === 'string' ? inputs['representedSide'].trim().toLowerCase() : '';
+  if (raw === 'vendor' || raw === 'customer') return raw;
+  return null;
+}
 
 export function buildDeterministicRedlineOps(
   pkg: ReturnType<typeof openDocx>,
   actorName: string,
   inputs?: Record<string, unknown>,
 ): RedlineItem[] {
-  // 1. Honor explicit caller-provided redline ops if supplied.
+  // 1. Honor explicit caller-provided redline ops verbatim if supplied.
   const rawOps = inputs?.['redlineOps'];
   if (Array.isArray(rawOps) && rawOps.length > 0) {
     const validated: RedlineItem[] = [];
@@ -229,7 +253,12 @@ export function buildDeterministicRedlineOps(
     if (validated.length > 0) return validated;
   }
 
-  // 2. Synthesize surgical, sentence-scoped, disambiguated OOXML tracked changes (or comment-only flags when unclear).
+  // 2. Auto-generated redlines: STRICTLY comment-only (`current === proposed`, 0 text edits)
+  // unless `inputs.representedSide` ('vendor' | 'customer') is explicitly known AND the clause
+  // unambiguously exposes the represented side. This prevents removing protections that favor
+  // the user's side (e.g. capping Vendor liability or shortening Vendor non-renewal notice when
+  // representing Customer).
+  const representedSide = parseRepresentedSide(inputs);
   const model = modelOf(pkg);
   const ops: RedlineItem[] = [];
   const seenKeys = new Set<string>();
@@ -267,14 +296,14 @@ export function buildDeterministicRedlineOps(
     for (const span of sentenceSpansInParagraph(paraText)) {
       const sentence = span.text;
 
-      // 2a. Unlimited / uncapped liability — NEVER edit negated protective clauses; comment-only unless exact affirmative match
+      // 2a. Unlimited / uncapped liability — NEVER edit negated protective clauses;
+      // comment-only unless representedSide is known and matches the exposed party.
       const uncapRe = /\b(?:unlimited\s+liability|uncapped\s+liability)\b/gi;
       let uncapMatch: RegExpExecArray | null;
       while ((uncapMatch = uncapRe.exec(sentence)) !== null) {
         const absStart = span.start + uncapMatch.index;
         const absEnd = absStart + uncapMatch[0].length;
         if (REDLINE_LIABILITY_CARVEOUT_RE.test(sentence)) {
-          // Carved-out liability clause: attach margin comment only (zero text mutation)
           addOp(
             para.location,
             paraText,
@@ -289,7 +318,15 @@ export function buildDeterministicRedlineOps(
         // Any negation in the clause (not/no/neither/nothing/never/without/etc.) = protective clause; NEVER edit
         if (REDLINE_ANY_NEGATION_RE.test(sentence)) continue;
 
-        if (REDLINE_STRICT_AFFIRMATIVE_LIABILITY_RE.test(sentence)) {
+        const safeToCap =
+          (representedSide === 'vendor' &&
+            REDLINE_VENDOR_LIABILITY_RE.test(sentence) &&
+            !REDLINE_CUSTOMER_LIABILITY_RE.test(sentence)) ||
+          (representedSide === 'customer' &&
+            REDLINE_CUSTOMER_LIABILITY_RE.test(sentence) &&
+            !REDLINE_VENDOR_LIABILITY_RE.test(sentence));
+
+        if (safeToCap) {
           addOp(
             para.location,
             paraText,
@@ -297,10 +334,9 @@ export function buildDeterministicRedlineOps(
             absEnd,
             uncapMatch[0],
             'liability capped at twelve (12) months of fees paid or payable',
-            'DEAL-COM-01: Replace uncapped general liability with standard 12-month fee cap.',
+            `DEAL-COM-01 (${representedSide} side): Replace uncapped general liability with standard 12-month fee cap.`,
           );
         } else {
-          // Unrecognized phrasing: comment-only (zero text mutation)
           addOp(
             para.location,
             paraText,
@@ -308,17 +344,27 @@ export function buildDeterministicRedlineOps(
             absEnd,
             uncapMatch[0],
             uncapMatch[0],
-            'DEAL-COM-01: Review uncapped/unlimited liability phrasing — clause context is ambiguous; manual counsel redline required.',
+            representedSide
+              ? `DEAL-COM-01: Uncapped liability clause does not clearly bind ${representedSide} alone — review before editing.`
+              : 'DEAL-COM-01: Uncapped/unlimited liability flagged (represented side unknown) — review and redline manually.',
           );
         }
       }
 
-      // 2b. Auto-renewal long opt-out window — strictly bound to non-renewal/opt-out sentences with no fee/payment/cure/prohibitive negation
+      // 2b. Auto-renewal long opt-out window — strictly bound to non-renewal/opt-out sentences with no
+      // fee/payment/cure/prohibitive negation; comment-only unless representedSide is known and gives notice.
       if (
         REDLINE_OPT_OUT_RENEWAL_RE.test(sentence) &&
         !REDLINE_NON_OPT_OUT_NOTICE_RE.test(sentence) &&
         !REDLINE_PROHIBITIVE_NOTICE_NEGATION_RE.test(sentence)
       ) {
+        const vendorGives = REDLINE_VENDOR_GIVES_NOTICE_RE.test(sentence);
+        const customerGives = REDLINE_CUSTOMER_GIVES_NOTICE_RE.test(sentence);
+        const mutualGives = REDLINE_MUTUAL_NOTICE_RE.test(sentence);
+        const safeToShorten =
+          (representedSide === 'vendor' && (vendorGives || mutualGives) && !customerGives) ||
+          (representedSide === 'customer' && (customerGives || mutualGives) && !vendorGives);
+
         const collectMatches = (re: RegExp) => {
           re.lastIndex = 0;
           let m: RegExpExecArray | null;
@@ -328,27 +374,50 @@ export function buildDeterministicRedlineOps(
             const relIdx = m.index + m[0].indexOf(target);
             const absStart = span.start + relIdx;
             const absEnd = absStart + target.length;
-            addOp(
-              para.location,
-              paraText,
-              absStart,
-              absEnd,
-              target,
-              'thirty (30) days',
-              'DEAL-COM-01: Shorten auto-renewal opt-out notice window to standard 30 days.',
-            );
+            if (safeToShorten) {
+              addOp(
+                para.location,
+                paraText,
+                absStart,
+                absEnd,
+                target,
+                'thirty (30) days',
+                `DEAL-COM-01 (${representedSide} side): Shorten auto-renewal opt-out notice window to standard 30 days.`,
+              );
+            } else {
+              addOp(
+                para.location,
+                paraText,
+                absStart,
+                absEnd,
+                target,
+                target,
+                representedSide
+                  ? `DEAL-COM-01: Long auto-renewal notice window (${target}) protects or involves counterparty notice duty — review before editing.`
+                  : `DEAL-COM-01: Long auto-renewal notice window (${target}) flagged (represented side unknown) — confirm represented side before shortening.`,
+              );
+            }
           }
         };
         collectMatches(REDLINE_LONG_NOTICE_FORWARD_RE);
         collectMatches(REDLINE_LONG_NOTICE_REVERSE_RE);
       }
 
-      // 2c. Residual knowledge / unaided memory — NEVER edit negated protective clauses; comment-only unless exact affirmative retention match
+      // 2c. Residual knowledge / unaided memory — NEVER edit negated protective clauses;
+      // comment-only unless representedSide is known and the counterparty retains residual knowledge.
       const residualMatch = /\b(?:residual\s+knowledge|unaided\s+memory)\b/i.exec(sentence);
       if (residualMatch && !REDLINE_ANY_NEGATION_RE.test(sentence)) {
         const absStart = span.start + residualMatch.index;
         const absEnd = absStart + residualMatch[0].length;
-        if (REDLINE_STRICT_AFFIRMATIVE_RESIDUAL_RE.test(sentence)) {
+        const safeToStrikeResidual =
+          (representedSide === 'customer' &&
+            REDLINE_VENDOR_RETAINS_RESIDUAL_RE.test(sentence) &&
+            !REDLINE_CUSTOMER_RETAINS_RESIDUAL_RE.test(sentence)) ||
+          (representedSide === 'vendor' &&
+            REDLINE_CUSTOMER_RETAINS_RESIDUAL_RE.test(sentence) &&
+            !REDLINE_VENDOR_RETAINS_RESIDUAL_RE.test(sentence));
+
+        if (safeToStrikeResidual) {
           addOp(
             para.location,
             paraText,
@@ -356,7 +425,7 @@ export function buildDeterministicRedlineOps(
             absEnd,
             residualMatch[0],
             'no residual knowledge or unaided memory license',
-            'DEAL-COM-01: Remove unaided memory / residual knowledge IP carve-out.',
+            `DEAL-COM-01 (${representedSide} side): Remove counterparty unaided memory / residual knowledge IP carve-out.`,
           );
         } else {
           addOp(
@@ -366,7 +435,9 @@ export function buildDeterministicRedlineOps(
             absEnd,
             residualMatch[0],
             residualMatch[0],
-            'DEAL-COM-01: Review residual knowledge / unaided memory reference — confirm whether to strike manually.',
+            representedSide
+              ? 'DEAL-COM-01: Review residual knowledge / unaided memory reference — confirm whether to strike manually.'
+              : 'DEAL-COM-01: Residual knowledge / unaided memory flagged (represented side unknown) — confirm represented side before striking.',
           );
         }
       }
@@ -492,10 +563,10 @@ export const COMMERCIAL_DEAL_LAWPACK: LawPack = {
           );
           if (dates.length === 0) continue;
           const notice = extractNoticeWindow(f.content, 30);
-          const noticeDays = notice.days;
           for (const exp of dates) {
-            const deadline = addDaysIso(exp, -noticeDays);
-            if (!deadline) continue;
+            const computed = computeNoticeDeadlineIso(exp, notice);
+            if (!computed) continue;
+            const { deadline, effectiveDays: noticeDays } = computed;
             const id = `clk:${matterId}:deal-renewal:${deadline}`;
             if (seen.has(id)) continue;
             seen.add(id);
@@ -1146,6 +1217,7 @@ export const COMMERCIAL_DEAL_LAWPACK: LawPack = {
       artifactGeneratorIds: ['gen-deal-redline-docx', 'gen-deal-obligation-package'],
       policy: {
         minimumAutonomyForAutoExecute: 'L3',
+        allowAutoExecute: false,
         requireAllVerifiersPassForAutoExecute: true,
         requireNoCriticalOrHighFindingsForAutoExecute: true,
       },

@@ -28,16 +28,25 @@ const MONTH_MAP: Record<string, number> = {
   december: 12,
 };
 
-const WORD_DAY_MAP: Record<string, number> = {
+const WORD_NUM_MAP: Record<string, number> = {
   one: 1,
   two: 2,
   three: 3,
+  four: 4,
   five: 5,
+  six: 6,
   seven: 7,
+  eight: 8,
+  nine: 9,
   ten: 10,
+  eleven: 11,
+  twelve: 12,
   fourteen: 14,
   fifteen: 15,
+  eighteen: 18,
   twenty: 20,
+  'twenty-one': 21,
+  'twenty one': 21,
   thirty: 30,
   'forty-five': 45,
   'forty five': 45,
@@ -163,6 +172,21 @@ export function daysBetweenIso(startIso: string, endIso: string): number | null 
   return Math.round((b - a) / 86_400_000);
 }
 
+/** Adds `deltaMonths` UTC calendar months to a `YYYY-MM-DD` ISO date string, clamping end-of-month dates cleanly. */
+export function addMonthsIso(isoDate: string, deltaMonths: number): string | null {
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(isoDate.trim());
+  if (!m) return null;
+  const year = Number(m[1]);
+  const month = Number(m[2]);
+  const day = Number(m[3]);
+  if (!formatValidUtcDate(year, month, day)) return null;
+  const totalMonths = year * 12 + (month - 1) + deltaMonths;
+  const targetYear = Math.floor(totalMonths / 12);
+  const targetMonth = (((totalMonths % 12) + 12) % 12) + 1;
+  const lastDay = new Date(Date.UTC(targetYear, targetMonth, 0)).getUTCDate();
+  return formatValidUtcDate(targetYear, targetMonth, Math.min(day, lastDay));
+}
+
 /** Adds `deltaYears` UTC calendar years to a `YYYY-MM-DD` ISO date string. */
 export function addYearsIso(isoDate: string, deltaYears: number): string | null {
   const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(isoDate.trim());
@@ -235,182 +259,298 @@ export function extractLabeledDates(text: string, labelPrefixSource: string): st
 }
 
 const WORD_NUM_FRAGMENT =
-  '(?:one\\s+hundred\\s+(?:and\\s+)?(?:twenty|fifty|eighty)|one\\s+hundred|seventy[\\s-]five|forty[\\s-]five|ninety|seventy|sixty|thirty|twenty|fifteen|fourteen|ten|seven|five|three|two|one)';
+  '(?:one\\s+hundred\\s+(?:and\\s+)?(?:twenty|fifty|eighty)|one\\s+hundred|seventy[\\s-]five|forty[\\s-]five|twenty[\\s-]one|eighteen|fourteen|fifteen|ninety|seventy|twelve|eleven|thirty|twenty|sixty|seven|eight|three|nine|five|four|six|two|ten|one)';
 
-const DAY_EXPR_FRAGMENT = `(?:(${WORD_NUM_FRAGMENT})\\s*(?:\\(\\s*(\\d{1,3})\\s*\\)\\s*)?|(\\d{1,3})\\s*(?:\\(\\s*(?:\\d{1,3}|${WORD_NUM_FRAGMENT})\\s*\\)\\s*)?)(?:calendar\\s+|business\\s+|working\\s+)?days?`;
+const PERIOD_EXPR_FRAGMENT = `(?:(${WORD_NUM_FRAGMENT})(?:\\s*\\(\\s*(\\d{1,3})\\s*\\))?|(\\d{1,3})(?:\\s*\\(\\s*(?:\\d{1,3}|${WORD_NUM_FRAGMENT})\\s*\\))?)[\\s-]+(?:(?:calendar|business|working)[\\s-]+)?(days?|weeks?|months?)`;
 
-function parseDayExprMatch(wordPart?: string, parenNumPart?: string, numPart?: string): number | null {
-  let n: number | null = null;
+export interface NoticeWindowSpec {
+  unit: 'days' | 'weeks' | 'months';
+  value: number;
+  /** Conservative day-equivalent used for ordering candidates (months use 31d/mo so a month window never loses to a shorter day window). */
+  approxDays: number;
+}
+
+function parsePeriodExprMatch(
+  wordPart?: string,
+  parenNumPart?: string,
+  numPart?: string,
+  unitPart?: string,
+): NoticeWindowSpec | null {
+  let value: number | null = null;
   if (parenNumPart) {
-    n = Number(parenNumPart);
+    value = Number(parenNumPart);
   } else if (numPart) {
-    n = Number(numPart);
+    value = Number(numPart);
   } else if (wordPart) {
     const key = wordPart.toLowerCase().replace(/\s+/g, ' ').trim();
-    n = WORD_DAY_MAP[key] ?? null;
+    value = WORD_NUM_MAP[key] ?? null;
   }
-  return n !== null && Number.isInteger(n) && n >= 1 && n <= 365 ? n : null;
+  if (value === null || !Number.isInteger(value) || value < 1) return null;
+
+  const u = (unitPart ?? 'days').toLowerCase();
+  if (u.startsWith('month')) {
+    if (value > 12) return null;
+    return { unit: 'months', value, approxDays: Math.min(365, value * 31) };
+  }
+  if (u.startsWith('week')) {
+    if (value > 52) return null;
+    return { unit: 'weeks', value, approxDays: Math.min(365, value * 7) };
+  }
+  if (value > 365) return null;
+  return { unit: 'days', value, approxDays: value };
+}
+
+function specKey(spec: NoticeWindowSpec): string {
+  return `${spec.unit}:${spec.value}`;
+}
+
+function subtractSpecFromIso(anchorIso: string, spec: NoticeWindowSpec): string | null {
+  if (spec.unit === 'months') return addMonthsIso(anchorIso, -spec.value);
+  if (spec.unit === 'weeks') return addDaysIso(anchorIso, -spec.value * 7);
+  return addDaysIso(anchorIso, -spec.value);
 }
 
 /**
- * Matches sentences explicitly governing non-renewal, opt-out, termination/cancellation prior to
- * renewal/end-of-term, intent to vacate, or automatic continuation for another term.
+ * Matches ONLY sentences genuinely about renewal, non-renewal, expiry/expiration, end of term,
+ * automatic continuation for another term, or (for leases) vacating/surrendering premises.
+ * General termination-for-breach / termination-for-convenience sentences do NOT match.
  */
-const OPT_OUT_INTENT_RE =
-  /\b(?:non-?renewal|opt-?out|not\s+to\s+renew|elect(?:s|ing)?\s+not\s+to\s+renew|prevent\s+(?:auto(?:matic)?[\s-]*)?renewal|avoid\s+(?:auto(?:matic)?[\s-]*)?renewal|decline\s+renewal|auto(?:matically)?[\s-]*renew\w*|renews?\s+automatically|continues?\s+(?:in\s+effect\s+)?for\s+(?:another|successive|additional|an?\s+additional|one|a\s+further)\s+(?:year|term|period|month)|intent\s+to\s+vacate|notice\s+to\s+vacate|vacate\s+the\s+premises|move\s+out|surrender\s+the\s+premises|terminat(?:e|es|ing|ion)\b[^.!?\n]{0,140}\b(?:notice|before\s+(?:the\s+)?(?:expiration|expiry|renewal|end\s+of)|prior\s+to\s+(?:the\s+)?(?:expiration|expiry|renewal|end\s+of)|term|lease)|cancel(?:s|ed|led|ing|ling|lation)?\b[^.!?\n]{0,140}\b(?:notice|before\s+(?:the\s+)?(?:expiration|expiry|renewal|end\s+of)|prior\s+to\s+(?:the\s+)?(?:expiration|expiry|renewal|end\s+of)|term|lease|continues?)|(?:written|advance|prior)\s+notice\s+(?:of\s+(?:non-?renewal|termination|cancellation|intent\s+to\s+(?:vacate|terminate|cancel|not\s+renew))|to\s+(?:terminate|cancel|vacate|opt-?out)))\b/i;
+const RENEWAL_OR_EXPIRY_SENTENCE_RE =
+  /\b(?:non-?renewal|opt-?out|not\s+to\s+renew|elect(?:s|ing)?\s+not\s+to\s+renew|prevent\s+(?:auto(?:matic)?[\s-]*)?renewal|avoid\s+(?:auto(?:matic)?[\s-]*)?renewal|decline\s+renewal|auto(?:matically)?[\s-]*renew\w*|renews?\s+automatically|continues?\s+(?:in\s+effect\s+)?for\s+(?:another|successive|additional|an?\s+additional|one|a\s+further)\s+(?:year|term|period|month)|(?:before|prior\s+to|in\s+advance\s+of)\s+(?:the\s+)?(?:expiration|expiry|renewal|lease\s+end|term\s+end|end\s+of\s+(?:the\s+)?(?:initial\s+|current\s+|then-current\s+|applicable\s+)?(?:term|lease|period))|(?:expiration|expiry|renewal|lease\s+(?:end|expiration))\s+date\b[^.!?\n]{0,140}\b(?:notice|notifies?|notify|advance|prior|before)|intent\s+to\s+vacate|notice\s+to\s+vacate|vacate\s+the\s+premises|move\s+out|surrender\s+the\s+premises)\b/i;
 
 /**
- * Shorthand expiration/lease-end line (e.g. "Lease End Date: 2027-06-30 with 30 days prior written notice")
- * accepted only when the sentence is NOT about an unrelated non-opt-out topic.
+ * Identifies renewal/expiry sentences that also express a notice/opt-out condition — if zero
+ * periods can be parsed from such a sentence, `needsReview` MUST be set to `true`.
  */
-const SHORTHAND_EXPIRATION_NOTICE_RE =
-  /\b(?:expiration\s+date|lease\s+(?:end|expiration)\s+date)\b[^.!?\n]{0,120}\b(?:prior\s+|advance\s+)?(?:written\s+)?notice\b/i;
+const RENEWAL_NOTICE_CONDITION_RE =
+  /\b(?:unless|notice|notifies?|notify|opt-?out|non-?renewal|vacate|cancel(?:s|ed|led|ing|ling|lation)?|prior\s+to|in\s+advance|before\s+(?:the\s+)?(?:expiration|expiry|renewal|end))\b/i;
 
 /**
- * Non-opt-out notice topics (showing/entering premises, fee/price/rent changes, breach cure,
- * invoice payment, policy/tier modifications) that must NEVER be accepted as the opt-out window.
+ * Non-opt-out notice topics (breach/cause/convenience termination, showing/entering premises,
+ * fee/price/rent changes, breach cure, invoice payment, policy/tier modifications) that must
+ * NEVER be accepted as the renewal opt-out window (routed to `other` candidates instead).
  */
 const NON_OPT_OUT_NOTICE_TOPIC_RE =
-  /\b(?:show\s+the\s+premises|enter\s+the\s+premises|entry\s+into\s+the\s+premises|access\s+the\s+premises|inspect\s+the\s+premises|change\s+(?:its\s+|the\s+)?(?:fees?|pric\w*|rates?|rent)|increase\s+(?:its\s+|the\s+)?(?:fees?|pric\w*|rates?|rent)|adjust\s+(?:its\s+|the\s+)?(?:fees?|pric\w*|rates?|rent)|(?:fee|price|rate|rent)\s+(?:change|increase|adjustment)|cure\s+(?:a\s+|any\s+|such\s+)?(?:breach|default|material\s+breach)|pay\s+(?:all\s+|undisputed\s+)?invoices?|modify\s+(?:these\s+)?(?:terms|service\s+tiers?)|update\s+(?:its\s+)?sub-?processor)\b/i;
+  /\b(?:for\s+(?:material\s+|uncured\s+|any\s+)?breach|for\s+cause|for\s+default|for\s+insolvency|for\s+convenience|show\s+the\s+premises|enter\s+the\s+premises|entry\s+into\s+the\s+premises|access\s+the\s+premises|inspect\s+the\s+premises|change\s+(?:its\s+|the\s+)?(?:fees?|pric\w*|rates?|rent)|increase\s+(?:its\s+|the\s+)?(?:fees?|pric\w*|rates?|rent)|adjust\s+(?:its\s+|the\s+)?(?:fees?|pric\w*|rates?|rent)|(?:fee|price|rate|rent)\s+(?:change|increase|adjustment)|cure\s+(?:a\s+|any\s+|such\s+)?(?:breach|default|material\s+breach)|pay\s+(?:all\s+|undisputed\s+)?invoices?|modify\s+(?:these\s+)?(?:terms|service\s+tiers?)|update\s+(?:its\s+)?sub-?processor)\b/i;
 
 const END_OF_TERM_FRAGMENT =
-  '(?:expiration|expiry|renewal|lease\\s+end|term\\s+end|end\\s+of\\s+(?:the\\s+)?(?:initial\\s+|current\\s+|then-current\\s+|applicable\\s+)?(?:term|lease|period)|end)';
+  '(?:expiration(?:\\s+date)?|expiry(?:\\s+date)?|renewal(?:\\s+date)?|lease\\s+end(?:\\s+date)?|term\\s+end(?:\\s+date)?|end\\s+of\\s+(?:the\\s+)?(?:initial\\s+|current\\s+|then-current\\s+|applicable\\s+)?(?:term|lease|period)|end)';
 
 export interface NoticeWindowExtraction {
   days: number;
+  unit?: 'days' | 'weeks' | 'months';
+  value?: number;
   matched: boolean;
   conflict: boolean;
   candidates: number[];
+  candidateSpecs: NoticeWindowSpec[];
   needsReview: boolean;
   reason?: string;
 }
 
 /**
- * Extracts renewal / non-renewal / termination / vacate advance notice window days, strictly
- * bound to opt-out/non-renewal/termination/cancel/vacate clauses so unrelated notice clauses
- * (e.g. showing premises, fee increases, breach cure) are NEVER adopted as the opt-out window.
+ * Computes the exact earliest opt-out deadline ISO date from `anchorIso` using a
+ * `NoticeWindowExtraction` (supporting exact calendar months, weeks, and days).
+ */
+export function computeNoticeDeadlineIso(
+  anchorIso: string,
+  notice: NoticeWindowExtraction,
+): { deadline: string; effectiveDays: number } | null {
+  const specs: NoticeWindowSpec[] =
+    notice.candidateSpecs.length > 0
+      ? notice.candidateSpecs
+      : [{ unit: notice.unit ?? 'days', value: notice.value ?? notice.days, approxDays: notice.days }];
+
+  let earliest: string | null = null;
+  for (const spec of specs) {
+    const candidate = subtractSpecFromIso(anchorIso, spec);
+    if (!candidate) continue;
+    if (earliest === null || candidate < earliest) {
+      earliest = candidate;
+    }
+  }
+  if (!earliest) return null;
+  const effectiveDays = daysBetweenIso(earliest, anchorIso) ?? notice.days;
+  return { deadline: earliest, effectiveDays };
+}
+
+/**
+ * Extracts renewal / non-renewal / expiry / end-of-term (and lease vacate) advance notice windows.
  *
- * Conservative safety net: also scans all other `N days ... notice` / `notice ... N days` clauses
- * in the document. If the document contains any larger notice count than the matched opt-out
- * window (or default), selects the LARGEST count (earliest opt-out deadline) and sets
- * `needsReview: true` so counsel reviews before any late clock can occur.
+ * Rules:
+ * 1. `matched = true` ONLY for a period parsed from a sentence about renewal, non-renewal,
+ *    expiry, end of term, or (for leases) vacating. General termination or breach notices
+ *    (e.g. "terminate for material breach on 30 days written notice") go to `other` candidates.
+ * 2. Supports days, weeks, months, hyphenated `N-day`/`N-week`/`N-month`, `word (N) unit`,
+ *    and `in advance of` / `before` / `prior to` phrasing.
+ * 3. If a renewal/opt-out sentence exists and NO period was parsed from it, ALWAYS sets
+ *    `needsReview = true`.
+ * 4. Conservative safety net: if any other notice clause in the document has a larger window
+ *    than the matched opt-out window (or default), selects the largest window (earliest deadline)
+ *    and sets `needsReview = true`.
  */
 export function extractNoticeWindow(text: string, defaultDays: number): NoticeWindowExtraction {
   const sentences = splitSentences(text);
-  const optOutCandidates = new Set<number>();
-  const otherNoticeCandidates = new Set<number>();
+  const optOutSpecs = new Map<string, NoticeWindowSpec>();
+  const otherSpecs = new Map<string, NoticeWindowSpec>();
+  let unparsedRenewalClause = false;
 
   const forwardRe = new RegExp(
-    `\\b${DAY_EXPR_FRAGMENT}(?:'|’)?\\s+(?:prior\\s+|advance\\s+)?(?:written\\s+)?(?:notice|opt-?out|non-?renewal|before\\s+(?:the\\s+)?${END_OF_TERM_FRAGMENT}|prior\\s+to\\s+(?:the\\s+)?${END_OF_TERM_FRAGMENT})`,
+    `\\b${PERIOD_EXPR_FRAGMENT}(?:'|’)?\\s+(?:prior\\s+|advance\\s+)?(?:written\\s+)?(?:notice|opt-?out|non-?renewal|in\\s+advance(?:\\s+of\\s+(?:the\\s+)?${END_OF_TERM_FRAGMENT})?|before\\s+(?:the\\s+)?${END_OF_TERM_FRAGMENT}|prior\\s+to\\s+(?:the\\s+)?${END_OF_TERM_FRAGMENT})`,
     'gi',
   );
   const reverseRe = new RegExp(
-    `(?:non-?renewal\\s+notice|opt-?out\\s+notice|notice\\s+of\\s+(?:non-?renewal|termination|cancellation|intent\\s+to\\s+vacate)|notice\\s+(?:window|period|deadline)|at\\s+least|no\\s+less\\s+than|not\\s+less\\s+than)\\s*(?:of\\s+|at\\s+least\\s+|[:\\-]\\s*)?${DAY_EXPR_FRAGMENT}`,
+    `(?:non-?renewal\\s+notice|opt-?out\\s+notice|notice\\s+of\\s+(?:non-?renewal|termination|cancellation|intent\\s+to\\s+vacate)|notifies?\\s+(?:the\\s+other(?:\\s+party)?\\s+)?(?:in\\s+writing\\s+)?|notice\\s+(?:window|period|deadline))\\s*(?:of\\s+(?:at\\s+least\\s+|no\\s+less\\s+than\\s+|not\\s+less\\s+than\\s+)?|at\\s+least\\s+|no\\s+less\\s+than\\s+|not\\s+less\\s+than\\s+|[:\\-]\\s*)?${PERIOD_EXPR_FRAGMENT}(?!\\s*(?:renewal\\s+|additional\\s+|successive\\s+)?(?:terms?|periods?|extensions?))`,
     'gi',
   );
   const anyNoticeForwardRe = new RegExp(
-    `\\b${DAY_EXPR_FRAGMENT}(?:'|’)?\\s+(?:prior\\s+|advance\\s+)?(?:written\\s+)?notice\\b`,
+    `\\b${PERIOD_EXPR_FRAGMENT}(?:'|’)?\\s+(?:prior\\s+|advance\\s+)?(?:written\\s+)?(?:notice|in\\s+advance)\\b`,
     'gi',
   );
   const anyNoticeReverseRe = new RegExp(
-    `\\bnotice\\b[^.!?\\n]{0,40}?\\b${DAY_EXPR_FRAGMENT}`,
+    `\\bnotice\\b[^.!?\\n]{0,40}?\\b${PERIOD_EXPR_FRAGMENT}(?!\\s*(?:renewal\\s+|additional\\s+|successive\\s+)?(?:terms?|periods?|extensions?))`,
     'gi',
   );
 
   for (const sentence of sentences) {
     const isExcludedTopic = NON_OPT_OUT_NOTICE_TOPIC_RE.test(sentence);
-    const hasOptOutIntent =
-      OPT_OUT_INTENT_RE.test(sentence) || SHORTHAND_EXPIRATION_NOTICE_RE.test(sentence);
-    const isOptOutClause = hasOptOutIntent && !isExcludedTopic;
+    const isRenewalOrExpiry = RENEWAL_OR_EXPIRY_SENTENCE_RE.test(sentence);
+    const isOptOutClause = isRenewalOrExpiry && !isExcludedTopic;
 
     if (isOptOutClause) {
+      let parsedInSentence = 0;
+
       forwardRe.lastIndex = 0;
       let m: RegExpExecArray | null;
       while ((m = forwardRe.exec(sentence)) !== null) {
-        const n = parseDayExprMatch(m[1], m[2], m[3]);
-        if (n !== null) optOutCandidates.add(n);
+        const spec = parsePeriodExprMatch(m[1], m[2], m[3], m[4]);
+        if (spec) {
+          optOutSpecs.set(specKey(spec), spec);
+          parsedInSentence += 1;
+        }
       }
 
       reverseRe.lastIndex = 0;
       while ((m = reverseRe.exec(sentence)) !== null) {
-        const n = parseDayExprMatch(m[1], m[2], m[3]);
-        if (n !== null) optOutCandidates.add(n);
+        const spec = parsePeriodExprMatch(m[1], m[2], m[3], m[4]);
+        if (spec) {
+          optOutSpecs.set(specKey(spec), spec);
+          parsedInSentence += 1;
+        }
+      }
+
+      if (parsedInSentence === 0 && RENEWAL_NOTICE_CONDITION_RE.test(sentence)) {
+        unparsedRenewalClause = true;
       }
     } else {
       anyNoticeForwardRe.lastIndex = 0;
       let m: RegExpExecArray | null;
       while ((m = anyNoticeForwardRe.exec(sentence)) !== null) {
-        const n = parseDayExprMatch(m[1], m[2], m[3]);
-        if (n !== null) otherNoticeCandidates.add(n);
+        const spec = parsePeriodExprMatch(m[1], m[2], m[3], m[4]);
+        if (spec) otherSpecs.set(specKey(spec), spec);
       }
 
       anyNoticeReverseRe.lastIndex = 0;
       while ((m = anyNoticeReverseRe.exec(sentence)) !== null) {
-        const n = parseDayExprMatch(m[1], m[2], m[3]);
-        if (n !== null) otherNoticeCandidates.add(n);
+        const spec = parsePeriodExprMatch(m[1], m[2], m[3], m[4]);
+        if (spec) otherSpecs.set(specKey(spec), spec);
       }
     }
   }
 
-  const sortedOptOut = [...optOutCandidates].sort((a, b) => a - b);
-  const sortedOther = [...otherNoticeCandidates].sort((a, b) => a - b);
-  const maxOtherNotice = sortedOther.length > 0 ? sortedOther[sortedOther.length - 1]! : 0;
+  const sortedOptOut = [...optOutSpecs.values()].sort((a, b) => a.approxDays - b.approxDays);
+  const sortedOther = [...otherSpecs.values()].sort((a, b) => a.approxDays - b.approxDays);
+  const maxOtherSpec = sortedOther.length > 0 ? sortedOther[sortedOther.length - 1]! : null;
+  const maxOtherDays = maxOtherSpec?.approxDays ?? 0;
 
   if (sortedOptOut.length === 1) {
-    const matchedDays = sortedOptOut[0]!;
-    if (maxOtherNotice > matchedDays) {
-      const combined = [...new Set([...sortedOptOut, maxOtherNotice])].sort((a, b) => a - b);
+    const matchedSpec = sortedOptOut[0]!;
+    if (maxOtherSpec && maxOtherDays > matchedSpec.approxDays) {
+      const combinedSpecs = [matchedSpec, maxOtherSpec];
+      const combinedDays = [...new Set(combinedSpecs.map(s => s.approxDays))].sort((a, b) => a - b);
       return {
-        days: maxOtherNotice,
+        days: maxOtherSpec.approxDays,
+        unit: maxOtherSpec.unit,
+        value: maxOtherSpec.value,
         matched: true,
         conflict: true,
-        candidates: combined,
+        candidates: combinedDays,
+        candidateSpecs: combinedSpecs,
         needsReview: true,
-        reason: `Document contains a larger notice window (${maxOtherNotice} days) alongside the matched opt-out window (${matchedDays} days); using ${maxOtherNotice} days (earliest deadline) — manual review required.`,
+        reason: `Document contains a larger notice window (${maxOtherSpec.value} ${maxOtherSpec.unit}) alongside the matched opt-out window (${matchedSpec.value} ${matchedSpec.unit}); using earliest deadline — manual review required.`,
+      };
+    }
+    if (unparsedRenewalClause) {
+      return {
+        days: matchedSpec.approxDays,
+        unit: matchedSpec.unit,
+        value: matchedSpec.value,
+        matched: true,
+        conflict: false,
+        candidates: [matchedSpec.approxDays],
+        candidateSpecs: [matchedSpec],
+        needsReview: true,
+        reason: `A renewal/opt-out sentence contained no parseable notice period alongside a matched ${matchedSpec.value} ${matchedSpec.unit} window — manual review required.`,
       };
     }
     return {
-      days: matchedDays,
+      days: matchedSpec.approxDays,
+      unit: matchedSpec.unit,
+      value: matchedSpec.value,
       matched: true,
       conflict: false,
-      candidates: sortedOptOut,
+      candidates: [matchedSpec.approxDays],
+      candidateSpecs: [matchedSpec],
       needsReview: false,
     };
   }
 
   if (sortedOptOut.length > 1) {
-    const combined = [...new Set([...sortedOptOut, ...(maxOtherNotice > 0 ? [maxOtherNotice] : [])])].sort(
-      (a, b) => a - b,
-    );
-    const safest = combined[combined.length - 1]!;
+    const combinedSpecs = [
+      ...sortedOptOut,
+      ...(maxOtherSpec && maxOtherDays > sortedOptOut[sortedOptOut.length - 1]!.approxDays ? [maxOtherSpec] : []),
+    ];
+    const combinedDays = [...new Set(combinedSpecs.map(s => s.approxDays))].sort((a, b) => a - b);
+    const safest = combinedSpecs[combinedSpecs.length - 1]!;
     return {
-      days: safest,
+      days: safest.approxDays,
+      unit: safest.unit,
+      value: safest.value,
       matched: true,
       conflict: true,
-      candidates: combined,
+      candidates: combinedDays,
+      candidateSpecs: combinedSpecs,
       needsReview: true,
-      reason: `Conflicting renewal notice windows (${combined.join(' vs ')} days); using ${safest} days (earliest deadline) — manual review required.`,
+      reason: `Conflicting renewal notice windows (${combinedDays.join(' vs ')} days); using earliest deadline — manual review required.`,
     };
   }
 
-  if (maxOtherNotice > defaultDays) {
+  if (maxOtherSpec && maxOtherDays > defaultDays) {
     return {
-      days: maxOtherNotice,
+      days: maxOtherSpec.approxDays,
+      unit: maxOtherSpec.unit,
+      value: maxOtherSpec.value,
       matched: false,
       conflict: false,
-      candidates: [maxOtherNotice],
+      candidates: [maxOtherSpec.approxDays],
+      candidateSpecs: [maxOtherSpec],
       needsReview: true,
-      reason: `No explicit non-renewal notice window matched, but document contains a ${maxOtherNotice}-day notice clause; using ${maxOtherNotice} days (earliest deadline) — verify contract notice clause manually.`,
+      reason: `No explicit non-renewal notice window parsed from renewal clause, but document contains a ${maxOtherSpec.value}-${maxOtherSpec.unit} notice clause; using earliest deadline — verify contract notice clause manually.`,
     };
   }
 
   return {
     days: defaultDays,
+    unit: 'days',
+    value: defaultDays,
     matched: false,
     conflict: false,
     candidates: [],
+    candidateSpecs: [{ unit: 'days', value: defaultDays, approxDays: defaultDays }],
     needsReview: true,
-    reason: `No explicit renewal/non-renewal notice window found; using ${defaultDays}-day default — verify contract notice clause manually.`,
+    reason: unparsedRenewalClause
+      ? `Renewal/non-renewal sentence found without a parseable notice period; using ${defaultDays}-day default — verify contract notice clause manually.`
+      : `No explicit renewal/non-renewal notice window found; using ${defaultDays}-day default — verify contract notice clause manually.`,
   };
 }
 
