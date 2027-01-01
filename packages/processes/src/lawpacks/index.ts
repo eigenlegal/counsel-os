@@ -6,9 +6,23 @@ import { COMMERCIAL_DEAL_LAWPACK } from './commercial-deal';
 import { COMPANY_AUDIT_LAWPACK } from './company-audit';
 import { PERSONAL_AUDIT_LAWPACK } from './personal-audit';
 
-export { COMPANY_AUDIT_LAWPACK } from './company-audit';
-export { COMMERCIAL_DEAL_LAWPACK } from './commercial-deal';
-export { PERSONAL_AUDIT_LAWPACK } from './personal-audit';
+export {
+  COMPANY_AUDIT_LAWPACK,
+  CompanyAuditExtractionSchema,
+  type CompanyAuditExtraction,
+} from './company-audit';
+export {
+  COMMERCIAL_DEAL_LAWPACK,
+  CommercialDealExtractionSchema,
+  buildGroundedRedlineOps,
+  planGroundedRedlines,
+  type CommercialDealExtraction,
+} from './commercial-deal';
+export {
+  PERSONAL_AUDIT_LAWPACK,
+  PersonalAuditExtractionSchema,
+  type PersonalAuditExtraction,
+} from './personal-audit';
 
 /**
  * All built-in declarative LawPacks shipped with Counsel OS v2:

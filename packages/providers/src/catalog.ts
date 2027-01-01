@@ -254,7 +254,10 @@ export const VENDOR_CATALOG: readonly VendorDefinition[] = [
     ],
     capabilities: CLOUD_CAPS,
     make: ({ model, apiKey, baseURL }) =>
-      createOpenRouter({ apiKey, ...(baseURL ? { baseURL } : {}) })(model) as unknown as LanguageModel,
+      // Not strict: strict mode rejects a schema that has an optional property (see `withNonStrictSchema`).
+      createOpenRouter({ apiKey, ...(baseURL ? { baseURL } : {}) })(model, {
+        structuredOutputs: { strict: false },
+      }) as unknown as LanguageModel,
   },
   {
     prefix: 'mistral',

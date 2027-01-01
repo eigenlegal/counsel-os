@@ -1,4 +1,5 @@
 import { basename, extname } from 'node:path';
+import { z } from 'zod';
 import {
   analyzeRedlineRestraint,
   applyRedlines,
@@ -13,46 +14,123 @@ import {
   type RedlineItem,
   type RestraintReport,
 } from '@counsel-os/documents';
-import {
-  analyzeMatterRounds,
-  evaluateClientIntake,
-  type ClientIntakeReport,
-  type MatterRoundsReport,
-} from '@counsel-os/engine';
-import type { UpsertClockInput, UpsertFactInput } from '@counsel-os/kernel';
+import { analyzeMatterRounds, type MatterRoundsReport } from '@counsel-os/engine';
+import type { Fact, UpsertClockInput, UpsertFactInput } from '@counsel-os/kernel';
 import type { WorkspaceStore } from '@counsel-os/storage';
 import type { LawPack } from '../lawpack';
 import {
+  ExtractedNoticeWindowSchema,
+  ExtractedRedlineProposalSchema,
+  findBoundedOccurrences,
+  SemanticCitationSchema,
+  type ExtractedRedlineProposal,
+  type SemanticDocumentInput,
+} from '../semantic-extractor';
+import {
+  GroundingLedger,
+  groundingReviewNote,
+  issuesForDomain,
+  quoteStatesNetDays,
+  quoteStatesYears,
+} from './grounding';
+import {
   addDaysIso,
   addYearsIso,
+  clipText,
+  collectSemanticDocuments,
   computeNoticeDeadlineIso,
-  extractLabeledDates,
-  extractNoticeWindow,
   factFileLabel,
-  formatUnconfirmedClockNotice,
   normIdsByCitation,
+  orderFactIds,
+  parseDateToIso,
+  resolveExtractedNoticeWindows,
   safeSlug,
+  semanticAnalysisMissing,
+  semanticAnalysisNotRunOutput,
   textDerivedClockMeta,
+  toSemanticEnvelope,
+  type StoredSemanticEnvelope,
 } from './shared';
 
 const DEAL_DOC_EXTS = new Set(['.docx', '.pdf', '.md', '.txt']);
 
-interface DealTelemetryPayload {
+const DealTriggerSchema = z.object({
+  id: z.string().trim().min(1).max(120),
+  rule: z.string().trim().min(1).max(240),
+  explanation: z.string().trim().min(1).max(600),
+  citation: SemanticCitationSchema,
+});
+
+const DealDatedTermSchema = z.object({
+  rawDateText: z.string().trim().min(1).max(80),
+  noticeWindows: z.array(ExtractedNoticeWindowSchema).default([]),
+  unparsedNoticeClause: z.boolean().default(false),
+  citation: SemanticCitationSchema,
+});
+
+const DealSimpleDateSchema = z.object({
+  rawDateText: z.string().trim().min(1).max(80),
+  citation: SemanticCitationSchema,
+});
+
+export const CommercialDealExtractionSchema = z.object({
+  agreementType: z.string().trim().min(1).max(120).default('Commercial Agreement'),
+  representedSideInferred: z.enum(['vendor', 'customer', 'unknown']).default('unknown'),
+  intakeVerdict: z.enum(['GREEN', 'YELLOW', 'RED', 'UNABLE_TO_ASSESS']),
+  disposition: z.string().trim().min(1).max(240).optional(),
+  checksEvaluated: z.number().int().nonnegative().default(0),
+  redTriggers: z.array(DealTriggerSchema).default([]),
+  yellowTriggers: z.array(DealTriggerSchema).default([]),
+  practiceRulesApplied: z.boolean().default(false),
+  practiceRulesCount: z.number().int().nonnegative().default(0),
+  assessmentLimitations: z.array(z.string().trim().min(1).max(400)).default([]),
+  obligations: z.object({
+    hasGoverningLaw: z.boolean().default(false),
+    governingLawCitation: SemanticCitationSchema.optional(),
+    hasLiabilityCap: z.boolean().default(false),
+    liabilityCapCitation: SemanticCitationSchema.optional(),
+    netPaymentDays: z.number().int().min(1).max(180).nullable().optional(),
+    paymentCitation: SemanticCitationSchema.optional(),
+    confidentialitySurvivalYears: z.number().int().min(1).max(25).nullable().optional(),
+    confidentialityCitation: SemanticCitationSchema.optional(),
+    hasAutoRenewal: z.boolean().default(false),
+    expirationDates: z.array(DealDatedTermSchema).default([]),
+    effectiveDates: z.array(DealSimpleDateSchema).default([]),
+    invoiceDates: z.array(DealSimpleDateSchema).default([]),
+    paymentDueDates: z.array(DealSimpleDateSchema).default([]),
+  }),
+  redlineProposals: z.array(ExtractedRedlineProposalSchema).default([]),
+});
+export type CommercialDealExtraction = z.infer<typeof CommercialDealExtractionSchema>;
+
+/** `NEEDS_REVIEW` is a Kernel verdict: the model said GREEN, but its evidence does not support GREEN. */
+type DerivedIntakeVerdict = CommercialDealExtraction['intakeVerdict'] | 'NEEDS_REVIEW';
+
+/** Extraction after the Kernel verified each quote, value, and verdict. */
+interface GroundedCommercialDeal extends Omit<CommercialDealExtraction, 'intakeVerdict'> {
+  intakeVerdict: DerivedIntakeVerdict;
+  modelIntakeVerdict: CommercialDealExtraction['intakeVerdict'];
+  intakeReviewReasons: string[];
+}
+
+const DEAL_SEMANTIC_TASK_ID = 'deal.commercial.extract';
+const DEAL_SEMANTIC_FACT_PREFIX = 'fact:semantic:commercial.deal:';
+const DEAL_MECHANICAL_FACT_PREFIX = 'fact:deal:';
+
+const COMMERCIAL_DEAL_INSTRUCTIONS = [
+  'Analyze the commercial agreement(s) in this matter and extract:',
+  '1. Governed commercial intake triage: classify agreementType, evaluate baseline commercial guardrails (uncapped/unlimited liability, residual knowledge / unaided memory license, MFN or exclusivity, regulated data / AI model training, long auto-renewal notice >= 60 days) AND any practice rules supplied in inputs.practiceRules. Distinguish real exposure from negated protective clauses (e.g., "Neither party grants residual knowledge" or "In no event shall either party have unlimited liability" are protective, NOT risk triggers).',
+  '2. Commercial obligations & calendar anchors: governing law, liability cap, net payment days, confidentiality survival years, auto-renewal flag, expiration/renewal dates with notice windows (distinguishing renewal_opt_out from non-opt-out notices like breach cure or fee changes), effective dates, invoice dates, and payment due dates.',
+  '3. Surgical redline proposals (for .docx agreements): for each risky clause, provide exact verbatim `current` text copied directly from the agreement, `proposed` text, `mode` ("edit" or "comment_only"), `obligatedParty` ("vendor" | "customer" | "mutual" | "unknown"), `isProtectiveNegation`, `benefitsCounterparty`, and a verbatim `citation`. NEVER propose editing protective negations or clauses that favor the represented party.',
+  'Every trigger, obligation, date, notice window, and redline proposal MUST include a verbatim `citation` copied from the provided documents.',
+  'The quote of each date or number MUST contain that date or number. The quote of each redline proposal MUST come from inputs.primaryPath, MUST contain the complete `current` text one time, and MUST be long enough to identify one clause.',
+].join('\n');
+
+const COMMERCIAL_DEAL_SCHEMA_DESC =
+  '{ agreementType, representedSideInferred, intakeVerdict: "GREEN"|"YELLOW"|"RED"|"UNABLE_TO_ASSESS", disposition?, checksEvaluated, redTriggers[], yellowTriggers[], practiceRulesApplied, practiceRulesCount, assessmentLimitations[], obligations: { hasGoverningLaw, governingLawCitation?, hasLiabilityCap, liabilityCapCitation?, netPaymentDays, paymentCitation?, confidentialitySurvivalYears, confidentialityCitation?, hasAutoRenewal, expirationDates[], effectiveDates[], invoiceDates[], paymentDueDates[] }, redlineProposals[] }';
+
+interface DealMechanicalTelemetry {
   primaryPath: string;
-  intake: Pick<
-    ClientIntakeReport,
-    | 'agreementType'
-    | 'verdict'
-    | 'disposition'
-    | 'selfServiceAllowed'
-    | 'checksEvaluated'
-    | 'redTriggers'
-    | 'yellowTriggers'
-    | 'openBracketsCount'
-    | 'practiceRulesApplied'
-    | 'practiceRulesCount'
-    | 'assessmentLimitations'
-  >;
   rounds: {
     roundCount: number;
     recommendedBasePath: string | null;
@@ -65,6 +143,7 @@ interface DealTelemetryPayload {
     RestraintReport,
     'path' | 'posture' | 'totalParagraphs' | 'touchedParagraphs' | 'editRatio' | 'heavyRewrites' | 'commentsCount' | 'summary'
   > | null;
+  restraintSkippedReason?: string;
   qa: {
     path: string;
     error: number;
@@ -109,52 +188,197 @@ function pickPrimaryDealPath(
   return files[0] ?? null;
 }
 
-function extractConfidentialityYears(text: string): number | null {
-  const m =
-    /(?:confidential(?:ity| information)?[^\n.]{0,90}?\bsurvive[^\n.]{0,40}?\b(\d{1,2})\s+years?|survive[^\n.]{0,60}?\b(\d{1,2})\s+years?[^\n.]{0,60}?confidential)/i.exec(
-      text,
-    );
-  const raw = m?.[1] ?? m?.[2];
-  if (raw) {
-    const n = Number(raw);
-    if (Number.isInteger(n) && n >= 1 && n <= 25) return n;
-  }
-  if (/confidential[^\n.]{0,90}\bthree\s*(?:\(3\)\s*)?years?\b/i.test(text)) return 3;
-  if (/confidential[^\n.]{0,90}\bfive\s*(?:\(5\)\s*)?years?\b/i.test(text)) return 5;
-  return null;
+/** Names the first three clauses, and the number of the others. */
+function quotedList(texts: readonly string[]): string {
+  const shown = texts.slice(0, 3).map(t => `"${clipText(t, 80)}"`).join(', ');
+  return texts.length > 3 ? `${shown} (+${texts.length - 3} more)` : shown;
 }
 
-function extractNetPaymentDays(text: string): number | null {
-  const m = /\bnet\s*(\d{1,3})\b/i.exec(text) ?? /\bwithin\s+(\d{1,3})\s+days?\s+(?:of|after|from)\s+(?:receipt\s+of\s+)?invoice\b/i.exec(text);
-  if (!m) return null;
-  const n = Number(m[1]);
-  return Number.isInteger(n) && n >= 1 && n <= 180 ? n : null;
-}
-
-interface SentenceSpan {
-  text: string;
-  start: number;
-  end: number;
-}
-
-function sentenceSpansInParagraph(paraText: string): SentenceSpan[] {
-  const spans: SentenceSpan[] = [];
-  const boundaryRe = /(?<=[.!?])\s+(?=[A-Z0-9(\["'])/g;
-  let last = 0;
-  let m: RegExpExecArray | null;
-  while ((m = boundaryRe.exec(paraText)) !== null) {
-    const segEnd = m.index;
-    const raw = paraText.slice(last, segEnd);
-    if (raw.trim().length > 0) {
-      spans.push({ text: raw, start: last, end: segEnd });
+/**
+ * Derives the intake verdict from grounded evidence. The model verdict can make the result
+ * stricter, but it can never clear a grounded trigger or an incomplete assessment.
+ */
+function deriveIntakeVerdict(
+  raw: CommercialDealExtraction,
+  redTriggers: CommercialDealExtraction['redTriggers'],
+  yellowTriggers: CommercialDealExtraction['yellowTriggers'],
+  redlines: { toChange: readonly string[]; ungrounded: readonly string[] },
+): Pick<GroundedCommercialDeal, 'intakeVerdict' | 'modelIntakeVerdict' | 'intakeReviewReasons'> {
+  const reasons: string[] = [];
+  const dropped =
+    raw.redTriggers.length + raw.yellowTriggers.length - redTriggers.length - yellowTriggers.length;
+  if (dropped > 0) reasons.push(`${dropped} reported trigger(s) had no grounded quote`);
+  if (raw.checksEvaluated === 0) reasons.push('the model evaluated 0 checks');
+  for (const limitation of raw.assessmentLimitations) reasons.push(`limitation: ${limitation}`);
+  // GREEN says that no clause needs a change. A proposed redline says the opposite.
+  if (raw.intakeVerdict === 'GREEN') {
+    if (redlines.toChange.length > 0) {
+      reasons.push(`the model also proposed a redline of ${quotedList(redlines.toChange)}`);
     }
-    last = m.index + m[0].length;
+    if (redlines.ungrounded.length > 0) {
+      reasons.push(`the model proposed redline(s) without a grounded clause: ${quotedList(redlines.ungrounded)}`);
+    }
   }
-  const tail = paraText.slice(last);
-  if (tail.trim().length > 0) {
-    spans.push({ text: tail, start: last, end: paraText.length });
-  }
-  return spans;
+
+  let verdict: DerivedIntakeVerdict = raw.intakeVerdict;
+  if (redTriggers.length > 0) verdict = 'RED';
+  else if (verdict === 'GREEN' && yellowTriggers.length > 0) verdict = 'YELLOW';
+  else if (verdict === 'GREEN' && reasons.length > 0) verdict = 'NEEDS_REVIEW';
+
+  return {
+    intakeVerdict: verdict,
+    modelIntakeVerdict: raw.intakeVerdict,
+    intakeReviewReasons: reasons,
+  };
+}
+
+function groundCommercialDealExtraction(
+  raw: CommercialDealExtraction,
+  documents: readonly SemanticDocumentInput[],
+  primaryPath: string,
+): { grounded: GroundedCommercialDeal; issues: string[] } {
+  const ledger = new GroundingLedger(documents);
+  const ob = raw.obligations;
+
+  const redTriggers = raw.redTriggers.flatMap(t => ledger.citedItems(`redTrigger(${t.id})`, [t]));
+  const yellowTriggers = raw.yellowTriggers.flatMap(t => ledger.citedItems(`yellowTrigger(${t.id})`, [t]));
+
+  const governingLawCitation = ledger.cite('obligations.governingLaw', ob.governingLawCitation);
+  const liabilityCapCitation = ledger.cite('obligations.liabilityCap', ob.liabilityCapCitation);
+  const paymentCitation = ledger.cite('obligations.payment', ob.paymentCitation);
+  const confidentialityCitation = ledger.cite('obligations.confidentiality', ob.confidentialityCitation);
+
+  const expirationDates = ledger.datedItems('obligations.expirationDate', ob.expirationDates).map(exp => {
+    const notice = ledger.noticeWindows('obligations.noticeWindow', exp.noticeWindows);
+    return {
+      ...exp,
+      noticeWindows: notice.windows,
+      unparsedNoticeClause: exp.unparsedNoticeClause || notice.unresolved,
+    };
+  });
+
+  // A proposal can change only text that its own quote contains, in the primary agreement.
+  // A protective marker only prevents edits. It stays even when its quote is not grounded, and
+  // `planGroundedRedlines` then makes no text edit, because the protected clause is not known.
+  const ungroundedRedlines = new Set<string>();
+  const redlineProposals = raw.redlineProposals
+    .flatMap(prop => {
+      const cited = ledger.citedItems('redlineProposal', [prop]);
+      if (cited.length === 0) ungroundedRedlines.add(prop.current);
+      return cited.length === 0 && prop.isProtectiveNegation ? [prop] : cited;
+    })
+    .filter(prop => {
+      if (prop.isProtectiveNegation) {
+        if (findBoundedOccurrences(prop.citation.quote, prop.current).length === 0) {
+          ungroundedRedlines.add(prop.current);
+        }
+        return true;
+      }
+      if (prop.citation.sourceUri !== primaryPath) {
+        ledger.reject(
+          'redlineProposal',
+          `"${prop.current.slice(0, 60)}" cites ${prop.citation.sourceUri}, not the primary agreement ${primaryPath}.`,
+        );
+        ungroundedRedlines.add(prop.current);
+        return false;
+      }
+      if (findBoundedOccurrences(prop.citation.quote, prop.current).length === 0) {
+        ledger.reject('redlineProposal', `"${prop.current.slice(0, 60)}" is not in its own cited quote.`);
+        ungroundedRedlines.add(prop.current);
+        return false;
+      }
+      return true;
+    });
+
+  return {
+    grounded: {
+      ...raw,
+      ...deriveIntakeVerdict(raw, redTriggers, yellowTriggers, {
+        toChange: redlineProposals.filter(p => !p.isProtectiveNegation).map(p => p.current),
+        ungrounded: [...ungroundedRedlines],
+      }),
+      redTriggers,
+      yellowTriggers,
+      obligations: {
+        hasGoverningLaw: ob.hasGoverningLaw && Boolean(governingLawCitation),
+        governingLawCitation,
+        hasLiabilityCap: ob.hasLiabilityCap && Boolean(liabilityCapCitation),
+        liabilityCapCitation,
+        netPaymentDays: ledger.number(
+          'obligations.netPaymentDays',
+          ob.netPaymentDays,
+          paymentCitation,
+          quoteStatesNetDays,
+        ),
+        paymentCitation,
+        confidentialitySurvivalYears: ledger.number(
+          'obligations.confidentialitySurvivalYears',
+          ob.confidentialitySurvivalYears,
+          confidentialityCitation,
+          quoteStatesYears,
+        ),
+        confidentialityCitation,
+        hasAutoRenewal: ob.hasAutoRenewal,
+        expirationDates,
+        effectiveDates: ledger.datedItems('obligations.effectiveDate', ob.effectiveDates),
+        invoiceDates: ledger.datedItems('obligations.invoiceDate', ob.invoiceDates),
+        paymentDueDates: ledger.datedItems('obligations.paymentDueDate', ob.paymentDueDates),
+      },
+      redlineProposals,
+    },
+    issues: ledger.issues,
+  };
+}
+
+function getDealMechanicalTelemetry(facts: readonly Fact[]): DealMechanicalTelemetry | null {
+  const f = facts.find(item => item.id.startsWith(DEAL_MECHANICAL_FACT_PREFIX) && item.data?.['telemetry']);
+  return (f?.data?.['telemetry'] as DealMechanicalTelemetry | undefined) ?? null;
+}
+
+function getDealSemanticEnvelope(
+  facts: readonly Fact[],
+): StoredSemanticEnvelope<GroundedCommercialDeal> | null {
+  const f = facts.find(item => item.id.startsWith(DEAL_SEMANTIC_FACT_PREFIX) && item.data?.['semanticExtraction']);
+  return (f?.data?.['semanticExtraction'] as StoredSemanticEnvelope<GroundedCommercialDeal> | undefined) ?? null;
+}
+
+function sourceDocFacts(facts: readonly Fact[]): Fact[] {
+  return facts.filter(
+    f => !f.id.startsWith(DEAL_SEMANTIC_FACT_PREFIX) && !f.id.startsWith(DEAL_MECHANICAL_FACT_PREFIX),
+  );
+}
+
+/** All fact ids. The analysis facts are first, then the cited chunks, then the primary agreement. */
+function dealFactIds(facts: readonly Fact[]): string[] {
+  const primaryPath = getDealMechanicalTelemetry(facts)?.primaryPath;
+  const data = getDealSemanticEnvelope(facts)?.data;
+  const ob = data?.obligations;
+  const cited = [
+    ...(data?.redTriggers ?? []).map(t => t.citation),
+    ...(data?.yellowTriggers ?? []).map(t => t.citation),
+    ...(data?.redlineProposals ?? []).map(p => p.citation),
+    ob?.governingLawCitation,
+    ob?.liabilityCapCitation,
+    ob?.paymentCitation,
+    ob?.confidentialityCitation,
+    ...[ob?.expirationDates, ob?.effectiveDates, ob?.invoiceDates, ob?.paymentDueDates].flatMap(
+      dates => dates?.map(d => d.citation) ?? [],
+    ),
+  ];
+  const docIds = new Set(sourceDocFacts(facts).map(f => f.id));
+  return orderFactIds(facts.map(f => f.id), [
+    ...facts.filter(f => !docIds.has(f.id)).map(f => f.id),
+    ...cited.map(c => c?.factId),
+    ...facts.filter(f => docIds.has(f.id) && f.sourceRef.uri === primaryPath).map(f => f.id),
+  ]);
+}
+
+type RepresentedSide = 'vendor' | 'customer';
+
+function parseRepresentedSide(inputs?: Record<string, unknown>): RepresentedSide | null {
+  const raw = typeof inputs?.['representedSide'] === 'string' ? inputs['representedSide'].trim().toLowerCase() : '';
+  if (raw === 'vendor' || raw === 'customer') return raw;
+  return null;
 }
 
 function buildMatchSpec(location: string, paraText: string, absStart: number, absEnd: number): MatchSpec {
@@ -167,70 +391,120 @@ function buildMatchSpec(location: string, paraText: string, absStart: number, ab
   };
 }
 
-/**
- * Universal clause-level negation guard: if a sentence contains any negation, prohibition,
- * disclaimer, or absence keyword, deterministic auto-redlines MUST NOT mutate its text.
- */
-const REDLINE_ANY_NEGATION_RE =
-  /\b(?:not|no|none|neither|nor|nothing|never|without|cannot|can't|won't|don't|doesn't|prohibit(?:s|ed|ing)?|forbid(?:s|den|ding)?|bar(?:s|red|ring)?|disclaim(?:s|ed|ing)?|waiv(?:e|es|ed|ing)|excluding)\b/i;
-
-/** Strict known affirmative liability patterns scoped by obligated side. */
-const REDLINE_VENDOR_LIABILITY_RE =
-  /\b(?:vendor|supplier|provider|contractor|licensor)\s+(?:assumes?|accepts?|shall\s+have|will\s+have|has|bears?|is\s+subject\s+to)\s+(?:unlimited|uncapped)\s+liability\b/i;
-
-const REDLINE_CUSTOMER_LIABILITY_RE =
-  /\b(?:customer|client|licensee|buyer|subscriber)\s+(?:assumes?|accepts?|shall\s+have|will\s+have|has|bears?|is\s+subject\s+to)\s+(?:unlimited|uncapped)\s+liability\b/i;
-
-const REDLINE_LIABILITY_CARVEOUT_RE =
-  /\b(?:caps?\s+do\s+not\s+apply|does\s+not\s+apply|excluded\s+from\s+(?:the\s+)?(?:liability\s+)?cap|except|carve-?out|indemnif|gross\s+negligence|willful\s+misconduct|fraud|breach\s+of\s+confidentiality|data\s+breach|ip\s+infringement|supercap)\b/i;
-
-/** Strictly binds long-notice auto-redlines to auto-renewal / non-renewal opt-out sentences only. */
-const REDLINE_OPT_OUT_RENEWAL_RE =
-  /\b(?:auto(?:matically)?[\s-]*renew\w*|renews?\s+automatically|non-?renewal|opt-?out|not\s+to\s+renew)\b/i;
-
-/** Excludes fee/price/rent increases, payment terms, breach cure, premises access, and term changes. */
-const REDLINE_NON_OPT_OUT_NOTICE_RE =
-  /\b(?:invoice|payment|pay\s+(?:all\s+)?(?:undisputed\s+)?(?:invoices?|fees?)\s+within|cure\s+(?:a\s+|any\s+)?breach|increase\s+(?:its\s+|the\s+)?(?:fees?|pric\w*|rates?|rent)|change\s+(?:its\s+|the\s+)?(?:fees?|pric\w*|rates?|rent)|adjust\s+(?:its\s+|the\s+)?(?:fees?|pric\w*|rates?|rent)|(?:fee|price|rate|rent)\s+(?:increase|change|adjustment)|show\s+the\s+premises|enter\s+the\s+premises|sub-?processor)\b/i;
-
-/** Prohibitive negations on a notice sentence (outside "not to renew" / "not less than") block text mutation. */
-const REDLINE_PROHIBITIVE_NOTICE_NEGATION_RE =
-  /\b(?:may\s+not|shall\s+not|will\s+not|cannot|can't|without|never|neither|nothing)\b/i;
-
-const REDLINE_VENDOR_GIVES_NOTICE_RE =
-  /\b(?:vendor|supplier|provider|contractor|licensor)\s+(?:shall|must|will|may)\s+(?:give|provide|deliver|send)\b/i;
-
-const REDLINE_CUSTOMER_GIVES_NOTICE_RE =
-  /\b(?:customer|client|licensee|buyer|subscriber)\s+(?:shall|must|will|may)\s+(?:give|provide|deliver|send)\b/i;
-
-const REDLINE_MUTUAL_NOTICE_RE =
-  /\b(?:either\s+party|each\s+party|a\s+party)\s+(?:shall|must|will|may)?\s*(?:give|gives|provide|provides|deliver|delivers|send|sends|notify|notifies)\b/i;
-
-const REDLINE_LONG_NOTICE_FORWARD_RE =
-  /\b((?:sixty|ninety|one\s+hundred\s+(?:and\s+)?(?:twenty|fifty|eighty))\s*(?:\(\s*\d{2,3}\s*\)\s*)?[\s-]+(?:calendar[\s-]+|business[\s-]+)?days?|(?:6\d|7\d|8\d|9\d|1\d\d)\s*(?:\(\s*\d{2,3}\s*\)\s*)?[\s-]+(?:calendar[\s-]+|business[\s-]+)?days?|(?:two|three|four|five|six|nine|twelve|[2-9]|1[0-2])\s*(?:\(\s*\d{1,2}\s*\)\s*)?[\s-]+(?:calendar[\s-]+)?months?)(?=(?:'|’|\s)?\s+(?:prior\s+|advance\s+)?(?:written\s+)?(?:notice|opt-?out|non-?renewal|in\s+advance|before\s+(?:the\s+)?(?:expiration|expiry|renewal)|prior\s+to\s+(?:the\s+)?(?:expiration|expiry|renewal)))/gi;
-
-const REDLINE_LONG_NOTICE_REVERSE_RE =
-  /(?:non-?renewal\s+notice|opt-?out\s+notice|notice\s+of\s+non-?renewal)\s+(?:of\s+|at\s+least\s+)?((?:sixty|ninety|one\s+hundred\s+(?:and\s+)?(?:twenty|fifty|eighty))\s*(?:\(\s*\d{2,3}\s*\)\s*)?[\s-]+(?:calendar[\s-]+|business[\s-]+)?days?|(?:6\d|7\d|8\d|9\d|1\d\d)\s*(?:\(\s*\d{2,3}\s*\)\s*)?[\s-]+(?:calendar[\s-]+|business[\s-]+)?days?|(?:two|three|four|five|six|nine|twelve|[2-9]|1[0-2])\s*(?:\(\s*\d{1,2}\s*\)\s*)?[\s-]+(?:calendar[\s-]+)?months?)/gi;
-
-/** Strict known affirmative residual-knowledge grants scoped by retaining party. */
-const REDLINE_VENDOR_RETAINS_RESIDUAL_RE =
-  /\b(?:counterparty|vendor|supplier|provider|recipient|receiving\s+party)\s+(?:retains?|shall\s+retain|may\s+retain)\s+(?:residual\s+knowledge|unaided\s+memory)\b/i;
-
-const REDLINE_CUSTOMER_RETAINS_RESIDUAL_RE =
-  /\b(?:customer|client|licensee|buyer|subscriber)\s+(?:retains?|shall\s+retain|may\s+retain)\s+(?:residual\s+knowledge|unaided\s+memory)\b/i;
-
-type RepresentedSide = 'vendor' | 'customer';
-
-function parseRepresentedSide(inputs?: Record<string, unknown>): RepresentedSide | null {
-  const raw = typeof inputs?.['representedSide'] === 'string' ? inputs['representedSide'].trim().toLowerCase() : '';
-  if (raw === 'vendor' || raw === 'customer') return raw;
-  return null;
+interface ParagraphText {
+  location: string;
+  label: string;
+  text: string;
 }
 
-export function buildDeterministicRedlineOps(
+interface TextSpan {
+  paragraph: number;
+  start: number;
+  end: number;
+}
+
+/** Characters that the Markdown view adds to `.docx` text, plus whitespace. Both sides drop them. */
+const QUOTE_NOISE_RE = /[\s#*_|\\•-]/;
+
+/**
+ * Finds each place where `quote` occurs in the paragraphs. A quote can span paragraphs and can
+ * include the numbering label, because the source text comes from the Markdown view. Each match
+ * is a list of spans, one for each paragraph that the quote touches.
+ */
+function locateQuote(paragraphs: readonly ParagraphText[], quote: string): TextSpan[][] {
+  let stream = '';
+  const origin: Array<{ paragraph: number; offset: number } | null> = [];
+  const push = (char: string, at: { paragraph: number; offset: number } | null) => {
+    if (QUOTE_NOISE_RE.test(char)) return;
+    stream += char;
+    origin.push(at);
+  };
+  paragraphs.forEach((p, paragraph) => {
+    for (let i = 0; i < p.label.length; i++) push(p.label[i]!, null);
+    for (let i = 0; i < p.text.length; i++) push(p.text[i]!, { paragraph, offset: i });
+  });
+  let needle = '';
+  for (let i = 0; i < quote.length; i++) if (!QUOTE_NOISE_RE.test(quote[i]!)) needle += quote[i]!;
+  if (!needle) return [];
+
+  const matches: TextSpan[][] = [];
+  for (let i = stream.indexOf(needle); i !== -1; i = stream.indexOf(needle, i + 1)) {
+    const spans = new Map<number, TextSpan>();
+    for (const at of origin.slice(i, i + needle.length)) {
+      if (!at) continue;
+      const span = spans.get(at.paragraph);
+      if (span) span.end = at.offset + 1;
+      else spans.set(at.paragraph, { paragraph: at.paragraph, start: at.offset, end: at.offset + 1 });
+    }
+    const list = [...spans.values()];
+    const bounded = list.every(s => {
+      const text = paragraphs[s.paragraph]!.text;
+      return findBoundedOccurrences(text, text.slice(s.start, s.end)).includes(s.start);
+    });
+    if (list.length > 0 && bounded) matches.push(list);
+  }
+  return matches;
+}
+
+type ProposalLocation =
+  | { kind: 'found' | 'repeated'; span: TextSpan }
+  | { kind: 'rejected'; reason: string };
+
+/** Locates `proposal.current` inside the one clause that `proposal.citation` quotes. */
+function locateProposal(
+  paragraphs: readonly ParagraphText[],
+  proposal: ExtractedRedlineProposal,
+): ProposalLocation {
+  const clauses = locateQuote(paragraphs, proposal.citation.quote);
+  if (clauses.length === 0) return { kind: 'rejected', reason: 'the cited clause was not located in the .docx' };
+  if (clauses.length > 1) {
+    return {
+      kind: 'rejected',
+      reason: `the cited clause is ambiguous (it occurs ${clauses.length} times in the .docx)`,
+    };
+  }
+  const hits = clauses[0]!.flatMap(clause =>
+    findBoundedOccurrences(paragraphs[clause.paragraph]!.text, proposal.current)
+      .map(start => ({ paragraph: clause.paragraph, start, end: start + proposal.current.length }))
+      .filter(hit => hit.start >= clause.start && hit.end <= clause.end),
+  );
+  if (hits.length === 0) {
+    return { kind: 'rejected', reason: 'the current text was not located in the cited clause' };
+  }
+  if (new Set(hits.map(h => h.paragraph)).size > 1) {
+    return { kind: 'rejected', reason: 'the current text is ambiguous (it occurs in more than one cited paragraph)' };
+  }
+  return { kind: hits.length === 1 ? 'found' : 'repeated', span: hits[0]! };
+}
+
+export interface GroundedRedlinePlan {
+  ops: RedlineItem[];
+  /** Proposals that could not be applied, with the reason. Reported as grounding issues. */
+  rejected: string[];
+}
+
+/**
+ * Deterministically converts explicit caller `inputs.redlineOps` OR grounded LLM
+ * `ExtractedRedlineProposal[]` into safe OOXML `RedlineItem[]` operations.
+ *
+ * Hard Kernel safety invariants (ZERO regex heuristics):
+ * 1. Explicit `inputs.redlineOps` are honored verbatim if supplied.
+ * 2. The location of an edit comes from the proposal's own citation quote. The quote must identify
+ *    exactly one clause, and `current` must be inside it. A missing or ambiguous clause is rejected.
+ *    When `current` occurs more than once in the clause, the proposal becomes a margin comment.
+ * 3. Any proposal marked `isProtectiveNegation: true` is NEVER mutated, and no other proposal can
+ *    edit text in the clause that it cites. If that clause cannot be located, no proposal edits text.
+ * 4. Text mutations (`proposed !== current`) are ONLY permitted when `inputs.representedSide`
+ *    is explicitly known AND the clause unilaterally exposes the represented side (or grants a
+ *    unilateral right to the counterparty). Unknown or mutual clauses are deterministically
+ *    downgraded to margin comment-only (`proposed === current`, 0 text edits).
+ */
+export function planGroundedRedlines(
   pkg: ReturnType<typeof openDocx>,
   actorName: string,
+  proposals: readonly ExtractedRedlineProposal[],
   inputs?: Record<string, unknown>,
-): RedlineItem[] {
+): GroundedRedlinePlan {
   // 1. Honor explicit caller-provided redline ops verbatim if supplied.
   const rawOps = inputs?.['redlineOps'];
   if (Array.isArray(rawOps) && rawOps.length > 0) {
@@ -252,224 +526,139 @@ export function buildDeterministicRedlineOps(
         });
       }
     }
-    if (validated.length > 0) return validated;
+    if (validated.length > 0) return { ops: validated, rejected: [] };
   }
 
-  // 2. Auto-generated redlines: STRICTLY comment-only (`current === proposed`, 0 text edits)
-  // unless `inputs.representedSide` ('vendor' | 'customer') is explicitly known AND the clause
-  // unambiguously exposes the represented side. This prevents removing protections that favor
-  // the user's side (e.g. capping Vendor liability or shortening Vendor non-renewal notice when
-  // representing Customer).
+  if (proposals.length === 0) return { ops: [], rejected: [] };
+
   const representedSide = parseRepresentedSide(inputs);
   const model = modelOf(pkg);
-  const ops: RedlineItem[] = [];
-  const seenKeys = new Set<string>();
-
-  const addOp = (
-    location: string,
-    paraText: string,
-    absStart: number,
-    absEnd: number,
-    current: string,
-    proposed: string,
-    comment: string,
-  ) => {
-    if (!current) return;
-    if (current === proposed && !comment) return;
-    const key = `${location}:${absStart}:${absEnd}`;
-    if (seenKeys.has(key)) return;
-    seenKeys.add(key);
-    ops.push({
-      current,
-      proposed,
-      comment,
-      author: actorName,
-      match: buildMatchSpec(location, paraText, absStart, absEnd),
-    });
-  };
-
-  for (const para of model.paragraphs) {
-    const paraText = para.runs
+  const paragraphs: ParagraphText[] = model.paragraphs.map(para => ({
+    location: para.location,
+    label: para.numberLabel ?? '',
+    text: para.runs
       .filter(r => r.change?.kind !== 'del')
       .map(r => r.text)
-      .join('');
-    if (!paraText.trim()) continue;
+      .join(''),
+  }));
 
-    for (const span of sentenceSpansInParagraph(paraText)) {
-      const sentence = span.text;
-
-      // 2a. Unlimited / uncapped liability — NEVER edit negated protective clauses;
-      // comment-only unless representedSide is known and matches the exposed party.
-      const uncapRe = /\b(?:unlimited\s+liability|uncapped\s+liability)\b/gi;
-      let uncapMatch: RegExpExecArray | null;
-      while ((uncapMatch = uncapRe.exec(sentence)) !== null) {
-        const absStart = span.start + uncapMatch.index;
-        const absEnd = absStart + uncapMatch[0].length;
-        if (REDLINE_LIABILITY_CARVEOUT_RE.test(sentence)) {
-          addOp(
-            para.location,
-            paraText,
-            absStart,
-            absEnd,
-            uncapMatch[0],
-            uncapMatch[0],
-            'DEAL-COM-01: Review uncapped/unlimited liability carve-out — manual counsel redline required.',
-          );
-          continue;
-        }
-        // Any negation in the clause (not/no/neither/nothing/never/without/etc.) = protective clause; NEVER edit
-        if (REDLINE_ANY_NEGATION_RE.test(sentence)) continue;
-
-        const safeToCap =
-          (representedSide === 'vendor' &&
-            REDLINE_VENDOR_LIABILITY_RE.test(sentence) &&
-            !REDLINE_CUSTOMER_LIABILITY_RE.test(sentence)) ||
-          (representedSide === 'customer' &&
-            REDLINE_CUSTOMER_LIABILITY_RE.test(sentence) &&
-            !REDLINE_VENDOR_LIABILITY_RE.test(sentence));
-
-        if (safeToCap) {
-          addOp(
-            para.location,
-            paraText,
-            absStart,
-            absEnd,
-            uncapMatch[0],
-            'liability capped at twelve (12) months of fees paid or payable',
-            `DEAL-COM-01 (${representedSide} side): Replace uncapped general liability with standard 12-month fee cap.`,
-          );
-        } else {
-          addOp(
-            para.location,
-            paraText,
-            absStart,
-            absEnd,
-            uncapMatch[0],
-            uncapMatch[0],
-            representedSide
-              ? `DEAL-COM-01: Uncapped liability clause does not clearly bind ${representedSide} alone — review before editing.`
-              : 'DEAL-COM-01: Uncapped/unlimited liability flagged (represented side unknown) — review and redline manually.',
-          );
-        }
-      }
-
-      // 2b. Auto-renewal long opt-out window — strictly bound to non-renewal/opt-out sentences with no
-      // fee/payment/cure/prohibitive negation; comment-only unless representedSide is known and gives notice.
-      if (
-        REDLINE_OPT_OUT_RENEWAL_RE.test(sentence) &&
-        !REDLINE_NON_OPT_OUT_NOTICE_RE.test(sentence) &&
-        !REDLINE_PROHIBITIVE_NOTICE_NEGATION_RE.test(sentence)
-      ) {
-        const vendorGives = REDLINE_VENDOR_GIVES_NOTICE_RE.test(sentence);
-        const customerGives = REDLINE_CUSTOMER_GIVES_NOTICE_RE.test(sentence);
-        const mutualGives = REDLINE_MUTUAL_NOTICE_RE.test(sentence);
-        // Only auto-shorten unilateral notice obligations of the represented side; mutual clauses
-        // ("Either party shall give...") stay comment-only so we never shorten notice received from counterparty.
-        const safeToShorten =
-          !mutualGives &&
-          ((representedSide === 'vendor' && vendorGives && !customerGives) ||
-            (representedSide === 'customer' && customerGives && !vendorGives));
-
-        const collectMatches = (re: RegExp) => {
-          re.lastIndex = 0;
-          let m: RegExpExecArray | null;
-          while ((m = re.exec(sentence)) !== null) {
-            const target = m[1];
-            if (!target) continue;
-            const relIdx = m.index + m[0].indexOf(target);
-            const absStart = span.start + relIdx;
-            const absEnd = absStart + target.length;
-            if (safeToShorten) {
-              addOp(
-                para.location,
-                paraText,
-                absStart,
-                absEnd,
-                target,
-                'thirty (30) days',
-                `DEAL-COM-01 (${representedSide} side): Shorten auto-renewal opt-out notice window to standard 30 days.`,
-              );
-            } else {
-              addOp(
-                para.location,
-                paraText,
-                absStart,
-                absEnd,
-                target,
-                target,
-                representedSide
-                  ? `DEAL-COM-01: Long auto-renewal notice window (${target}) protects or involves counterparty notice duty — review before editing.`
-                  : `DEAL-COM-01: Long auto-renewal notice window (${target}) flagged (represented side unknown) — confirm represented side before shortening.`,
-              );
-            }
-          }
-        };
-        collectMatches(REDLINE_LONG_NOTICE_FORWARD_RE);
-        collectMatches(REDLINE_LONG_NOTICE_REVERSE_RE);
-      }
-
-      // 2c. Residual knowledge / unaided memory — NEVER edit negated protective clauses;
-      // comment-only unless representedSide is known and the counterparty retains residual knowledge.
-      const residualMatch = /\b(?:residual\s+knowledge|unaided\s+memory)\b/i.exec(sentence);
-      if (residualMatch && !REDLINE_ANY_NEGATION_RE.test(sentence)) {
-        const absStart = span.start + residualMatch.index;
-        const absEnd = absStart + residualMatch[0].length;
-        const safeToStrikeResidual =
-          (representedSide === 'customer' &&
-            REDLINE_VENDOR_RETAINS_RESIDUAL_RE.test(sentence) &&
-            !REDLINE_CUSTOMER_RETAINS_RESIDUAL_RE.test(sentence)) ||
-          (representedSide === 'vendor' &&
-            REDLINE_CUSTOMER_RETAINS_RESIDUAL_RE.test(sentence) &&
-            !REDLINE_VENDOR_RETAINS_RESIDUAL_RE.test(sentence));
-
-        if (safeToStrikeResidual) {
-          addOp(
-            para.location,
-            paraText,
-            absStart,
-            absEnd,
-            residualMatch[0],
-            'no residual knowledge or unaided memory license',
-            `DEAL-COM-01 (${representedSide} side): Remove counterparty unaided memory / residual knowledge IP carve-out.`,
-          );
-        } else {
-          addOp(
-            para.location,
-            paraText,
-            absStart,
-            absEnd,
-            residualMatch[0],
-            residualMatch[0],
-            representedSide
-              ? 'DEAL-COM-01: Review residual knowledge / unaided memory reference — confirm whether to strike manually.'
-              : 'DEAL-COM-01: Residual knowledge / unaided memory flagged (represented side unknown) — confirm represented side before striking.',
-          );
-        }
-      }
+  const ops: RedlineItem[] = [];
+  const rejected: string[] = [];
+  const seenKeys = new Set<string>();
+  const protectedSpans: TextSpan[] = [];
+  let hasUnlocatedProtectedClause = false;
+  for (const p of proposals) {
+    if (!p.isProtectiveNegation) continue;
+    const spans = locateQuote(paragraphs, p.citation.quote).flat();
+    protectedSpans.push(...spans);
+    // The marker must name text inside its own quote. If not, the protected clause is not known.
+    const isLocated = spans.some(s =>
+      findBoundedOccurrences(paragraphs[s.paragraph]!.text, p.current).some(
+        at => at >= s.start && at + p.current.length <= s.end,
+      ),
+    );
+    if (!isLocated) {
+      hasUnlocatedProtectedClause = true;
+      rejected.push(
+        `protective clause "${p.current.slice(0, 60)}" was not located in its cited quote, so no text edit was made.`,
+      );
     }
   }
 
-  return ops;
+  for (const proposal of proposals) {
+    // Hard invariant: never mutate or auto-edit protective negations
+    if (proposal.isProtectiveNegation) continue;
+
+    const located = locateProposal(paragraphs, proposal);
+    if (located.kind === 'rejected') {
+      rejected.push(`"${proposal.current.slice(0, 60)}" was not applied: ${located.reason}.`);
+      continue;
+    }
+    const { span } = located;
+    const paragraph = paragraphs[span.paragraph]!;
+    const match = buildMatchSpec(paragraph.location, paragraph.text, span.start, span.end);
+
+    const key = `${paragraph.location}:${span.start}:${span.end}`;
+    if (seenKeys.has(key)) continue;
+    seenKeys.add(key);
+
+    const overlapsProtectedClause = protectedSpans.some(
+      p => p.paragraph === span.paragraph && p.start < span.end && span.start < p.end,
+    );
+
+    // Determine whether text edit is permitted under representedSide safety policy
+    const counterpartySide: RepresentedSide | null =
+      representedSide === 'vendor' ? 'customer' : representedSide === 'customer' ? 'vendor' : null;
+
+    const unilateralExposureToRepresentedSide =
+      representedSide !== null && proposal.obligatedParty === representedSide;
+    const unilateralGrantToCounterparty =
+      counterpartySide !== null &&
+      proposal.benefitsCounterparty &&
+      proposal.obligatedParty === counterpartySide;
+
+    const allowTextEdit =
+      located.kind === 'found' &&
+      !hasUnlocatedProtectedClause &&
+      !overlapsProtectedClause &&
+      proposal.mode === 'edit' &&
+      proposal.proposed !== proposal.current &&
+      (unilateralExposureToRepresentedSide || unilateralGrantToCounterparty);
+
+    const prefix = proposal.normCitation ? `${proposal.normCitation}: ` : 'DEAL-COM-01: ';
+    if (allowTextEdit) {
+      ops.push({
+        current: proposal.current,
+        proposed: proposal.proposed,
+        comment: `${prefix}(${representedSide} side) ${proposal.rationale}`,
+        author: actorName,
+        match,
+      });
+    } else {
+      const note = representedSide
+        ? `${prefix}${proposal.rationale} (comment-only: confirm party-side allocation before editing text).`
+        : `${prefix}${proposal.rationale} (comment-only: represented side unknown — confirm before editing text).`;
+      ops.push({
+        current: proposal.current,
+        proposed: proposal.current,
+        comment: note,
+        author: actorName,
+        match,
+      });
+    }
+  }
+
+  return { ops, rejected };
+}
+
+/** Returns only the operations of `planGroundedRedlines`. */
+export function buildGroundedRedlineOps(
+  pkg: ReturnType<typeof openDocx>,
+  actorName: string,
+  proposals: readonly ExtractedRedlineProposal[],
+  inputs?: Record<string, unknown>,
+): RedlineItem[] {
+  return planGroundedRedlines(pkg, actorName, proposals, inputs).ops;
 }
 
 /**
- * K4 LawPack 2: `commercial.deal` (`deal.commercial` — Company & Client Vaults).
+ * K5 LawPack 2: `commercial.deal` (`deal.commercial` — Company & Client Vaults).
  *
- * Wraps Counsel OS v2's existing commercial contract capabilities into a single headless
- * compiled process:
- * - Governed Client Intake (`evaluateClientIntake`) applying `practice/practice.md` rules
- * - Multi-Round Intelligence (`analyzeMatterRounds` + `diffRounds` convergence)
- * - Deterministic Bracket & Mechanical QA (`scanDocxBrackets`, `scanTextBrackets`, `checkDocx`, `checkText`)
- * - Redline Restraint QA (`analyzeRedlineRestraint`)
- * - Pure-TS OOXML Tracked-Changes Redlining (`applyRedlines`)
- * - Obligation & Deadline Compilation directly into Kernel Positions & Clocks with L2 Disengagement tracking.
+ * Combines:
+ * - Provider-agnostic `SemanticExtractor` for grounded commercial intake triage, obligation
+ *   extraction, and party-aware redline proposals with verbatim quote citations
+ * - Pure-TS deterministic mechanical QA (`scanDocxBrackets`, `scanTextBrackets`, `checkDocx`, `checkText`)
+ * - Pure-TS multi-round convergence & redline restraint (`analyzeMatterRounds`, `analyzeRedlineRestraint`)
+ *   with honest `warn` reporting when round/restraint analysis did not run (e.g. non-.docx inputs)
+ * - Pure-TS OOXML tracked-changes redlining (`applyRedlines`) enforcing verbatim & represented-side safety
+ * - Deterministic Kernel Clock calendar math (`dateConfirmed: false`) & L2 Disengagement gates.
  */
 export const COMMERCIAL_DEAL_LAWPACK: LawPack = {
   id: 'commercial.deal',
-  version: '1.0.0',
+  version: '2.0.0',
   name: 'Commercial Deal Pipeline LawPack',
   description:
-    'End-to-end commercial contract review wrapping governed intake, OOXML tracked-changes redlining, round convergence intelligence, bracket/restraint QA, and Kernel Position & Clock compilation.',
+    'End-to-end commercial contract review combining provider-agnostic SemanticExtractor triage & grounded redline proposals with deterministic OOXML tracked changes, round convergence, bracket/restraint QA, and Kernel Clock math.',
   domain: 'commercial_deals',
 
   normSources: [
@@ -551,54 +740,59 @@ export const COMMERCIAL_DEAL_LAWPACK: LawPack = {
     {
       id: 'clk-deal-renewal-opt-out',
       name: 'Commercial Deal Renewal Opt-Out Deadline',
-      description: 'Computes advance non-renewal opt-out notice deadline prior to contract expiration/renewal date.',
+      description: 'Deterministically computes advance non-renewal opt-out notice deadlines from grounded extracted contract expiration dates and notice windows.',
       triggerEvent: 'Commercial agreement expiration / auto-renewal date',
       offsetDays: -30,
       jurisdiction: 'US-GEN',
       consequenceSeverity: 'auto_renew',
       governingNormId: 'norm:deal:obligations-04',
       evaluate({ matterId, facts }) {
+        const envelope = getDealSemanticEnvelope(facts);
+        if (!envelope || envelope.status !== 'ok' || !envelope.data) return [];
+        const factById = new Map(facts.map(f => [f.id, f]));
         const clocks: UpsertClockInput[] = [];
         const seen = new Set<string>();
-        for (const f of facts) {
-          if (f.id.startsWith('fact:deal:')) continue;
-          const dates = extractLabeledDates(
-            f.content,
-            'expiration\\s*date|expires?\\s*on|renewal\\s*date|initial\\s+term\\s+ends?|term\\s+ends?\\s+on|auto(?:matically)?[\\s-]*renews?\\s+on|renews?\\s+automatically\\s+on',
-          );
-          if (dates.length === 0) continue;
-          const notice = extractNoticeWindow(f.content, 30);
-          for (const exp of dates) {
-            const computed = computeNoticeDeadlineIso(exp, notice);
-            if (!computed) continue;
-            const { deadline, effectiveDays: noticeDays } = computed;
-            const id = `clk:${matterId}:deal-renewal:${deadline}`;
-            if (seen.has(id)) continue;
-            seen.add(id);
-            clocks.push({
-              id,
-              matterId,
-              triggerEvent: `Non-renewal notice due (${noticeDays}d before ${exp}) — ${factFileLabel(f)}`,
-              governingNormId: 'norm:deal:obligations-04',
-              jurisdiction: 'US-GEN',
-              computedDeadline: deadline,
-              consequenceSeverity: 'auto_renew',
-              status: 'open',
-              description: `Compiled from ${f.sourceRef.uri} (expires ${exp}, notice window ${noticeDays} days)${notice.reason ? ` — ${notice.reason}` : ' — confirm this date'}.`,
-              sourceRef: f.sourceRef,
-              metadata: textDerivedClockMeta({
-                expirationDate: exp,
-                noticeDays,
-                noticeWindowMatched: notice.matched,
-                noticeWindowConflict: notice.conflict,
-                noticeWindowNeedsReview: notice.needsReview,
-                ...(notice.isBusinessDays ? { noticeWindowBusinessDays: true } : {}),
-                ...(notice.candidates.length > 0 ? { noticeWindowCandidates: notice.candidates } : {}),
-                ...(notice.reason ? { noticeWindowReason: notice.reason } : {}),
-                sourceFactId: f.id,
-              }),
-            });
-          }
+
+        for (const item of envelope.data.obligations.expirationDates) {
+          const exp = parseDateToIso(item.rawDateText);
+          if (!exp) continue;
+          const sourceFact = factById.get(item.citation.factId);
+          if (!sourceFact) continue;
+
+          const notice = resolveExtractedNoticeWindows(item.noticeWindows, 30, {
+            unparsedNoticeClause: item.unparsedNoticeClause,
+          });
+          const computed = computeNoticeDeadlineIso(exp, notice);
+          if (!computed) continue;
+          const { deadline, effectiveDays: noticeDays } = computed;
+          const id = `clk:${matterId}:deal-renewal:${deadline}`;
+          if (seen.has(id)) continue;
+          seen.add(id);
+
+          clocks.push({
+            id,
+            matterId,
+            triggerEvent: `Non-renewal notice due (${noticeDays}d before ${exp}) — ${factFileLabel(sourceFact)}`,
+            governingNormId: 'norm:deal:obligations-04',
+            jurisdiction: 'US-GEN',
+            computedDeadline: deadline,
+            consequenceSeverity: 'auto_renew',
+            status: 'open',
+            description: `Compiled from ${sourceFact.sourceRef.uri} (expires ${exp}, notice window ${noticeDays} days)${notice.reason ? ` — ${notice.reason}` : ' — confirm this date'}.`,
+            sourceRef: sourceFact.sourceRef,
+            metadata: textDerivedClockMeta({
+              expirationDate: exp,
+              noticeDays,
+              noticeWindowMatched: notice.matched,
+              noticeWindowConflict: notice.conflict,
+              noticeWindowNeedsReview: notice.needsReview,
+              ...(notice.isBusinessDays ? { noticeWindowBusinessDays: true } : {}),
+              ...(notice.candidates.length > 0 ? { noticeWindowCandidates: notice.candidates } : {}),
+              ...(notice.reason ? { noticeWindowReason: notice.reason } : {}),
+              sourceFactId: sourceFact.id,
+              citationQuote: item.citation.quote,
+            }),
+          });
         }
         return clocks;
       },
@@ -606,25 +800,36 @@ export const COMMERCIAL_DEAL_LAWPACK: LawPack = {
     {
       id: 'clk-deal-confidentiality-survival',
       name: 'Confidentiality Survival Sunset Deadline',
-      description: 'Computes confidentiality survival sunset date from expiration/effective date and survival term.',
+      description: 'Deterministically computes confidentiality survival sunset dates from grounded anchor dates and survival terms.',
       triggerEvent: 'Post-expiration confidentiality survival sunset',
       offsetDays: 0,
       jurisdiction: 'US-GEN',
       consequenceSeverity: 'advisory',
       governingNormId: 'norm:deal:obligations-04',
       evaluate({ matterId, facts }) {
+        const envelope = getDealSemanticEnvelope(facts);
+        if (!envelope || envelope.status !== 'ok' || !envelope.data) return [];
+        const survivalYears = envelope.data.obligations.confidentialitySurvivalYears;
+        if (!survivalYears || !Number.isInteger(survivalYears) || survivalYears < 1) return [];
+        const factById = new Map(facts.map(f => [f.id, f]));
+
+        const anchors = [
+          ...envelope.data.obligations.expirationDates.map(d => ({
+            raw: d.rawDateText,
+            citation: d.citation,
+          })),
+          ...envelope.data.obligations.effectiveDates.map(d => ({
+            raw: d.rawDateText,
+            citation: d.citation,
+          })),
+        ];
         const clocks: UpsertClockInput[] = [];
         const seen = new Set<string>();
-        for (const f of facts) {
-          if (f.id.startsWith('fact:deal:')) continue;
-          const survivalYears = extractConfidentialityYears(f.content);
-          if (!survivalYears) continue;
-          const anchorDates = extractLabeledDates(
-            f.content,
-            'expiration\\s*date|expires?\\s*on|effective\\s*date',
-          );
-          const anchor = anchorDates[0];
+        for (const a of anchors) {
+          const anchor = parseDateToIso(a.raw);
           if (!anchor) continue;
+          const sourceFact = factById.get(a.citation.factId);
+          if (!sourceFact) continue;
           const sunset = addYearsIso(anchor, survivalYears);
           if (!sunset) continue;
           const id = `clk:${matterId}:deal-conf-survival:${sunset}`;
@@ -639,10 +844,15 @@ export const COMMERCIAL_DEAL_LAWPACK: LawPack = {
             computedDeadline: sunset,
             consequenceSeverity: 'advisory',
             status: 'open',
-            description: `Confidentiality obligation expires ${survivalYears} year(s) after ${anchor} (${f.sourceRef.uri}) — confirm this date.`,
-            sourceRef: f.sourceRef,
-            metadata: textDerivedClockMeta({ anchorDate: anchor, survivalYears, sourceFactId: f.id }),
+            description: `Confidentiality obligation expires ${survivalYears} year(s) after ${anchor} (${sourceFact.sourceRef.uri}) — confirm this date.`,
+            sourceRef: sourceFact.sourceRef,
+            metadata: textDerivedClockMeta({
+              anchorDate: anchor,
+              survivalYears,
+              sourceFactId: sourceFact.id,
+            }),
           });
+          break;
         }
         return clocks;
       },
@@ -650,51 +860,57 @@ export const COMMERCIAL_DEAL_LAWPACK: LawPack = {
     {
       id: 'clk-deal-payment-window',
       name: 'Commercial Payment / Invoice Due Deadline',
-      description: 'Computes initial payment due date from invoice/effective date and Net-N terms or explicit payment due date.',
+      description: 'Deterministically computes payment due dates from grounded invoice/payment dates and Net-N terms.',
       triggerEvent: 'Commercial invoice payment due date',
       offsetDays: 0,
       jurisdiction: 'US-GEN',
       consequenceSeverity: 'penalty',
       governingNormId: 'norm:deal:obligations-04',
       evaluate({ matterId, facts }) {
+        const envelope = getDealSemanticEnvelope(facts);
+        if (!envelope || envelope.status !== 'ok' || !envelope.data) return [];
+        const factById = new Map(facts.map(f => [f.id, f]));
+        const netDays = envelope.data.obligations.netPaymentDays ?? null;
         const clocks: UpsertClockInput[] = [];
         const seen = new Set<string>();
-        for (const f of facts) {
-          if (f.id.startsWith('fact:deal:')) continue;
-          const explicitDue = extractLabeledDates(
-            f.content,
-            'payment\\s+due\\s+date|invoice\\s+due\\s+date',
-          );
-          const invoiceDates = extractLabeledDates(
-            f.content,
-            'initial\\s+invoice\\s+date|invoice\\s+date',
-          );
-          const netDays = extractNetPaymentDays(f.content);
-          const computedDates = [...explicitDue];
-          if (netDays) {
-            for (const inv of invoiceDates) {
-              const due = addDaysIso(inv, netDays);
-              if (due) computedDates.push(due);
-            }
+
+        const candidates: Array<{ due: string; sourceFact: Fact }> = [];
+        for (const explicit of envelope.data.obligations.paymentDueDates) {
+          const due = parseDateToIso(explicit.rawDateText);
+          const sourceFact = factById.get(explicit.citation.factId);
+          if (due && sourceFact) candidates.push({ due, sourceFact });
+        }
+        if (netDays && netDays > 0) {
+          for (const inv of envelope.data.obligations.invoiceDates) {
+            const invIso = parseDateToIso(inv.rawDateText);
+            const sourceFact = factById.get(inv.citation.factId);
+            if (!invIso || !sourceFact) continue;
+            const due = addDaysIso(invIso, netDays);
+            if (due) candidates.push({ due, sourceFact });
           }
-          for (const due of computedDates) {
-            const id = `clk:${matterId}:deal-payment:${due}`;
-            if (seen.has(id)) continue;
-            seen.add(id);
-            clocks.push({
-              id,
-              matterId,
-              triggerEvent: `Commercial invoice payment due (${netDays ? `Net ${netDays}` : 'scheduled'}) — ${factFileLabel(f)}`,
-              governingNormId: 'norm:deal:obligations-04',
-              jurisdiction: 'US-GEN',
-              computedDeadline: due,
-              consequenceSeverity: 'penalty',
-              status: 'open',
-              description: `Compiled payment obligation due ${due} from ${f.sourceRef.uri} — confirm this date.`,
-              sourceRef: f.sourceRef,
-              metadata: textDerivedClockMeta({ dueDate: due, ...(netDays ? { netDays } : {}), sourceFactId: f.id }),
-            });
-          }
+        }
+
+        for (const { due, sourceFact } of candidates) {
+          const id = `clk:${matterId}:deal-payment:${due}`;
+          if (seen.has(id)) continue;
+          seen.add(id);
+          clocks.push({
+            id,
+            matterId,
+            triggerEvent: `Commercial invoice payment due (${netDays ? `Net ${netDays}` : 'scheduled'}) — ${factFileLabel(sourceFact)}`,
+            governingNormId: 'norm:deal:obligations-04',
+            jurisdiction: 'US-GEN',
+            computedDeadline: due,
+            consequenceSeverity: 'penalty',
+            status: 'open',
+            description: `Compiled payment obligation due ${due} from ${sourceFact.sourceRef.uri} — confirm this date.`,
+            sourceRef: sourceFact.sourceRef,
+            metadata: textDerivedClockMeta({
+              dueDate: due,
+              ...(netDays ? { netDays } : {}),
+              sourceFactId: sourceFact.id,
+            }),
+          });
         }
         return clocks;
       },
@@ -705,16 +921,17 @@ export const COMMERCIAL_DEAL_LAWPACK: LawPack = {
     {
       id: 'verify-deal-governed-intake',
       name: 'Governed Commercial Intake Verifier',
-      description: 'Runs v2 governed intake guardrails + Your Practice escalation rules on the primary commercial agreement.',
+      description: 'Evaluates grounded semantic commercial intake triage + Your Practice escalation rules on the primary agreement.',
       severity: 'high',
       blocking: true,
       positionRelation: 'exposure',
       remediationGeneratorIds: ['gen-deal-redline-docx', 'gen-deal-obligation-package'],
       run({ facts, norms }) {
         const normIds = normIdsByCitation(norms, ['DEAL-COM-01']);
-        const telemetryFact = facts.find(f => f.id.startsWith('fact:deal:') && f.data?.['telemetry']);
-        const telemetry = telemetryFact?.data?.['telemetry'] as DealTelemetryPayload | undefined;
-        const factIds = facts.map(f => f.id);
+        const telemetry = getDealMechanicalTelemetry(facts);
+        const envelope = getDealSemanticEnvelope(facts);
+        const docFacts = sourceDocFacts(facts);
+        const factIds = dealFactIds(facts);
 
         if (!telemetry) {
           return {
@@ -728,45 +945,87 @@ export const COMMERCIAL_DEAL_LAWPACK: LawPack = {
           };
         }
 
-        const { intake } = telemetry;
-        if (intake.verdict === 'RED' || intake.verdict === 'UNABLE_TO_ASSESS') {
-          const triggerNames = intake.redTriggers.map(t => t.rule);
+        if (!envelope || envelope.status !== 'ok' || !envelope.data) {
+          return semanticAnalysisNotRunOutput({
+            title: 'Governed Commercial Semantic Intake Not Run',
+            normCitation: 'DEAL-COM-01',
+            status: envelope?.status === 'error' ? 'error' : 'not_run',
+            reason: envelope?.reason,
+            factIds: docFacts.length > 0 ? docFacts.map(f => f.id) : factIds,
+            normIds,
+            extraEvidence: { primaryPath: telemetry.primaryPath },
+          });
+        }
+
+        const intake = envelope.data;
+        const verdict = intake.intakeVerdict;
+        const defaultDisposition: Record<DerivedIntakeVerdict, string> = {
+          RED: 'Escalate to Legal Counsel',
+          YELLOW: 'Counsel Review Recommended',
+          GREEN: 'No Listed Triggers Found',
+          NEEDS_REVIEW: 'Model Assessment Not Supported by Evidence',
+          UNABLE_TO_ASSESS: 'Unable to Assess — Manual Review Required',
+        };
+        // The model wrote its disposition for its own verdict. Do not use it for a different one.
+        const disposition =
+          (verdict === intake.modelIntakeVerdict ? intake.disposition : undefined) ??
+          defaultDisposition[verdict];
+        const fileName = basename(telemetry.primaryPath);
+        const reviewReasons = intake.intakeReviewReasons.join('; ');
+        const reviewSuffix = reviewReasons ? ` Review also: ${reviewReasons}.` : '';
+        const evidence = {
+          primaryPath: telemetry.primaryPath,
+          verdict,
+          modelVerdict: intake.modelIntakeVerdict,
+          checksEvaluated: intake.checksEvaluated,
+          redTriggers: intake.redTriggers.map(r => r.id),
+          yellowTriggers: intake.yellowTriggers.map(y => y.id),
+          practiceRulesApplied: intake.practiceRulesApplied,
+          intakeReviewReasons: intake.intakeReviewReasons,
+          groundingIssues: envelope.groundingIssues,
+          providerId: envelope.providerId,
+        };
+
+        if (verdict === 'RED' || verdict === 'UNABLE_TO_ASSESS') {
           const detail =
-            triggerNames.length > 0
-              ? triggerNames.join('; ')
-              : intake.assessmentLimitations.join('; ') || intake.disposition;
+            intake.redTriggers.length > 0
+              ? `triggered ${intake.redTriggers.length} RED guardrail(s): ${intake.redTriggers.map(t => t.rule).join('; ')}.`
+              : `has a model verdict of ${verdict} without a grounded RED trigger — ${disposition}.`;
           return {
             passed: false,
             status: 'fail',
             severity: 'high',
-            title: `Governed Intake ${intake.verdict} — ${intake.disposition}`,
-            summary: `${basename(telemetry.primaryPath)} (${intake.agreementType}) triggered ${intake.redTriggers.length} RED guardrail(s): ${detail}.`,
+            title: `Governed Intake ${verdict} — ${disposition}`,
+            summary: `${fileName} (${intake.agreementType}) ${detail}${reviewSuffix}`,
             factIds,
             normIds,
-            evidence: {
-              primaryPath: telemetry.primaryPath,
-              verdict: intake.verdict,
-              redTriggers: intake.redTriggers.map(r => r.id),
-              yellowTriggers: intake.yellowTriggers.map(y => y.id),
-              practiceRulesApplied: intake.practiceRulesApplied,
-            },
+            evidence,
           };
         }
 
-        if (intake.verdict === 'YELLOW') {
+        if (verdict === 'YELLOW') {
           return {
             passed: false,
             status: 'warn',
             severity: 'medium',
-            title: `Governed Intake YELLOW — ${intake.disposition}`,
-            summary: `${basename(telemetry.primaryPath)} (${intake.agreementType}) flagged ${intake.yellowTriggers.length} negotiable guardrail(s): ${intake.yellowTriggers.map(y => y.rule).join('; ')}.`,
+            title: `Governed Intake YELLOW — ${disposition}`,
+            summary: `${fileName} (${intake.agreementType}) flagged ${intake.yellowTriggers.length} negotiable guardrail(s): ${intake.yellowTriggers.map(y => y.rule).join('; ')}.${reviewSuffix}`,
             factIds,
             normIds,
-            evidence: {
-              primaryPath: telemetry.primaryPath,
-              verdict: intake.verdict,
-              yellowTriggers: intake.yellowTriggers.map(y => y.id),
-            },
+            evidence,
+          };
+        }
+
+        if (verdict === 'NEEDS_REVIEW') {
+          return {
+            passed: false,
+            status: 'warn',
+            severity: 'medium',
+            title: `Governed Intake Needs Review — ${disposition}`,
+            summary: `The model reported ${intake.modelIntakeVerdict} for ${fileName} (${intake.agreementType}), but the evidence does not support it under DEAL-COM-01: ${reviewReasons}. Review the agreement manually.`,
+            factIds,
+            normIds,
+            evidence,
           };
         }
 
@@ -775,15 +1034,10 @@ export const COMMERCIAL_DEAL_LAWPACK: LawPack = {
           status: 'pass',
           severity: 'info',
           title: `Governed Intake GREEN (${intake.agreementType})`,
-          summary: `${basename(telemetry.primaryPath)} passed all ${intake.checksEvaluated} governed intake checks under DEAL-COM-01${intake.practiceRulesApplied ? ` (including ${intake.practiceRulesCount} Your Practice rule(s))` : ''}.`,
+          summary: `${fileName} passed ${intake.checksEvaluated} governed intake checks under DEAL-COM-01${intake.practiceRulesApplied ? ` (including ${intake.practiceRulesCount} Your Practice rule(s))` : ''}.`,
           factIds,
           normIds,
-          evidence: {
-            primaryPath: telemetry.primaryPath,
-            verdict: intake.verdict,
-            checksEvaluated: intake.checksEvaluated,
-            practiceRulesApplied: intake.practiceRulesApplied,
-          },
+          evidence,
         };
       },
     },
@@ -791,16 +1045,15 @@ export const COMMERCIAL_DEAL_LAWPACK: LawPack = {
     {
       id: 'verify-deal-brackets-and-qa',
       name: 'Bracket & Mechanical Document QA Verifier',
-      description: 'Verifies zero unresolved drafting [brackets] and zero mechanical cross-reference / exhibit errors.',
+      description: 'Deterministic check verifying zero unresolved drafting [brackets] and zero mechanical cross-reference / exhibit errors.',
       severity: 'high',
       blocking: true,
       positionRelation: 'obligation',
       remediationGeneratorIds: ['gen-deal-redline-docx', 'gen-deal-obligation-package'],
       run({ facts, norms }) {
         const normIds = normIdsByCitation(norms, ['DEAL-COM-02']);
-        const telemetryFact = facts.find(f => f.id.startsWith('fact:deal:') && f.data?.['telemetry']);
-        const telemetry = telemetryFact?.data?.['telemetry'] as DealTelemetryPayload | undefined;
-        const factIds = facts.map(f => f.id);
+        const telemetry = getDealMechanicalTelemetry(facts);
+        const factIds = dealFactIds(facts);
 
         if (!telemetry) {
           return {
@@ -894,16 +1147,15 @@ export const COMMERCIAL_DEAL_LAWPACK: LawPack = {
     {
       id: 'verify-deal-rounds-and-restraint',
       name: 'Round Convergence & Redline Restraint Verifier',
-      description: 'Evaluates multi-round counterparty convergence and tracked-changes redline restraint posture.',
+      description: 'Deterministic evaluator of multi-round counterparty convergence and OOXML tracked-changes redline restraint posture.',
       severity: 'medium',
       blocking: false,
       positionRelation: 'status',
       remediationGeneratorIds: ['gen-deal-obligation-package'],
       run({ facts, norms }) {
         const normIds = normIdsByCitation(norms, ['DEAL-COM-03']);
-        const telemetryFact = facts.find(f => f.id.startsWith('fact:deal:') && f.data?.['telemetry']);
-        const telemetry = telemetryFact?.data?.['telemetry'] as DealTelemetryPayload | undefined;
-        const factIds = facts.map(f => f.id);
+        const telemetry = getDealMechanicalTelemetry(facts);
+        const factIds = dealFactIds(facts);
 
         if (!telemetry) {
           return {
@@ -917,13 +1169,40 @@ export const COMMERCIAL_DEAL_LAWPACK: LawPack = {
           };
         }
 
-        const conv = telemetry.rounds?.convergence ?? null;
-        const restraint = telemetry.restraint ?? null;
+        const roundsRun = telemetry.rounds !== null && telemetry.rounds.roundCount > 0;
+        const restraintRun = telemetry.restraint !== null;
 
-        if (conv?.status === 'diverging' || restraint?.posture === 'heavy') {
+        // Honest coverage invariant: NEVER emit PASS when OOXML round/restraint analysis did not run
+        // (e.g., .pdf, .md, or .txt inputs instead of .docx, or failed OOXML inspection).
+        if (!restraintRun) {
+          const reason =
+            telemetry.restraintSkippedReason ??
+            `OOXML round & restraint analysis requires a readable .docx document (primary file is ${extname(telemetry.primaryPath) || 'unknown'})`;
+          return {
+            passed: false,
+            status: 'warn',
+            severity: 'low',
+            title: 'Round & Restraint Analysis Not Run',
+            summary: `Round convergence and tracked-changes restraint analysis did not run for ${basename(telemetry.primaryPath)} (${reason}) under DEAL-COM-03.`,
+            factIds,
+            normIds,
+            evidence: {
+              analysisRun: false,
+              roundsRun,
+              restraintRun: false,
+              roundCount: telemetry.rounds?.roundCount ?? 0,
+              skippedReason: reason,
+            },
+          };
+        }
+
+        const conv = telemetry.rounds?.convergence ?? null;
+        const restraint = telemetry.restraint!;
+
+        if (conv?.status === 'diverging' || restraint.posture === 'heavy') {
           const reasons: string[] = [];
           if (conv?.status === 'diverging') reasons.push(`Round intelligence: ${conv.headline}`);
-          if (restraint?.posture === 'heavy') reasons.push(`Redline restraint: ${restraint.summary}`);
+          if (restraint.posture === 'heavy') reasons.push(`Redline restraint: ${restraint.summary}`);
           return {
             passed: false,
             status: 'warn',
@@ -933,6 +1212,9 @@ export const COMMERCIAL_DEAL_LAWPACK: LawPack = {
             factIds,
             normIds,
             evidence: {
+              analysisRun: true,
+              roundsRun,
+              restraintRun: true,
               roundCount: telemetry.rounds?.roundCount ?? 0,
               convergence: conv,
               restraint,
@@ -940,10 +1222,10 @@ export const COMMERCIAL_DEAL_LAWPACK: LawPack = {
           };
         }
 
-        if (conv?.status === 'mixed' || restraint?.posture === 'moderate') {
+        if (conv?.status === 'mixed' || restraint.posture === 'moderate') {
           const reasons: string[] = [];
           if (conv?.status === 'mixed') reasons.push(`Round intelligence: ${conv.headline}`);
-          if (restraint?.posture === 'moderate') reasons.push(`Redline restraint: ${restraint.summary}`);
+          if (restraint.posture === 'moderate') reasons.push(`Redline restraint: ${restraint.summary}`);
           return {
             passed: false,
             status: 'warn',
@@ -953,6 +1235,9 @@ export const COMMERCIAL_DEAL_LAWPACK: LawPack = {
             factIds,
             normIds,
             evidence: {
+              analysisRun: true,
+              roundsRun,
+              restraintRun: true,
               roundCount: telemetry.rounds?.roundCount ?? 0,
               convergence: conv,
               restraint,
@@ -965,8 +1250,7 @@ export const COMMERCIAL_DEAL_LAWPACK: LawPack = {
         else if (telemetry.rounds && telemetry.rounds.roundCount > 0) {
           parts.push(`${telemetry.rounds.roundCount} Word round doc(s) tracked`);
         }
-        if (restraint) parts.push(restraint.summary);
-        if (parts.length === 0) parts.push('Single clean contract draft with surgical/clean posture');
+        parts.push(restraint.summary);
 
         return {
           passed: true,
@@ -977,6 +1261,9 @@ export const COMMERCIAL_DEAL_LAWPACK: LawPack = {
           factIds,
           normIds,
           evidence: {
+            analysisRun: true,
+            roundsRun,
+            restraintRun: true,
             roundCount: telemetry.rounds?.roundCount ?? 0,
             convergence: conv,
             restraint,
@@ -989,33 +1276,33 @@ export const COMMERCIAL_DEAL_LAWPACK: LawPack = {
       id: 'verify-deal-obligations-compiled',
       name: 'Commercial Obligations & Clocks Compilation Verifier',
       description:
-        'Compiles accepted commercial obligations (liability cap, payment terms, governing law, renewal/survival clocks) into Kernel Positions and Clocks.',
+        'Compiles grounded commercial obligations (liability cap, payment terms, governing law, renewal/survival clocks) into Kernel Positions and Clocks.',
       severity: 'medium',
       blocking: true,
       positionRelation: 'obligation',
       remediationGeneratorIds: ['gen-deal-obligation-package'],
       run({ facts, norms, clocks }) {
         const normIds = normIdsByCitation(norms, ['DEAL-COM-04']);
-        const docFacts = facts.filter(f => !f.id.startsWith('fact:deal:'));
-        const corpus = (docFacts.length > 0 ? docFacts : facts).map(f => f.content).join('\n');
-        const factIds = facts.map(f => f.id);
+        const envelope = getDealSemanticEnvelope(facts);
+        const docFacts = sourceDocFacts(facts);
+        const factIds = dealFactIds(facts);
         const clockIds = clocks.map(c => c.id);
 
-        const hasGoverningLaw = /\bgoverning\s+law\b/i.test(corpus);
-        const hasLiabilityClause = /\b(?:limitation\s+of\s+liability|aggregate\s+liability|liability\s+(?:cap|shall\s+not\s+exceed))\b/i.test(
-          corpus,
-        );
-        const netPaymentDays = extractNetPaymentDays(corpus);
-        const confidentialityYears = extractConfidentialityYears(corpus);
+        if (!envelope || envelope.status !== 'ok' || !envelope.data) {
+          return semanticAnalysisNotRunOutput({
+            title: 'Commercial Obligation Semantic Analysis Not Run',
+            normCitation: 'DEAL-COM-04',
+            status: envelope?.status === 'error' ? 'error' : 'not_run',
+            reason: envelope?.reason,
+            factIds: docFacts.length > 0 ? docFacts.map(f => f.id) : factIds,
+            normIds,
+            clockIds,
+          });
+        }
+
+        const ob = envelope.data.obligations;
         const renewalClocks = clocks.filter(c => c.metadata?.['clockRuleId'] === 'clk-deal-renewal-opt-out');
         const hasRenewalOrTermClock = renewalClocks.length > 0;
-        const missingAutoRenewDocs: string[] = [];
-        for (const f of docFacts) {
-          const hasAutoRenew = /\b(?:auto(?:matically)?[\s-]*renew\w*|renews?\s+automatically)\b/i.test(f.content);
-          if (hasAutoRenew && !renewalClocks.some(c => c.metadata?.['sourceFactId'] === f.id)) {
-            missingAutoRenewDocs.push(factFileLabel(f));
-          }
-        }
         const noticeReviewWarnings = renewalClocks
           .filter(c => c.metadata?.['noticeWindowNeedsReview'] === true)
           .map(c =>
@@ -1025,16 +1312,15 @@ export const COMMERCIAL_DEAL_LAWPACK: LawPack = {
           );
 
         const missing: string[] = [];
-        if (!hasGoverningLaw) missing.push('governing law clause');
-        if (!hasLiabilityClause) missing.push('liability cap clause');
+        if (!ob.hasGoverningLaw) missing.push('governing law clause');
+        if (!ob.hasLiabilityCap) missing.push('liability cap clause');
         if (!hasRenewalOrTermClock) missing.push('expiration / renewal opt-out Clock');
-        if (missingAutoRenewDocs.length > 0) {
-          missing.push(`parseable auto-renewal Clock for ${missingAutoRenewDocs.join(', ')}`);
+        if (ob.hasAutoRenewal && !hasRenewalOrTermClock) {
+          missing.push('parseable auto-renewal expiration/opt-out Clock');
         }
         missing.push(...noticeReviewWarnings);
-
-        const clockConfirm = formatUnconfirmedClockNotice(clocks);
-        const clockSuffix = clockConfirm.summarySuffix ? ` ${clockConfirm.summarySuffix}` : '';
+        const reviewNote = groundingReviewNote(issuesForDomain(envelope.groundingIssues, 'obligations.'));
+        if (reviewNote) missing.push(reviewNote);
 
         if (missing.length > 0) {
           return {
@@ -1042,18 +1328,19 @@ export const COMMERCIAL_DEAL_LAWPACK: LawPack = {
             status: 'warn',
             severity: 'medium',
             title: 'Incomplete Commercial Obligation Compilation',
-            summary: `Missing compilable deal metadata under DEAL-COM-04: ${missing.join(', ')}.${clockSuffix}`,
+            summary: `Missing compilable deal metadata under DEAL-COM-04: ${missing.join(', ')}.`,
             factIds,
             normIds,
             clockIds,
             evidence: {
-              hasGoverningLaw,
-              hasLiabilityClause,
-              netPaymentDays,
-              confidentialityYears,
+              hasGoverningLaw: ob.hasGoverningLaw,
+              hasLiabilityClause: ob.hasLiabilityCap,
+              netPaymentDays: ob.netPaymentDays ?? null,
+              confidentialityYears: ob.confidentialitySurvivalYears ?? null,
               clockCount: clocks.length,
               missing,
-              unconfirmedClocks: clockConfirm.unconfirmedClocks,
+              groundingIssues: envelope.groundingIssues,
+              providerId: envelope.providerId,
             },
           };
         }
@@ -1061,29 +1348,39 @@ export const COMMERCIAL_DEAL_LAWPACK: LawPack = {
         const compiledSummary = [
           'liability cap',
           'governing law',
-          ...(netPaymentDays ? [`Net ${netPaymentDays} payment`] : []),
-          ...(confidentialityYears ? [`${confidentialityYears}-yr confidentiality survival`] : []),
+          ...(ob.netPaymentDays ? [`Net ${ob.netPaymentDays} payment`] : []),
+          ...(ob.confidentialitySurvivalYears
+            ? [`${ob.confidentialitySurvivalYears}-yr confidentiality survival`]
+            : []),
           `${clocks.length} Kernel Clock(s)`,
         ].join(', ');
 
-        if (clockConfirm.unconfirmedClocks.length > 0) {
+        const hasUnconfirmedClocks = clocks.some(
+          c =>
+            c.metadata?.['dateConfirmed'] !== true &&
+            (c.metadata?.['dateConfirmed'] === false ||
+              c.metadata?.['dateSource'] === 'document_text' ||
+              c.metadata?.['requiresDateConfirmation'] === true),
+        );
+
+        if (hasUnconfirmedClocks) {
           return {
             passed: false,
             status: 'warn',
             severity: 'low',
             title: 'Commercial Obligations & Clocks Compiled — Confirm Dates',
-            summary: `Compiled accepted obligations (${compiledSummary}) into Kernel Positions and Clocks under DEAL-COM-04.${clockSuffix}`,
+            summary: `Compiled accepted obligations (${compiledSummary}) into Kernel Positions and Clocks under DEAL-COM-04.`,
             factIds,
             normIds,
             clockIds,
             evidence: {
-              hasGoverningLaw,
-              hasLiabilityClause,
-              netPaymentDays,
-              confidentialityYears,
+              hasGoverningLaw: ob.hasGoverningLaw,
+              hasLiabilityClause: ob.hasLiabilityCap,
+              netPaymentDays: ob.netPaymentDays ?? null,
+              confidentialityYears: ob.confidentialitySurvivalYears ?? null,
               clockCount: clocks.length,
               dateConfirmOnly: true,
-              unconfirmedClocks: clockConfirm.unconfirmedClocks,
+              providerId: envelope.providerId,
             },
           };
         }
@@ -1098,11 +1395,12 @@ export const COMMERCIAL_DEAL_LAWPACK: LawPack = {
           normIds,
           clockIds,
           evidence: {
-            hasGoverningLaw,
-            hasLiabilityClause,
-            netPaymentDays,
-            confidentialityYears,
+            hasGoverningLaw: ob.hasGoverningLaw,
+            hasLiabilityClause: ob.hasLiabilityCap,
+            netPaymentDays: ob.netPaymentDays ?? null,
+            confidentialityYears: ob.confidentialitySurvivalYears ?? null,
             clockCount: clocks.length,
+            providerId: envelope.providerId,
           },
         };
       },
@@ -1113,19 +1411,22 @@ export const COMMERCIAL_DEAL_LAWPACK: LawPack = {
     {
       id: 'gen-deal-redline-docx',
       name: 'OOXML Tracked-Changes Redline Generator',
-      description: 'Applies surgical pure-TS OOXML tracked changes to a .docx agreement for flagged commercial clauses.',
+      description: 'Applies surgical pure-TS OOXML tracked changes to a .docx agreement from grounded SemanticExtractor redline proposals or explicit caller redlineOps.',
       artifactKind: 'docx-redline',
       actKind: 'ooxml_tracked_redline',
       generate({ actor, facts, workspace, inputs, now }) {
-        const telemetryFact = facts.find(f => f.id.startsWith('fact:deal:') && f.data?.['telemetry']);
-        const telemetry = telemetryFact?.data?.['telemetry'] as DealTelemetryPayload | undefined;
+        const telemetry = getDealMechanicalTelemetry(facts);
         const primaryPath = telemetry?.primaryPath;
         if (!primaryPath || !primaryPath.toLowerCase().endsWith('.docx') || !workspace.exists(primaryPath)) {
           return null;
         }
 
+        const envelope = getDealSemanticEnvelope(facts);
+        const proposals =
+          envelope?.status === 'ok' && envelope.data ? envelope.data.redlineProposals : [];
+
         const pkg = openDocx(workspace.readBytes(primaryPath));
-        const ops = buildDeterministicRedlineOps(pkg, actor.name, inputs);
+        const ops = buildGroundedRedlineOps(pkg, actor.name, proposals, inputs);
         if (ops.length === 0) return null;
 
         const applied = applyRedlines(pkg, ops, {
@@ -1172,12 +1473,13 @@ export const COMMERCIAL_DEAL_LAWPACK: LawPack = {
         const gaps = verifierResults.filter(
           v =>
             (v.output.status === 'fail' || v.output.status === 'warn') &&
-            v.output.evidence?.['dateConfirmOnly'] !== true,
+            v.output.evidence?.['dateConfirmOnly'] !== true &&
+            !semanticAnalysisMissing(v.output),
         );
         if (gaps.length === 0 && inputs?.['alwaysEmitPackage'] !== true) return null;
 
-        const telemetryFact = facts.find(f => f.id.startsWith('fact:deal:') && f.data?.['telemetry']);
-        const telemetry = telemetryFact?.data?.['telemetry'] as DealTelemetryPayload | undefined;
+        const telemetry = getDealMechanicalTelemetry(facts);
+        const envelope = getDealSemanticEnvelope(facts);
         const normMap = new Map(norms.map(n => [n.id, n]));
 
         const lines: string[] = [
@@ -1185,9 +1487,17 @@ export const COMMERCIAL_DEAL_LAWPACK: LawPack = {
           '',
           `- **Run ID:** \`${runId}\``,
           `- **Prepared For Actor:** ${actor.name} (\`${actor.id}\`)`,
-          ...(telemetry ? [`- **Primary Document:** \`${telemetry.primaryPath}\` (${telemetry.intake.agreementType})`] : []),
-          ...(telemetry ? [`- **Governed Intake Verdict:** ${telemetry.intake.verdict} — ${telemetry.intake.disposition}`] : []),
-          ...(telemetry?.rounds?.convergence ? [`- **Round Convergence:** ${telemetry.rounds.convergence.headline}`] : []),
+          ...(telemetry
+            ? [
+                `- **Primary Document:** \`${telemetry.primaryPath}\`${envelope?.data ? ` (${envelope.data.agreementType})` : ''}`,
+              ]
+            : []),
+          ...(envelope?.status === 'ok' && envelope.data
+            ? [`- **Governed Intake Verdict:** ${envelope.data.intakeVerdict}`]
+            : [`- **Semantic Intake:** Not run (${envelope?.reason ?? 'no provider'})`]),
+          ...(telemetry?.rounds?.convergence
+            ? [`- **Round Convergence:** ${telemetry.rounds.convergence.headline}`]
+            : []),
           ...(telemetry?.restraint ? [`- **Redline Restraint:** ${telemetry.restraint.summary}`] : []),
           `- **Compiled Clocks:** ${clocks.length}`,
           '',
@@ -1235,7 +1545,7 @@ export const COMMERCIAL_DEAL_LAWPACK: LawPack = {
       id: 'deal.commercial',
       name: 'Commercial Deal Pipeline',
       description:
-        'Wraps governed intake, pure-TS OOXML tracked-changes redlining, multi-round convergence intelligence, bracket/restraint QA, and compiles accepted commercial obligations into Kernel Positions & Clocks with Disengagement tracking.',
+        'Combines provider-agnostic SemanticExtractor commercial triage & grounded redline proposals with deterministic OOXML tracked-changes redlining, multi-round convergence, bracket/restraint QA, and Kernel Clock math.',
       taskClass: 'process.deal.commercial',
       supportedVaultKinds: ['company', 'client'],
       normSourceIds: ['ns-commercial-deal-playbook'],
@@ -1257,7 +1567,17 @@ export const COMMERCIAL_DEAL_LAWPACK: LawPack = {
         requireAllVerifiersPassForAutoExecute: true,
         requireNoCriticalOrHighFindingsForAutoExecute: true,
       },
-      async ingestFacts({ matterId, workspace, inputs, now }) {
+      async ingestFacts({
+        matterId,
+        workspace,
+        matterPolicy,
+        effectiveLocality = matterPolicy.locality,
+        discoveredFacts = [],
+        existingFacts,
+        semanticExtractor,
+        inputs,
+        now,
+      }) {
         const files = listDealSourceFiles(workspace, matterId);
         if (files.length === 0) return [];
 
@@ -1266,20 +1586,12 @@ export const COMMERCIAL_DEAL_LAWPACK: LawPack = {
         const primaryPath = pickPrimaryDealPath(files, rounds, inputs);
         if (!primaryPath) return [];
 
-        const practiceText = workspace.exists('practice/practice.md')
-          ? workspace.readText('practice/practice.md')
-          : null;
         const primaryBytes = workspace.readBytes(primaryPath);
-        const intake = await evaluateClientIntake({
-          path: primaryPath,
-          bytes: primaryBytes,
-          practiceText,
-        });
-
-        let restraint: DealTelemetryPayload['restraint'] = null;
-        let qa: DealTelemetryPayload['qa'] = null;
+        let restraint: DealMechanicalTelemetry['restraint'] = null;
+        let restraintSkippedReason: string | undefined;
+        let qa: DealMechanicalTelemetry['qa'] = null;
         let qaSkippedReason: string | undefined;
-        let openBracketsTotal = intake.openBracketsCount;
+        let openBracketsTotal = 0;
         let openBracketSamples: string[] = [];
 
         const ext = extname(primaryPath).toLowerCase();
@@ -1313,7 +1625,9 @@ export const COMMERCIAL_DEAL_LAWPACK: LawPack = {
               summary: rr.summary,
             };
           } catch (err) {
-            qaSkippedReason = `Mechanical .docx QA failed to run: ${err instanceof Error ? err.message : String(err)}`;
+            const errMsg = err instanceof Error ? err.message : String(err);
+            qaSkippedReason = `Mechanical .docx QA failed to run: ${errMsg}`;
+            restraintSkippedReason = `OOXML round & restraint analysis failed to run: ${errMsg}`;
           }
         } else if (ext === '.md' || ext === '.txt') {
           const text = new TextDecoder('utf-8').decode(primaryBytes);
@@ -1329,25 +1643,22 @@ export const COMMERCIAL_DEAL_LAWPACK: LawPack = {
             total: qaReport.summary.total,
             findings: qaReport.findings.slice(0, 12),
           };
+          restraintSkippedReason = `OOXML round & restraint analysis is not supported for ${ext} inputs (requires .docx)`;
         } else {
+          // For .pdf or other extracted text formats, scan ingested clean text for brackets deterministically
+          const primaryDocs = discoveredFacts.filter(f => f.sourceRef.uri === primaryPath);
+          for (const pd of primaryDocs) {
+            const br = scanTextBrackets(pd.content, primaryPath);
+            openBracketsTotal += br.count;
+            openBracketSamples.push(...br.items.slice(0, 8).map(i => i.text));
+          }
+          openBracketSamples = openBracketSamples.slice(0, 8);
           qaSkippedReason = `Mechanical document QA is not supported for ${ext || 'unknown'} inputs (supports .docx, .md, .txt)`;
+          restraintSkippedReason = `OOXML round & restraint analysis is not supported for ${ext || 'unknown'} inputs (requires .docx)`;
         }
 
-        const telemetry: DealTelemetryPayload = {
+        const telemetry: DealMechanicalTelemetry = {
           primaryPath,
-          intake: {
-            agreementType: intake.agreementType,
-            verdict: intake.verdict,
-            disposition: intake.disposition,
-            selfServiceAllowed: intake.selfServiceAllowed,
-            checksEvaluated: intake.checksEvaluated,
-            redTriggers: intake.redTriggers,
-            yellowTriggers: intake.yellowTriggers,
-            openBracketsCount: intake.openBracketsCount,
-            practiceRulesApplied: intake.practiceRulesApplied,
-            practiceRulesCount: intake.practiceRulesCount,
-            assessmentLimitations: intake.assessmentLimitations,
-          },
           rounds: rounds
             ? {
                 roundCount: rounds.roundCount,
@@ -1359,32 +1670,95 @@ export const COMMERCIAL_DEAL_LAWPACK: LawPack = {
               }
             : null,
           restraint,
+          ...(restraintSkippedReason ? { restraintSkippedReason } : {}),
           qa,
           ...(qaSkippedReason ? { qaSkippedReason } : {}),
           openBracketsTotal,
           openBracketSamples,
         };
 
-        const fact: UpsertFactInput = {
-          id: `fact:deal:${matterId}:analysis`,
+        const mechanicalFact: UpsertFactInput = {
+          id: `${DEAL_MECHANICAL_FACT_PREFIX}${matterId}:analysis`,
           matterId,
           content:
-            `Commercial deal analysis for ${basename(primaryPath)} (${intake.agreementType}): ` +
-            `intake=${intake.verdict}, brackets=${openBracketsTotal}, qaErrors=${qa ? qa.error : 'not_run'}` +
+            `Commercial deal mechanical analysis for ${basename(primaryPath)}: ` +
+            `brackets=${openBracketsTotal}, qaErrors=${qa ? qa.error : 'not_run'}` +
             (rounds ? `, rounds=${rounds.roundCount}` : '') +
-            (restraint ? `, restraint=${restraint.posture}` : '') +
+            (restraint ? `, restraint=${restraint.posture}` : ', restraint=not_run') +
             '.',
           data: { telemetry },
           sourceRef: {
             kind: 'workspace_file',
             uri: primaryPath,
-            label: `Deal Analysis — ${basename(primaryPath)}`,
+            label: `Deal Mechanical Telemetry — ${basename(primaryPath)}`,
           },
           epistemicStatus: 'verified_record',
           asOf: now.toISOString(),
         };
 
-        return [fact];
+        // Run provider-agnostic semantic extraction (honoring effectiveLocality + practice/practice.md)
+        const documents = collectSemanticDocuments(discoveredFacts, existingFacts);
+        const practiceText = workspace.exists('practice/practice.md')
+          ? workspace.readText('practice/practice.md')
+          : undefined;
+        const semanticInputs: Record<string, unknown> = {
+          ...(inputs ?? {}),
+          primaryPath,
+          ...(practiceText ? { practiceRules: practiceText } : {}),
+        };
+
+        let envelope: StoredSemanticEnvelope<GroundedCommercialDeal>;
+        if (!semanticExtractor) {
+          envelope = {
+            status: 'not_run',
+            reason:
+              effectiveLocality === 'local_only'
+                ? 'No local LLM provider (e.g. Ollama or LM Studio) is configured for this local_only vault.'
+                : 'No LLM provider is configured for semantic commercial contract analysis.',
+            groundingIssues: [],
+          };
+        } else {
+          const res = await semanticExtractor.extract<CommercialDealExtraction>({
+            taskId: DEAL_SEMANTIC_TASK_ID,
+            lawPackId: 'commercial.deal',
+            processId: 'deal.commercial',
+            matterId,
+            matterLocality: effectiveLocality,
+            documents,
+            instructions: COMMERCIAL_DEAL_INSTRUCTIONS,
+            schemaDescription: COMMERCIAL_DEAL_SCHEMA_DESC,
+            outputSchema: CommercialDealExtractionSchema,
+            inputs: semanticInputs,
+          });
+          envelope = toSemanticEnvelope(res, data =>
+            groundCommercialDealExtraction(data, documents, primaryPath),
+          );
+          const proposals = envelope.data?.redlineProposals ?? [];
+          if (ext === '.docx' && proposals.length > 0 && !qaSkippedReason) {
+            // Report each proposal that the redline generator will not apply.
+            const { rejected } = planGroundedRedlines(openDocx(primaryBytes), 'Counsel OS', proposals, inputs);
+            envelope.groundingIssues.push(...rejected.map(r => `redlineProposal: ${r}`));
+          }
+        }
+
+        const semanticFact: UpsertFactInput = {
+          id: `${DEAL_SEMANTIC_FACT_PREFIX}${matterId}`,
+          matterId,
+          content:
+            envelope.status === 'ok'
+              ? `Semantic extraction completed for deal.commercial via ${envelope.providerId ?? 'extractor'} across ${documents.length} document chunk(s) (${envelope.groundingIssues.length} grounding warning(s)).`
+              : `Semantic extraction ${envelope.status} for deal.commercial: ${envelope.reason ?? 'no provider available'}.`,
+          data: { semanticExtraction: envelope },
+          sourceRef: {
+            kind: 'manual',
+            uri: `semantic://commercial.deal/${matterId}`,
+            label: 'Commercial Deal Semantic Extraction',
+          },
+          epistemicStatus: 'asserted',
+          asOf: now.toISOString(),
+        };
+
+        return [mechanicalFact, semanticFact];
       },
     },
   ],

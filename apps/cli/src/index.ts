@@ -42,7 +42,7 @@ import {
   sanitizeVaultManifest,
   VaultAlreadyExistsError,
 } from '@counsel-os/platform';
-import { createDirectDriver, FakeDriver, probeProviders } from '@counsel-os/providers';
+import { createDirectDriver, FakeDriver, probeProviders, ProviderRouter } from '@counsel-os/providers';
 
 function defaultWorkspaceDir(): string {
   if (process.env['COUNSEL_OS_WORKSPACE']) return process.env['COUNSEL_OS_WORKSPACE'];
@@ -491,7 +491,7 @@ export async function runCli(argv: string[]): Promise<number> {
     }
     const sub = cmd === 'run' ? 'run' : (rest[0] ?? 'list');
     const subArgs = cmd === 'run' ? rest : rest.slice(1);
-    const { vaultState, vaultSecrets } = loadWorkspaceRuntime(workspaceRoot);
+    const { vaultState, vaultSecrets, persisted } = loadWorkspaceRuntime(workspaceRoot);
     const workspace = new WorkspaceStore(workspaceRoot);
     const db = StateDb.forWorkspace(workspace.root);
     const kernel = new KernelStore(workspace);
@@ -499,6 +499,13 @@ export async function runCli(argv: string[]): Promise<number> {
       kernel.syncFromWorkspace();
       kernel.ensureVaultActor(vaultState.manifest);
       const registries = createDefaultProcessRegistries();
+      const providerRouter = new ProviderRouter(
+        persisted.drivers,
+        persisted.defaultProviderId &&
+          persisted.drivers.some(d => d.id === persisted.defaultProviderId)
+          ? persisted.defaultProviderId
+          : undefined,
+      );
       const runner = new ProcessRunner({
         workspace,
         kernel,
@@ -507,6 +514,7 @@ export async function runCli(argv: string[]): Promise<number> {
         partnerConnectors: registries.partnerConnectors,
         vaultManifest: vaultState.manifest,
         vaultSecrets,
+        providerRouter,
       });
 
       if (sub === 'list') {

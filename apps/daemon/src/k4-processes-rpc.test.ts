@@ -5,6 +5,14 @@ import { join } from 'node:path';
 import type { VaultKind } from '@counsel-os/contracts';
 import { buildDocx } from '@counsel-os/documents/testing';
 import { saveVaultManifest } from '@counsel-os/platform';
+import {
+  citeDocumentQuote,
+  createStubSemanticExtractor,
+  type CommercialDealExtraction,
+  type CompanyAuditExtraction,
+  type PersonalAuditExtraction,
+  type SemanticExtractor,
+} from '@counsel-os/processes';
 import { startDaemon, type RunningDaemon } from './index';
 
 async function rpc<T = unknown>(
@@ -30,6 +38,7 @@ async function bootIsolatedVaultDaemon(opts: {
   name: string;
   kind: VaultKind;
   actorName: string;
+  semanticExtractor?: SemanticExtractor;
 }): Promise<{ daemon: RunningDaemon; root: string }> {
   const root = mkdtempSync(join(tmpdir(), `counsel-k4-rpc-${opts.kind}-`));
   saveVaultManifest(root, {
@@ -45,7 +54,11 @@ async function bootIsolatedVaultDaemon(opts: {
     connectors: {},
     mcpServers: [],
   });
-  const daemon = await startDaemon({ workspaceRoot: root, port: 0 });
+  const daemon = await startDaemon({
+    workspaceRoot: root,
+    port: 0,
+    semanticExtractor: opts.semanticExtractor,
+  });
   activeDaemons.push({ daemon, root });
   return { daemon, root };
 }
@@ -58,28 +71,190 @@ afterEach(async () => {
   }
 });
 
-describe('Daemon K4 Compiled Processes RPC (audit.company, deal.commercial, audit.personal)', () => {
-  test('exposes all 3 K4 LawPacks over process.list and executes full run -> L2 gate -> Disengagement telemetry across isolated company, client, and personal vaults', async () => {
+describe('Daemon K4/K5 Compiled Processes RPC (audit.company, deal.commercial, audit.personal)', () => {
+  test('exposes all 3 LawPacks over process.list and executes full SemanticExtractor run -> L2 gate -> Disengagement telemetry across isolated company, client, and personal vaults', async () => {
+    const companyExtractor = createStubSemanticExtractor({
+      responses: {
+        'audit.company.extract': (req): CompanyAuditExtraction => {
+          const doc = req.documents.find(d => d.sourceUri.endsWith('audit-pack.md'))!;
+          return {
+            governance: {
+              charter: { status: 'executed', citation: citeDocumentQuote(doc, 'Certificate of Incorporation only.') },
+              bylaws: { status: 'not_found' },
+              boardConsents: { status: 'not_found', hasUnsignedConsent: false },
+              capTable: { status: 'not_found', isExplicitlyStale: false },
+              filingStatus: { isDelinquent: false },
+              missingSignedCopies: [],
+              filingDeadlines: [],
+            },
+            ipChain: {
+              piiaStatus: 'missing_or_negated',
+              presentTenseGrant: 'not_stated',
+              partialCoverageDetails: [],
+              missingSignatories: [
+                {
+                  description: 'Contractor PIIA missing',
+                  citation: citeDocumentQuote(doc, 'Contractor PIIA missing.'),
+                },
+              ],
+              priorInventionConflicts: [],
+              citations: [citeDocumentQuote(doc, 'Contractor PIIA missing.')],
+            },
+            commercialContracts: {
+              contracts: [
+                {
+                  factId: doc.factId,
+                  sourceUri: doc.sourceUri,
+                  hasLiabilityCap: false,
+                  hasUncappedLiability: true,
+                  hasMfnOrExclusivity: false,
+                  hasChangeOfControlTrap: false,
+                  hasAutoRenewal: true,
+                  hasFixedTermOrNoAutoRenew: false,
+                  expirationDates: [
+                    { rawDateText: '2027-10-01', citation: citeDocumentQuote(doc, 'Expiration Date: 2027-10-01.') },
+                  ],
+                  noticeWindows: [],
+                  unparsedRenewalNoticeClause: false,
+                  riskCitations: [citeDocumentQuote(doc, 'Unlimited liability vendor contract.')],
+                  termCitation: citeDocumentQuote(doc, 'Expiration Date: 2027-10-01.'),
+                },
+              ],
+            },
+            privacyDpa: {
+              dpa: { status: 'missing_or_negated', citation: citeDocumentQuote(doc, 'Missing DPA.') },
+              subprocessorDisclosure: { status: 'not_found' },
+              breachNotice: { status: 'not_stated' },
+              aiTrainingExposure: { permissiveTrainingOnCustomerData: false },
+            },
+          };
+        },
+      },
+    });
+
+    const clientExtractor = createStubSemanticExtractor({
+      responses: {
+        'deal.commercial.extract': (req): CommercialDealExtraction => {
+          const doc = req.documents.find(d => d.sourceUri.endsWith('orbit-msa.docx'))!;
+          return {
+            agreementType: 'MSA',
+            representedSideInferred: 'vendor',
+            intakeVerdict: 'RED',
+            checksEvaluated: 8,
+            redTriggers: [
+              {
+                id: 'uncapped-liability',
+                rule: 'Unlimited liability',
+                explanation: 'Vendor accepts unlimited liability.',
+                citation: citeDocumentQuote(doc, 'Vendor accepts unlimited liability.'),
+              },
+            ],
+            yellowTriggers: [],
+            practiceRulesApplied: false,
+            practiceRulesCount: 0,
+            assessmentLimitations: [],
+            obligations: {
+              hasGoverningLaw: true,
+              governingLawCitation: citeDocumentQuote(doc, 'Governing Law: State of [INSERT STATE].'),
+              hasLiabilityCap: false,
+              hasAutoRenewal: true,
+              expirationDates: [
+                {
+                  rawDateText: '2027-08-15',
+                  noticeWindows: [
+                    {
+                      value: 60,
+                      unit: 'days',
+                      isBusinessDays: false,
+                      appliesTo: 'renewal_opt_out',
+                      obligatedParty: 'mutual',
+                      ambiguousOrConflicting: false,
+                      citation: citeDocumentQuote(doc, '60 days prior written notice'),
+                    },
+                  ],
+                  unparsedNoticeClause: false,
+                  citation: citeDocumentQuote(doc, 'Expiration Date: 2027-08-15 with 60 days prior written notice.'),
+                },
+              ],
+              effectiveDates: [],
+              invoiceDates: [],
+              paymentDueDates: [],
+            },
+            redlineProposals: [
+              {
+                current: 'unlimited liability',
+                proposed: 'liability capped at twelve (12) months of fees paid or payable',
+                mode: 'edit',
+                rationale: 'Cap general liability at 12 months fees.',
+                obligatedParty: 'vendor',
+                isProtectiveNegation: false,
+                benefitsCounterparty: false,
+                citation: citeDocumentQuote(doc, 'Vendor accepts unlimited liability.'),
+              },
+            ],
+          };
+        },
+      },
+    });
+
+    const personalExtractor = createStubSemanticExtractor({
+      responses: {
+        'audit.personal.extract': (req): PersonalAuditExtraction => {
+          const doc = req.documents.find(d => d.sourceUri.endsWith('equity-grant.md'))!;
+          return {
+            lease: { hasLeaseDoc: false, leaseEndDates: [], hasHabitabilityWaiver: false, citations: [] },
+            employmentEquity: {
+              hasEmploymentDoc: true,
+              equityGrants: [
+                {
+                  label: 'Restricted Stock Grant',
+                  grantRawDate: '2026-07-01',
+                  vestingCommencementRawDate: '2026-07-01',
+                  subjectTo83b: true,
+                  explicitlyUnfiled83b: true,
+                  citation: citeDocumentQuote(doc, 'Restricted stock Grant Date: 2026-07-01.'),
+                },
+              ],
+              section83bFilings: [],
+              hasNonCompete: false,
+              hasBroadIpAssignmentWithoutOutsideCarveout: false,
+              citations: [citeDocumentQuote(doc, 'IRC § 83(b) election not filed yet.')],
+            },
+            insurance: { hasInsuranceDoc: false, lapsedPolicies: [], hasActiveUmbrella: false, policyExpirations: [], citations: [] },
+            estate: {
+              willOrTrust: { status: 'not_found' },
+              durableFinancialPoa: { status: 'not_found' },
+              advanceHealthcareDirective: { status: 'not_found' },
+              beneficiaryDesignations: { status: 'not_found' },
+            },
+          };
+        },
+      },
+    });
+
     const company = await bootIsolatedVaultDaemon({
       id: 'rpc-company',
       name: 'Synthetic Company Vault',
       kind: 'company',
       actorName: 'Morgan Vance',
+      semanticExtractor: companyExtractor,
     });
     const client = await bootIsolatedVaultDaemon({
       id: 'rpc-client',
       name: 'Synthetic Client Vault',
       kind: 'client',
       actorName: 'Taylor Brooks',
+      semanticExtractor: clientExtractor,
     });
     const personal = await bootIsolatedVaultDaemon({
       id: 'rpc-personal',
       name: 'Synthetic Personal Vault',
       kind: 'personal',
       actorName: 'Jamie Park',
+      semanticExtractor: personalExtractor,
     });
 
-    // 1. Verify process.list registers all 3 K4 processes with supportedVaultKinds
+    // 1. Verify process.list registers all 3 processes with supportedVaultKinds
     const listed = await rpc<{
       processes: Array<{ processId: string; supportedVaultKinds: VaultKind[] }>;
     }>(company.daemon, 'process.list', {});
@@ -89,7 +264,7 @@ describe('Daemon K4 Compiled Processes RPC (audit.company, deal.commercial, audi
     expect(byId.get('deal.commercial')?.supportedVaultKinds).toEqual(['company', 'client']);
     expect(byId.get('audit.personal')?.supportedVaultKinds).toEqual(['personal']);
 
-    // 2. Run audit.company in Company Vault and approve/edit via process.approve
+    // 2. Run audit.company in Company Vault and approve via process.approve
     const coMatter = company.daemon.engine.createMatter({ title: 'Data Room Audit' });
     company.daemon.engine.workspace.writeText(
       `matters/${coMatter.id}/audit-pack.md`,
@@ -226,5 +401,40 @@ describe('Daemon K4 Compiled Processes RPC (audit.company, deal.commercial, audi
     });
     expect(badPersonalDeal.ok).toBe(false);
     expect(badPersonalDeal.message).toMatch(/not supported in "personal" vault/i);
+  });
+
+  test('degrades honestly to warn (semantic_analysis_not_run) over RPC when daemon has no configured LLM provider', async () => {
+    const offlineCompany = await bootIsolatedVaultDaemon({
+      id: 'rpc-offline-company',
+      name: 'Offline Company Vault',
+      kind: 'company',
+      actorName: 'Morgan Vance',
+    });
+    const matter = offlineCompany.daemon.engine.createMatter({ title: 'Offline Audit' });
+    offlineCompany.daemon.engine.workspace.writeText(
+      `matters/${matter.id}/records.md`,
+      'Certificate of Incorporation filed 2024-01-01.',
+    );
+    const res = await rpc<{
+      run: {
+        status: string;
+        matrix: {
+          summary: { passed: number; warned: number };
+          findings: Array<{ status: string; evidence?: Record<string, unknown> }>;
+        };
+      };
+    }>(offlineCompany.daemon, 'process.run', {
+      processId: 'audit.company',
+      matterId: matter.id,
+    });
+    expect(res.ok).toBe(true);
+    expect(res.result!.run.status).toBe('awaiting_approval');
+    expect(res.result!.run.matrix.summary.passed).toBe(0);
+    expect(res.result!.run.matrix.summary.warned).toBe(4);
+    expect(
+      res.result!.run.matrix.findings.every(
+        f => f.evidence?.['semanticAnalysisStatus'] === 'semantic_analysis_not_run',
+      ),
+    ).toBe(true);
   });
 });

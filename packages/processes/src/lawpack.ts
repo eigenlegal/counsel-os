@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { ArtifactKind, VaultKind } from '@counsel-os/contracts';
+import { ArtifactKind, MatterLocality, VaultKind } from '@counsel-os/contracts';
 import type { ProviderDriver } from '@counsel-os/providers';
 import type { WorkspaceStore } from '@counsel-os/storage';
 import {
@@ -19,6 +19,7 @@ import {
   type UpsertNormInput,
 } from '@counsel-os/kernel';
 import { ConnectorManifest, type PartnerNormQuery } from './partner-connector';
+import type { SemanticExtractor } from './semantic-extractor';
 
 export const LawPackId = z
   .string()
@@ -109,10 +110,12 @@ export interface VerifierContext {
   matterId: string;
   actor: Actor;
   matterPolicy: MatterKernelPolicy;
+  effectiveLocality?: MatterLocality;
   facts: readonly Fact[];
   norms: readonly Norm[];
   clocks: readonly Clock[];
   workspace: WorkspaceStore;
+  semanticExtractor?: SemanticExtractor;
   inputs?: Record<string, unknown>;
   now: Date;
 }
@@ -181,6 +184,7 @@ export interface ArtifactGeneratorContext {
   }>;
   workspace: WorkspaceStore;
   provider?: ProviderDriver;
+  semanticExtractor?: SemanticExtractor;
   inputs?: Record<string, unknown>;
   now: Date;
 }
@@ -239,7 +243,11 @@ export interface IngestFactsContext {
   matterId: string;
   workspace: WorkspaceStore;
   matterPolicy: MatterKernelPolicy;
+  effectiveLocality?: MatterLocality;
   existingFacts: readonly Fact[];
+  /** Freshly discovered & sanitized workspace document facts for this run. */
+  discoveredFacts?: readonly UpsertFactInput[];
+  semanticExtractor?: SemanticExtractor;
   inputs?: Record<string, unknown>;
   now: Date;
 }
