@@ -55,6 +55,10 @@ bun run apps/cli/src/index.ts serve --workspace ~/Documents/"Counsel OS"
 # Start the stdio MCP server for external AI clients
 bun run apps/cli/src/index.ts mcp --workspace ~/Documents/"Counsel OS"
 
+# Examine the external MCP servers that a vault names, then approve one by its configuration hash
+bun run apps/cli/src/index.ts mcp list --workspace ~/Documents/"Counsel OS"
+bun run apps/cli/src/index.ts mcp approve <server-id> --config-hash <sha256> --workspace ~/Documents/"Counsel OS"
+
 # Run mechanical QA or native .docx comparison
 bun run apps/cli/src/index.ts docx check contract.docx
 bun run apps/cli/src/index.ts docx compare original.docx revised.docx

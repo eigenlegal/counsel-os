@@ -1,8 +1,8 @@
 import { existsSync, lstatSync, realpathSync } from 'node:fs';
 import { extname, join, sep } from 'node:path';
+import { parseExternalUrl } from '@counsel-os/contracts';
 import { normalizeWorkspacePath } from '@counsel-os/platform';
 
-const ALLOWED_EXTERNAL_PROTOCOLS = new Set(['https:', 'http:']);
 const RESERVED_SEGMENTS = new Set(['.counsel', '.git', '.obsidian', 'node_modules']);
 const ALLOWED_DESKTOP_OPEN_EXTENSIONS = new Set([
   '.docx',
@@ -20,14 +20,42 @@ const ALLOWED_DESKTOP_OPEN_EXTENSIONS = new Set([
   '.webp',
 ]);
 
-/** Validates that an external link opened via Electron `shell.openExternal` is strictly http(s). */
+/** Validates that an external link opened via Electron `shell.openExternal` is a plain http(s) address. */
 export function isSafeExternalUrl(raw: string): boolean {
-  try {
-    const u = new URL(raw);
-    return ALLOWED_EXTERNAL_PROTOCOLS.has(u.protocol);
-  } catch {
-    return false;
-  }
+  return parseExternalUrl(raw) !== null;
+}
+
+export interface ExternalLinkPrompt {
+  message: string;
+  detail: string;
+}
+
+/**
+ * Makes the handler for each link that leaves the app. Model output can contain a link, and the main process
+ * cannot tell who wrote it, so nothing opens before the user sees the full address and confirms it (M5).
+ * A second link is ignored while a prompt is open, so a page cannot stack prompts.
+ */
+export function createExternalLinkOpener(deps: {
+  confirm: (prompt: ExternalLinkPrompt) => Promise<boolean>;
+  open: (href: string) => Promise<void>;
+}): (raw: string) => Promise<boolean> {
+  let prompting = false;
+  return async raw => {
+    const target = parseExternalUrl(raw);
+    if (!target || prompting) return false;
+    prompting = true;
+    try {
+      const confirmed = await deps.confirm({
+        message: `Open a link to ${target.host}?`,
+        detail: `Counsel OS will open this address in your browser:\n\n${target.href}\n\nOpen it only if you trust the address. A link can send data to the site.`,
+      });
+      if (!confirmed) return false;
+      await deps.open(target.href);
+      return true;
+    } finally {
+      prompting = false;
+    }
+  };
 }
 
 /**

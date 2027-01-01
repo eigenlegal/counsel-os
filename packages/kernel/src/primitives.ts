@@ -281,6 +281,8 @@ export const MatterKernelPolicy = z.object({
   legalHold: z.boolean().default(false),
   source: z.enum(['matter_md', 'db', 'merged', 'workspace_default']),
   matterPath: z.string().optional(),
+  /** Policy values that were not valid and failed closed. */
+  policyWarnings: z.array(z.string()).default([]),
 });
 export type MatterKernelPolicy = z.infer<typeof MatterKernelPolicy>;
 

@@ -108,6 +108,7 @@ export const IngestionIssueKind = z.enum([
   'unsupported_file',
   'skipped_entry',
   'missing_file',
+  'invalid_policy',
 ]);
 export type IngestionIssueKind = z.infer<typeof IngestionIssueKind>;
 

@@ -48,6 +48,8 @@ export const RPC_METHODS = [
   'mcp.add',
   'mcp.remove',
   'mcp.toggle',
+  'mcp.approve',
+  'mcp.revoke',
   'mcp.reconnect',
   'documents.extract',
   'documents.redline',

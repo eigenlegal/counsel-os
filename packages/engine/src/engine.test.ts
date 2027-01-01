@@ -1035,11 +1035,10 @@ describe('@counsel-os/engine', () => {
       // Item 5: record_executed_contract refused in standard matter during local_only turn
       expect(results['recordContractStd']).toMatch(/^DENIED:/);
 
-      // Item 4: propose_update to counterparties/ and downgrading practice.md include explicit Privacy Notice
+      // Item 4: downgrading practice.md includes an explicit Privacy Notice. An unmarked dossier is refused (H2).
       const approvals = engine.listApprovals('pending');
-      const cpApproval = approvals.find(a => a.targetPath === 'counterparties/acme.md');
       const pracApproval = approvals.find(a => a.targetPath === 'practice/practice.md');
-      expect(cpApproval?.rationale).toContain('[Privacy Notice:');
+      expect(approvals.some(a => a.targetPath === 'counterparties/acme.md')).toBe(false);
       expect(pracApproval?.rationale).toContain('[Privacy Notice:');
 
       // Item 3: docx_apply_redlines permitted with explicit localityWarning & visible warning RunEvent

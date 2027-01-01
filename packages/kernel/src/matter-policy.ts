@@ -1,7 +1,9 @@
-import { InteractionMode, MatterLocality } from '@counsel-os/contracts';
+import type { InteractionMode, MatterLocality } from '@counsel-os/contracts';
 import {
   foldSegment,
+  parseDocumentPrivacyPolicy,
   parseFrontmatter,
+  parsePolicyBoolean,
   stricterLocality,
   stricterMode,
   type StateDb,
@@ -17,12 +19,6 @@ function parseStringList(val: unknown): string[] {
     return [...new Set(val.split(',').map(v => v.trim()).filter(Boolean))];
   }
   return [];
-}
-
-function parseBooleanFlag(val: unknown): boolean {
-  if (val === true) return true;
-  if (typeof val === 'string') return val.trim().toLowerCase() === 'true';
-  return false;
 }
 
 function findMatterMarkdownPaths(workspace: WorkspaceStore, matterId: string): string[] {
@@ -95,6 +91,7 @@ export function readMatterPolicyBridge(opts: {
   const privilegeTagSet = new Set<string>();
   const conflictWallSet = new Set<string>();
   let legalHold = false;
+  const policyWarnings: string[] = [];
 
   if (dbRecord) {
     locality = stricterLocality(locality, dbRecord.locality);
@@ -112,22 +109,15 @@ export function readMatterPolicyBridge(opts: {
       // Unreadable policy file fails closed to strictest locality and advisory mode.
       locality = 'local_only';
       interactionMode = 'advisory';
+      policyWarnings.push(`${mdPath}: the file cannot be read. The matter is treated as Local Only and advisory.`);
       continue;
     }
 
     const { frontmatter, body } = parseFrontmatter(text);
-    const parsedLoc = MatterLocality.safeParse(frontmatter['locality']);
-    const staysLocal = parseBooleanFlag(frontmatter['stays_local'] ?? frontmatter['staysLocal']);
-    if (staysLocal) {
-      locality = 'local_only';
-    } else if (parsedLoc.success) {
-      locality = stricterLocality(locality, parsedLoc.data);
-    }
-
-    const parsedMode = InteractionMode.safeParse(frontmatter['interaction_mode'] ?? frontmatter['interactionMode']);
-    if (parsedMode.success) {
-      interactionMode = stricterMode(interactionMode, parsedMode.data);
-    }
+    const diskPolicy = parseDocumentPrivacyPolicy(text);
+    if (diskPolicy.locality) locality = stricterLocality(locality, diskPolicy.locality);
+    if (diskPolicy.interactionMode) interactionMode = stricterMode(interactionMode, diskPolicy.interactionMode);
+    policyWarnings.push(...diskPolicy.warnings.map(w => `${mdPath}: ${w}`));
 
     const rawStage = String(frontmatter['stage'] ?? stage);
     if (rawStage === 'intake' || rawStage === 'working' || rawStage === 'closed') {
@@ -157,9 +147,9 @@ export function readMatterPolicyBridge(opts: {
     )) {
       conflictWallSet.add(wall);
     }
-    if (parseBooleanFlag(frontmatter['legal_hold'] ?? frontmatter['legalHold'])) {
-      legalHold = true;
-    }
+    // A hold that cannot be read stays on: a wrong release loses evidence, a wrong hold does not.
+    const holdRaw = frontmatter['legal_hold'] ?? frontmatter['legalHold'];
+    if (holdRaw !== undefined && parsePolicyBoolean(holdRaw) !== false) legalHold = true;
   }
 
   const primaryMdPath = mdPaths[0];
@@ -177,6 +167,7 @@ export function readMatterPolicyBridge(opts: {
     conflictWalls: [...conflictWallSet],
     legalHold,
     source,
+    policyWarnings,
     ...(primaryMdPath ? { matterPath: primaryMdPath } : {}),
   });
 }

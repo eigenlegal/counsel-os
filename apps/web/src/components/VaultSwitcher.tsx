@@ -20,7 +20,7 @@ import type {
   VaultManifest,
   VaultRegistry,
 } from '@counsel-os/contracts';
-import type { CounselClient } from '../client';
+import { RpcError, type CounselClient } from '../client';
 import { Button, Separator } from './ui/primitives';
 
 export interface VaultSwitcherProps {
@@ -44,6 +44,10 @@ const LOCALITY_LABEL: Record<MatterLocality, string> = {
   standard: 'Standard',
 };
 
+function isDowngradeRefusal(err: unknown): boolean {
+  return err instanceof RpcError && err.code === 'privacy_downgrade_requires_confirmation';
+}
+
 export function VaultSwitcher({
   client,
   vault,
@@ -57,6 +61,8 @@ export function VaultSwitcher({
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  /** The daemon refused a weaker privacy policy. The user must confirm it in a second step (H4). */
+  const [needsDowngradeConfirmation, setNeedsDowngradeConfirmation] = useState(false);
 
   // Settings form state
   const [editName, setEditName] = useState('');
@@ -110,6 +116,7 @@ export function VaultSwitcher({
     setEditAutonomy(vault?.autonomyCeiling ?? 'L2');
     setEditScope(vault?.credentialScope ?? 'isolated');
     setError(null);
+    setNeedsDowngradeConfirmation(false);
     setNotice(null);
     setMode('settings');
   }
@@ -122,6 +129,7 @@ export function VaultSwitcher({
     setNewScope('isolated');
     setNewPath('');
     setError(null);
+    setNeedsDowngradeConfirmation(false);
     setNotice(null);
     setMode('create');
   }
@@ -151,14 +159,14 @@ export function VaultSwitcher({
     }
   }
 
-  async function handleSaveSettings(ev: React.FormEvent) {
-    ev.preventDefault();
+  async function handleSaveSettings(confirmPrivacyDowngrade = false) {
     if (!editName.trim()) {
       setError('Vault name is required.');
       return;
     }
     setBusy(true);
     setError(null);
+    setNeedsDowngradeConfirmation(false);
     setNotice(null);
     try {
       const res = await client.call<{ manifest: VaultManifest }>('vault.update', {
@@ -168,26 +176,28 @@ export function VaultSwitcher({
         defaultLocality: editLocality,
         autonomyCeiling: editAutonomy,
         credentialScope: editScope,
+        ...(confirmPrivacyDowngrade ? { confirmPrivacyDowngrade } : {}),
       });
       onVaultUpdated(res.manifest);
       await onRefreshRegistry();
       setNotice('Vault settings saved to .counsel/vault.json.');
       setMode('list');
     } catch (err) {
+      setNeedsDowngradeConfirmation(isDowngradeRefusal(err));
       setError(err instanceof Error ? err.message : String(err));
     } finally {
       setBusy(false);
     }
   }
 
-  async function handleCreateVault(ev: React.FormEvent) {
-    ev.preventDefault();
+  async function handleCreateVault(confirmPrivacyDowngrade = false) {
     if (!newName.trim()) {
       setError('Vault name is required.');
       return;
     }
     setBusy(true);
     setError(null);
+    setNeedsDowngradeConfirmation(false);
     setNotice(null);
     try {
       if (window.counselDesktop?.createVault) {
@@ -225,12 +235,14 @@ export function VaultSwitcher({
           ...(newPrincipal.trim() ? { principal: newPrincipal.trim() } : {}),
           defaultLocality: newLocality,
           credentialScope: newScope,
+          ...(confirmPrivacyDowngrade ? { confirmPrivacyDowngrade } : {}),
         });
         await onRefreshRegistry();
         setNotice(`Created ${newKind.toUpperCase()} vault "${newName.trim()}".`);
         setMode('list');
       }
     } catch (err) {
+      setNeedsDowngradeConfirmation(isDowngradeRefusal(err));
       setError(err instanceof Error ? err.message : String(err));
     } finally {
       setBusy(false);
@@ -435,7 +447,10 @@ export function VaultSwitcher({
           )}
 
           {mode === 'settings' && (
-            <form className="vault-form" onSubmit={ev => void handleSaveSettings(ev)}>
+            <form className="vault-form" onSubmit={ev => {
+                ev.preventDefault();
+                void handleSaveSettings();
+              }}>
               <div className="vault-popover-header">
                 <strong className="vault-popover-title">Vault Settings</strong>
                 <Button size="sm" variant="ghost" type="button" onClick={() => setMode('list')}>
@@ -443,6 +458,11 @@ export function VaultSwitcher({
                 </Button>
               </div>
               {error && <div className="vault-alert vault-alert-error">{error}</div>}
+              {needsDowngradeConfirmation && (
+                <Button variant="danger" size="sm" disabled={busy} onClick={() => void handleSaveSettings(true)}>
+                  Use the Weaker Policy
+                </Button>
+              )}
               <label className="ui-field">
                 <span className="vault-meta-label">Vault Name</span>
                 <input
@@ -516,7 +536,10 @@ export function VaultSwitcher({
           )}
 
           {mode === 'create' && (
-            <form className="vault-form" onSubmit={ev => void handleCreateVault(ev)}>
+            <form className="vault-form" onSubmit={ev => {
+                ev.preventDefault();
+                void handleCreateVault();
+              }}>
               <div className="vault-popover-header">
                 <strong className="vault-popover-title">New Sovereign Vault</strong>
                 <Button size="sm" variant="ghost" type="button" onClick={() => setMode('list')}>
@@ -524,6 +547,11 @@ export function VaultSwitcher({
                 </Button>
               </div>
               {error && <div className="vault-alert vault-alert-error">{error}</div>}
+              {needsDowngradeConfirmation && (
+                <Button variant="danger" size="sm" disabled={busy} onClick={() => void handleCreateVault(true)}>
+                  Use the Weaker Policy
+                </Button>
+              )}
               <label className="ui-field">
                 <span className="vault-meta-label">Vault Name</span>
                 <input

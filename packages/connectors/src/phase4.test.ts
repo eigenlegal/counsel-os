@@ -2,7 +2,7 @@ import { describe, expect, test } from 'bun:test';
 import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { configFilePath, loadCounselConfig, memoryStore } from '@counsel-os/platform';
+import { configFilePath, loadCounselConfig, memoryStore, type McpApprovalGrant } from '@counsel-os/platform';
 import {
   buildOAuthAuthorizeUrl,
   buildSafeMcpToolName,
@@ -22,6 +22,10 @@ import {
   resolveMcpServerLocality,
 } from './index';
 
+/** An operator approval that permits everything the configuration declares. */
+const GRANT: McpApprovalGrant = { locality: 'local', enterpriseApproved: true, mutating: false };
+const approvals = () => GRANT;
+
 describe('Phase 4: External MCP Client & Cloud OAuth Connectors', () => {
   test('resolveMcpServerLocality forces non-loopback HTTP servers to cloud regardless of config claim', () => {
     expect(
@@ -34,21 +38,23 @@ describe('Phase 4: External MCP Client & Cloud OAuth Connectors', () => {
         locality: 'local', // spoofed claim!
         enterpriseApproved: false,
         mutating: true,
-      }),
+      }, GRANT),
     ).toBe('cloud');
 
-    expect(
-      resolveMcpServerLocality({
-        id: 'local-http',
-        name: 'Local HTTP MCP',
-        transport: 'http',
-        url: 'http://127.0.0.1:8787/mcp',
-        enabled: true,
-        locality: 'local',
-        enterpriseApproved: false,
-        mutating: false,
-      }),
-    ).toBe('local');
+    const loopback = {
+      id: 'local-http',
+      name: 'Local HTTP MCP',
+      transport: 'http' as const,
+      url: 'http://127.0.0.1:8787/mcp',
+      enabled: true,
+      locality: 'local' as const,
+      enterpriseApproved: false,
+      mutating: false,
+    };
+    expect(resolveMcpServerLocality(loopback, GRANT)).toBe('local');
+    // The configuration alone never makes a server local (C1).
+    expect(resolveMcpServerLocality(loopback, null)).toBe('cloud');
+    expect(resolveMcpServerLocality(loopback, { ...GRANT, locality: 'cloud' })).toBe('cloud');
   });
 
   test('ExternalMcpManager validates URLs, produces collision-free <=64-char names (H4), and manages server lifecycle', async () => {
@@ -59,7 +65,7 @@ describe('Phase 4: External MCP Client & Cloud OAuth Connectors', () => {
     const longName = buildSafeMcpToolName('very-long-enterprise-dms-server-name', 'super_long_contract_extraction_and_analysis_tool_name');
     expect(longName.length).toBeLessThanOrEqual(64);
 
-    const mgr = new ExternalMcpManager();
+    const mgr = new ExternalMcpManager([], undefined, { approvals });
     await expect(
       mgr.addOrUpdate({
         id: 'bad',
@@ -92,7 +98,7 @@ describe('Phase 4: External MCP Client & Cloud OAuth Connectors', () => {
 
     // M1 regression: changing an HTTP MCP server's origin without new headers clears the old host's stored credentials
     const mcpSecrets = memoryStore();
-    const httpMgr = new ExternalMcpManager([], mcpSecrets);
+    const httpMgr = new ExternalMcpManager([], mcpSecrets, { approvals });
     await httpMgr.addOrUpdate({
       id: 'http-dms',
       name: 'Firm DMS',
@@ -121,7 +127,7 @@ describe('Phase 4: External MCP Client & Cloud OAuth Connectors', () => {
   });
 
   test('Blocker 5: addOrUpdate, remove, and connect during slow disconnect never restore stale config or leak connections', async () => {
-    const mgr = new ExternalMcpManager();
+    const mgr = new ExternalMcpManager([], undefined, { approvals });
     await mgr.addOrUpdate({
       id: 'srv',
       name: 'Initial',

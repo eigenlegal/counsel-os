@@ -35,13 +35,35 @@ import {
   sanitizeVaultManifest,
   stripIsolatedVaultEnv,
   VaultAlreadyExistsError,
+  VaultPrivacyDowngradeError,
   writeFileAtomic,
 } from '@counsel-os/platform';
 import { ALLOWED_EXTERNAL_OPEN_EXTS, extractExternalFileArgs } from './external-open';
 import { buildApplicationMenuTemplate } from './menu';
-import { isAllowedAppOrigin, isSafeExternalUrl, resolveSafeDesktopOpenPath } from './security';
+import {
+  createExternalLinkOpener,
+  isAllowedAppOrigin,
+  isSafeExternalUrl,
+  resolveSafeDesktopOpenPath,
+} from './security';
 
 let mainWindow: BrowserWindow | null = null;
+const openLinkAfterConfirmation = createExternalLinkOpener({
+  confirm: async ({ message, detail }) => {
+    if (!mainWindow) return false;
+    const choice = await dialog.showMessageBox(mainWindow, {
+      type: 'warning',
+      buttons: ['Open Link', 'Cancel'],
+      defaultId: 1,
+      cancelId: 1,
+      title: 'Open External Link',
+      message,
+      detail,
+    });
+    return choice.response === 0;
+  },
+  open: href => shell.openExternal(href),
+});
 let windowPageLoaded = false;
 let daemonProc: ChildProcess | null = null;
 let voiceProc: ChildProcess | null = null;
@@ -405,14 +427,14 @@ async function createMainWindow(conn: DaemonConnection): Promise<void> {
 
   // Block untrusted navigations and redirects using exact origin matching (H3).
   mainWindow.webContents.setWindowOpenHandler(({ url }) => {
-    if (isSafeExternalUrl(url)) void shell.openExternal(url);
+    void openLinkAfterConfirmation(url);
     return { action: 'deny' };
   });
   const guardNavigation = (event: Electron.Event, targetUrl: string) => {
     const currentOrigin = activeConn?.url ?? conn.url;
     if (!isAllowedAppOrigin(targetUrl, currentOrigin, devOrigin)) {
       event.preventDefault();
-      if (isSafeExternalUrl(targetUrl)) void shell.openExternal(targetUrl);
+      void openLinkAfterConfirmation(targetUrl);
     }
   };
   mainWindow.webContents.on('will-navigate', guardNavigation);
@@ -810,8 +832,8 @@ async function switchToWorkspacePath(
     activeConn = nextConn;
     saveWorkspace(nextPath);
     try {
-      const { manifest } = ensureUniqueVaultManifest(nextPath, loadVaultManifest(nextPath));
-      registerVault(nextPath, manifest, { setActive: true });
+      const { manifest, corrupt } = ensureUniqueVaultManifest(nextPath, loadVaultManifest(nextPath));
+      registerVault(nextPath, manifest, { setActive: true, ...(corrupt ? { corrupt } : {}) });
     } catch {
       /* non-fatal registry sync */
     }
@@ -903,7 +925,7 @@ ipcMain.handle('counsel:createVault', async (event, rawInput: unknown) => {
     const principal = typeof obj['principal'] === 'string' && obj['principal'].trim() ? obj['principal'].trim() : undefined;
     const switchNow = obj['switchNow'] !== false;
 
-    const created = createVault({
+    const input = {
       path: targetPath,
       name,
       kind,
@@ -912,7 +934,24 @@ ipcMain.handle('counsel:createVault', async (event, rawInput: unknown) => {
       autonomyCeiling,
       credentialScope,
       setActive: switchNow,
-    });
+    };
+    let created: ReturnType<typeof createVault>;
+    try {
+      created = createVault(input);
+    } catch (err) {
+      if (!(err instanceof VaultPrivacyDowngradeError)) throw err;
+      const choice = await dialog.showMessageBox(mainWindow, {
+        type: 'warning',
+        buttons: ['Cancel', 'Use Weaker Policy'],
+        defaultId: 0,
+        cancelId: 0,
+        title: 'Weaker Privacy Policy',
+        message: 'This folder had a stricter privacy policy.',
+        detail: `The new vault would change:\n\n${err.downgrades.join('\n')}\n\nFiles in this folder can then reach more AI providers.`,
+      });
+      if (choice.response !== 1) return { ok: false, canceled: true };
+      created = createVault({ ...input, confirmPrivacyDowngrade: true });
+    }
 
     if (switchNow) {
       const switched = await switchToWorkspacePath(created.path);

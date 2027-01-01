@@ -1,5 +1,6 @@
 import { basename, extname } from 'node:path';
 import { z } from 'zod';
+import type { MatterLocality } from '@counsel-os/contracts';
 import {
   analyzeRedlineRestraint,
   applyRedlines,
@@ -14,9 +15,14 @@ import {
   type RedlineItem,
   type RestraintReport,
 } from '@counsel-os/documents';
-import { analyzeMatterRounds, type MatterRoundsReport } from '@counsel-os/engine';
+import {
+  analyzeMatterRounds,
+  localityLabel,
+  resolvePracticePathLocality,
+  type MatterRoundsReport,
+} from '@counsel-os/engine';
 import type { Fact, UpsertClockInput, UpsertFactInput } from '@counsel-os/kernel';
-import type { WorkspaceStore } from '@counsel-os/storage';
+import { stricterLocality, type WorkspaceStore } from '@counsel-os/storage';
 import type { LawPack } from '../lawpack';
 import {
   ExtractedNoticeWindowSchema,
@@ -25,6 +31,7 @@ import {
   SemanticCitationSchema,
   type ExtractedRedlineProposal,
   type SemanticDocumentInput,
+  type SemanticExtractor,
 } from '../semantic-extractor';
 import {
   GroundingLedger,
@@ -73,12 +80,35 @@ const DealSimpleDateSchema = z.object({
   citation: SemanticCitationSchema,
 });
 
+/** The baseline guardrails of DEAL-COM-01. A GREEN result needs a finding for each one. */
+export const BASELINE_GUARDRAILS = [
+  { id: 'uncapped_liability', label: 'uncapped or unlimited liability' },
+  { id: 'residual_knowledge', label: 'residual knowledge or unaided memory license' },
+  { id: 'mfn_or_exclusivity', label: 'MFN or exclusivity' },
+  { id: 'regulated_data_or_ai_training', label: 'regulated data or AI model training' },
+  { id: 'long_auto_renewal_notice', label: 'auto-renewal notice of 60 days or more' },
+] as const;
+
+const GuardrailEvaluationSchema = z.object({
+  /** A baseline guardrail ID, or the ID of a rule from Your Practice. */
+  guardrailId: z.string().trim().min(1).max(120),
+  finding: z.enum(['absent', 'present_acceptable', 'present_risk', 'not_assessed']),
+  explanation: z.string().trim().max(600).optional(),
+  /** Required for each `present_*` finding. */
+  citation: SemanticCitationSchema.optional(),
+});
+type GuardrailEvaluation = z.infer<typeof GuardrailEvaluationSchema>;
+
+/** A shorter quote ("Agreement", "Term") occurs in every contract and supports no finding. */
+const MIN_GUARDRAIL_QUOTE_CHARS = 20;
+
 export const CommercialDealExtractionSchema = z.object({
   agreementType: z.string().trim().min(1).max(120).default('Commercial Agreement'),
   representedSideInferred: z.enum(['vendor', 'customer', 'unknown']).default('unknown'),
   intakeVerdict: z.enum(['GREEN', 'YELLOW', 'RED', 'UNABLE_TO_ASSESS']),
   disposition: z.string().trim().min(1).max(240).optional(),
   checksEvaluated: z.number().int().nonnegative().default(0),
+  guardrailEvaluations: z.array(GuardrailEvaluationSchema).default([]),
   redTriggers: z.array(DealTriggerSchema).default([]),
   yellowTriggers: z.array(DealTriggerSchema).default([]),
   practiceRulesApplied: z.boolean().default(false),
@@ -120,6 +150,7 @@ const DEAL_MECHANICAL_FACT_PREFIX = 'fact:deal:';
 const COMMERCIAL_DEAL_INSTRUCTIONS = [
   'Analyze the commercial agreement(s) in this matter and extract:',
   '1. Governed commercial intake triage: classify agreementType, evaluate baseline commercial guardrails (uncapped/unlimited liability, residual knowledge / unaided memory license, MFN or exclusivity, regulated data / AI model training, long auto-renewal notice >= 60 days) AND any practice rules supplied in inputs.practiceRules. Distinguish real exposure from negated protective clauses (e.g., "Neither party grants residual knowledge" or "In no event shall either party have unlimited liability" are protective, NOT risk triggers).',
+  `For the triage, return one guardrailEvaluations entry for EACH baseline guardrail ID: ${BASELINE_GUARDRAILS.map(g => `"${g.id}" (${g.label})`).join(', ')}, and one for each practice rule. Use finding "absent" only after you read the complete agreement and found no such clause. Use "present_acceptable" or "present_risk" with a verbatim citation of the clause from inputs.primaryPath. Use "not_assessed" when you could not evaluate it.`,
   '2. Commercial obligations & calendar anchors: governing law, liability cap, net payment days, confidentiality survival years, auto-renewal flag, expiration/renewal dates with notice windows (distinguishing renewal_opt_out from non-opt-out notices like breach cure or fee changes), effective dates, invoice dates, and payment due dates.',
   '3. Surgical redline proposals (for .docx agreements): for each risky clause, provide exact verbatim `current` text copied directly from the agreement, `proposed` text, `mode` ("edit" or "comment_only"), `obligatedParty` ("vendor" | "customer" | "mutual" | "unknown"), `isProtectiveNegation`, `benefitsCounterparty`, and a verbatim `citation`. NEVER propose editing protective negations or clauses that favor the represented party.',
   'Every trigger, obligation, date, notice window, and redline proposal MUST include a verbatim `citation` copied from the provided documents.',
@@ -127,7 +158,7 @@ const COMMERCIAL_DEAL_INSTRUCTIONS = [
 ].join('\n');
 
 const COMMERCIAL_DEAL_SCHEMA_DESC =
-  '{ agreementType, representedSideInferred, intakeVerdict: "GREEN"|"YELLOW"|"RED"|"UNABLE_TO_ASSESS", disposition?, checksEvaluated, redTriggers[], yellowTriggers[], practiceRulesApplied, practiceRulesCount, assessmentLimitations[], obligations: { hasGoverningLaw, governingLawCitation?, hasLiabilityCap, liabilityCapCitation?, netPaymentDays, paymentCitation?, confidentialitySurvivalYears, confidentialityCitation?, hasAutoRenewal, expirationDates[], effectiveDates[], invoiceDates[], paymentDueDates[] }, redlineProposals[] }';
+  '{ agreementType, representedSideInferred, intakeVerdict: "GREEN"|"YELLOW"|"RED"|"UNABLE_TO_ASSESS", disposition?, checksEvaluated, guardrailEvaluations: [{ guardrailId, finding: "absent"|"present_acceptable"|"present_risk"|"not_assessed", explanation?, citation? }], redTriggers[], yellowTriggers[], practiceRulesApplied, practiceRulesCount, assessmentLimitations[], obligations: { hasGoverningLaw, governingLawCitation?, hasLiabilityCap, liabilityCapCitation?, netPaymentDays, paymentCitation?, confidentialitySurvivalYears, confidentialityCitation?, hasAutoRenewal, expirationDates[], effectiveDates[], invoiceDates[], paymentDueDates[] }, redlineProposals[] }';
 
 interface DealMechanicalTelemetry {
   primaryPath: string;
@@ -173,6 +204,43 @@ function listDealSourceFiles(workspace: WorkspaceStore, matterId: string): strin
     .sort((a, b) => a.localeCompare(b));
 }
 
+interface PracticeRulesSelection {
+  /** Text for the prompt, or `null` when there is none or the provider must not read it. */
+  text: string | null;
+  withheldReason: string | null;
+  requestLocality: MatterLocality;
+}
+
+/**
+ * Decides if `practice/practice.md` can go to the provider that this matter uses (H1). Your Practice can be
+ * stricter than the matter. Rules that the provider must not read are left out, and the result says so.
+ */
+function selectPracticeRules(
+  workspace: WorkspaceStore,
+  matterLocality: MatterLocality,
+  extractor: SemanticExtractor | undefined,
+): PracticeRulesSelection {
+  const path = 'practice/practice.md';
+  const none: PracticeRulesSelection = { text: null, withheldReason: null, requestLocality: matterLocality };
+  if (!extractor || !workspace.exists(path)) return none;
+
+  const practiceLocality = resolvePracticePathLocality(workspace, path, matterLocality);
+  const selected = extractor.canRunForLocality(matterLocality);
+  const permitted = extractor.canRunForLocality(practiceLocality);
+  // Compare the providers: a router can select a different one for the stricter locality.
+  if (selected.allowed && (!permitted.allowed || permitted.providerId !== selected.providerId)) {
+    return {
+      ...none,
+      withheldReason: `Your Practice rules are ${localityLabel(practiceLocality)} and were not sent to ${selected.providerId ?? 'the selected model'}, so this review did not apply them`,
+    };
+  }
+  return {
+    text: workspace.readText(path),
+    withheldReason: null,
+    requestLocality: stricterLocality(matterLocality, practiceLocality),
+  };
+}
+
 function pickPrimaryDealPath(
   files: readonly string[],
   rounds: MatterRoundsReport | null,
@@ -195,6 +263,38 @@ function quotedList(texts: readonly string[]): string {
 }
 
 /**
+ * Lists what is missing before the guardrail findings can support GREEN. This checks structure and
+ * citations only: that each baseline guardrail has a finding, and that each claim about a clause quotes
+ * that clause. A document that talks the model into "GREEN" does not supply these (H5).
+ */
+function unsupportedGuardrails(
+  evaluations: readonly GuardrailEvaluation[],
+  ledger: GroundingLedger,
+  primaryPath: string,
+): string[] {
+  const reasons: string[] = [];
+  const evaluated = new Set(evaluations.map(e => e.guardrailId));
+  const missing = BASELINE_GUARDRAILS.filter(g => !evaluated.has(g.id));
+  if (missing.length > 0) {
+    reasons.push(`the model gave no finding for ${missing.map(g => g.label).join(', ')}`);
+  }
+  for (const e of evaluations) {
+    const label = clipText(BASELINE_GUARDRAILS.find(g => g.id === e.guardrailId)?.label ?? e.guardrailId, 80);
+    if (e.finding === 'not_assessed') {
+      reasons.push(`the model did not assess ${label}`);
+    } else if (e.finding === 'present_risk') {
+      reasons.push(`the model found a risk for ${label}`);
+    } else if (e.finding === 'present_acceptable' || e.citation) {
+      const cited = ledger.cite(`guardrail(${e.guardrailId})`, e.citation, { sourceUri: primaryPath });
+      if (!cited || cited.quote.trim().length < MIN_GUARDRAIL_QUOTE_CHARS) {
+        reasons.push(`the finding for ${label} has no verified quote of the clause`);
+      }
+    }
+  }
+  return reasons;
+}
+
+/**
  * Derives the intake verdict from grounded evidence. The model verdict can make the result
  * stricter, but it can never clear a grounded trigger or an incomplete assessment.
  */
@@ -203,6 +303,8 @@ function deriveIntakeVerdict(
   redTriggers: CommercialDealExtraction['redTriggers'],
   yellowTriggers: CommercialDealExtraction['yellowTriggers'],
   redlines: { toChange: readonly string[]; ungrounded: readonly string[] },
+  guardrailGaps: readonly string[],
+  practiceWithheld: string | null,
 ): Pick<GroundedCommercialDeal, 'intakeVerdict' | 'modelIntakeVerdict' | 'intakeReviewReasons'> {
   const reasons: string[] = [];
   const dropped =
@@ -210,8 +312,10 @@ function deriveIntakeVerdict(
   if (dropped > 0) reasons.push(`${dropped} reported trigger(s) had no grounded quote`);
   if (raw.checksEvaluated === 0) reasons.push('the model evaluated 0 checks');
   for (const limitation of raw.assessmentLimitations) reasons.push(`limitation: ${limitation}`);
+  if (practiceWithheld) reasons.push(practiceWithheld);
   // GREEN says that no clause needs a change. A proposed redline says the opposite.
   if (raw.intakeVerdict === 'GREEN') {
+    reasons.push(...guardrailGaps);
     if (redlines.toChange.length > 0) {
       reasons.push(`the model also proposed a redline of ${quotedList(redlines.toChange)}`);
     }
@@ -236,6 +340,7 @@ function groundCommercialDealExtraction(
   raw: CommercialDealExtraction,
   documents: readonly SemanticDocumentInput[],
   primaryPath: string,
+  practice: { sent: boolean; withheldReason: string | null },
 ): { grounded: GroundedCommercialDeal; issues: string[] } {
   const ledger = new GroundingLedger(documents);
   const ob = raw.obligations;
@@ -259,7 +364,7 @@ function groundCommercialDealExtraction(
 
   // A proposal can change only text that its own quote contains, in the primary agreement.
   // A protective marker only prevents edits. It stays even when its quote is not grounded, and
-  // `planGroundedRedlines` then makes no text edit, because the protected clause is not known.
+  // `planGroundedRedlines` then protects each clause that contains the marker's text.
   const ungroundedRedlines = new Set<string>();
   const redlineProposals = raw.redlineProposals
     .flatMap(prop => {
@@ -293,10 +398,20 @@ function groundCommercialDealExtraction(
   return {
     grounded: {
       ...raw,
-      ...deriveIntakeVerdict(raw, redTriggers, yellowTriggers, {
-        toChange: redlineProposals.filter(p => !p.isProtectiveNegation).map(p => p.current),
-        ungrounded: [...ungroundedRedlines],
-      }),
+      ...deriveIntakeVerdict(
+        raw,
+        redTriggers,
+        yellowTriggers,
+        {
+          toChange: redlineProposals.filter(p => !p.isProtectiveNegation).map(p => p.current),
+          ungrounded: [...ungroundedRedlines],
+        },
+        unsupportedGuardrails(raw.guardrailEvaluations, ledger, primaryPath),
+        practice.withheldReason,
+      ),
+      // The model cannot apply rules that it did not receive.
+      practiceRulesApplied: raw.practiceRulesApplied && practice.sent,
+      practiceRulesCount: practice.sent ? raw.practiceRulesCount : 0,
       redTriggers,
       yellowTriggers,
       obligations: {
@@ -477,6 +592,9 @@ function locateProposal(
   return { kind: hits.length === 1 ? 'found' : 'repeated', span: hits[0]! };
 }
 
+/** A shorter marker ("the Vendor") occurs in most clauses and identifies none of them. */
+const MIN_PROTECTED_TEXT_CHARS = 12;
+
 export interface GroundedRedlinePlan {
   ops: RedlineItem[];
   /** Proposals that could not be applied, with the reason. Reported as grounding issues. */
@@ -493,7 +611,8 @@ export interface GroundedRedlinePlan {
  *    exactly one clause, and `current` must be inside it. A missing or ambiguous clause is rejected.
  *    When `current` occurs more than once in the clause, the proposal becomes a margin comment.
  * 3. Any proposal marked `isProtectiveNegation: true` is NEVER mutated, and no other proposal can
- *    edit text in the clause that it cites. If that clause cannot be located, no proposal edits text.
+ *    edit text in the clause that it cites. If that clause cannot be located, every place that contains
+ *    the marker's text is protected. Proposals for other clauses are not affected.
  * 4. Text mutations (`proposed !== current`) are ONLY permitted when `inputs.representedSide`
  *    is explicitly known AND the clause unilaterally exposes the represented side (or grants a
  *    unilateral right to the counterparty). Unknown or mutual clauses are deterministically
@@ -546,23 +665,26 @@ export function planGroundedRedlines(
   const rejected: string[] = [];
   const seenKeys = new Set<string>();
   const protectedSpans: TextSpan[] = [];
-  let hasUnlocatedProtectedClause = false;
   for (const p of proposals) {
     if (!p.isProtectiveNegation) continue;
-    const spans = locateQuote(paragraphs, p.citation.quote).flat();
-    protectedSpans.push(...spans);
-    // The marker must name text inside its own quote. If not, the protected clause is not known.
-    const isLocated = spans.some(s =>
+    const cited = locateQuote(paragraphs, p.citation.quote).flat();
+    protectedSpans.push(...cited);
+    const isLocated = cited.some(s =>
       findBoundedOccurrences(paragraphs[s.paragraph]!.text, p.current).some(
         at => at >= s.start && at + p.current.length <= s.end,
       ),
     );
-    if (!isLocated) {
-      hasUnlocatedProtectedClause = true;
-      rejected.push(
-        `protective clause "${p.current.slice(0, 60)}" was not located in its cited quote, so no text edit was made.`,
-      );
-    }
+    if (isLocated) continue;
+    // The quote does not contain the text that the marker names, so the protected clause is not certain.
+    // Protect every place with that text. One bad marker must not stop the redlines of other clauses.
+    const named =
+      p.current.trim().length >= MIN_PROTECTED_TEXT_CHARS ? locateQuote(paragraphs, p.current).flat() : [];
+    protectedSpans.push(...named);
+    rejected.push(
+      `protective clause "${p.current.slice(0, 60)}" was not located in its cited quote, so ${
+        named.length > 0 ? 'each clause that contains this text is comment-only' : 'it protects no other clause'
+      }.`,
+    );
   }
 
   for (const proposal of proposals) {
@@ -599,7 +721,6 @@ export function planGroundedRedlines(
 
     const allowTextEdit =
       located.kind === 'found' &&
-      !hasUnlocatedProtectedClause &&
       !overlapsProtectedClause &&
       proposal.mode === 'edit' &&
       proposal.proposed !== proposal.current &&
@@ -1034,7 +1155,7 @@ export const COMMERCIAL_DEAL_LAWPACK: LawPack = {
           status: 'pass',
           severity: 'info',
           title: `Governed Intake GREEN (${intake.agreementType})`,
-          summary: `${fileName} passed ${intake.checksEvaluated} governed intake checks under DEAL-COM-01${intake.practiceRulesApplied ? ` (including ${intake.practiceRulesCount} Your Practice rule(s))` : ''}.`,
+          summary: `${fileName} passed ${intake.guardrailEvaluations.length} governed intake checks under DEAL-COM-01${intake.practiceRulesApplied ? ` (including ${intake.practiceRulesCount} Your Practice rule(s))` : ''}.`,
           factIds,
           normIds,
           evidence,
@@ -1698,13 +1819,11 @@ export const COMMERCIAL_DEAL_LAWPACK: LawPack = {
 
         // Run provider-agnostic semantic extraction (honoring effectiveLocality + practice/practice.md)
         const documents = collectSemanticDocuments(discoveredFacts, existingFacts);
-        const practiceText = workspace.exists('practice/practice.md')
-          ? workspace.readText('practice/practice.md')
-          : undefined;
+        const practice = selectPracticeRules(workspace, effectiveLocality, semanticExtractor);
         const semanticInputs: Record<string, unknown> = {
           ...(inputs ?? {}),
           primaryPath,
-          ...(practiceText ? { practiceRules: practiceText } : {}),
+          ...(practice.text !== null ? { practiceRules: practice.text } : {}),
         };
 
         let envelope: StoredSemanticEnvelope<GroundedCommercialDeal>;
@@ -1723,7 +1842,8 @@ export const COMMERCIAL_DEAL_LAWPACK: LawPack = {
             lawPackId: 'commercial.deal',
             processId: 'deal.commercial',
             matterId,
-            matterLocality: effectiveLocality,
+            // With stricter practice rules in the prompt, the request needs a provider that can read them.
+            matterLocality: practice.requestLocality,
             documents,
             instructions: COMMERCIAL_DEAL_INSTRUCTIONS,
             schemaDescription: COMMERCIAL_DEAL_SCHEMA_DESC,
@@ -1731,7 +1851,10 @@ export const COMMERCIAL_DEAL_LAWPACK: LawPack = {
             inputs: semanticInputs,
           });
           envelope = toSemanticEnvelope(res, data =>
-            groundCommercialDealExtraction(data, documents, primaryPath),
+            groundCommercialDealExtraction(data, documents, primaryPath, {
+              sent: practice.text !== null,
+              withheldReason: practice.withheldReason,
+            }),
           );
           const proposals = envelope.data?.redlineProposals ?? [];
           if (ext === '.docx' && proposals.length > 0 && !qaSkippedReason) {

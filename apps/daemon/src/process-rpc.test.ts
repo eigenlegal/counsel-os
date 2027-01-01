@@ -177,7 +177,7 @@ describe('Daemon K3 Compiled Process RPCs (process.list, process.run, process.st
     );
 
     // Upgrade vault autonomyCeiling live to L3
-    const updatedVault = await rpc(daemon, 'vault.update', { autonomyCeiling: 'L3' });
+    const updatedVault = await rpc(daemon, 'vault.update', { autonomyCeiling: 'L3', confirmPrivacyDowngrade: true });
     expect(updatedVault.ok).toBe(true);
 
     const ran = await rpc<{

@@ -24,6 +24,8 @@ export const MatterPolicy = z.object({
   interactionMode: InteractionMode.default('working'),
   source: z.enum(['matter', 'workspace', 'default']).default('default'),
   matterId: z.string().optional(),
+  /** Policy values that were not valid and failed closed. Show them to the lawyer. */
+  warnings: z.array(z.string()).optional(),
 });
 export type MatterPolicy = z.infer<typeof MatterPolicy>;
 

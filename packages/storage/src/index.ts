@@ -1,4 +1,5 @@
 export * from './workspace';
+export * from './privacy-policy';
 export * from './docket';
 export * from './ledger';
 export * from './provenance';

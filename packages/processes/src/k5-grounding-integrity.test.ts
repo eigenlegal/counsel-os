@@ -11,6 +11,7 @@ import { FakeDriver, type FakeTurnScript, type ProviderDriver } from '@counsel-o
 import { z } from 'zod';
 import { WorkspaceStore } from '@counsel-os/storage';
 import {
+  BASELINE_GUARDRAILS,
   citeDocumentQuote,
   createDefaultProcessRegistries,
   createStubSemanticExtractor,
@@ -112,6 +113,7 @@ function dealExtraction(over: DealOverrides = {}): CommercialDealExtraction {
     representedSideInferred: 'unknown',
     intakeVerdict: 'GREEN',
     checksEvaluated: 5,
+    guardrailEvaluations: BASELINE_GUARDRAILS.map(g => ({ guardrailId: g.id, finding: 'absent' })),
     redTriggers: [],
     yellowTriggers: [],
     practiceRulesApplied: false,

@@ -583,6 +583,7 @@ describe('K4/K5 Compiled Processes (audit.company, deal.commercial, audit.person
             representedSideInferred: 'vendor',
             intakeVerdict: 'RED',
             checksEvaluated: 9,
+            guardrailEvaluations: [],
             redTriggers: [
               {
                 id: 'uncapped-liability',
