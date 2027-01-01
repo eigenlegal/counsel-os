@@ -141,6 +141,7 @@ import {
   ProcessStage,
   type LawPack,
   type PartnerConnectorPlugin,
+  type SemanticExtractor,
 } from '@counsel-os/processes';
 import {
   createDirectDriver,
@@ -187,6 +188,7 @@ export interface DaemonOptions {
   connectors?: ConnectorRegistry;
   lawPacks?: readonly LawPack[];
   partnerConnectors?: readonly PartnerConnectorPlugin[];
+  semanticExtractor?: SemanticExtractor;
   webDistDir?: string;
   writeStateFile?: boolean;
   registerInRegistry?: boolean;
@@ -573,6 +575,7 @@ export async function dispatchRpc(
     engine: CounselEngine;
     kernel?: KernelStore;
     processRunner?: ProcessRunner;
+    semanticExtractor?: SemanticExtractor;
     connectors: ConnectorRegistry;
     mcpManager: ExternalMcpManager;
     oauthStates: OAuthStateStore;
@@ -615,6 +618,8 @@ export async function dispatchRpc(
         vaultManifest: () => vaultState.manifest,
         vaultSecrets: secrets,
         db: engine.db,
+        providerRouter: engine.router,
+        ...(ctx.semanticExtractor ? { semanticExtractor: ctx.semanticExtractor } : {}),
         onEvent: (event, run) => {
           broadcast({ event: 'process.event', payload: { event, run } });
         },
@@ -3485,6 +3490,8 @@ export async function startDaemon(opts: DaemonOptions): Promise<RunningDaemon> {
     vaultManifest: () => vaultState.manifest,
     vaultSecrets: secrets,
     db: engine.db,
+    providerRouter: engine.router,
+    ...(opts.semanticExtractor ? { semanticExtractor: opts.semanticExtractor } : {}),
     onEvent: (event, run) => {
       broadcast({ event: 'process.event', payload: { event, run } });
     },

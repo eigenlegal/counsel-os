@@ -38,7 +38,15 @@ import {
   type VerifierResult,
 } from '@counsel-os/kernel';
 import { loadVaultManifest, type SecretStore } from '@counsel-os/platform';
-import { isProviderAllowedByLocality, type ProviderDriver } from '@counsel-os/providers';
+import {
+  isProviderAllowedByLocality,
+  type ProviderDriver,
+  type ProviderRouter,
+} from '@counsel-os/providers';
+import {
+  ProviderSemanticExtractor,
+  type SemanticExtractor,
+} from './semantic-extractor';
 import {
   MatterLedgerFile,
   MatterProvenanceFile,
@@ -233,6 +241,8 @@ export interface ProcessRunnerOptions {
   vaultSecrets?: SecretStore;
   db?: StateDb;
   provider?: ProviderDriver;
+  providerRouter?: ProviderRouter;
+  semanticExtractor?: SemanticExtractor;
   onEvent?: (event: ProcessEvent, run: ProcessRunRecord) => void;
   now?: () => Date;
 }
@@ -1602,6 +1612,8 @@ export class ProcessRunner {
   private readonly vaultSecrets?: SecretStore;
   private readonly db?: StateDb;
   private readonly provider?: ProviderDriver;
+  private readonly providerRouter?: ProviderRouter;
+  private readonly explicitSemanticExtractor?: SemanticExtractor;
   private readonly onEvent?: (event: ProcessEvent, run: ProcessRunRecord) => void;
   private readonly clockNow: () => Date;
 
@@ -1614,6 +1626,8 @@ export class ProcessRunner {
     this.vaultSecrets = opts.vaultSecrets;
     this.db = opts.db;
     this.provider = opts.provider;
+    this.providerRouter = opts.providerRouter;
+    this.explicitSemanticExtractor = opts.semanticExtractor;
     this.onEvent = opts.onEvent;
     this.clockNow = opts.now ?? (() => new Date());
   }
@@ -1757,14 +1771,34 @@ export class ProcessRunner {
   }
 
   private resolveAllowedProvider(effectiveLocality: MatterLocality): ProviderDriver | undefined {
-    if (!this.provider) return undefined;
-    const caps = (this.provider as Partial<ProviderDriver>).capabilities;
-    if (!caps || (caps.locality !== 'local' && caps.locality !== 'cloud')) {
-      return undefined;
+    if (this.provider) {
+      const caps = (this.provider as Partial<ProviderDriver>).capabilities;
+      if (!caps || (caps.locality !== 'local' && caps.locality !== 'cloud')) {
+        return undefined;
+      }
+      return isProviderAllowedByLocality(this.provider, effectiveLocality)
+        ? this.provider
+        : undefined;
     }
-    return isProviderAllowedByLocality(this.provider, effectiveLocality)
-      ? this.provider
-      : undefined;
+    if (this.providerRouter && this.providerRouter.list().length > 0) {
+      try {
+        return this.providerRouter.route({ locality: effectiveLocality }).driver;
+      } catch {
+        return undefined;
+      }
+    }
+    return undefined;
+  }
+
+  private resolveSemanticExtractor(): SemanticExtractor | undefined {
+    if (this.explicitSemanticExtractor) return this.explicitSemanticExtractor;
+    if (this.providerRouter) {
+      return new ProviderSemanticExtractor({ router: this.providerRouter });
+    }
+    if (this.provider) {
+      return new ProviderSemanticExtractor({ provider: this.provider });
+    }
+    return undefined;
   }
 
   /**
@@ -2630,11 +2664,11 @@ export class ProcessRunner {
             this.appendEvent(run, events, 'stage.started', stage, {});
 
             if (stage === 'ingest_facts') {
-              await this.executeIngestFacts(run, events, pack, processDef, matterPolicy);
+              await this.executeIngestFacts(run, events, pack, processDef, vaultManifest, matterPolicy);
             } else if (stage === 'bind_norms') {
               await this.executeBindNorms(run, events, pack, processDef, vaultManifest, matterPolicy, actorRef);
             } else if (stage === 'run_verifiers') {
-              await this.executeRunVerifiers(run, events, pack, processDef, actor, matterPolicy);
+              await this.executeRunVerifiers(run, events, pack, processDef, vaultManifest, actor, matterPolicy);
             } else if (stage === 'emit_proof_gap_matrix') {
               this.executeEmitProofGapMatrix(run, events, pack, processDef, matterPolicy, actorRef);
             } else if (stage === 'draft_remediations') {
@@ -2685,8 +2719,14 @@ export class ProcessRunner {
     events: ProcessEvent[],
     pack: LawPack,
     processDef: ProcessDefinition,
+    vaultManifest: VaultManifest,
     matterPolicy: MatterKernelPolicy,
   ): Promise<void> {
+    const effectiveLocality: MatterLocality = stricterLocality(
+      matterPolicy.locality,
+      vaultManifest.defaultLocality,
+    );
+    const semanticExtractor = this.resolveSemanticExtractor();
     const existingFacts = this.kernel.listFacts({ matterId: run.matterId });
     const discovered = await this.defaultIngestWorkspaceFacts(run.matterId, matterPolicy, run.runId);
     const freshDocFactIds = new Set(discovered.facts.map(f => f.id));
@@ -2722,6 +2762,12 @@ export class ProcessRunner {
         continue;
       }
 
+      if (f.id.startsWith('fact:semantic:')) {
+        // Prior-run semantic extraction facts are regenerated fresh each run; retire if not re-emitted.
+        staleCustomFacts.push(f);
+        continue;
+      }
+
       if (f.sourceRef.kind === 'workspace_file') {
         const currentSha = lookupWorkspaceFileSha(f.sourceRef.uri);
         if (!currentSha) {
@@ -2752,7 +2798,10 @@ export class ProcessRunner {
           matterId: run.matterId,
           workspace: this.workspace,
           matterPolicy,
+          effectiveLocality,
           existingFacts: activeExistingFacts,
+          discoveredFacts: discovered.facts,
+          semanticExtractor,
           inputs: run.inputs,
           now: this.clockNow(),
         })
@@ -3062,9 +3111,15 @@ export class ProcessRunner {
     events: ProcessEvent[],
     pack: LawPack,
     processDef: ProcessDefinition,
+    vaultManifest: VaultManifest,
     actor: Actor,
     matterPolicy: MatterKernelPolicy,
   ): Promise<void> {
+    const effectiveLocality: MatterLocality = stricterLocality(
+      matterPolicy.locality,
+      vaultManifest.defaultLocality,
+    );
+    const semanticExtractor = this.resolveSemanticExtractor();
     const facts = run.factIds
       .map(id => this.kernel.getFact(id))
       .filter((f): f is Fact => f !== null);
@@ -3078,6 +3133,7 @@ export class ProcessRunner {
     const knownFactIds = new Set(facts.map(f => f.id));
     const knownNormIds = new Set(norms.map(n => n.id));
     const knownClockIds = new Set(clocks.map(c => c.id));
+    const clocksById = new Map<string, Clock>(clocks.map(c => [c.id, c]));
     const normAliases = run.normIdAliases ?? {};
 
     const outcomes: StoredVerifierOutcome[] = [];
@@ -3091,10 +3147,12 @@ export class ProcessRunner {
         matterId: run.matterId,
         actor,
         matterPolicy,
+        effectiveLocality,
         facts,
         norms,
         clocks,
         workspace: this.workspace,
+        semanticExtractor,
         inputs: run.inputs,
         now: this.clockNow(),
       });
@@ -3123,6 +3181,44 @@ export class ProcessRunner {
         );
       }
 
+      // Central Runner Invariant: EVERY finding citing an unconfirmed Clock MUST carry
+      // `evidence.unconfirmedClocks` metadata AND explicit "confirm this date" guidance
+      // in `summary` so no LawPack branch can ever drop date confirmation warnings.
+      const citedUnconfirmedClocks = resolvedClockIds
+        .map(id => clocksById.get(id))
+        .filter(
+          (c): c is Clock =>
+            c !== undefined &&
+            c.metadata?.['dateConfirmed'] !== true &&
+            (c.metadata?.['dateConfirmed'] === false ||
+              c.metadata?.['dateSource'] === 'document_text' ||
+              c.metadata?.['requiresDateConfirmation'] === true),
+        )
+        .map(c => ({
+          id: c.id,
+          deadline: c.computedDeadline,
+          triggerEvent: c.triggerEvent,
+          severity: c.consequenceSeverity,
+          confirmationPrompt: 'Confirm this date',
+        }));
+
+      let finalSummary = check.summary;
+      let finalEvidence = check.evidence ? { ...check.evidence } : undefined;
+      if (citedUnconfirmedClocks.length > 0) {
+        finalEvidence = {
+          ...(finalEvidence ?? {}),
+          unconfirmedClocks: citedUnconfirmedClocks,
+        };
+        if (!/confirm\s+this\s+date/i.test(finalSummary)) {
+          const datesList = citedUnconfirmedClocks.map(c => c.deadline).join(', ');
+          const suffix =
+            citedUnconfirmedClocks.length === 1
+              ? `Clock date ${datesList} was derived from document text — confirm this date before relying on it.`
+              : `Clock dates (${datesList}) were derived from document text — confirm this date for each clock before relying on it.`;
+          finalSummary = `${finalSummary.trim()} ${suffix}`;
+        }
+      }
+
       const severity = check.severity ?? verifier.severity;
       const relation = check.positionRelation ?? verifier.positionRelation;
       const position: Position = this.kernel.upsertPosition({
@@ -3130,7 +3226,7 @@ export class ProcessRunner {
         matterId: run.matterId,
         relation,
         subjectActorId: actor.id,
-        summary: `${check.title}: ${check.summary}`.slice(0, 1000),
+        summary: `${check.title}: ${finalSummary}`.slice(0, 1000),
         factIds: check.factIds,
         normIds: resolvedNormIds,
         status: check.status === 'pass' ? 'satisfied' : check.status === 'fail' ? 'breached' : 'active',
@@ -3147,12 +3243,12 @@ export class ProcessRunner {
           passed: check.passed,
           status: check.status,
           title: check.title,
-          summary: check.summary,
+          summary: finalSummary,
           factIds: check.factIds,
           normIds: resolvedNormIds,
           clockIds: resolvedClockIds,
           positionId: position.id,
-          ...(check.evidence ? { evidence: check.evidence } : {}),
+          ...(finalEvidence ? { evidence: finalEvidence } : {}),
         }),
       );
     }
@@ -3530,6 +3626,7 @@ export class ProcessRunner {
     const draftedActs: Act[] = [];
     const findingLinksByVerifier = new Map<string, ReturnType<typeof actToRemediationLink>[]>();
 
+    const semanticExtractor = this.resolveSemanticExtractor();
     for (const genId of processDef.artifactGeneratorIds) {
       const generator = pack.artifactGenerators.find(g => g.id === genId);
       if (!generator) continue;
@@ -3546,6 +3643,7 @@ export class ProcessRunner {
         verifierResults: verifierPairs,
         workspace: this.workspace,
         provider: allowedProvider,
+        semanticExtractor,
         inputs: run.inputs,
         now: this.clockNow(),
       });
