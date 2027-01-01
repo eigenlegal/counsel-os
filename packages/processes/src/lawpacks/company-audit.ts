@@ -13,11 +13,13 @@ import {
   extractLabeledDates,
   extractNoticeWindow,
   factFileLabel,
+  formatUnconfirmedClockNotice,
   normIdsByCitation,
   parseDateToIso,
   safeSlug,
   selectRelevantFacts,
   splitSentences,
+  textDerivedClockMeta,
 } from './shared';
 
 const CAP_TABLE_TOPIC_RE =
@@ -218,18 +220,19 @@ export const COMPANY_AUDIT_LAWPACK: LawPack = {
               computedDeadline: deadline,
               consequenceSeverity: 'auto_renew',
               status: 'open',
-              description: `Advance non-renewal notice due ${noticeDays} days prior to ${exp} (from ${f.sourceRef.uri})${notice.reason ? ` — ${notice.reason}` : ''}.`,
+              description: `Advance non-renewal notice due ${noticeDays} days prior to ${exp} (from ${f.sourceRef.uri})${notice.reason ? ` — ${notice.reason}` : ' — confirm this date'}.`,
               sourceRef: f.sourceRef,
-              metadata: {
+              metadata: textDerivedClockMeta({
                 expirationDate: exp,
                 noticeDays,
                 noticeWindowMatched: notice.matched,
                 noticeWindowConflict: notice.conflict,
                 noticeWindowNeedsReview: notice.needsReview,
+                ...(notice.isBusinessDays ? { noticeWindowBusinessDays: true } : {}),
                 ...(notice.candidates.length > 0 ? { noticeWindowCandidates: notice.candidates } : {}),
                 ...(notice.reason ? { noticeWindowReason: notice.reason } : {}),
                 sourceFactId: f.id,
-              },
+              }),
             });
           }
         }
@@ -269,9 +272,9 @@ export const COMPANY_AUDIT_LAWPACK: LawPack = {
               computedDeadline: reminder,
               consequenceSeverity: 'penalty',
               status: 'open',
-              description: `Corporate filing due ${due}; 15-day prep clock derived from ${f.sourceRef.uri}.`,
+              description: `Corporate filing due ${due}; 15-day prep clock derived from ${f.sourceRef.uri} — confirm this date.`,
               sourceRef: f.sourceRef,
-              metadata: { dueDate: due, sourceFactId: f.id },
+              metadata: textDerivedClockMeta({ dueDate: due, sourceFactId: f.id }),
             });
           }
         }
@@ -297,9 +300,10 @@ export const COMPANY_AUDIT_LAWPACK: LawPack = {
           /governance|charter|incorporation|bylaws?|board|consent|minutes|cap[\s_-]?table|stock\s+ledger|franchise\s+tax|annual\s+report/i,
         );
         const corpus = (matched.length > 0 ? matched : facts).map(f => `${f.sourceRef.uri}\n${f.content}`).join('\n');
-        const filingClockIds = clocks
-          .filter(c => c.metadata?.['clockRuleId'] === 'clk-co-corporate-filing')
-          .map(c => c.id);
+        const filingClocks = clocks.filter(c => c.metadata?.['clockRuleId'] === 'clk-co-corporate-filing');
+        const filingClockIds = filingClocks.map(c => c.id);
+        const clockConfirm = formatUnconfirmedClockNotice(filingClocks);
+        const clockSuffix = clockConfirm.summarySuffix ? ` ${clockConfirm.summarySuffix}` : '';
 
         const charterState = assessDocumentEvidence(
           corpus,
@@ -382,7 +386,7 @@ export const COMPANY_AUDIT_LAWPACK: LawPack = {
                 ? 'high'
                 : 'medium',
             title: 'Corporate Governance Hygiene Gaps Detected',
-            summary: `${gaps.length} governance issue(s) identified under CORP-GOV-01: ${gaps.join('; ')}.`,
+            summary: `${gaps.length} governance issue(s) identified under CORP-GOV-01: ${gaps.join('; ')}.${clockSuffix}`,
             factIds,
             normIds,
             clockIds: filingClockIds,
@@ -400,6 +404,7 @@ export const COMPANY_AUDIT_LAWPACK: LawPack = {
               hasDelinquentFiling,
               gaps,
               unconfirmed,
+              unconfirmedClocks: clockConfirm.unconfirmedClocks,
             },
           };
         }
@@ -410,7 +415,7 @@ export const COMPANY_AUDIT_LAWPACK: LawPack = {
             status: 'warn',
             severity: 'medium',
             title: 'Corporate Governance Execution Unconfirmed',
-            summary: `Governance records were mentioned without affirmative execution/adoption evidence under CORP-GOV-01: confirm ${unconfirmed.join('; ')}.`,
+            summary: `Governance records were mentioned without affirmative execution/adoption evidence under CORP-GOV-01: confirm ${unconfirmed.join('; ')}.${clockSuffix}`,
             factIds,
             normIds,
             clockIds: filingClockIds,
@@ -424,6 +429,7 @@ export const COMPANY_AUDIT_LAWPACK: LawPack = {
               boardConsentState,
               capTableState,
               unconfirmed,
+              unconfirmedClocks: clockConfirm.unconfirmedClocks,
             },
           };
         }
@@ -435,12 +441,18 @@ export const COMPANY_AUDIT_LAWPACK: LawPack = {
           status: 'warn',
           severity: 'low',
           title: 'Corporate Governance Records Found — Confirm Originals',
-          summary:
-            'Charter, bylaws, board consents, capitalization records, and filing standing found in prose under CORP-GOV-01 — confirm executed originals at L2 review.',
+          summary: `Charter, bylaws, board consents, capitalization records, and filing standing found in prose under CORP-GOV-01 — confirm executed originals at L2 review.${clockSuffix}`,
           factIds,
           normIds,
           clockIds: filingClockIds,
-          evidence: { hasCharter, hasBylaws, hasBoardConsent, hasCapTable, proseConfirmOnly: true },
+          evidence: {
+            hasCharter,
+            hasBylaws,
+            hasBoardConsent,
+            hasCapTable,
+            proseConfirmOnly: true,
+            unconfirmedClocks: clockConfirm.unconfirmedClocks,
+          },
         };
       },
     },
@@ -634,6 +646,8 @@ export const COMPANY_AUDIT_LAWPACK: LawPack = {
         const scopedFacts = commercialFacts.length > 0 ? commercialFacts : matched.length > 0 ? matched : facts;
         const renewalClocks = clocks.filter(c => c.metadata?.['clockRuleId'] === 'clk-co-contract-renewal');
         const renewalClockIds = renewalClocks.map(c => c.id);
+        const clockConfirm = formatUnconfirmedClockNotice(renewalClocks);
+        const clockSuffix = clockConfirm.summarySuffix ? ` ${clockConfirm.summarySuffix}` : '';
 
         if (commercialFacts.length === 0) {
           return {
@@ -741,7 +755,7 @@ export const COMPANY_AUDIT_LAWPACK: LawPack = {
             status: 'fail',
             severity: hasUncapped || hasMfnOrExclusivity || hasCocTrap ? 'high' : 'medium',
             title: 'Commercial Contract Red Flags Identified',
-            summary: `${redFlags.length} commercial risk(s) under CORP-COM-03: ${redFlags.join('; ')}.`,
+            summary: `${redFlags.length} commercial risk(s) under CORP-COM-03: ${redFlags.join('; ')}.${clockSuffix}`,
             factIds: scopedFacts.map(f => f.id),
             normIds,
             clockIds: renewalClockIds,
@@ -753,6 +767,7 @@ export const COMPANY_AUDIT_LAWPACK: LawPack = {
               missingRenewalClock,
               missingRenewalClockFiles,
               redFlags,
+              unconfirmedClocks: clockConfirm.unconfirmedClocks,
             },
           };
         }
@@ -769,7 +784,7 @@ export const COMPANY_AUDIT_LAWPACK: LawPack = {
             status: 'warn',
             severity: 'medium',
             title: 'Commercial Contract Terms Require Review',
-            summary: `${allWarnings.length} commercial review warning(s) under CORP-COM-03: ${allWarnings.join('; ')}.`,
+            summary: `${allWarnings.length} commercial review warning(s) under CORP-COM-03: ${allWarnings.join('; ')}.${clockSuffix}`,
             factIds: scopedFacts.map(f => f.id),
             normIds,
             clockIds: renewalClockIds,
@@ -778,6 +793,7 @@ export const COMPANY_AUDIT_LAWPACK: LawPack = {
               bracketCount: 0,
               reviewWarnings,
               incompleteCommercialFiles,
+              unconfirmedClocks: clockConfirm.unconfirmedClocks,
             },
           };
         }
@@ -788,7 +804,7 @@ export const COMPANY_AUDIT_LAWPACK: LawPack = {
           status: 'warn',
           severity: 'low',
           title: 'Commercial Contract Terms Found — Confirm Portfolio',
-          summary: `Reviewed ${scopedFacts.length} commercial agreement(s) in prose with liability cap language and ${renewalClockIds.length} renewal clock(s) under CORP-COM-03 — confirm complete executed terms at L2 review.`,
+          summary: `Reviewed ${scopedFacts.length} commercial agreement(s) in prose with liability cap language and ${renewalClockIds.length} renewal clock(s) under CORP-COM-03 — confirm complete executed terms at L2 review.${clockSuffix}`,
           factIds: scopedFacts.map(f => f.id),
           normIds,
           clockIds: renewalClockIds,
@@ -797,6 +813,7 @@ export const COMPANY_AUDIT_LAWPACK: LawPack = {
             renewalClockCount: renewalClockIds.length,
             bracketCount: 0,
             proseConfirmOnly: true,
+            unconfirmedClocks: clockConfirm.unconfirmedClocks,
           },
         };
       },

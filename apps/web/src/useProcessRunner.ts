@@ -101,6 +101,7 @@ export interface ProcessRunSnapshot {
         receiptHash?: string;
       }>;
       provenanceReceiptHash: string;
+      evidence?: Record<string, unknown>;
     }>;
   } | null;
   gate: {

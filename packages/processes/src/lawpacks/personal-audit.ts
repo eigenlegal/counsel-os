@@ -11,11 +11,13 @@ import {
   extractLabeledDates,
   extractNoticeWindow,
   factFileLabel,
+  formatUnconfirmedClockNotice,
   normIdsByCitation,
   parseDateToIso,
   safeSlug,
   selectRelevantFacts,
   splitSentences,
+  textDerivedClockMeta,
 } from './shared';
 
 const GRANT_DATE_LABEL =
@@ -26,6 +28,13 @@ const SECTION_83B_NEGATION_OR_UNCONFIRMED_RE =
 
 const SECTION_83B_MODAL_OR_INSTRUCTIONAL_RE =
   /\b(?:must\s+be|shall\s+be|should\s+be|may\s+be|can\s+be|will\s+be|would\s+be|could\s+be|might\s+be|to\s+be|needs?\s+to\s+be|has\s+to\s+be|ought\s+to\s+be|is\s+to\s+be|must\s+file|shall\s+file|should\s+file|may\s+file|can\s+file|could\s+file|might\s+file|will\s+file|would\s+file|to\s+file|need\s+to\s+file|needs\s+to\s+file|plan(?:s|ning)?\s+to\s+file|intend(?:s|ing)?\s+to\s+file|responsible\s+for|sole\s+responsibility|within\s+(?:30|thirty(?:\s*\(30\))?)\s+(?:calendar\s+)?days|if\s+(?:you|purchaser|recipient|grantee|employee|filed|submitted)|for\s+example|e\.g\.|hypothetical|valid\s+only\s+(?:when|if)|effective\s+only\s+(?:when|if)|only\s+(?:when|if)\s+(?:filed|submitted|mailed|postmarked)|when\s+filed|once\s+filed|unless\s+filed|is\s+valid\s+only|requires?\s+filing|to\s+qualify|in\s+order\s+to|eligible\s+to\s+file|option\s+to\s+file|consult\s+(?:your\s+)?tax|instructions?\s+for)\b/i;
+
+/**
+ * Rejects sentences where the 83(b) form was mailed/sent/returned to the employee/purchaser
+ * (not directly to the IRS) or where the IRS is named only as a future filing destination.
+ */
+const SECTION_83B_NON_IRS_RECIPIENT_OR_FUTURE_RE =
+  /\b(?:(?:mailed|sent|delivered|transmitted|returned|forwarded|provided|gave)\b[^.!?\n]{0,60}\b(?:back\s+)?to\s+(?:the\s+)?(?:purchaser|employee|grantee|recipient|participant|founder|holder|optionee|company|employer|you|him|her|them)\b|for\s+(?:later\s+|your\s+)?(?:filing|submission|mailing|delivery|sending)\s+(?:with|to)\s+(?:the\s+)?(?:irs|internal\s+revenue\s+service)|with\s+instructions?\s+to\s+(?:file|mail|submit|send))\b/i;
 
 /**
  * Requires explicit IRS / Internal Revenue Service as recipient or issuing authority.
@@ -120,6 +129,7 @@ export function hasAffirmative83bFilingEvidence(text: string): boolean {
     if (!mentions83b && !isLabeledFilingLine) continue;
     if (SECTION_83B_NEGATION_OR_UNCONFIRMED_RE.test(sentence)) continue;
     if (SECTION_83B_MODAL_OR_INSTRUCTIONAL_RE.test(sentence)) continue;
+    if (SECTION_83B_NON_IRS_RECIPIENT_OR_FUTURE_RE.test(sentence)) continue;
     if (!isLabeledFilingLine && !SECTION_83B_IRS_RECIPIENT_RE.test(sentence)) continue;
     if (SECTION_83B_PAST_EVIDENCE_RE.test(sentence) || isLabeledFilingLine) return true;
   }
@@ -153,6 +163,7 @@ export function extractAffirmative83bFilings(
     if (!mentions83b && !isLabeledFilingLine) continue;
     if (SECTION_83B_NEGATION_OR_UNCONFIRMED_RE.test(sentence)) continue;
     if (SECTION_83B_MODAL_OR_INSTRUCTIONAL_RE.test(sentence)) continue;
+    if (SECTION_83B_NON_IRS_RECIPIENT_OR_FUTURE_RE.test(sentence)) continue;
     if (!isLabeledFilingLine && !SECTION_83B_IRS_RECIPIENT_RE.test(sentence)) continue;
     if (!SECTION_83B_PAST_EVIDENCE_RE.test(sentence) && !isLabeledFilingLine) continue;
 
@@ -429,9 +440,9 @@ export const PERSONAL_AUDIT_LAWPACK: LawPack = {
               computedDeadline: deadline,
               consequenceSeverity: 'fatal',
               status: 'open',
-              description: `Strict 30-day statutory deadline under IRC § 83(b) from grant/purchase date ${gd} (${f.sourceRef.uri}).`,
+              description: `Strict 30-day statutory deadline under IRC § 83(b) from grant/purchase date ${gd} (${f.sourceRef.uri}) — confirm this date.`,
               sourceRef: f.sourceRef,
-              metadata: { grantDate: gd, sourceFactId: f.id },
+              metadata: textDerivedClockMeta({ grantDate: gd, sourceFactId: f.id }),
             });
           }
         }
@@ -476,9 +487,9 @@ export const PERSONAL_AUDIT_LAWPACK: LawPack = {
               computedDeadline: cliff,
               consequenceSeverity: 'forfeiture',
               status: 'open',
-              description: `Equity cliff vesting milestone derived from ${f.sourceRef.uri}.`,
+              description: `Equity cliff vesting milestone derived from ${f.sourceRef.uri} — confirm this date.`,
               sourceRef: f.sourceRef,
-              metadata: { cliffDate: cliff, sourceFactId: f.id },
+              metadata: textDerivedClockMeta({ cliffDate: cliff, sourceFactId: f.id }),
             });
           }
         }
@@ -523,18 +534,19 @@ export const PERSONAL_AUDIT_LAWPACK: LawPack = {
               computedDeadline: deadline,
               consequenceSeverity: 'auto_renew',
               status: 'open',
-              description: `Lease ends ${endDate}; ${noticeDays}-day advance opt-out notice due ${deadline} (${f.sourceRef.uri})${notice.reason ? ` — ${notice.reason}` : ''}.`,
+              description: `Lease ends ${endDate}; ${noticeDays}-day advance opt-out notice due ${deadline} (${f.sourceRef.uri})${notice.reason ? ` — ${notice.reason}` : ' — confirm this date'}.`,
               sourceRef: f.sourceRef,
-              metadata: {
+              metadata: textDerivedClockMeta({
                 leaseEndDate: endDate,
                 noticeDays,
                 noticeWindowMatched: notice.matched,
                 noticeWindowConflict: notice.conflict,
                 noticeWindowNeedsReview: notice.needsReview,
+                ...(notice.isBusinessDays ? { noticeWindowBusinessDays: true } : {}),
                 ...(notice.candidates.length > 0 ? { noticeWindowCandidates: notice.candidates } : {}),
                 ...(notice.reason ? { noticeWindowReason: notice.reason } : {}),
                 sourceFactId: f.id,
-              },
+              }),
             });
           }
         }
@@ -577,9 +589,9 @@ export const PERSONAL_AUDIT_LAWPACK: LawPack = {
               computedDeadline: deadline,
               consequenceSeverity: 'penalty',
               status: 'open',
-              description: `Policy expires ${exp}; 30-day coverage review clock derived from ${f.sourceRef.uri}.`,
+              description: `Policy expires ${exp}; 30-day coverage review clock derived from ${f.sourceRef.uri} — confirm this date.`,
               sourceRef: f.sourceRef,
-              metadata: { expirationDate: exp, sourceFactId: f.id },
+              metadata: textDerivedClockMeta({ expirationDate: exp, sourceFactId: f.id }),
             });
           }
         }
@@ -637,13 +649,16 @@ export const PERSONAL_AUDIT_LAWPACK: LawPack = {
           gaps.push(reason);
         }
 
+        const clockConfirm = formatUnconfirmedClockNotice(leaseClocks);
+        const clockSuffix = clockConfirm.summarySuffix ? ` ${clockConfirm.summarySuffix}` : '';
+
         if (gaps.length > 0) {
           return {
             passed: false,
             status: hasHabitabilityWaiver || !hasLeaseDoc || leaseClockIds.length === 0 ? 'fail' : 'warn',
             severity: hasHabitabilityWaiver ? 'high' : 'medium',
             title: 'Residential Lease Risks & Notice Gaps Detected',
-            summary: `${gaps.length} lease issue(s) under PERS-LEASE-01: ${gaps.join('; ')}.`,
+            summary: `${gaps.length} lease issue(s) under PERS-LEASE-01: ${gaps.join('; ')}.${clockSuffix}`,
             factIds,
             normIds,
             clockIds: leaseClockIds,
@@ -654,20 +669,28 @@ export const PERSONAL_AUDIT_LAWPACK: LawPack = {
               hasPunitiveHoldover,
               hasLongAutoRenew,
               gaps,
+              unconfirmedClocks: clockConfirm.unconfirmedClocks,
             },
           };
         }
 
+        // Prose-only evidence in audit.personal is capped at WARN ("found, confirm") so text-only
+        // checks never display as a green PASS without human confirmation.
         return {
-          passed: true,
-          status: 'pass',
-          severity: 'info',
-          title: 'Residential Lease & Opt-Out Clock Verified',
-          summary: `Residential lease reviewed with ${leaseClockIds.length} opt-out notice clock(s) and zero high-risk clauses under PERS-LEASE-01.`,
+          passed: false,
+          status: 'warn',
+          severity: 'low',
+          title: 'Residential Lease Found — Confirm Terms & Dates',
+          summary: `Residential lease reviewed in prose with ${leaseClockIds.length} opt-out notice clock(s) and no high-risk flags under PERS-LEASE-01 — confirm executed lease terms.${clockSuffix}`,
           factIds,
           normIds,
           clockIds: leaseClockIds,
-          evidence: { hasLeaseDoc, leaseClockCount: leaseClockIds.length },
+          evidence: {
+            hasLeaseDoc,
+            leaseClockCount: leaseClockIds.length,
+            proseConfirmOnly: true,
+            unconfirmedClocks: clockConfirm.unconfirmedClocks,
+          },
         };
       },
     },
@@ -681,7 +704,8 @@ export const PERSONAL_AUDIT_LAWPACK: LawPack = {
       blocking: true,
       positionRelation: 'exposure',
       remediationGeneratorIds: ['gen-pers-audit-action-plan', 'gen-pers-83b-checklist'],
-      run({ facts, norms, clocks }) {
+      run({ facts, norms, clocks, now }) {
+        const nowIso = now.toISOString().slice(0, 10);
         const normIds = normIdsByCitation(norms, ['PERS-EMP-02']);
         const { matched, factIds } = selectRelevantFacts(
           facts,
@@ -689,13 +713,14 @@ export const PERSONAL_AUDIT_LAWPACK: LawPack = {
         );
         const scopedFacts = matched.length > 0 ? matched : facts;
         const corpus = scopedFacts.map(f => `${f.sourceRef.uri}\n${f.content}`).join('\n');
-        const empClockIds = clocks
-          .filter(
-            c =>
-              c.metadata?.['clockRuleId'] === 'clk-pers-83b-election' ||
-              c.metadata?.['clockRuleId'] === 'clk-pers-vesting-cliff',
-          )
-          .map(c => c.id);
+        const empClocks = clocks.filter(
+          c =>
+            c.metadata?.['clockRuleId'] === 'clk-pers-83b-election' ||
+            c.metadata?.['clockRuleId'] === 'clk-pers-vesting-cliff',
+        );
+        const empClockIds = empClocks.map(c => c.id);
+        const clockConfirm = formatUnconfirmedClockNotice(empClocks);
+        const clockSuffix = clockConfirm.summarySuffix ? ` ${clockConfirm.summarySuffix}` : '';
 
         const gaps: string[] = [];
         const hasEmploymentDoc = /\b(?:offer\s+letter|employment\s+agreement|equity\s+grant|stock\s+option|restricted\s+stock|stock\s+purchase\s+agreement)\b/i.test(
@@ -768,7 +793,19 @@ export const PERSONAL_AUDIT_LAWPACK: LawPack = {
         }
 
         const pendingUnits: PendingGrantUnit[] = [];
+        const allDatedGrants: Array<{ unit: EquityGrantUnit; grantDate: string; windowEnd: string }> = [];
         const consumedReceiptIds = new Set<string>();
+        let openUnconfirmed83b = false;
+
+        // Pre-index ALL dated grant units so Pass 2 checks window ambiguity across the ENTIRE
+        // portfolio (including grants already cleared in Pass 1).
+        for (const unit of grantUnits) {
+          if (!unit.grantDate) continue;
+          const windowEnd = addDaysIso(unit.grantDate, 30);
+          if (windowEnd) {
+            allDatedGrants.push({ unit, grantDate: unit.grantDate, windowEnd });
+          }
+        }
 
         // Pass 1: In-document IRS filings and explicitly grant-linked standalone receipt filings (1:1)
         for (const unit of grantUnits) {
@@ -776,6 +813,7 @@ export const PERSONAL_AUDIT_LAWPACK: LawPack = {
             if (hasExplicit83bNegation(unit.text)) {
               unfiled83bGrants.push(`${unit.label} (grant date missing; election marked unfiled)`);
             } else {
+              openUnconfirmed83b = true;
               unconfirmed83bGrants.push(
                 `${unit.label} (missing parseable Grant Date — cannot verify 30-day IRC § 83(b) window)`,
               );
@@ -785,6 +823,7 @@ export const PERSONAL_AUDIT_LAWPACK: LawPack = {
 
           const windowEnd = addDaysIso(unit.grantDate, 30);
           if (!windowEnd) {
+            openUnconfirmed83b = true;
             unconfirmed83bGrants.push(`${unit.label} (invalid Grant Date "${unit.grantDate}")`);
             continue;
           }
@@ -855,8 +894,10 @@ export const PERSONAL_AUDIT_LAWPACK: LawPack = {
         }
 
         // Pass 2: Unlinked standalone receipts (name NO grant date or year).
-        // One receipt can clear AT MOST ONE grant; if >1 pending grant's window contains the receipt date,
-        // WARN on all matching grants rather than letting one receipt silently clear multiple grants.
+        // Count window matches across ALL grant units (including those already cleared in Pass 1).
+        // One unlinked receipt can clear at most one grant ONLY when exactly one grant in the entire
+        // portfolio falls within its 30-day window; otherwise WARN on every still-pending grant
+        // (and preserve the 83(b) filing checklist while its deadline is still open).
         const resolvedInPass2 = new Set<PendingGrantUnit>();
         const unlinkedReceipts = receiptEntries.filter(
           r =>
@@ -866,18 +907,24 @@ export const PERSONAL_AUDIT_LAWPACK: LawPack = {
         );
 
         for (const r of unlinkedReceipts) {
-          const matching = pendingUnits.filter(
+          const allMatching = allDatedGrants.filter(
+            g =>
+              r.sourceFactId !== g.unit.factId &&
+              r.filingDate >= g.grantDate &&
+              r.filingDate <= g.windowEnd,
+          );
+          const pendingMatching = pendingUnits.filter(
             p =>
               !resolvedInPass2.has(p) &&
               r.sourceFactId !== p.unit.factId &&
               r.filingDate >= p.grantDate &&
               r.filingDate <= p.windowEnd,
           );
-          if (matching.length === 0) continue;
+          if (pendingMatching.length === 0) continue;
 
           consumedReceiptIds.add(r.id);
-          if (matching.length === 1) {
-            const p = matching[0]!;
+          if (allMatching.length === 1 && pendingMatching.length === 1) {
+            const p = pendingMatching[0]!;
             resolvedInPass2.add(p);
             timely83bGrants.push({
               label: p.unit.label,
@@ -886,10 +933,13 @@ export const PERSONAL_AUDIT_LAWPACK: LawPack = {
               daysElapsed: daysBetweenIso(p.grantDate, r.filingDate) ?? 0,
             });
           } else {
-            for (const p of matching) {
+            for (const p of pendingMatching) {
               resolvedInPass2.add(p);
+              if (nowIso <= p.windowEnd) {
+                openUnconfirmed83b = true;
+              }
               unconfirmed83bGrants.push(
-                `${p.unit.label} (unlinked IRS receipt ${r.sourceLabel} dated ${r.filingDate} names no grant and matches ${matching.length} grants; one filing clears only one grant — confirm which grant was filed)`,
+                `${p.unit.label} (unlinked IRS receipt ${r.sourceLabel} dated ${r.filingDate} names no grant and matches ${allMatching.length} grants; one filing clears only one grant — confirm which grant was filed)`,
               );
             }
           }
@@ -927,6 +977,9 @@ export const PERSONAL_AUDIT_LAWPACK: LawPack = {
             (hasAffirmative83bFilingEvidence(unit.text) && inDocFilings.length === 0) ||
             hasDatelessReceiptForGrant
           ) {
+            if (nowIso <= windowEnd) {
+              openUnconfirmed83b = true;
+            }
             unconfirmed83bGrants.push(
               `${unit.label} (filing or receipt mentioned without a parseable IRS filing date to confirm within ${grantDate}..${windowEnd})`,
             );
@@ -988,7 +1041,7 @@ export const PERSONAL_AUDIT_LAWPACK: LawPack = {
                 : unconfirmed83b
                   ? 'IRC § 83(b) Filing Window Unconfirmed — Date Verification Required'
                   : 'Employment & Equity Terms Require Attention',
-            summary: `${gaps.length} employment/equity issue(s) under PERS-EMP-02: ${gaps.join('; ')}.`,
+            summary: `${gaps.length} employment/equity issue(s) under PERS-EMP-02: ${gaps.join('; ')}.${clockSuffix}`,
             factIds,
             normIds,
             clockIds: empClockIds,
@@ -999,6 +1052,7 @@ export const PERSONAL_AUDIT_LAWPACK: LawPack = {
               late83b,
               unfiled83b,
               unconfirmed83b,
+              openUnconfirmed83b,
               evaluatedGrantCount: grantUnits.length,
               timely83bGrants,
               late83bGrants,
@@ -1008,6 +1062,7 @@ export const PERSONAL_AUDIT_LAWPACK: LawPack = {
               hasNonCompete,
               missingOutsideInventionCarveout,
               gaps,
+              unconfirmedClocks: clockConfirm.unconfirmedClocks,
             },
           };
         }
@@ -1017,18 +1072,20 @@ export const PERSONAL_AUDIT_LAWPACK: LawPack = {
             ? ` (${timely83bGrants.map(g => `${g.filingDate} within 30d of ${g.grantDate}`).join('; ')})`
             : '';
 
+        // Prose-only evidence in audit.personal is capped at WARN ("found, confirm") so text-only
+        // checks never display as a green PASS without human confirmation.
         return {
-          passed: true,
-          status: 'pass',
-          severity: 'info',
+          passed: false,
+          status: 'warn',
+          severity: 'low',
           title:
             timely83bGrants.length > 0
-              ? 'Filing date found within window - confirm'
-              : 'Employment & Equity Records Reviewed - Confirm Originals',
+              ? 'Filing date found within window — confirm'
+              : 'Employment & Equity Records Found — Confirm Originals',
           summary:
             timely83bGrants.length > 0
-              ? `IRS § 83(b) filing date found within 30-day window${timelyDetail} — confirm original signed election and USPS certified mail postmark receipt (${empClockIds.length} tracked tax/vesting clock(s) under PERS-EMP-02).`
-              : `Employment and equity records reviewed with ${empClockIds.length} tracked tax/vesting clock(s) under PERS-EMP-02 — confirm signed originals.`,
+              ? `IRS § 83(b) filing date found within 30-day window${timelyDetail} — confirm original signed election and USPS certified mail postmark receipt (${empClockIds.length} tracked tax/vesting clock(s) under PERS-EMP-02).${clockSuffix}`
+              : `Employment and equity records found in prose with ${empClockIds.length} tracked tax/vesting clock(s) under PERS-EMP-02 — confirm signed originals.${clockSuffix}`,
           factIds,
           normIds,
           clockIds: empClockIds,
@@ -1037,6 +1094,8 @@ export const PERSONAL_AUDIT_LAWPACK: LawPack = {
             is83bFiled,
             timely83bGrants,
             empClockCount: empClockIds.length,
+            proseConfirmOnly: true,
+            unconfirmedClocks: clockConfirm.unconfirmedClocks,
           },
         };
       },
@@ -1057,17 +1116,33 @@ export const PERSONAL_AUDIT_LAWPACK: LawPack = {
           /insurance|declarations?|umbrella|renters|homeowners|auto\s+policy|liability\s+limit/i,
         );
         const corpus = (matched.length > 0 ? matched : facts).map(f => `${f.sourceRef.uri}\n${f.content}`).join('\n');
-        const insClockIds = clocks
-          .filter(c => c.metadata?.['clockRuleId'] === 'clk-pers-insurance-renewal')
-          .map(c => c.id);
+        const insClocks = clocks.filter(c => c.metadata?.['clockRuleId'] === 'clk-pers-insurance-renewal');
+        const insClockIds = insClocks.map(c => c.id);
+        const clockConfirm = formatUnconfirmedClockNotice(insClocks);
+        const clockSuffix = clockConfirm.summarySuffix ? ` ${clockConfirm.summarySuffix}` : '';
 
         const gaps: string[] = [];
         const hasInsuranceDoc = /\b(?:insurance|declarations?\s+page|policy\s+number|renters\s+policy|homeowners\s+policy|auto\s+policy)\b/i.test(
           corpus,
         );
-        const hasLapsed = /\b(?:policy\s+(?:lapsed|expired|cancelled|canceled)|status\s*[:\-]\s*(?:lapsed|expired))\b/i.test(
-          corpus,
-        );
+        const hasLapsed = splitSentences(corpus).some(s => {
+          if (
+            /\b(?:unless|if|may\s+be|might\s+be|can\s+be|could\s+be|will\s+be|would\s+be|not\s+(?:lapsed|expired|cancelled|canceled|terminated))\b/i.test(
+              s,
+            )
+          ) {
+            return false;
+          }
+          return (
+            /\b(?:policy|policies|umbrella|coverage|homeowners|renters|auto)\b[^.!?\n]{0,60}\b(?:(?:was|were|is|are|has\s+been|have\s+been)\s+)?(?:lapsed|expired|cancelled|canceled|terminated|non-renewed|revoked|suspended|ended)\b/i.test(
+              s,
+            ) ||
+            /\b(?:lapsed|expired|cancelled|canceled|terminated|non-renewed)\s+(?:insurance\s+)?(?:policy|policies|coverage|umbrella)\b/i.test(
+              s,
+            ) ||
+            /\bstatus\s*[:\-]\s*(?:lapsed|expired|cancelled|canceled|terminated|inactive)\b/i.test(s)
+          );
+        });
         const hasUmbrella = splitSentences(corpus).some(
           s =>
             /\bumbrella\s+(?:policy|coverage|liability)\b/i.test(s) &&
@@ -1080,7 +1155,7 @@ export const PERSONAL_AUDIT_LAWPACK: LawPack = {
         const lowLimit = limit !== null && limit < 300_000;
 
         if (!hasInsuranceDoc) gaps.push('No personal insurance declarations page found');
-        if (hasLapsed) gaps.push('Lapsed or expired insurance policy detected');
+        if (hasLapsed) gaps.push('Lapsed, cancelled, or expired insurance policy detected');
         if (!hasUmbrella) gaps.push('No active personal umbrella liability policy documented');
         if (lowLimit) gaps.push(`Primary personal liability limit ($${limit!.toLocaleString('en-US')}) is below $300,000 baseline`);
         if (hasInsuranceDoc && insClockIds.length === 0) gaps.push('No insurance renewal review Clock tracked');
@@ -1091,7 +1166,7 @@ export const PERSONAL_AUDIT_LAWPACK: LawPack = {
             status: hasLapsed || !hasInsuranceDoc ? 'fail' : 'warn',
             severity: hasLapsed ? 'high' : 'medium',
             title: 'Personal Insurance Coverage / Renewal Gaps Detected',
-            summary: `${gaps.length} insurance finding(s) under PERS-INS-03: ${gaps.join('; ')}.`,
+            summary: `${gaps.length} insurance finding(s) under PERS-INS-03: ${gaps.join('; ')}.${clockSuffix}`,
             factIds,
             normIds,
             clockIds: insClockIds,
@@ -1102,20 +1177,29 @@ export const PERSONAL_AUDIT_LAWPACK: LawPack = {
               liabilityLimit: limit,
               insClockCount: insClockIds.length,
               gaps,
+              unconfirmedClocks: clockConfirm.unconfirmedClocks,
             },
           };
         }
 
+        // Prose-only evidence in audit.personal is capped at WARN ("found, confirm").
         return {
-          passed: true,
-          status: 'pass',
-          severity: 'info',
-          title: 'Personal Insurance Coverage & Renewals Verified',
-          summary: `Active personal insurance declarations including umbrella coverage and ${insClockIds.length} renewal clock(s) verified under PERS-INS-03.`,
+          passed: false,
+          status: 'warn',
+          severity: 'low',
+          title: 'Personal Insurance Declarations Found — Confirm Active Coverage & Dates',
+          summary: `Personal insurance declarations including umbrella mention and ${insClockIds.length} renewal clock(s) found in prose under PERS-INS-03 — confirm active policy status and limits.${clockSuffix}`,
           factIds,
           normIds,
           clockIds: insClockIds,
-          evidence: { hasInsuranceDoc, hasUmbrella, liabilityLimit: limit, insClockCount: insClockIds.length },
+          evidence: {
+            hasInsuranceDoc,
+            hasUmbrella,
+            liabilityLimit: limit,
+            insClockCount: insClockIds.length,
+            proseConfirmOnly: true,
+            unconfirmedClocks: clockConfirm.unconfirmedClocks,
+          },
         };
       },
     },
@@ -1192,16 +1276,17 @@ export const PERSONAL_AUDIT_LAWPACK: LawPack = {
           };
         }
 
+        // Prose-only evidence in audit.personal is capped at WARN ("found, confirm").
         return {
-          passed: true,
-          status: 'pass',
-          severity: 'info',
-          title: 'Personal Estate & Beneficiary Checklist Complete',
+          passed: false,
+          status: 'warn',
+          severity: 'low',
+          title: 'Personal Estate Checklist Items Found — Confirm Executed Originals',
           summary:
-            'Will/trust, durable financial POA, advance healthcare directive, and beneficiary designations verified under PERS-ESTATE-04.',
+            'Will/trust, durable financial POA, advance healthcare directive, and beneficiary designations found in prose under PERS-ESTATE-04 — confirm executed originals and account records.',
           factIds,
           normIds,
-          evidence: { hasWillOrTrust, hasPoa, hasHealthcare, hasBeneficiaries },
+          evidence: { hasWillOrTrust, hasPoa, hasHealthcare, hasBeneficiaries, proseConfirmOnly: true },
         };
       },
     },
@@ -1215,7 +1300,11 @@ export const PERSONAL_AUDIT_LAWPACK: LawPack = {
       artifactKind: 'memo',
       actKind: 'personal_legal_action_plan',
       generate({ runId, matterId, actor, norms, clocks, verifierResults }) {
-        const gaps = verifierResults.filter(v => v.output.status === 'fail' || v.output.status === 'warn');
+        const gaps = verifierResults.filter(
+          v =>
+            (v.output.status === 'fail' || v.output.status === 'warn') &&
+            v.output.evidence?.['proseConfirmOnly'] !== true,
+        );
         if (gaps.length === 0) return null;
 
         const normMap = new Map(norms.map(n => [n.id, n]));
@@ -1273,7 +1362,13 @@ export const PERSONAL_AUDIT_LAWPACK: LawPack = {
       actKind: 'section_83b_filing_checklist',
       generate({ runId, matterId, actor, clocks, verifierResults }) {
         const emp = verifierResults.find(v => v.verifier.id === 'verify-pers-employment-equity');
-        if (!emp || emp.output.evidence?.['unfiled83b'] !== true) return null;
+        if (
+          !emp ||
+          (emp.output.evidence?.['unfiled83b'] !== true &&
+            emp.output.evidence?.['openUnconfirmed83b'] !== true)
+        ) {
+          return null;
+        }
 
         const electionClocks = clocks.filter(c => c.metadata?.['clockRuleId'] === 'clk-pers-83b-election');
         const deadlineLine =

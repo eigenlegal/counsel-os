@@ -351,13 +351,19 @@ describe('K4 Compiled Processes (audit.company, deal.commercial, audit.personal)
     expect(bracketFinding.status).toBe('fail');
     expect(bracketFinding.summary).toContain('unresolved [bracket');
 
-    // Obligations verifier passed & compiled 3 Kernel Clocks (renewal opt-out, confidentiality sunset, Net-30 payment)
+    // Obligations verifier compiled 3 Kernel Clocks and flags unconfirmed text-parsed dates ("confirm this date")
     const oblFinding = view.run.matrix!.findings.find(f => f.verifierId === 'verify-deal-obligations-compiled')!;
-    expect(oblFinding.status).toBe('pass');
+    expect(oblFinding.status).toBe('warn');
+    expect(oblFinding.title.toLowerCase()).toContain('confirm');
+    expect(oblFinding.summary.toLowerCase()).toContain('confirm this date');
     const clocks = clientVault.kernel.listClocks({ matterId: 'm-vendor-msa' });
     expect(clocks.some(c => c.computedDeadline === '2027-04-02' && c.consequenceSeverity === 'auto_renew')).toBe(true);
     expect(clocks.some(c => c.computedDeadline === '2029-07-01' && c.consequenceSeverity === 'advisory')).toBe(true);
     expect(clocks.some(c => c.computedDeadline === '2026-08-14' && c.consequenceSeverity === 'penalty')).toBe(true);
+    for (const clk of clocks) {
+      expect(clk.metadata?.['dateSource']).toBe('document_text');
+      expect(clk.metadata?.['dateConfirmed']).toBe(false);
+    }
 
     // Real OOXML .docx redline Act was generated: comment-only by default when representedSide is unknown (0 text mutations!)
     const redlineAct = view.acts.find(a => a.kind === 'ooxml_tracked_redline')!;
@@ -398,7 +404,7 @@ describe('K4 Compiled Processes (audit.company, deal.commercial, audit.personal)
     expect(rate.per100Runs).toBe(50);
   });
 
-  test('2b. deal.commercial (Company Vault, L3): clean commercial .docx passes all 4 verifiers, compiles obligations & clocks, and pauses at L2 review per LawPack policy (allowAutoExecute=false)', async () => {
+  test('2b. deal.commercial (Company Vault, L3): clean commercial .docx passes deterministic checks, flags text-parsed Clock dates as "confirm this date" (WARN), and confirms them on L2 approval', async () => {
     const coDealVault = createIsolatedVault({
       id: 'synth-co-deal-l3',
       name: 'Company Deal L3 Vault',
@@ -431,13 +437,19 @@ describe('K4 Compiled Processes (audit.company, deal.commercial, audit.personal)
       matterId: 'm-clean-deal',
     });
 
-    expect(view.run.matrix?.summary.passed).toBe(4);
+    expect(view.run.matrix?.summary.passed).toBe(3);
+    expect(view.run.matrix?.summary.warned).toBe(1);
     expect(view.run.matrix?.summary.failed).toBe(0);
-    expect(coDealVault.kernel.listClocks({ matterId: 'm-clean-deal' }).length).toBeGreaterThanOrEqual(2);
-    // Prose-parsed commercial clocks pause cleanly at L2 even in L3 vaults (allowAutoExecute=false)
+    expect(view.acts.length).toBe(0);
+    const oblFinding = view.run.matrix!.findings.find(f => f.verifierId === 'verify-deal-obligations-compiled')!;
+    expect(oblFinding.status).toBe('warn');
+    expect(oblFinding.summary.toLowerCase()).toContain('confirm this date');
+    const preClocks = coDealVault.kernel.listClocks({ matterId: 'm-clean-deal' });
+    expect(preClocks.length).toBeGreaterThanOrEqual(2);
+    expect(preClocks.every(c => c.metadata?.['dateConfirmed'] === false)).toBe(true);
+    // Prose-parsed commercial clocks pause cleanly at L2 even in L3 vaults
     expect(view.run.status).toBe('awaiting_approval');
     expect(view.run.gate?.status).toBe('pending');
-    expect(view.run.gate?.reason).toBe('process_requires_human_review');
 
     const cleared = coDealVault.runner.approveGate({
       runId: view.run.runId,
@@ -446,6 +458,9 @@ describe('K4 Compiled Processes (audit.company, deal.commercial, audit.personal)
     });
     expect(cleared.run.status).toBe('completed');
     expect(cleared.outcome).toBe('accepted_as_is');
+    // After human acceptance at L2 gate, text-parsed Clocks are marked confirmed
+    const postClocks = coDealVault.kernel.listClocks({ matterId: 'm-clean-deal' });
+    expect(postClocks.every(c => c.metadata?.['dateConfirmed'] === true)).toBe(true);
   });
 
   test('2c. deal.commercial (Client Vault): tracks multi-round counterparty convergence when our redline is followed by a counterparty return', async () => {
@@ -606,7 +621,7 @@ describe('K4 Compiled Processes (audit.company, deal.commercial, audit.personal)
     expect(prov.receipts.every(r => r.artifactIntegrity === 'verified' && !r.receiptTampered)).toBe(true);
   });
 
-  test('3b. audit.personal (Personal Vault, L3): clean personal folder with timely filed 83(b), umbrella policy, and complete estate checklist passes all 4 verifiers and pauses at L2 review per LawPack policy', async () => {
+  test('3b. audit.personal (Personal Vault, L3): clean personal folder caps every text-only result at WARN ("found, confirm"), flags all Clock dates as "confirm this date", emits 0 drafts, and pauses at L2', async () => {
     const cleanPersonal = createIsolatedVault({
       id: 'synth-pers-l3',
       name: 'Clean Personal Vault',
@@ -653,14 +668,25 @@ describe('K4 Compiled Processes (audit.company, deal.commercial, audit.personal)
       matterId: 'm-clean-pers',
     });
 
-    expect(view.run.matrix?.summary.passed).toBe(4);
+    // Every text-only check in audit.personal is capped at WARN ("found, confirm"), never green PASS
+    expect(view.run.matrix?.summary.passed).toBe(0);
+    expect(view.run.matrix?.summary.warned).toBe(4);
     expect(view.run.matrix?.summary.failed).toBe(0);
+    for (const f of view.run.matrix!.findings) {
+      expect(f.status).toBe('warn');
+      expect(f.title.toLowerCase()).toContain('confirm');
+      expect(f.evidence?.['proseConfirmOnly']).toBe(true);
+      if (f.clockIds.length > 0) {
+        expect(f.summary.toLowerCase()).toContain('confirm this date');
+      }
+    }
     expect(view.acts.length).toBe(0);
-    expect(cleanPersonal.kernel.listClocks({ matterId: 'm-clean-pers' }).length).toBeGreaterThanOrEqual(4);
+    const clocks = cleanPersonal.kernel.listClocks({ matterId: 'm-clean-pers' });
+    expect(clocks.length).toBeGreaterThanOrEqual(4);
+    expect(clocks.every(c => c.metadata?.['dateConfirmed'] === false)).toBe(true);
     // Prose-based audits never auto-execute unattended at L3: pause cleanly for Safety Driver sign-off
     expect(view.run.status).toBe('awaiting_approval');
     expect(view.run.gate?.status).toBe('pending');
-    expect(view.run.gate?.reason).toBe('process_requires_human_review');
 
     const cleared = cleanPersonal.runner.approveGate({
       runId: view.run.runId,
@@ -669,6 +695,7 @@ describe('K4 Compiled Processes (audit.company, deal.commercial, audit.personal)
     });
     expect(cleared.run.status).toBe('completed');
     expect(cleared.outcome).toBe('accepted_as_is');
+    expect(cleanPersonal.kernel.listClocks({ matterId: 'm-clean-pers' }).every(c => c.metadata?.['dateConfirmed'] === true)).toBe(true);
   });
 
   test('4. Hard cross-vault isolation: running all 3 processes in separate company, client, and personal vaults produces zero cross-vault leakage', async () => {
@@ -1439,7 +1466,7 @@ describe('K4 QA Round-2 Adversarial & Control Regression Suite', () => {
     const datelessFinding = datelessRun.run.matrix!.findings.find(f => f.verifierId === 'verify-pers-employment-equity')!;
     expect(datelessFinding.status).toBe('warn');
 
-    // R2-1e: CONTROL — filing inside 30 days (day 9 and day 30 boundary) PASSES verifier
+    // R2-1e: CONTROL — filing inside 30 days (day 30 boundary) ends in WARN/confirm (proseConfirmOnly, 0 checklist acts)
     seedCleanSupport('m-r2-timely-control');
     vault.workspace.writeText(
       'matters/m-r2-timely-control/equity.md',
@@ -1450,11 +1477,13 @@ describe('K4 QA Round-2 Adversarial & Control Regression Suite', () => {
     );
     const timelyRun = await vault.runner.run({ processId: 'audit.personal', matterId: 'm-r2-timely-control' });
     const timelyFinding = timelyRun.run.matrix!.findings.find(f => f.verifierId === 'verify-pers-employment-equity')!;
-    expect(timelyFinding.status).toBe('pass');
+    expect(timelyFinding.status).toBe('warn');
+    expect(timelyFinding.evidence?.['proseConfirmOnly']).toBe(true);
     expect(timelyFinding.summary).toContain('2026-05-31');
-    // Still pauses at L2 per LawPack allowAutoExecute=false
+    expect(timelyFinding.summary.toLowerCase()).toContain('confirm this date');
+    expect(timelyRun.acts.length).toBe(0);
     expect(timelyRun.run.status).toBe('awaiting_approval');
-    expect(timelyRun.run.gate?.reason).toBe('process_requires_human_review');
+    expect(timelyRun.run.gate?.status).toBe('pending');
   });
 
   test('R2-2. audit.company (L3): catches modal PIIA/DPA requirements, partial counts (3 of 7), cannot-locate bylaws, and stale 2021 cap table', async () => {
@@ -1715,8 +1744,9 @@ describe('K4 QA Round-3 Adversarial & Control Regression Suite', () => {
       .find(c => c.metadata?.['clockRuleId'] === 'clk-deal-renewal-opt-out');
     expect(clk1a?.computedDeadline).toBe('2027-04-01');
     expect(clk1a?.metadata?.['noticeWindowNeedsReview']).toBe(false);
+    expect(clk1a?.metadata?.['dateConfirmed']).toBe(false);
     expect(run1a.run.status).toBe('awaiting_approval');
-    expect(run1a.run.gate?.reason).toBe('process_requires_human_review');
+    expect(run1a.run.gate?.status).toBe('pending');
 
     // R3-1B: a 90-day written notice of non-renewal + 30-day breach line -> 2027-04-02
     vault.workspace.writeText('matters/m-r3-1b/matter.md', '---\ntitle: R3 1B\nlocality: standard\ninteraction_mode: working\n---\n');
@@ -1850,7 +1880,7 @@ describe('K4 QA Round-3 Adversarial & Control Regression Suite', () => {
     expect(emp2c.severity).toBe('critical');
     expect(run2c.acts.some(a => a.kind === 'section_83b_filing_checklist')).toBe(true);
 
-    // Control: filing on day 19 passes with "Filing date found within window - confirm"
+    // Control: filing on day 19 ends in WARN/confirm ("Filing date found within window — confirm", 0 checklist acts)
     seedCleanSupport('m-r3-day19');
     vault.workspace.writeText(
       'matters/m-r3-day19/equity.md',
@@ -1858,9 +1888,12 @@ describe('K4 QA Round-3 Adversarial & Control Regression Suite', () => {
     );
     const runDay19 = await vault.runner.run({ processId: 'audit.personal', matterId: 'm-r3-day19' });
     const empDay19 = runDay19.run.matrix!.findings.find(f => f.verifierId === 'verify-pers-employment-equity')!;
-    expect(empDay19.status).toBe('pass');
-    expect(empDay19.title).toBe('Filing date found within window - confirm');
-    expect(empDay19.summary).toContain('confirm');
+    expect(empDay19.status).toBe('warn');
+    expect(empDay19.evidence?.['proseConfirmOnly']).toBe(true);
+    expect(empDay19.title).toBe('Filing date found within window — confirm');
+    expect(empDay19.summary.toLowerCase()).toContain('confirm');
+    expect(empDay19.summary.toLowerCase()).toContain('confirm this date');
+    expect(runDay19.acts.length).toBe(0);
   });
 
   test('R3-3. buildDeterministicRedlineOps defaults to comment-only when representedSide is unknown (never removes customer protections), preserves caller redlineOps and negated-clause skip', () => {
@@ -1979,5 +2012,345 @@ describe('K4 QA Round-3 Adversarial & Control Regression Suite', () => {
     expect(findingsById.get('m-r3-piia-except')).toBe('fail');
     expect(findingsById.get('m-r3-piia-yet')).toBe('fail');
     expect(findingsById.get('m-r3-piia-refused')).toBe('fail');
+  });
+});
+
+describe('K4 QA Round-4 Acceptance Criteria & Regression Suite', () => {
+  test('R4-1. 83(b) Pass 2 counts window matches across ALL grants (including Pass-1 cleared grants), warns on pending grants, preserves open 83(b) checklist, and keeps controls intact', async () => {
+    const vault = createIsolatedVault({
+      id: 'r4-pers-83b',
+      name: 'R4 Personal 83b L3',
+      kind: 'personal',
+      principal: 'Riley Synthetic',
+      actorName: 'Riley Synthetic',
+      actorRole: 'Owner',
+      autonomyCeiling: 'L3',
+    });
+
+    const seedCleanSupport = (matterId: string) => {
+      vault.workspace.writeText(
+        `matters/${matterId}/matter.md`,
+        `---\ntitle: ${matterId}\nlocality: standard\ninteraction_mode: working\n---\n`,
+      );
+      vault.workspace.writeText(
+        `matters/${matterId}/lease.md`,
+        'Residential Lease Agreement between Landlord and Tenant. Lease End Date: 2027-06-30 with 30 days prior written notice.',
+      );
+      vault.workspace.writeText(
+        `matters/${matterId}/insurance.md`,
+        'Homeowners and $2,000,000 Personal Umbrella Policy Declarations Page. Personal Liability Limit: $500,000. Policy Expiration Date: 2027-03-15.',
+      );
+      vault.workspace.writeText(
+        `matters/${matterId}/estate.md`,
+        [
+          '- [x] Executed Revocable Living Trust and Last Will',
+          '- [x] Executed Durable Financial Power of Attorney',
+          '- [x] Executed Advance Healthcare Directive',
+          '- [x] Verified Beneficiary Designations',
+        ].join('\n'),
+      );
+    };
+
+    const GA = 'Restricted Stock Purchase Agreement. Grant Date: 2026-05-20.';
+    const GB = 'Restricted Stock Purchase Agreement. Grant Date: 2026-06-01.';
+    const REC = 'The 83(b) election was filed with the IRS via certified mail on 2026-06-10.';
+
+    // Repro 1A: Grant A filed in-document + unlinked receipt (for A) + Grant B unfiled (deadline 2026-07-01 open on 2026-06-15)
+    seedCleanSupport('m-r4-1a');
+    vault.workspace.writeText('matters/m-r4-1a/grant-a.md', `${GA}\n${REC}`);
+    vault.workspace.writeText('matters/m-r4-1a/grant-b.md', GB);
+    vault.workspace.writeText('matters/m-r4-1a/receipt.md', REC);
+    const run1a = await vault.runner.run({ processId: 'audit.personal', matterId: 'm-r4-1a' });
+    const emp1a = run1a.run.matrix!.findings.find(f => f.verifierId === 'verify-pers-employment-equity')!;
+    expect(emp1a.status).toBe('warn');
+    expect(emp1a.evidence?.['unconfirmed83b']).toBe(true);
+    expect(emp1a.evidence?.['openUnconfirmed83b']).toBe(true);
+    expect(emp1a.summary).toContain('grant-b.md');
+    expect(emp1a.summary).toContain('matches 2 grants');
+    expect(run1a.acts.some(a => a.kind === 'section_83b_filing_checklist')).toBe(true);
+
+    // Repro 1B: receipt-a.md names May 20 grant + scan.md is an unlinked copy; neither grant file mentions a filing
+    seedCleanSupport('m-r4-1b');
+    vault.workspace.writeText('matters/m-r4-1b/grant-a.md', GA);
+    vault.workspace.writeText('matters/m-r4-1b/grant-b.md', GB);
+    vault.workspace.writeText(
+      'matters/m-r4-1b/receipt-a.md',
+      'For the May 20, 2026 grant, the 83(b) election was filed with the IRS via certified mail on 2026-06-10.',
+    );
+    vault.workspace.writeText('matters/m-r4-1b/scan.md', REC);
+    const run1b = await vault.runner.run({ processId: 'audit.personal', matterId: 'm-r4-1b' });
+    const emp1b = run1b.run.matrix!.findings.find(f => f.verifierId === 'verify-pers-employment-equity')!;
+    expect(emp1b.status).toBe('warn');
+    expect(emp1b.evidence?.['unconfirmed83b']).toBe(true);
+    expect(emp1b.evidence?.['openUnconfirmed83b']).toBe(true);
+    expect(emp1b.summary).toContain('grant-b.md');
+    expect(run1b.acts.some(a => a.kind === 'section_83b_filing_checklist')).toBe(true);
+
+    // Control 1: Grant A filed in-document, no receipt; Grant B unfiled -> FAIL + 83(b) checklist
+    seedCleanSupport('m-r4-ctrl-v2');
+    vault.workspace.writeText('matters/m-r4-ctrl-v2/grant-a.md', `${GA}\n${REC}`);
+    vault.workspace.writeText('matters/m-r4-ctrl-v2/grant-b.md', GB);
+    const runV2 = await vault.runner.run({ processId: 'audit.personal', matterId: 'm-r4-ctrl-v2' });
+    const empV2 = runV2.run.matrix!.findings.find(f => f.verifierId === 'verify-pers-employment-equity')!;
+    expect(empV2.status).toBe('fail');
+    expect(empV2.severity).toBe('critical');
+    expect(runV2.acts.some(a => a.kind === 'section_83b_filing_checklist')).toBe(true);
+
+    // Control 2: Grant A filed in-document + receipt naming A; Grant B unfiled -> FAIL + 83(b) checklist
+    seedCleanSupport('m-r4-ctrl-v3');
+    vault.workspace.writeText('matters/m-r4-ctrl-v3/grant-a.md', `${GA}\n${REC}`);
+    vault.workspace.writeText('matters/m-r4-ctrl-v3/grant-b.md', GB);
+    vault.workspace.writeText(
+      'matters/m-r4-ctrl-v3/receipt.md',
+      'For the May 20, 2026 grant, the 83(b) election was filed with the IRS via certified mail on 2026-06-10.',
+    );
+    const runV3 = await vault.runner.run({ processId: 'audit.personal', matterId: 'm-r4-ctrl-v3' });
+    const empV3 = runV3.run.matrix!.findings.find(f => f.verifierId === 'verify-pers-employment-equity')!;
+    expect(empV3.status).toBe('fail');
+    expect(empV3.severity).toBe('critical');
+    expect(runV3.acts.some(a => a.kind === 'section_83b_filing_checklist')).toBe(true);
+
+    // Control 3: Two real in-document filings (2026-05-25 and 2026-06-10) -> WARN/confirm (proseConfirmOnly), 0 checklist acts
+    seedCleanSupport('m-r4-ctrl-v4');
+    vault.workspace.writeText(
+      'matters/m-r4-ctrl-v4/grant-a.md',
+      `${GA}\nThe 83(b) election was filed with the IRS via certified mail on 2026-05-25.`,
+    );
+    vault.workspace.writeText('matters/m-r4-ctrl-v4/grant-b.md', `${GB}\n${REC}`);
+    const runV4 = await vault.runner.run({ processId: 'audit.personal', matterId: 'm-r4-ctrl-v4' });
+    const empV4 = runV4.run.matrix!.findings.find(f => f.verifierId === 'verify-pers-employment-equity')!;
+    expect(empV4.status).toBe('warn');
+    expect(empV4.evidence?.['proseConfirmOnly']).toBe(true);
+    expect(empV4.title).toBe('Filing date found within window — confirm');
+    expect(runV4.acts.length).toBe(0);
+  });
+
+  test('R4-2. Business/working-day notice periods count back weekdays and ALWAYS set needsReview=true (deal.commercial 2A & lease 2B) + no-later-than before term expires', async () => {
+    // Repro 2A: deal.commercial — 60 business days before 2027-07-01 -> 2027-04-08, needsReview=true
+    const coVault = createIsolatedVault({
+      id: 'r4-biz-deal',
+      name: 'R4 Business Days Deal Vault',
+      kind: 'company',
+      principal: 'R4 Synthetic Corp.',
+      actorName: 'Samira Synthetic',
+      actorRole: 'Commercial Counsel',
+      autonomyCeiling: 'L3',
+    });
+    coVault.workspace.writeText('matters/m-r4-2a/matter.md', '---\ntitle: R4 2A\nlocality: standard\ninteraction_mode: working\n---\n');
+    coVault.workspace.writeBytesExclusive(
+      'matters/m-r4-2a/originals/msa.docx',
+      buildDocx({
+        blocks: [
+          'MASTER SERVICES AGREEMENT',
+          'Fees are payable Net 30 from Initial Invoice Date: 2026-07-10.',
+          'Limitation of Liability: Each party aggregate liability shall not exceed twelve (12) months of fees paid or payable.',
+          'Term: Expiration Date: 2027-07-01. This Agreement automatically renews unless either party gives sixty (60) business days prior written notice of non-renewal.',
+          'Governing Law: State of Delaware.',
+        ].map(p => ({ runs: [p] })),
+      }),
+    );
+    const run2a = await coVault.runner.run({ processId: 'deal.commercial', matterId: 'm-r4-2a' });
+    const clk2a = coVault.kernel
+      .listClocks({ matterId: 'm-r4-2a' })
+      .find(c => c.metadata?.['clockRuleId'] === 'clk-deal-renewal-opt-out')!;
+    expect(clk2a.computedDeadline).toBe('2027-04-08');
+    expect(clk2a.metadata?.['noticeWindowNeedsReview']).toBe(true);
+    expect(clk2a.metadata?.['noticeWindowBusinessDays']).toBe(true);
+    expect(clk2a.metadata?.['dateConfirmed']).toBe(false);
+    const obl2a = run2a.run.matrix!.findings.find(f => f.verifierId === 'verify-deal-obligations-compiled')!;
+    expect(obl2a.status).toBe('warn');
+    expect(obl2a.summary.toLowerCase()).toContain('business/working days');
+    expect(obl2a.summary.toLowerCase()).toContain('confirm this date');
+
+    // Repro 2B: audit.personal lease — 45 business days before 2027-06-30 -> 2027-04-28, needsReview=true
+    const persVault = createIsolatedVault({
+      id: 'r4-biz-lease',
+      name: 'R4 Business Days Lease Vault',
+      kind: 'personal',
+      principal: 'R4 Tenant',
+      actorName: 'R4 Tenant',
+      actorRole: 'Owner',
+      autonomyCeiling: 'L3',
+    });
+    persVault.workspace.writeText('matters/m-r4-2b/matter.md', '---\ntitle: R4 2B\nlocality: standard\ninteraction_mode: working\n---\n');
+    persVault.workspace.writeText(
+      'matters/m-r4-2b/lease.md',
+      'Residential Lease Agreement between Landlord and Tenant. Lease End Date: 2027-06-30.\nThe lease renews automatically unless Tenant gives forty-five (45) business days prior written notice of non-renewal.',
+    );
+    const run2b = await persVault.runner.run({ processId: 'audit.personal', matterId: 'm-r4-2b' });
+    const clk2b = persVault.kernel
+      .listClocks({ matterId: 'm-r4-2b' })
+      .find(c => c.metadata?.['clockRuleId'] === 'clk-pers-lease-opt-out')!;
+    expect(clk2b.computedDeadline).toBe('2027-04-28');
+    expect(clk2b.metadata?.['noticeWindowNeedsReview']).toBe(true);
+    expect(clk2b.metadata?.['noticeWindowBusinessDays']).toBe(true);
+    const lease2b = run2b.run.matrix!.findings.find(f => f.verifierId === 'verify-pers-residential-lease')!;
+    expect(lease2b.status).toBe('warn');
+    expect(lease2b.summary.toLowerCase()).toContain('business/working days');
+    expect(lease2b.summary.toLowerCase()).toContain('confirm this date');
+
+    // Working-days alias also works and always sets needsReview=true
+    const workingWin = extractNoticeWindow(
+      'Non-renewal requires 30 working days prior written notice before the Expiration Date.',
+      30,
+    );
+    expect(workingWin.isBusinessDays).toBe(true);
+    expect(workingWin.needsReview).toBe(true);
+
+    // Minor #6: "no later than ninety (90) days before the then-current term expires"
+    const nltWin = extractNoticeWindow(
+      'Term: Expiration Date: 2027-07-01. This Agreement automatically renews unless either party gives written notice no later than ninety (90) days before the then-current term expires.',
+      30,
+    );
+    expect(nltWin.matched).toBe(true);
+    expect(nltWin.days).toBe(90);
+  });
+
+  test('R4-3 & R4-4. 83(b) form sent to Purchaser/Employee for later IRS filing FAILS critically + cancelled umbrella policy FAILS high + mutual notice redline stays comment-only', async () => {
+    const vault = createIsolatedVault({
+      id: 'r4-pers-34',
+      name: 'R4 Personal 3 & 4 Vault',
+      kind: 'personal',
+      principal: 'R4 Individual',
+      actorName: 'R4 Individual',
+      actorRole: 'Owner',
+      autonomyCeiling: 'L3',
+    });
+
+    const seedCleanSupport = (matterId: string) => {
+      vault.workspace.writeText(
+        `matters/${matterId}/matter.md`,
+        `---\ntitle: ${matterId}\nlocality: standard\ninteraction_mode: working\n---\n`,
+      );
+      vault.workspace.writeText(
+        `matters/${matterId}/lease.md`,
+        'Residential Lease Agreement between Landlord and Tenant. Lease End Date: 2027-06-30 with 30 days prior written notice.',
+      );
+      vault.workspace.writeText(
+        `matters/${matterId}/insurance.md`,
+        'Homeowners and $2,000,000 Personal Umbrella Policy Declarations Page. Personal Liability Limit: $500,000. Policy Expiration Date: 2027-03-15.',
+      );
+      vault.workspace.writeText(
+        `matters/${matterId}/estate.md`,
+        [
+          '- [x] Executed Revocable Living Trust and Last Will',
+          '- [x] Executed Durable Financial Power of Attorney',
+          '- [x] Executed Advance Healthcare Directive',
+          '- [x] Verified Beneficiary Designations',
+        ].join('\n'),
+      );
+    };
+
+    // Repro 3a: Mailed to Purchaser "for filing with the IRS" -> FAIL critical + checklist
+    seedCleanSupport('m-r4-3a');
+    vault.workspace.writeText(
+      'matters/m-r4-3a/equity.md',
+      'Restricted Stock Purchase Agreement. Grant Date: 2026-06-01.\nThe Company mailed the 83(b) election form to Purchaser on 2026-06-05 for filing with the IRS.',
+    );
+    const run3a = await vault.runner.run({ processId: 'audit.personal', matterId: 'm-r4-3a' });
+    const emp3a = run3a.run.matrix!.findings.find(f => f.verifierId === 'verify-pers-employment-equity')!;
+    expect(emp3a.status).toBe('fail');
+    expect(emp3a.severity).toBe('critical');
+    expect(run3a.acts.some(a => a.kind === 'section_83b_filing_checklist')).toBe(true);
+
+    // Repro 3b: Sent back to Employee "for submission to the IRS" -> FAIL critical + checklist
+    seedCleanSupport('m-r4-3b');
+    vault.workspace.writeText(
+      'matters/m-r4-3b/equity.md',
+      'Restricted Stock Purchase Agreement. Grant Date: 2026-06-01.\nThe Company sent the signed 83(b) election back to Employee on 2026-06-05 for submission to the IRS.',
+    );
+    const run3b = await vault.runner.run({ processId: 'audit.personal', matterId: 'm-r4-3b' });
+    const emp3b = run3b.run.matrix!.findings.find(f => f.verifierId === 'verify-pers-employment-equity')!;
+    expect(emp3b.status).toBe('fail');
+    expect(emp3b.severity).toBe('critical');
+    expect(run3b.acts.some(a => a.kind === 'section_83b_filing_checklist')).toBe(true);
+
+    // Repro 4a: "The umbrella policy was cancelled in May." -> FAIL high, never PASS or "Active"
+    seedCleanSupport('m-r4-4a');
+    vault.workspace.writeText(
+      'matters/m-r4-4a/equity.md',
+      'Restricted Stock Purchase Agreement. Grant Date: 2026-06-01.\nThe 83(b) election was filed with the IRS via certified mail on 2026-06-10.',
+    );
+    vault.workspace.writeText(
+      'matters/m-r4-4a/insurance.md',
+      'Homeowners and $2,000,000 Personal Umbrella Policy Declarations Page. Personal Liability Limit: $500,000. Policy Expiration Date: 2027-03-15. The umbrella policy was cancelled in May.',
+    );
+    const run4a = await vault.runner.run({ processId: 'audit.personal', matterId: 'm-r4-4a' });
+    const ins4a = run4a.run.matrix!.findings.find(f => f.verifierId === 'verify-pers-insurance-declarations')!;
+    expect(ins4a.status).toBe('fail');
+    expect(ins4a.severity).toBe('high');
+    expect(ins4a.summary.toLowerCase()).toContain('cancelled');
+
+    // Repro 4b: "were cancelled for non-payment" -> FAIL high
+    seedCleanSupport('m-r4-4b');
+    vault.workspace.writeText(
+      'matters/m-r4-4b/equity.md',
+      'Restricted Stock Purchase Agreement. Grant Date: 2026-06-01.\nThe 83(b) election was filed with the IRS via certified mail on 2026-06-10.',
+    );
+    vault.workspace.writeText(
+      'matters/m-r4-4b/insurance.md',
+      'Homeowners and $2,000,000 Personal Umbrella Policy were cancelled for non-payment. Personal Liability Limit: $500,000. Policy Expiration Date: 2027-03-15.',
+    );
+    const run4b = await vault.runner.run({ processId: 'audit.personal', matterId: 'm-r4-4b' });
+    const ins4b = run4b.run.matrix!.findings.find(f => f.verifierId === 'verify-pers-insurance-declarations')!;
+    expect(ins4b.status).toBe('fail');
+    expect(ins4b.severity).toBe('high');
+
+    // Minor #7: Mutual "Either party shall give ninety (90) days..." stays comment-only even with representedSide='customer'
+    const pkgMutual = openDocx(
+      buildDocx({
+        blocks: [{ runs: ['Either party shall give ninety (90) days prior written notice of non-renewal.'] }],
+      }),
+    );
+    const mutualOps = buildDeterministicRedlineOps(pkgMutual, 'Counsel', { representedSide: 'customer' });
+    expect(mutualOps.length).toBe(1);
+    expect(mutualOps[0]!.current).toBe(mutualOps[0]!.proposed);
+  });
+
+  test('R4-AC2. All 3 processes mark text-derived Clocks as "confirm this date" in Clock metadata, Proof Matrix findings, and Matrix markdown until accepted (and keep unconfirmed on reject)', async () => {
+    const coVault = createIsolatedVault({
+      id: 'r4-ac2-co',
+      name: 'R4 AC2 Company Vault',
+      kind: 'company',
+      principal: 'AC2 Corp.',
+      actorName: 'Avery Synthetic',
+      actorRole: 'General Counsel',
+      autonomyCeiling: 'L3',
+    });
+    coVault.workspace.writeText('matters/m-ac2-co/matter.md', '---\ntitle: AC2 Co\n---\n');
+    coVault.workspace.writeText(
+      'matters/m-ac2-co/gov.md',
+      'Certificate of Incorporation and adopted Bylaws on file. Board consent signed. Cap table reconciled 2026-06-01. Annual Report Due: 2027-03-01.',
+    );
+    coVault.workspace.writeText(
+      'matters/m-ac2-co/msa.md',
+      'Vendor MSA. Aggregate liability capped at 12 months of fees. Expiration Date: 2027-12-31 with 30 days prior written notice for non-renewal.',
+    );
+
+    const coRun = await coVault.runner.run({ processId: 'audit.company', matterId: 'm-ac2-co' });
+    const coClocks = coVault.kernel.listClocks({ matterId: 'm-ac2-co' });
+    expect(coClocks.length).toBeGreaterThanOrEqual(2);
+    for (const clk of coClocks) {
+      expect(clk.metadata?.['dateSource']).toBe('document_text');
+      expect(clk.metadata?.['dateConfirmed']).toBe(false);
+      expect(clk.metadata?.['confirmationPrompt']).toBe('Confirm this date');
+      expect(clk.description?.toLowerCase()).toContain('confirm this date');
+    }
+    const coGovFinding = coRun.run.matrix!.findings.find(f => f.verifierId === 'verify-co-governance-hygiene')!;
+    const coComFinding = coRun.run.matrix!.findings.find(f => f.verifierId === 'verify-co-commercial-contracts')!;
+    expect(coGovFinding.summary.toLowerCase()).toContain('confirm this date');
+    expect(coComFinding.summary.toLowerCase()).toContain('confirm this date');
+    const coMd = coVault.workspace.readText(coRun.run.matrix!.matrixMarkdownPath);
+    expect(coMd.toLowerCase()).toContain('confirm this date');
+
+    // Rejecting the run MUST NOT mark clocks as confirmed
+    const rejected = coVault.runner.approveGate({
+      runId: coRun.run.runId,
+      matterId: 'm-ac2-co',
+      decision: 'reject',
+      disengagementCategory: 'factual_error',
+    });
+    expect(rejected.run.status).toBe('rejected');
+    expect(coVault.kernel.listClocks({ matterId: 'm-ac2-co' }).every(c => c.metadata?.['dateConfirmed'] === false)).toBe(true);
   });
 });

@@ -4323,6 +4323,30 @@ export class ProcessRunner {
       run.status = finalRunStatus;
       run.completedAt = now;
 
+      // Once a human actor accepts the run at the L2 gate, mark text-parsed Clocks from this run as confirmed.
+      if (finalRunStatus === 'completed') {
+        for (const clockId of run.clockIds) {
+          const clk = this.kernel.getClock(clockId);
+          if (!clk) continue;
+          if (
+            (clk.metadata?.['dateSource'] === 'document_text' ||
+              clk.metadata?.['requiresDateConfirmation'] === true) &&
+            clk.metadata?.['dateConfirmed'] !== true
+          ) {
+            this.kernel.upsertClock({
+              ...clk,
+              metadata: {
+                ...(clk.metadata ?? {}),
+                dateConfirmed: true,
+                requiresDateConfirmation: false,
+                dateConfirmedByActorId: actor.id,
+                dateConfirmedAt: now,
+              },
+            });
+          }
+        }
+      }
+
       this.appendEvent(run, events, 'gate.decided', 'gate_or_execute', {
         actorId: actor.id,
         actorName: actor.name,

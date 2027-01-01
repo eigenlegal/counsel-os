@@ -241,6 +241,7 @@ export function renderProofGapMatrixMarkdown(input: {
     normIds: string[];
     remediationActs: ProofGapRemediationActLink[];
     provenanceReceiptHash?: string;
+    evidence?: Record<string, unknown>;
   }>;
 }): string {
   const lines: string[] = [
@@ -295,6 +296,15 @@ export function renderProofGapMatrixMarkdown(input: {
       lines.push(
         `- **Candidate Remediation Acts:** ${f.remediationActs.map(a => `\`${a.actId}\` (${a.kind}, ${a.status})`).join(', ')}`,
       );
+    }
+    const unconfirmedClocks = Array.isArray(f.evidence?.['unconfirmedClocks'])
+      ? (f.evidence!['unconfirmedClocks'] as Array<{ deadline?: string; triggerEvent?: string }>)
+      : [];
+    if (unconfirmedClocks.length > 0) {
+      const formatted = unconfirmedClocks
+        .map(c => `${c.deadline ?? 'unknown'} (${c.triggerEvent ?? 'clock'})`)
+        .join('; ');
+      lines.push(`- **Clock Dates to Confirm (confirm this date):** ${formatted}`);
     }
     if (f.provenanceReceiptHash) {
       lines.push(`- **Provenance Receipt:** \`${f.provenanceReceiptHash}\``);

@@ -29,8 +29,10 @@ import {
   extractLabeledDates,
   extractNoticeWindow,
   factFileLabel,
+  formatUnconfirmedClockNotice,
   normIdsByCitation,
   safeSlug,
+  textDerivedClockMeta,
 } from './shared';
 
 const DEAL_DOC_EXTS = new Set(['.docx', '.pdf', '.md', '.txt']);
@@ -361,9 +363,12 @@ export function buildDeterministicRedlineOps(
         const vendorGives = REDLINE_VENDOR_GIVES_NOTICE_RE.test(sentence);
         const customerGives = REDLINE_CUSTOMER_GIVES_NOTICE_RE.test(sentence);
         const mutualGives = REDLINE_MUTUAL_NOTICE_RE.test(sentence);
+        // Only auto-shorten unilateral notice obligations of the represented side; mutual clauses
+        // ("Either party shall give...") stay comment-only so we never shorten notice received from counterparty.
         const safeToShorten =
-          (representedSide === 'vendor' && (vendorGives || mutualGives) && !customerGives) ||
-          (representedSide === 'customer' && (customerGives || mutualGives) && !vendorGives);
+          !mutualGives &&
+          ((representedSide === 'vendor' && vendorGives && !customerGives) ||
+            (representedSide === 'customer' && customerGives && !vendorGives));
 
         const collectMatches = (re: RegExp) => {
           re.lastIndex = 0;
@@ -579,18 +584,19 @@ export const COMMERCIAL_DEAL_LAWPACK: LawPack = {
               computedDeadline: deadline,
               consequenceSeverity: 'auto_renew',
               status: 'open',
-              description: `Compiled from ${f.sourceRef.uri} (expires ${exp}, notice window ${noticeDays} days)${notice.reason ? ` — ${notice.reason}` : ''}.`,
+              description: `Compiled from ${f.sourceRef.uri} (expires ${exp}, notice window ${noticeDays} days)${notice.reason ? ` — ${notice.reason}` : ' — confirm this date'}.`,
               sourceRef: f.sourceRef,
-              metadata: {
+              metadata: textDerivedClockMeta({
                 expirationDate: exp,
                 noticeDays,
                 noticeWindowMatched: notice.matched,
                 noticeWindowConflict: notice.conflict,
                 noticeWindowNeedsReview: notice.needsReview,
+                ...(notice.isBusinessDays ? { noticeWindowBusinessDays: true } : {}),
                 ...(notice.candidates.length > 0 ? { noticeWindowCandidates: notice.candidates } : {}),
                 ...(notice.reason ? { noticeWindowReason: notice.reason } : {}),
                 sourceFactId: f.id,
-              },
+              }),
             });
           }
         }
@@ -633,9 +639,9 @@ export const COMMERCIAL_DEAL_LAWPACK: LawPack = {
             computedDeadline: sunset,
             consequenceSeverity: 'advisory',
             status: 'open',
-            description: `Confidentiality obligation expires ${survivalYears} year(s) after ${anchor} (${f.sourceRef.uri}).`,
+            description: `Confidentiality obligation expires ${survivalYears} year(s) after ${anchor} (${f.sourceRef.uri}) — confirm this date.`,
             sourceRef: f.sourceRef,
-            metadata: { anchorDate: anchor, survivalYears, sourceFactId: f.id },
+            metadata: textDerivedClockMeta({ anchorDate: anchor, survivalYears, sourceFactId: f.id }),
           });
         }
         return clocks;
@@ -684,9 +690,9 @@ export const COMMERCIAL_DEAL_LAWPACK: LawPack = {
               computedDeadline: due,
               consequenceSeverity: 'penalty',
               status: 'open',
-              description: `Compiled payment obligation due ${due} from ${f.sourceRef.uri}.`,
+              description: `Compiled payment obligation due ${due} from ${f.sourceRef.uri} — confirm this date.`,
               sourceRef: f.sourceRef,
-              metadata: { dueDate: due, ...(netDays ? { netDays } : {}), sourceFactId: f.id },
+              metadata: textDerivedClockMeta({ dueDate: due, ...(netDays ? { netDays } : {}), sourceFactId: f.id }),
             });
           }
         }
@@ -1027,13 +1033,16 @@ export const COMMERCIAL_DEAL_LAWPACK: LawPack = {
         }
         missing.push(...noticeReviewWarnings);
 
+        const clockConfirm = formatUnconfirmedClockNotice(clocks);
+        const clockSuffix = clockConfirm.summarySuffix ? ` ${clockConfirm.summarySuffix}` : '';
+
         if (missing.length > 0) {
           return {
             passed: false,
             status: 'warn',
             severity: 'medium',
             title: 'Incomplete Commercial Obligation Compilation',
-            summary: `Missing compilable deal metadata under DEAL-COM-04: ${missing.join(', ')}.`,
+            summary: `Missing compilable deal metadata under DEAL-COM-04: ${missing.join(', ')}.${clockSuffix}`,
             factIds,
             normIds,
             clockIds,
@@ -1044,6 +1053,7 @@ export const COMMERCIAL_DEAL_LAWPACK: LawPack = {
               confidentialityYears,
               clockCount: clocks.length,
               missing,
+              unconfirmedClocks: clockConfirm.unconfirmedClocks,
             },
           };
         }
@@ -1055,6 +1065,28 @@ export const COMMERCIAL_DEAL_LAWPACK: LawPack = {
           ...(confidentialityYears ? [`${confidentialityYears}-yr confidentiality survival`] : []),
           `${clocks.length} Kernel Clock(s)`,
         ].join(', ');
+
+        if (clockConfirm.unconfirmedClocks.length > 0) {
+          return {
+            passed: false,
+            status: 'warn',
+            severity: 'low',
+            title: 'Commercial Obligations & Clocks Compiled — Confirm Dates',
+            summary: `Compiled accepted obligations (${compiledSummary}) into Kernel Positions and Clocks under DEAL-COM-04.${clockSuffix}`,
+            factIds,
+            normIds,
+            clockIds,
+            evidence: {
+              hasGoverningLaw,
+              hasLiabilityClause,
+              netPaymentDays,
+              confidentialityYears,
+              clockCount: clocks.length,
+              dateConfirmOnly: true,
+              unconfirmedClocks: clockConfirm.unconfirmedClocks,
+            },
+          };
+        }
 
         return {
           passed: true,
@@ -1137,7 +1169,11 @@ export const COMMERCIAL_DEAL_LAWPACK: LawPack = {
       artifactKind: 'memo',
       actKind: 'commercial_deal_obligation_package',
       generate({ runId, matterId, actor, facts, norms, clocks, verifierResults, inputs }) {
-        const gaps = verifierResults.filter(v => v.output.status === 'fail' || v.output.status === 'warn');
+        const gaps = verifierResults.filter(
+          v =>
+            (v.output.status === 'fail' || v.output.status === 'warn') &&
+            v.output.evidence?.['dateConfirmOnly'] !== true,
+        );
         if (gaps.length === 0 && inputs?.['alwaysEmitPackage'] !== true) return null;
 
         const telemetryFact = facts.find(f => f.id.startsWith('fact:deal:') && f.data?.['telemetry']);

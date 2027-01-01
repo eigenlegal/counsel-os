@@ -1096,19 +1096,37 @@ export function ProcessProofPanel({
                           </div>
                         </div>
 
-                        {finding.clockIds && finding.clockIds.length > 0 && (
-                          <div>
-                            <div className="process-cite-label">Kernel Clocks</div>
-                            <div className="process-cite-chips">
-                              {finding.clockIds.map(cid => (
-                                <Badge key={cid} tone="warning">
-                                  <Clock size={11} />
-                                  {cid.split(':').slice(-2).join(':')}
-                                </Badge>
-                              ))}
+                        {finding.clockIds && finding.clockIds.length > 0 && (() => {
+                          const unconfirmedClockIds = new Set(
+                            Array.isArray(finding.evidence?.['unconfirmedClocks'])
+                              ? (finding.evidence!['unconfirmedClocks'] as Array<{ id?: string }>)
+                                  .map(c => c.id)
+                                  .filter((id): id is string => typeof id === 'string')
+                              : [],
+                          );
+                          return (
+                            <div>
+                              <div className="process-cite-label">Kernel Clocks</div>
+                              <div className="process-cite-chips">
+                                {finding.clockIds.map(cid => (
+                                  <Badge
+                                    key={cid}
+                                    tone="warning"
+                                    title={
+                                      unconfirmedClockIds.has(cid)
+                                        ? 'Date parsed from document text — confirm this date'
+                                        : undefined
+                                    }
+                                  >
+                                    <Clock size={11} />
+                                    {cid.split(':').slice(-2).join(':')}
+                                    {unconfirmedClockIds.has(cid) ? ' · confirm this date' : ''}
+                                  </Badge>
+                                ))}
+                              </div>
                             </div>
-                          </div>
-                        )}
+                          );
+                        })()}
 
                         {finding.remediationActs.length > 0 && (
                           <div>
