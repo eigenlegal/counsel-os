@@ -87,34 +87,44 @@ export function resolveMatterPolicyLive(
   };
 }
 
+export interface ResolvedDocumentPolicy {
+  locality: MatterLocality;
+  warnings: string[];
+}
+
 /** Declared locality of a workspace markdown file, or `null` when it declares none. */
 export function parseDocLocalityFromFrontmatter(text: string): MatterLocality | null {
   return parseDocumentPrivacyPolicy(text).locality;
 }
 
 /**
- * Resolves the live strictest locality for any path under `practice/` (`practice/practice.md`,
- * `practice/library/*`, `practice/authorities/*`). Combines:
+ * Resolves the live strictest locality and any policy warnings for any path under `practice/`
+ * (`practice/practice.md`, `practice/library/*`, `practice/authorities/*`). Combines:
  * 1. `workspaceDefault`
  * 2. `practice/practice.md` frontmatter (so marking Your Practice Local Only protects all practice files)
  * 3. The specific file's own frontmatter (so individual `practice/library/*.md` files can be Local Only
  *    even when `practice/practice.md` is Standard).
  * Fails closed to `local_only` if an existing file cannot be read cleanly.
  */
-export function resolvePracticePathLocality(
+export function resolvePracticePathPolicy(
   workspace: WorkspaceStore,
   relPath: string,
   workspaceDefault: MatterLocality = 'standard',
-): MatterLocality {
+): ResolvedDocumentPolicy {
   let loc: MatterLocality = workspaceDefault;
+  const warnings: string[] = [];
   const { normalized, abs } = workspace.resolveSafe(relPath);
 
   if (workspace.exists('practice/practice.md')) {
     try {
-      const pLoc = parseDocLocalityFromFrontmatter(workspace.readText('practice/practice.md'));
-      if (pLoc) loc = stricterLocality(loc, pLoc);
+      const parsed = parseDocumentPrivacyPolicy(workspace.readText('practice/practice.md'));
+      if (parsed.locality) loc = stricterLocality(loc, parsed.locality);
+      warnings.push(...parsed.warnings.map(w => `practice/practice.md: ${w}`));
     } catch {
-      return 'local_only';
+      return {
+        locality: 'local_only',
+        warnings: [...warnings, 'practice/practice.md: the file cannot be read. The file is treated as Local Only.'],
+      };
     }
   }
 
@@ -122,15 +132,28 @@ export function resolvePracticePathLocality(
   if (folded !== 'practice/practice.md' && workspace.exists(normalized)) {
     try {
       if (statSync(abs).isFile() && WorkspaceStore.isTextFile(normalized)) {
-        const docLoc = parseDocLocalityFromFrontmatter(workspace.readText(normalized));
-        if (docLoc) loc = stricterLocality(loc, docLoc);
+        const parsed = parseDocumentPrivacyPolicy(workspace.readText(normalized));
+        if (parsed.locality) loc = stricterLocality(loc, parsed.locality);
+        warnings.push(...parsed.warnings.map(w => `${normalized}: ${w}`));
       }
     } catch {
-      return 'local_only';
+      return {
+        locality: 'local_only',
+        warnings: [...warnings, `${normalized}: the file cannot be read. The file is treated as Local Only.`],
+      };
     }
   }
 
-  return loc;
+  return { locality: loc, warnings };
+}
+
+/** Resolves the live strictest locality for any path under `practice/`. See {@link resolvePracticePathPolicy}. */
+export function resolvePracticePathLocality(
+  workspace: WorkspaceStore,
+  relPath: string,
+  workspaceDefault: MatterLocality = 'standard',
+): MatterLocality {
+  return resolvePracticePathPolicy(workspace, relPath, workspaceDefault).locality;
 }
 
 /** Workspace-relative dossier path for a counterparty name. */
@@ -148,9 +171,10 @@ function counterpartySlugs(name: string): string[] {
 }
 
 export type CounterpartyLocalityResolver = (relPath: string, text?: string) => MatterLocality;
+export type CounterpartyPolicyResolver = (relPath: string, text?: string) => ResolvedDocumentPolicy;
 
 /**
- * Builds a resolver for the live strictest locality of counterparty dossiers. It combines:
+ * Builds a resolver for the live strictest locality and policy warnings of counterparty dossiers. It combines:
  * 1. `workspaceLocality`
  * 2. Dossier frontmatter (`stays_local: true` / `locality: ...`)
  * 3. Live locality of EVERY matter (on disk or in SQLite) linked to that counterparty (C1).
@@ -159,11 +183,11 @@ export type CounterpartyLocalityResolver = (relPath: string, text?: string) => M
  * The matter scan runs one time per resolver, so a directory listing does not read each matter for each
  * dossier. Do not keep a resolver: build a new one for each tool call, so policy edits apply at once.
  */
-export function createCounterpartyLocalityResolver(
+export function createCounterpartyPolicyResolver(
   workspace: WorkspaceStore,
   db: StateDb | undefined,
   workspaceLocality: MatterLocality = 'standard',
-): CounterpartyLocalityResolver {
+): CounterpartyPolicyResolver {
   let linked: Map<string, MatterLocality> | null = null;
 
   const scanLinkedMatters = (): Map<string, MatterLocality> => {
@@ -201,9 +225,10 @@ export function createCounterpartyLocalityResolver(
 
   return (relPath, textOverride) => {
     let loc = workspaceLocality;
-    const names = workspace
-      .resolveSafe(relPath)
-      .normalized.split('/')
+    const warnings: string[] = [];
+    const { normalized } = workspace.resolveSafe(relPath);
+    const names = normalized
+      .split('/')
       .slice(1)
       .map(segment => segment.replace(/\.(?:md|txt)$/i, ''));
     try {
@@ -211,12 +236,17 @@ export function createCounterpartyLocalityResolver(
         textOverride ??
         (workspace.exists(relPath) && WorkspaceStore.isTextFile(relPath) ? workspace.readText(relPath) : null);
       if (text !== null) {
-        loc = stricterLocality(loc, parseDocLocalityFromFrontmatter(text) ?? 'standard');
+        const parsed = parseDocumentPrivacyPolicy(text);
+        loc = stricterLocality(loc, parsed.locality ?? 'standard');
+        warnings.push(...parsed.warnings.map(w => `${normalized}: ${w}`));
         const heading = /^#\s+(.+)$/m.exec(text)?.[1];
         if (heading) names.push(heading);
       }
     } catch {
-      return 'local_only';
+      return {
+        locality: 'local_only',
+        warnings: [`${normalized}: the file cannot be read. The file is treated as Local Only.`],
+      };
     }
     linked ??= scanLinkedMatters();
     loc = stricterLocality(loc, linked.get('*') ?? 'standard');
@@ -225,16 +255,36 @@ export function createCounterpartyLocalityResolver(
         loc = stricterLocality(loc, linked.get(slug) ?? 'standard');
       }
     }
-    return loc;
+    return { locality: loc, warnings };
   };
 }
 
-/** Resolves the live strictest locality of one dossier. See {@link createCounterpartyLocalityResolver}. */
+/** Builds a locality-only resolver for counterparty dossiers. See {@link createCounterpartyPolicyResolver}. */
+export function createCounterpartyLocalityResolver(
+  workspace: WorkspaceStore,
+  db: StateDb | undefined,
+  workspaceLocality: MatterLocality = 'standard',
+): CounterpartyLocalityResolver {
+  const resolve = createCounterpartyPolicyResolver(workspace, db, workspaceLocality);
+  return (relPath, textOverride) => resolve(relPath, textOverride).locality;
+}
+
+/** Resolves the live strictest locality and policy warnings of one dossier. See {@link createCounterpartyPolicyResolver}. */
+export function resolveCounterpartyPolicy(
+  workspace: WorkspaceStore,
+  db: StateDb | undefined,
+  relPath: string,
+  workspaceLocality: MatterLocality = 'standard',
+): ResolvedDocumentPolicy {
+  return createCounterpartyPolicyResolver(workspace, db, workspaceLocality)(relPath);
+}
+
+/** Resolves the live strictest locality of one dossier. See {@link createCounterpartyPolicyResolver}. */
 export function resolveCounterpartyLocality(
   workspace: WorkspaceStore,
   db: StateDb | undefined,
   relPath: string,
   workspaceLocality: MatterLocality = 'standard',
 ): MatterLocality {
-  return createCounterpartyLocalityResolver(workspace, db, workspaceLocality)(relPath);
+  return resolveCounterpartyPolicy(workspace, db, relPath, workspaceLocality).locality;
 }

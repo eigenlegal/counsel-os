@@ -65,6 +65,7 @@ import {
   isMatterPath,
   isProtectedKnowledgePath,
   ledgerPathForMatter,
+  parseDocumentPrivacyPolicy,
   parseFrontmatter,
   queryPortfolio,
   recordExecutedContract,
@@ -82,8 +83,10 @@ import {
   localityLabel,
   parseDocLocalityFromFrontmatter,
   resolveCounterpartyLocality,
+  resolveCounterpartyPolicy,
   resolveMatterPolicyLive,
   resolvePracticePathLocality,
+  resolvePracticePathPolicy,
 } from './locality';
 import {
   addCustomEvalCase,
@@ -296,6 +299,7 @@ interface KnowledgeAccessCheck {
   driver: ProviderDriver;
   workspaceDefault: MatterLocality;
   onAccess?: (locality: MatterLocality) => void;
+  onWarning?: (message: string) => void;
 }
 
 function assertPathReadableByDriver(
@@ -330,16 +334,18 @@ function assertPathReadableByDriver(
       folded === 'counterparties' ||
       (workspace.exists(normalized) && statSync(abs).isDirectory());
     if (!isDir) {
-      const locality =
+      const resolved =
         kind === 'practice'
-          ? resolvePracticePathLocality(workspace, normalized, knowledgeCheck.workspaceDefault)
-          : resolveCounterpartyLocality(workspace, knowledgeCheck.db, normalized, knowledgeCheck.workspaceDefault);
-      if (!isProviderAllowedByLocality(knowledgeCheck.driver, locality)) {
+          ? resolvePracticePathPolicy(workspace, normalized, knowledgeCheck.workspaceDefault)
+          : resolveCounterpartyPolicy(workspace, knowledgeCheck.db, normalized, knowledgeCheck.workspaceDefault);
+      for (const w of resolved.warnings) knowledgeCheck.onWarning?.(w);
+      if (!isProviderAllowedByLocality(knowledgeCheck.driver, resolved.locality)) {
+        const suffix = resolved.warnings.length > 0 ? ` ${resolved.warnings.join(' ')}` : '';
         throw new PrivacyViolationError(
-          `Access denied: "${normalized}" has stricter data locality (${locality}) than the active model/session.`,
+          `Access denied: "${normalized}" has stricter data locality (${resolved.locality}) than the active model/session.${suffix}`,
         );
       }
-      knowledgeCheck.onAccess?.(locality);
+      knowledgeCheck.onAccess?.(resolved.locality);
     }
   }
 }
@@ -489,6 +495,7 @@ export function buildEngineTools(ctx: ToolAssemblyContext): ToolDef[] {
     driver: ctx.driver,
     workspaceDefault: wsDefault,
     onAccess: tightenTurnLocality,
+    onWarning: ctx.onWarning,
   });
   const assertReadable = (path: string, disallowed?: ReadonlySet<string>) =>
     assertPathReadableByDriver(ctx.workspace, path, disallowed ?? freshDisallowed(), freshKnowledgeCheck());
@@ -724,7 +731,9 @@ export function buildEngineTools(ctx: ToolAssemblyContext): ToolDef[] {
         }
         const kind = normalized.toLowerCase().startsWith('counterparties/') ? 'counterparty_update' : 'practice_update';
         const liveTurnLoc = effectiveTurnPolicy().locality;
-        const proposedDocLoc = parseDocLocalityFromFrontmatter(content) ?? 'standard';
+        const proposedPolicy = parseDocumentPrivacyPolicy(content);
+        for (const w of proposedPolicy.warnings) ctx.onWarning?.(`${normalized}: ${w}`);
+        const proposedDocLoc = proposedPolicy.locality ?? 'standard';
         if (kind === 'counterparty_update') {
           // A dossier outlives the matter and other models read it. Its own frontmatter must carry the
           // strictest source locality: a link to a Local Only matter disappears when that matter does (H2).

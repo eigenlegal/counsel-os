@@ -18,7 +18,7 @@ import {
 import {
   analyzeMatterRounds,
   localityLabel,
-  resolvePracticePathLocality,
+  resolvePracticePathPolicy,
   type MatterRoundsReport,
 } from '@counsel-os/engine';
 import type { Fact, UpsertClockInput, UpsertFactInput } from '@counsel-os/kernel';
@@ -208,6 +208,7 @@ interface PracticeRulesSelection {
   /** Text for the prompt, or `null` when there is none or the provider must not read it. */
   text: string | null;
   withheldReason: string | null;
+  warnings: string[];
   requestLocality: MatterLocality;
 }
 
@@ -221,22 +222,26 @@ function selectPracticeRules(
   extractor: SemanticExtractor | undefined,
 ): PracticeRulesSelection {
   const path = 'practice/practice.md';
-  const none: PracticeRulesSelection = { text: null, withheldReason: null, requestLocality: matterLocality };
+  const none: PracticeRulesSelection = { text: null, withheldReason: null, warnings: [], requestLocality: matterLocality };
   if (!extractor || !workspace.exists(path)) return none;
 
-  const practiceLocality = resolvePracticePathLocality(workspace, path, matterLocality);
+  const practicePolicy = resolvePracticePathPolicy(workspace, path, matterLocality);
+  const practiceLocality = practicePolicy.locality;
   const selected = extractor.canRunForLocality(matterLocality);
   const permitted = extractor.canRunForLocality(practiceLocality);
   // Compare the providers: a router can select a different one for the stricter locality.
   if (selected.allowed && (!permitted.allowed || permitted.providerId !== selected.providerId)) {
+    const detail = practicePolicy.warnings.length > 0 ? ` (${practicePolicy.warnings.join(' ')})` : '';
     return {
       ...none,
-      withheldReason: `Your Practice rules are ${localityLabel(practiceLocality)} and were not sent to ${selected.providerId ?? 'the selected model'}, so this review did not apply them`,
+      warnings: practicePolicy.warnings,
+      withheldReason: `Your Practice rules are ${localityLabel(practiceLocality)} and were not sent to ${selected.providerId ?? 'the selected model'}, so this review did not apply them${detail}`,
     };
   }
   return {
     text: workspace.readText(path),
     withheldReason: null,
+    warnings: practicePolicy.warnings,
     requestLocality: stricterLocality(matterLocality, practiceLocality),
   };
 }
@@ -1862,6 +1867,9 @@ export const COMMERCIAL_DEAL_LAWPACK: LawPack = {
               withheldReason: practice.withheldReason,
             }),
           );
+          if (practice.warnings.length > 0) {
+            envelope.groundingIssues.push(...practice.warnings);
+          }
           const proposals = envelope.data?.redlineProposals ?? [];
           if (ext === '.docx' && proposals.length > 0 && !qaSkippedReason) {
             // Report each proposal that the redline generator will not apply.

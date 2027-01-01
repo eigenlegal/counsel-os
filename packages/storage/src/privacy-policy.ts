@@ -43,6 +43,18 @@ function showValue(value: unknown): string {
   return text.length > 60 ? `${text.slice(0, 59)}…` : text;
 }
 
+function localityDisplay(locality: MatterLocality): string {
+  return locality === 'local_only'
+    ? 'Local Only'
+    : locality === 'enterprise_only'
+      ? 'Enterprise Cloud Only'
+      : 'Standard';
+}
+
+function formatEntries(entries: ReadonlyArray<{ rawKey: string; value: unknown }>): string {
+  return entries.map(e => `"${e.rawKey}: ${showValue(e.value)}"`).join(', ');
+}
+
 /** Parses a boolean flag. Returns `null` when the value is not a recognized boolean. */
 export function parsePolicyBoolean(value: unknown): boolean | null {
   if (typeof value === 'boolean') return value;
@@ -63,18 +75,22 @@ export interface DocumentPrivacyPolicy {
   locality: MatterLocality | null;
   /** Strictest declared interaction mode, or `null` when the document declares none. */
   interactionMode: InteractionMode | null;
-  /** One message for each policy value that was not recognized and failed closed. */
+  /** Warnings for invalid, duplicate, or conflicting policy settings that failed closed or used the strictest value. */
   warnings: string[];
 }
 
 /**
- * Reads the privacy policy keys of parsed frontmatter.
+ * Reads the privacy policy keys of parsed frontmatter (either a plain object or ordered `[key, value]`
+ * entries preserving exact duplicate keys).
  *
  * This is the only reader of `stays_local`, `locality`, and `interaction_mode`. A key that is present
- * with a value that is not recognized fails CLOSED (`local_only` / `advisory`) and adds a warning. An
- * absent key adds no policy.
+ * with a value that is not recognized fails CLOSED (`local_only` / `advisory`) and adds a warning.
+ * Duplicate privacy keys or conflicting `locality` / `stays_local` settings always take the strictest
+ * value and add a warning. An absent key adds no policy.
  */
-export function readPrivacyPolicy(frontmatter: Readonly<Record<string, unknown>>): DocumentPrivacyPolicy {
+export function readPrivacyPolicy(
+  frontmatter: Readonly<Record<string, unknown>> | ReadonlyArray<readonly [string, unknown]>,
+): DocumentPrivacyPolicy {
   const policy: DocumentPrivacyPolicy = { locality: null, interactionMode: null, warnings: [] };
   const tightenLocality = (next: MatterLocality) => {
     if (policy.locality === null || LOCALITY_RANK[next] > LOCALITY_RANK[policy.locality]) policy.locality = next;
@@ -85,10 +101,19 @@ export function readPrivacyPolicy(frontmatter: Readonly<Record<string, unknown>>
     }
   };
 
-  for (const [rawKey, value] of Object.entries(frontmatter)) {
+  const entries: ReadonlyArray<readonly [string, unknown]> = Array.isArray(frontmatter)
+    ? frontmatter
+    : Object.entries(frontmatter);
+
+  const localityEntries: Array<{ rawKey: string; value: unknown; parsed: MatterLocality | null }> = [];
+  const staysLocalEntries: Array<{ rawKey: string; value: unknown; parsed: boolean | null }> = [];
+  const modeEntries: Array<{ rawKey: string; value: unknown; parsed: InteractionMode | null }> = [];
+
+  for (const [rawKey, value] of entries) {
     const key = policyKeyOf(rawKey);
     if (key === 'stays_local') {
       const flag = parsePolicyBoolean(value);
+      staysLocalEntries.push({ rawKey, value, parsed: flag });
       if (flag === true) tightenLocality('local_only');
       if (flag === null) {
         tightenLocality('local_only');
@@ -98,6 +123,7 @@ export function readPrivacyPolicy(frontmatter: Readonly<Record<string, unknown>>
       }
     } else if (key === 'locality') {
       const locality = parsePolicyLocality(value);
+      localityEntries.push({ rawKey, value, parsed: locality });
       tightenLocality(locality ?? 'local_only');
       if (locality === null) {
         policy.warnings.push(
@@ -106,6 +132,7 @@ export function readPrivacyPolicy(frontmatter: Readonly<Record<string, unknown>>
       }
     } else if (key === 'interaction_mode') {
       const mode = InteractionMode.safeParse(typeof value === 'string' ? value.trim().toLowerCase() : value);
+      modeEntries.push({ rawKey, value, parsed: mode.success ? mode.data : null });
       tightenMode(mode.success ? mode.data : 'advisory');
       if (!mode.success) {
         policy.warnings.push(
@@ -114,6 +141,35 @@ export function readPrivacyPolicy(frontmatter: Readonly<Record<string, unknown>>
       }
     }
   }
+
+  if (localityEntries.length > 1) {
+    policy.warnings.push(
+      `Duplicate locality settings in frontmatter (${formatEntries(localityEntries)}). Using the strictest setting (${localityDisplay(policy.locality!)}). Remove duplicate privacy keys.`,
+    );
+  }
+  if (staysLocalEntries.length > 1) {
+    const effectiveLabel = policy.locality ? localityDisplay(policy.locality) : 'default';
+    policy.warnings.push(
+      `Duplicate stays_local settings in frontmatter (${formatEntries(staysLocalEntries)}). Using the strictest setting (${effectiveLabel}). Remove duplicate privacy keys.`,
+    );
+  }
+  if (localityEntries.length > 0 && staysLocalEntries.length > 0) {
+    const hasNonLocalLocality = localityEntries.some(e => e.parsed !== null && e.parsed !== 'local_only');
+    const hasLocalLocality = localityEntries.some(e => e.parsed === 'local_only');
+    const hasStaysLocalTrue = staysLocalEntries.some(e => e.parsed === true);
+    const hasStaysLocalFalse = staysLocalEntries.some(e => e.parsed === false);
+    if ((hasNonLocalLocality && hasStaysLocalTrue) || (hasLocalLocality && hasStaysLocalFalse)) {
+      policy.warnings.push(
+        `Conflicting privacy settings in frontmatter (${formatEntries([...localityEntries, ...staysLocalEntries])}). Using the strictest setting (${localityDisplay(policy.locality!)}).`,
+      );
+    }
+  }
+  if (modeEntries.length > 1) {
+    policy.warnings.push(
+      `Duplicate interaction_mode settings in frontmatter (${formatEntries(modeEntries)}). Using the strictest setting (${policy.interactionMode!}). Remove duplicate privacy keys.`,
+    );
+  }
+
   return policy;
 }
 
@@ -124,11 +180,11 @@ export function readPrivacyPolicy(frontmatter: Readonly<Record<string, unknown>>
 export function parseDocumentPrivacyPolicy(text: string): DocumentPrivacyPolicy {
   const source = text.replace(/^[\uFEFF\s]+/, '');
   const parsed = parseFrontmatter(source);
-  if (!parsed.unterminated) return readPrivacyPolicy(parsed.frontmatter);
+  if (!parsed.unterminated) return readPrivacyPolicy(parsed.entries);
 
   const key = source
     .split(/\r\n?|\n/)
-    .map(line => /^\s*["']?([A-Za-z_-]+)["']?\s*:/.exec(line)?.[1])
+    .map(line => /^\s*["']?([A-Za-z][A-Za-z0-9_\s-]*)["']?\s*:/.exec(line)?.[1]?.trim())
     .find(name => name !== undefined && policyKeyOf(name) !== undefined);
   if (!key) return { locality: null, interactionMode: null, warnings: [] };
   return {
