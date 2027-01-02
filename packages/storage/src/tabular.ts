@@ -15,6 +15,9 @@ import { foldSegment, type WorkspaceStore } from './workspace';
 
 const TABLES_SUBDIR = 'tables';
 
+/** Per-table FIFO async mutex keyed by workspace root + matterId + tableId. */
+const tabularTableLocks = new Map<string, Promise<unknown>>();
+
 function assertSafeMatterId(matterId: string): string {
   const parsed = TabularId.parse(matterId);
   return parsed;
@@ -26,6 +29,39 @@ function assertSafeTableId(tableId: string): string {
     throw new Error(`Invalid table id: "${tableId}"`);
   }
   return parsed;
+}
+
+/**
+ * Serializes all read-modify-write and delete operations for a single tabular review table
+ * so concurrent extraction workers, review sign-offs, schema updates, and deletes never clobber
+ * each other.
+ */
+export async function withTabularTableLock<T>(
+  workspace: WorkspaceStore,
+  matterId: string,
+  tableId: string,
+  fn: () => Promise<T> | T,
+): Promise<T> {
+  const key = `${workspace.root}::${foldSegment(assertSafeMatterId(matterId))}::${foldSegment(assertSafeTableId(tableId))}`;
+  const prev = tabularTableLocks.get(key) ?? Promise.resolve();
+  let release!: () => void;
+  const current = new Promise<void>(resolve => {
+    release = resolve;
+  });
+  const tail = prev.then(
+    () => current,
+    () => current,
+  );
+  tabularTableLocks.set(key, tail);
+  await prev.catch(() => {});
+  try {
+    return await fn();
+  } finally {
+    release();
+    if (tabularTableLocks.get(key) === tail) {
+      tabularTableLocks.delete(key);
+    }
+  }
 }
 
 function slugifyId(raw: string, fallbackPrefix: string): string {
@@ -341,12 +377,16 @@ export function updateMatterTable(
   const prevColsById = new Map(existing.columns.map(c => [c.id, c]));
   const nextColumns = patch.columns ? normalizeColumns(patch.columns) : existing.columns;
   const changedPromptColIds = new Set<string>();
+  const addedColIds = new Set<string>();
   for (const col of nextColumns) {
     const prev = prevColsById.get(col.id);
-    if (prev && prev.prompt !== col.prompt) {
+    if (!prev) {
+      addedColIds.add(col.id);
+    } else if (prev.prompt !== col.prompt) {
       changedPromptColIds.add(col.id);
     }
   }
+  const shouldInvalidateRowReview = changedPromptColIds.size > 0 || addedColIds.size > 0;
 
   const prevRowsByPath = new Map(existing.rows.map(r => [r.docPath, r]));
   let nextRows: TabularRow[];
@@ -382,6 +422,9 @@ export function updateMatterTable(
           docPath: info.normalized,
           docLabel: info.docLabel,
           docExt: info.docExt,
+          ...(shouldInvalidateRowReview
+            ? { rowReviewStatus: 'unreviewed' as const, rowReviewedAt: undefined }
+            : {}),
           cells,
         }),
       );
@@ -399,7 +442,13 @@ export function updateMatterTable(
           reviewStatus: 'unreviewed',
         });
       }
-      return TabularRow.parse({ ...row, cells });
+      return TabularRow.parse({
+        ...row,
+        ...(shouldInvalidateRowReview
+          ? { rowReviewStatus: 'unreviewed' as const, rowReviewedAt: undefined }
+          : {}),
+        cells,
+      });
     });
   }
 

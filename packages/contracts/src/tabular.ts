@@ -81,6 +81,18 @@ export const TabularCellGrounding = z.object({
 });
 export type TabularCellGrounding = z.infer<typeof TabularCellGrounding>;
 
+export const TabularPriorReview = z.object({
+  reviewStatus: z.enum(['reviewed', 'flagged']),
+  reviewNote: z.string().max(1000).optional(),
+  reviewedAt: z.string().optional(),
+  reviewedBy: z.string().max(200).optional(),
+  judgmentId: z.string().max(160).optional(),
+  previousValue: z.string().max(4000).nullable().optional(),
+  invalidatedAt: z.string(),
+  reason: z.string().max(400),
+});
+export type TabularPriorReview = z.infer<typeof TabularPriorReview>;
+
 export const TabularCell = z.object({
   columnId: TabularId,
   value: z.string().max(4000).nullable().default(null),
@@ -93,6 +105,7 @@ export const TabularCell = z.object({
   reviewedAt: z.string().optional(),
   reviewedBy: z.string().max(200).optional(),
   judgmentId: z.string().max(160).optional(),
+  priorReview: TabularPriorReview.optional(),
   providerId: z.string().max(200).optional(),
   modelLocality: z.enum(['local', 'cloud']).optional(),
   policyLocality: MatterLocality.optional(),

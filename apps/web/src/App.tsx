@@ -55,7 +55,7 @@ import {
 } from './components/ui/primitives';
 import { escapeUntrustedText } from '@counsel-os/contracts/external-url';
 import { ExternalLink as ConfirmedLink } from './components/ExternalLink';
-import { MarkdownContent, RedlinePreview } from './components/RichText';
+import { findQuoteRangeInPreview, MarkdownContent, RedlinePreview } from './components/RichText';
 import { InlineLegalCard } from './components/InlineCards';
 import { ModelBenchmarks } from './components/ModelBenchmarks';
 import { OnboardingWizard } from './components/OnboardingWizard';
@@ -4662,16 +4662,21 @@ export function App({ client }: { client: CounselClient }) {
                         {qaSummary}
                       </Card>
                     )}
-                    {studioHighlight && studioHighlight.path === selectedDocPath && (
-                      <div className="studio-highlight-bar">
-                        <span>
-                          Highlighted citation{studioHighlight.location ? ` · ${studioHighlight.location}` : ''}
-                        </span>
-                        <Button size="sm" variant="ghost" onClick={() => setStudioHighlight(null)}>
-                          Clear
-                        </Button>
-                      </div>
-                    )}
+                    {studioHighlight && studioHighlight.path === selectedDocPath && (() => {
+                      const located = Boolean(findQuoteRangeInPreview(docPreview, studioHighlight.quote));
+                      return (
+                        <div className={`studio-highlight-bar ${located ? '' : 'is-unmatched'}`}>
+                          <span>
+                            {located
+                              ? `Highlighted citation${studioHighlight.location ? ` · ${studioHighlight.location}` : ''}`
+                              : `Passage not located in preview${studioHighlight.location ? ` · ${studioHighlight.location}` : ''}`}
+                          </span>
+                          <Button size="sm" variant="ghost" onClick={() => setStudioHighlight(null)}>
+                            Clear
+                          </Button>
+                        </div>
+                      );
+                    })()}
                     <RedlinePreview
                       text={docPreview}
                       highlightQuote={

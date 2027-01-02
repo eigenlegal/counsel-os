@@ -79,8 +79,9 @@ function makeSampleTable(): TabularReviewTable {
         docPath: 'matters/acme-nda/originals/Beta-NDA.md',
         docLabel: 'Beta-NDA.md',
         docExt: 'md',
+        textStatus: 'partial',
+        extractionNotes: ['Document text (200,047 chars) exceeds the 180,000-char per-cell extraction limit.'],
         rowReviewStatus: 'unreviewed',
-        extractionNotes: [],
         cells: {
           'gov-law': {
             columnId: 'gov-law',
@@ -98,6 +99,13 @@ function makeSampleTable(): TabularReviewTable {
             citations: [{ quote: 'No cap applies to breaches of confidentiality.', matched: true }],
             grounding: { checkedCount: 1, groundedCount: 1, ungroundedCount: 0 },
             reviewStatus: 'unreviewed',
+            priorReview: {
+              reviewStatus: 'flagged',
+              reviewNote: 'Previously flagged stale cap',
+              previousValue: '$50,000',
+              invalidatedAt: '2027-01-01T00:55:00.000Z',
+              reason: 'Earlier flagged sign-off is out of date because the source document changed.',
+            },
           },
         },
       },
@@ -119,7 +127,9 @@ describe('pure-TS tabular review CSV and XLSX export', () => {
     const table = makeSampleTable();
     const csv = exportTabularReviewToCsv(table);
 
-    expect(csv).toContain('Document,Source File,Row Review Status,Governing Law,Governing Law — Verification');
+    expect(csv).toContain(
+      'Document,Source File,Row Review Status,Document Coverage,Governing Law,Governing Law — Verification',
+    );
     expect(csv).toContain('matters/acme-nda/originals/Alpha-NDA.docx');
     expect(csv).toContain('"Delaware, USA"');
     expect(csv).toContain('GREEN');
@@ -127,6 +137,8 @@ describe('pure-TS tabular review CSV and XLSX export', () => {
     expect(csv).toContain('NOT_FOUND');
     expect(csv).toContain('Flagged');
     expect(csv).toContain('Reviewed');
+    expect(csv).toContain('Partial: Document text (200,047 chars) exceeds the 180,000-char per-cell extraction limit.');
+    expect(csv).toContain('Unreviewed (earlier flag out of date)');
     // Formula injection neutralized
     expect(csv).toContain("'=SUM(A1:A2) & $5,000 cap");
     expect(csv).toContain('This Agreement is governed by the laws of the State of Delaware.');
@@ -166,6 +178,10 @@ describe('pure-TS tabular review CSV and XLSX export', () => {
     expect(sheet1Xml).not.toContain('\u0007');
 
     const sheet2Xml = decoder.decode(entries['xl/worksheets/sheet2.xml']!);
+    expect(sheet2Xml).toContain('Document Coverage');
+    expect(sheet2Xml).toContain('Partial: Document text (200,047 chars)');
+    expect(sheet2Xml).toContain('Unreviewed (earlier flag out of date)');
+    expect(sheet2Xml).toContain('Previously flagged stale cap');
     expect(sheet2Xml).toContain('Verbatim Citation Quote');
     expect(sheet2Xml).toContain('Confirmed with Delaware standard.');
     expect(sheet2Xml).toContain('Escalate one-sided cap.');

@@ -695,7 +695,7 @@ export function TabularReviewPanel({
                 >
                   <Play size={12} /> Run All
                 </Button>
-                {(counts.needsReview > 0 || counts.pending > 0) && (
+                {(counts.needsReview > 0 || counts.pending > 0 || counts.running > 0) && (
                   <Button
                     size="sm"
                     variant="secondary"
@@ -712,6 +712,8 @@ export function TabularReviewPanel({
             <Button
               size="sm"
               variant="secondary"
+              disabled={isRunning}
+              title={isRunning ? 'Wait for the active run to finish or stop it before editing columns' : 'Add custom column'}
               onClick={() => {
                 setEditingColumnId(null);
                 setColLabelDraft('');
@@ -726,6 +728,8 @@ export function TabularReviewPanel({
             <Button
               size="sm"
               variant="secondary"
+              disabled={isRunning}
+              title={isRunning ? 'Wait for the active run to finish or stop it before changing documents' : 'Manage documents in table'}
               onClick={() => {
                 setManageDocsSelection(table.rows.map(r => r.docPath));
                 setShowManageDocs(v => !v);
@@ -757,7 +761,8 @@ export function TabularReviewPanel({
             <Button
               size="sm"
               variant="ghost"
-              title="Delete table"
+              disabled={isRunning}
+              title={isRunning ? 'Stop the active run before deleting this table' : 'Delete table'}
               aria-label="Delete table"
               onClick={() => setConfirmDeleteOpen(true)}
             >
@@ -1165,6 +1170,7 @@ export function TabularReviewPanel({
                         <button
                           type="button"
                           className="tabular-col-title-btn"
+                          disabled={isRunning}
                           title={`Edit prompt: ${col.prompt}`}
                           onClick={() => openEditColumn(col)}
                         >
@@ -1176,7 +1182,7 @@ export function TabularReviewPanel({
                             className="tabular-tiny-btn"
                             title="Move column left"
                             aria-label={`Move ${col.label} left`}
-                            disabled={colIdx === 0}
+                            disabled={isRunning || colIdx === 0}
                             onClick={() => void handleReorderColumn(colIdx, -1)}
                           >
                             <ArrowLeft size={11} />
@@ -1186,7 +1192,7 @@ export function TabularReviewPanel({
                             className="tabular-tiny-btn"
                             title="Move column right"
                             aria-label={`Move ${col.label} right`}
-                            disabled={colIdx === table.columns.length - 1}
+                            disabled={isRunning || colIdx === table.columns.length - 1}
                             onClick={() => void handleReorderColumn(colIdx, 1)}
                           >
                             <ArrowRight size={11} />
@@ -1196,6 +1202,7 @@ export function TabularReviewPanel({
                             className="tabular-tiny-btn"
                             title="Remove column"
                             aria-label={`Remove ${col.label}`}
+                            disabled={isRunning}
                             onClick={() => void handleRemoveColumn(col.id)}
                           >
                             <X size={11} />
@@ -1212,6 +1219,13 @@ export function TabularReviewPanel({
               <tbody>
                 {visibleRows.map(row => {
                   const rowReviewed = row.rowReviewStatus === 'reviewed';
+                  const rowHasReviewableCell = table.columns.some(col => {
+                    const st = row.cells[col.id]?.verificationStatus;
+                    return st === 'green' || st === 'needs_review' || st === 'not_found';
+                  });
+                  const rowHasRunningCell = table.columns.some(
+                    col => row.cells[col.id]?.verificationStatus === 'running',
+                  );
                   return (
                     <tr key={row.docPath} className={rowReviewed ? 'tabular-row-reviewed' : ''}>
                       <td className="tabular-td tabular-sticky-col tabular-doc-cell">
@@ -1228,10 +1242,28 @@ export function TabularReviewPanel({
                         </div>
                         <div className="tabular-doc-cell-meta">
                           <Badge tone="neutral">.{row.docExt || 'doc'}</Badge>
+                          {(row.textStatus === 'partial' || row.textStatus === 'unavailable') && (
+                            <span
+                              title={row.extractionNotes.join(' ') || `Document text status: ${row.textStatus}`}
+                            >
+                              <Badge tone={row.textStatus === 'unavailable' ? 'danger' : 'warning'}>
+                                {row.textStatus === 'unavailable' ? 'No text' : 'Partial text'}
+                              </Badge>
+                            </span>
+                          )}
                           <button
                             type="button"
                             className={`tabular-row-review-btn ${rowReviewed ? 'is-reviewed' : ''}`}
-                            title={rowReviewed ? 'Mark row unreviewed' : 'Mark entire row reviewed'}
+                            disabled={isRunning || rowHasRunningCell || (!rowReviewed && !rowHasReviewableCell)}
+                            title={
+                              isRunning || rowHasRunningCell
+                                ? 'Wait for extraction to finish before reviewing this row'
+                                : !rowReviewed && !rowHasReviewableCell
+                                  ? 'Run extraction before marking this row reviewed'
+                                  : rowReviewed
+                                    ? 'Mark row unreviewed'
+                                    : 'Mark extracted cells in row reviewed (records L2 ledger judgments)'
+                            }
                             onClick={() =>
                               void handleReviewRow(
                                 row.docPath,
@@ -1290,6 +1322,14 @@ export function TabularReviewPanel({
                                       <Flag size={12} />
                                     </span>
                                   )}
+                                  {rStatus === 'unreviewed' && cell?.priorReview && (
+                                    <span
+                                      className="tabular-flag-stale"
+                                      title={cell.priorReview.reason}
+                                    >
+                                      <AlertTriangle size={12} />
+                                    </span>
+                                  )}
                                 </span>
                               </div>
 
@@ -1339,6 +1379,11 @@ export function TabularReviewPanel({
               )}
               {selectedContext.cell.reviewStatus === 'flagged' && (
                 <Badge tone="danger">Flagged</Badge>
+              )}
+              {selectedContext.cell.reviewStatus === 'unreviewed' && selectedContext.cell.priorReview && (
+                <Badge tone="warning">
+                  Earlier {selectedContext.cell.priorReview.reviewStatus === 'flagged' ? 'flag' : 'review'} out of date
+                </Badge>
               )}
               {selectedContext.cell.policyLocality && (
                 <Badge
@@ -1427,6 +1472,42 @@ export function TabularReviewPanel({
                 </div>
               )}
 
+              {(selectedContext.row.textStatus === 'partial' ||
+                selectedContext.row.textStatus === 'unavailable' ||
+                selectedContext.row.extractionNotes.some(n => !n.startsWith('Text extraction only.'))) && (
+                <div className="tabular-coverage-note">
+                  <AlertTriangle size={13} style={{ color: 'var(--brass)', flexShrink: 0 }} />
+                  <div>
+                    <strong>
+                      Document coverage ({selectedContext.row.textStatus ?? 'notes'}):
+                    </strong>{' '}
+                    {selectedContext.row.extractionNotes
+                      .filter(n => !n.startsWith('Text extraction only.'))
+                      .join(' ') ||
+                      selectedContext.row.extractionNotes.join(' ') ||
+                      'Document text extraction was incomplete.'}
+                  </div>
+                </div>
+              )}
+
+              {selectedContext.cell.reviewStatus === 'unreviewed' && selectedContext.cell.priorReview && (
+                <div className="tabular-stale-review-note">
+                  <AlertTriangle size={13} style={{ color: 'var(--danger)', flexShrink: 0 }} />
+                  <div>
+                    <strong>
+                      Earlier {selectedContext.cell.priorReview.reviewStatus === 'flagged' ? 'flag' : 'review'} is out of date:
+                    </strong>{' '}
+                    {selectedContext.cell.priorReview.reason}
+                    {selectedContext.cell.priorReview.previousValue
+                      ? ` Previous value: "${selectedContext.cell.priorReview.previousValue}".`
+                      : ''}
+                    {selectedContext.cell.priorReview.reviewNote
+                      ? ` Prior note: "${selectedContext.cell.priorReview.reviewNote}".`
+                      : ''}
+                  </div>
+                </div>
+              )}
+
               <div className="tabular-inspector-label" style={{ marginTop: 10 }}>
                 Verbatim Source Quote{selectedContext.cell.citations.length === 1 ? '' : 's'}
               </div>
@@ -1483,7 +1564,12 @@ export function TabularReviewPanel({
                 <Button
                   size="sm"
                   variant="primary"
-                  disabled={savingReview}
+                  disabled={
+                    savingReview ||
+                    selectedContext.cell.verificationStatus === 'running' ||
+                    selectedContext.cell.verificationStatus === 'pending' ||
+                    selectedContext.cell.verificationStatus === 'error'
+                  }
                   onClick={() =>
                     void handleReviewCell(
                       selectedContext.row.docPath,
@@ -1497,7 +1583,7 @@ export function TabularReviewPanel({
                 <Button
                   size="sm"
                   variant="danger"
-                  disabled={savingReview}
+                  disabled={savingReview || selectedContext.cell.verificationStatus === 'running'}
                   onClick={() =>
                     void handleReviewCell(
                       selectedContext.row.docPath,
@@ -1512,7 +1598,7 @@ export function TabularReviewPanel({
                   <Button
                     size="sm"
                     variant="ghost"
-                    disabled={savingReview}
+                    disabled={savingReview || selectedContext.cell.verificationStatus === 'running'}
                     onClick={() =>
                       void handleReviewCell(
                         selectedContext.row.docPath,

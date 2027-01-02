@@ -79,23 +79,47 @@ function normalizeWhitespaceWithIndexMap(raw: string): { text: string; map: numb
   return { text: chars.join(''), map };
 }
 
+/** Authoritative 1-based page character range emitted by a document extractor (e.g. PDF). */
+export interface TabularPageOffset {
+  page: number;
+  start: number;
+  end: number;
+}
+
 /**
- * Derives deterministic 1-based page (if PDF `--- Page N ---` or `## Page N` markers exist)
- * and 1-based paragraph index for a character offset in the extracted document text.
+ * Derives deterministic 1-based page and 1-based paragraph index for a character offset
+ * in the extracted document text.
+ *
+ * When `pageOffsets` from the PDF extractor are provided, they are used authoritatively
+ * (immune to contract body text imitating a page marker). When omitted, falls back to
+ * explicit synthetic markers (`--- Page N ---`, `## Page N`, `[Page N]`).
  */
 export function computeDeterministicLocator(
   documentText: string,
   charOffset: number,
+  pageOffsets?: readonly TabularPageOffset[],
 ): { page?: number; paragraph?: number; label: string } {
-  const prefix = documentText.slice(0, Math.max(0, Math.min(charOffset, documentText.length)));
+  const clampedOffset = Math.max(0, Math.min(charOffset, documentText.length));
+  const prefix = documentText.slice(0, clampedOffset);
 
-  // Detect latest PDF page marker emitted by extractDocument / extractPdfForModel
   let page: number | undefined;
-  const pageRe = /(?:^|\n)(?:---\s*Page\s+(\d+)\s*---|##\s*Page\s+(\d+)|\[Page\s+(\d+)\])(?=\s|$)/gi;
-  let m: RegExpExecArray | null;
-  while ((m = pageRe.exec(prefix)) !== null) {
-    const n = Number(m[1] ?? m[2] ?? m[3]);
-    if (Number.isInteger(n) && n > 0) page = n;
+  if (pageOffsets && pageOffsets.length > 0) {
+    for (const seg of pageOffsets) {
+      if (clampedOffset >= seg.start && clampedOffset < seg.end) {
+        page = seg.page;
+        break;
+      }
+      if (seg.start <= clampedOffset) {
+        page = seg.page;
+      }
+    }
+  } else {
+    const pageRe = /(?:^|\n)(?:---\s*Page\s+(\d+)\s*---|##\s*Page\s+(\d+)|\[Page\s+(\d+)\])(?=\s|$)/gi;
+    let m: RegExpExecArray | null;
+    while ((m = pageRe.exec(prefix)) !== null) {
+      const n = Number(m[1] ?? m[2] ?? m[3]);
+      if (Number.isInteger(n) && n > 0) page = n;
+    }
   }
 
   // Count non-empty paragraphs (blank-line separated blocks) before charOffset
@@ -127,6 +151,16 @@ export interface VerifiedTabularCellResult {
   grounding: TabularCellGrounding;
 }
 
+export interface VerifyTabularCellGroundingOptions {
+  textStatus?: 'ready' | 'partial' | 'unavailable';
+  /** True when the document text sent to the model was truncated before extraction. */
+  truncated?: boolean;
+  /** Human-readable coverage reason explaining why extraction was partial or truncated. */
+  coverageNote?: string;
+  /** Authoritative 1-based page character offsets into `documentText` (from PDF extractor). */
+  pageOffsets?: readonly TabularPageOffset[];
+}
+
 /**
  * Deterministically verifies a single extracted tabular cell against the clean extracted
  * document text.
@@ -138,14 +172,17 @@ export interface VerifiedTabularCellResult {
  *    - at least 1 citation quote is provided, AND
  *    - EVERY provided citation quote token-bounded substring-matches the document text
  *      (exact or whitespace-normalized after stripping invisible format chars).
- * 2. When `notFound` is true (or `value` is null/empty), status is `'not_found'` — NEVER `'green'`.
+ * 2. When `notFound` is true (or `value` is null/empty):
+ *    - If document text is `'partial'` or `truncated` is true, status MUST be `'needs_review'`
+ *      with an explicit coverage reason (honest coverage: absence cannot be asserted over unread text).
+ *    - Otherwise status is `'not_found'` — NEVER `'green'`.
  * 3. When any quote fails verbatim verification, no quotes are supplied for an extracted value,
  *    or the document had no extractable text, status is `'needs_review'` with an explicit reason.
  */
 export function verifyTabularCellGrounding(
   raw: RawTabularExtractionInput,
   documentText: string | null | undefined,
-  opts: { textStatus?: 'ready' | 'partial' | 'unavailable' } = {},
+  opts: VerifyTabularCellGroundingOptions = {},
 ): VerifiedTabularCellResult {
   const confidence: TabularCellConfidence | null = raw.confidence ?? null;
   const trimmedValue = typeof raw.value === 'string' ? raw.value.trim() : '';
@@ -167,6 +204,28 @@ export function verifyTabularCellGrounding(
   }
 
   if (raw.notFound || !trimmedValue) {
+    if (opts.truncated || opts.textStatus === 'partial') {
+      const coverageReason =
+        opts.coverageNote?.trim() ||
+        (opts.truncated
+          ? 'Document text was truncated before extraction; clause may appear in unread text.'
+          : 'Document text extraction was partial; absence of this clause cannot be confirmed.');
+      return {
+        value: trimmedValue || null,
+        verificationStatus: 'needs_review',
+        confidence,
+        citations: [],
+        grounding: {
+          checkedCount: 0,
+          groundedCount: 0,
+          ungroundedCount: 0,
+          reason: (raw.needsReviewReason
+            ? `${raw.needsReviewReason} (${coverageReason})`
+            : coverageReason
+          ).slice(0, 600),
+        },
+      };
+    }
     return {
       value: trimmedValue || null,
       verificationStatus: 'not_found',
@@ -226,7 +285,7 @@ export function verifyTabularCellGrounding(
     if (exactOffsets.length > 0) {
       groundedCount += 1;
       const charOffset = exactOffsets[0]!;
-      const loc = computeDeterministicLocator(cleanDoc, charOffset);
+      const loc = computeDeterministicLocator(cleanDoc, charOffset, opts.pageOffsets);
       const location = item.location?.trim()
         ? `${item.location.trim()} (${loc.label})`
         : loc.label;
@@ -248,7 +307,7 @@ export function verifyTabularCellGrounding(
       groundedCount += 1;
       const normIdx = normOffsets[0]!;
       const charOffset = normalizedDoc.map[normIdx] ?? 0;
-      const loc = computeDeterministicLocator(cleanDoc, charOffset);
+      const loc = computeDeterministicLocator(cleanDoc, charOffset, opts.pageOffsets);
       const location = item.location?.trim()
         ? `${item.location.trim()} (${loc.label})`
         : loc.label;

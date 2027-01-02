@@ -8,7 +8,9 @@ import type {
   TabularReviewTable,
   TabularTableSummary,
 } from '@counsel-os/contracts';
-import { createSampleMutualNdaDocx, readZipArchive } from '@counsel-os/documents';
+import { createSampleMutualNdaDocx, extractPdfForModel, readZipArchive } from '@counsel-os/documents';
+import { selectTabularRunTargets } from '@counsel-os/engine';
+import { readMatterTable, saveMatterTable } from '@counsel-os/storage';
 import type { ProviderDriver, TurnRequest } from '@counsel-os/providers';
 import { startDaemon, type RunningDaemon } from './index';
 
@@ -592,6 +594,708 @@ describe('Tabular Review Grid end-to-end daemon RPCs, Kernel verification, priva
       expect((done.payload as { status: string }).status).toBe('cancelled');
       // Zero cloud completions after abort
       expect(cloudCalls.length).toBeLessThan(6);
+    } finally {
+      ws.close();
+    }
+  });
+
+  test('REGRESSION (Defect 1): re-extraction keeps sign-off + judgmentId only when doc & cell digest match; resets stale sign-off and records priorReview on change', async () => {
+    const root = mkTempDir('counsel-tabular-stale-signoff-');
+    const driver: ProviderDriver = {
+      id: 'fake:dynamic-law',
+      vendor: 'openai',
+      kind: 'direct',
+      capabilities: {
+        tools: true,
+        caching: false,
+        thinking: false,
+        vision: false,
+        webSearch: false,
+        contextTokens: 128_000,
+        auth: 'apikey',
+        locality: 'cloud',
+      },
+      async *runTurn(req: TurnRequest): AsyncIterable<RunEvent> {
+        const userMsg = req.messages.find(m => m.role === 'user')?.content ?? '';
+        const payload = userMsg.includes('laws of New York')
+          ? {
+              value: 'New York',
+              notFound: false,
+              confidence: 'high',
+              citations: [{ quote: 'laws of New York' }],
+            }
+          : {
+              value: 'Delaware',
+              notFound: false,
+              confidence: 'high',
+              citations: [{ quote: 'laws of Delaware' }],
+            };
+        const text = JSON.stringify(payload);
+        yield { type: 'text', text };
+        yield { type: 'done', output: text, usage: { inputTokens: 10, outputTokens: 10, costUsd: 0 } };
+      },
+    };
+
+    const daemon = await startDaemon({
+      workspaceRoot: root,
+      port: 0,
+      drivers: [driver],
+      defaultProviderId: driver.id,
+    });
+    daemons.push(daemon);
+
+    const matter = daemon.engine.createMatter({ title: 'Stale Signoff Regression', locality: 'standard' });
+    const docPath = `matters/${matter.id}/originals/agreement.txt`;
+    daemon.engine.workspace.writeText(docPath, 'Governed by the laws of Delaware.');
+
+    const created = await rpcCall<{ table: TabularReviewTable }>(daemon, 'tables.create', {
+      matterId: matter.id,
+      title: 'Stale Signoff Matrix',
+      columns: [
+        { id: 'law', label: 'Governing Law', prompt: 'Identify governing law.' },
+        { id: 'flag-col', label: 'Flagged Col', prompt: 'Identify governing law.' },
+      ],
+      docPaths: [docPath],
+    });
+    const tableId = created.result!.table.id;
+
+    const ws = await connectWsEvents(daemon);
+    try {
+      // Run 1: extract Delaware
+      const run1 = await rpcCall<{ runId: string }>(daemon, 'tables.run', { matterId: matter.id, tableId });
+      expect(run1.ok).toBe(true);
+      await ws.waitForEvent(
+        e => e.event === 'table.finished' && (e.payload as { runId?: string })?.runId === run1.result!.runId,
+      );
+
+      // Mark `law` Reviewed and `flag-col` Flagged
+      const reviewed = await rpcCall<{ cell: TabularReviewTable['rows'][0]['cells'][string]; judgmentId?: string }>(
+        daemon,
+        'tables.reviewCell',
+        {
+          matterId: matter.id,
+          tableId,
+          docPath,
+          columnId: 'law',
+          reviewStatus: 'reviewed',
+          reviewNote: 'Delaware confirmed',
+        },
+      );
+      expect(reviewed.ok).toBe(true);
+      const origJudgmentId = reviewed.result!.judgmentId!;
+      expect(origJudgmentId).toBeTruthy();
+
+      const flagged = await rpcCall<{ judgmentId?: string }>(daemon, 'tables.reviewCell', {
+        matterId: matter.id,
+        tableId,
+        docPath,
+        columnId: 'flag-col',
+        reviewStatus: 'flagged',
+        reviewNote: 'Needs partner signoff',
+      });
+      expect(flagged.ok).toBe(true);
+
+      // Run 2 WITHOUT changing the document -> reviewStatus, reviewNote, AND judgmentId MUST be preserved
+      const run2 = await rpcCall<{ runId: string }>(daemon, 'tables.run', { matterId: matter.id, tableId });
+      expect(run2.ok).toBe(true);
+      await ws.waitForEvent(
+        e => e.event === 'table.finished' && (e.payload as { runId?: string })?.runId === run2.result!.runId,
+      );
+      const afterUnchanged = (
+        await rpcCall<{ table: TabularReviewTable }>(daemon, 'tables.get', { matterId: matter.id, tableId })
+      ).result!.table.rows[0]!;
+      expect(afterUnchanged.cells['law']!.reviewStatus).toBe('reviewed');
+      expect(afterUnchanged.cells['law']!.reviewNote).toBe('Delaware confirmed');
+      expect(afterUnchanged.cells['law']!.judgmentId).toBe(origJudgmentId);
+      expect(afterUnchanged.cells['law']!.priorReview).toBeUndefined();
+      expect(afterUnchanged.cells['flag-col']!.reviewStatus).toBe('flagged');
+
+      // Now mutate the document to New York and Run All -> stale sign-off MUST be reset, priorReview preserved
+      daemon.engine.workspace.writeText(docPath, 'Governed by the laws of New York.');
+      const run3 = await rpcCall<{ runId: string }>(daemon, 'tables.run', { matterId: matter.id, tableId });
+      expect(run3.ok).toBe(true);
+      await ws.waitForEvent(
+        e => e.event === 'table.finished' && (e.payload as { runId?: string })?.runId === run3.result!.runId,
+      );
+
+      const afterChange = (
+        await rpcCall<{ table: TabularReviewTable }>(daemon, 'tables.get', { matterId: matter.id, tableId })
+      ).result!.table.rows[0]!;
+
+      expect(afterChange.rowReviewStatus).toBe('unreviewed');
+      const lawCell = afterChange.cells['law']!;
+      expect(lawCell.value).toBe('New York');
+      expect(lawCell.verificationStatus).toBe('green');
+      expect(lawCell.reviewStatus).toBe('unreviewed');
+      expect(lawCell.reviewNote).toBeUndefined();
+      expect(lawCell.reviewedAt).toBeUndefined();
+      expect(lawCell.reviewedBy).toBeUndefined();
+      expect(lawCell.judgmentId).toBeUndefined();
+      expect(lawCell.priorReview).toBeDefined();
+      expect(lawCell.priorReview!.reviewStatus).toBe('reviewed');
+      expect(lawCell.priorReview!.reviewNote).toBe('Delaware confirmed');
+      expect(lawCell.priorReview!.previousValue).toBe('Delaware');
+      expect(lawCell.priorReview!.judgmentId).toBe(origJudgmentId);
+
+      // Earlier flag must NOT be silently dropped
+      const flagCell = afterChange.cells['flag-col']!;
+      expect(flagCell.reviewStatus).toBe('unreviewed');
+      expect(flagCell.priorReview?.reviewStatus).toBe('flagged');
+      expect(flagCell.priorReview?.reviewNote).toBe('Needs partner signoff');
+
+      // CSV export must NEVER claim New York is Reviewed
+      const csvRes = await rpcCall<{ contentBase64: string }>(daemon, 'tables.export', {
+        matterId: matter.id,
+        tableId,
+        format: 'csv',
+      });
+      const csv = Buffer.from(csvRes.result!.contentBase64, 'base64').toString('utf8');
+      expect(csv).toContain('New York,GREEN,Unreviewed (earlier review out of date)');
+      expect(csv).toContain('Unreviewed (earlier flag out of date)');
+      expect(csv).not.toContain('New York,GREEN,Reviewed');
+    } finally {
+      ws.close();
+    }
+  });
+
+  test('REGRESSION (Defect 2): concurrent reviewCell/update survive active run, delete stays deleted, second run rejected, and orphaned running cells recover', async () => {
+    const root = mkTempDir('counsel-tabular-concurrency-');
+    const driver: ProviderDriver = {
+      id: 'fake:slow-law',
+      vendor: 'openai',
+      kind: 'direct',
+      capabilities: {
+        tools: true,
+        caching: false,
+        thinking: false,
+        vision: false,
+        webSearch: false,
+        contextTokens: 128_000,
+        auth: 'apikey',
+        locality: 'cloud',
+      },
+      async *runTurn(req: TurnRequest): AsyncIterable<RunEvent> {
+        await new Promise<void>((resolve, reject) => {
+          const t = setTimeout(resolve, 180);
+          req.signal.addEventListener(
+            'abort',
+            () => {
+              clearTimeout(t);
+              reject(req.signal.reason ?? new Error('aborted'));
+            },
+            { once: true },
+          );
+        });
+        if (req.signal.aborted) {
+          yield { type: 'error', message: 'aborted' };
+          return;
+        }
+        const text = JSON.stringify({
+          value: 'Delaware',
+          notFound: false,
+          confidence: 'high',
+          citations: [{ quote: 'laws of Delaware' }],
+        });
+        yield { type: 'text', text };
+        yield { type: 'done', output: text, usage: { inputTokens: 10, outputTokens: 10, costUsd: 0 } };
+      },
+    };
+
+    const daemon = await startDaemon({
+      workspaceRoot: root,
+      port: 0,
+      drivers: [driver],
+      defaultProviderId: driver.id,
+    });
+    daemons.push(daemon);
+
+    const matter = daemon.engine.createMatter({ title: 'Concurrency Regression', locality: 'standard' });
+    const docs = ['a', 'b', 'c', 'd'].map(n => `matters/${matter.id}/originals/${n}.txt`);
+    for (const p of docs) daemon.engine.workspace.writeText(p, 'Governed by the laws of Delaware.');
+
+    const created = await rpcCall<{ table: TabularReviewTable }>(daemon, 'tables.create', {
+      matterId: matter.id,
+      title: 'Concurrency Matrix',
+      columns: [{ id: 'law', label: 'Law', prompt: 'law?' }],
+      docPaths: docs,
+    });
+    const tableId = created.result!.table.id;
+
+    const ws = await connectWsEvents(daemon);
+    try {
+      // 2a + 2c: Start run 1 (concurrency=1); immediately reject run 2 with `conflict`
+      const run1 = await rpcCall<{ runId: string }>(daemon, 'tables.run', {
+        matterId: matter.id,
+        tableId,
+        concurrency: 1,
+      });
+      expect(run1.ok).toBe(true);
+
+      const secondRun = await rpcCall(daemon, 'tables.run', {
+        matterId: matter.id,
+        tableId,
+        mode: 'cells',
+        cells: [{ docPath: docs[1]!, columnId: 'law' }],
+      });
+      expect(secondRun.ok).toBe(false);
+      expect(secondRun.code).toBe('conflict');
+
+      // Wait until the first cell (`docs[0]`) finishes while remaining cells are still running
+      await ws.waitForEvent(
+        e =>
+          e.event === 'table.progress' &&
+          (e.payload as { runId?: string; docPath?: string })?.runId === run1.result!.runId &&
+          (e.payload as { docPath?: string })?.docPath === docs[0],
+      );
+
+      // Concurrently flag docs[0] AND add a new column while run 1 continues on docs[1..3]
+      const rv = await rpcCall(daemon, 'tables.reviewCell', {
+        matterId: matter.id,
+        tableId,
+        docPath: docs[0],
+        columnId: 'law',
+        reviewStatus: 'flagged',
+        reviewNote: 'wrong',
+      });
+      expect(rv.ok).toBe(true);
+
+      const up = await rpcCall<{ table: TabularReviewTable }>(daemon, 'tables.update', {
+        matterId: matter.id,
+        tableId,
+        columns: [
+          { id: 'law', label: 'Law', prompt: 'law?' },
+          { id: 'new-col', label: 'New', prompt: 'new?' },
+        ],
+      });
+      expect(up.ok).toBe(true);
+      expect(up.result!.table.columns).toHaveLength(2);
+
+      // Wait for run 1 to finish
+      await ws.waitForEvent(
+        e => e.event === 'table.finished' && (e.payload as { runId?: string })?.runId === run1.result!.runId,
+      );
+
+      const finalTbl = (
+        await rpcCall<{ table: TabularReviewTable }>(daemon, 'tables.get', { matterId: matter.id, tableId })
+      ).result!.table;
+      expect(finalTbl.columns.map(c => c.id)).toEqual(['law', 'new-col']);
+      expect(finalTbl.rows[0]!.cells['law']!.reviewStatus).toBe('flagged');
+      expect(finalTbl.rows[0]!.cells['law']!.reviewNote).toBe('wrong');
+      expect(finalTbl.rows[0]!.cells['law']!.judgmentId).toBeTruthy();
+
+      // 2d: Orphaned `running` cell recovery via `mode: 'failed'` and `mode: 'pending'`
+      const diskTable = readMatterTable(daemon.engine.workspace, matter.id, tableId)!;
+      diskTable.rows[1]!.cells['law']!.verificationStatus = 'running';
+      saveMatterTable(daemon.engine.workspace, diskTable);
+      expect(selectTabularRunTargets(diskTable, 'failed').some(t => t.docPath === docs[1] && t.columnId === 'law')).toBe(true);
+      expect(selectTabularRunTargets(diskTable, 'pending').some(t => t.docPath === docs[1] && t.columnId === 'law')).toBe(true);
+
+      // 2b: Delete during an active run must NOT be resurrected by aborted workers
+      const runForDelete = await rpcCall<{ runId: string }>(daemon, 'tables.run', {
+        matterId: matter.id,
+        tableId,
+        concurrency: 1,
+      });
+      expect(runForDelete.ok).toBe(true);
+      await new Promise(r => setTimeout(r, 80));
+
+      const delRes = await rpcCall<{ deleted: boolean }>(daemon, 'tables.delete', { matterId: matter.id, tableId });
+      expect(delRes.ok).toBe(true);
+      expect(delRes.result!.deleted).toBe(true);
+
+      const tableFile = `matters/${matter.id}/tables/${tableId}.json`;
+      expect(daemon.engine.workspace.exists(tableFile)).toBe(false);
+      await new Promise(r => setTimeout(r, 500));
+      expect(daemon.engine.workspace.exists(tableFile)).toBe(false);
+      const listAfter = await rpcCall<{ tables: TabularTableSummary[] }>(daemon, 'tables.list', {
+        matterId: matter.id,
+      });
+      expect(listAfter.result!.tables).toHaveLength(0);
+    } finally {
+      ws.close();
+    }
+  });
+
+  test('REGRESSION (Defect 3): truncated >180k document records partial textStatus + extractionNotes, downgrades notFound to needs_review, and exports coverage', async () => {
+    const root = mkTempDir('counsel-tabular-truncated-');
+    const driver: ProviderDriver = {
+      id: 'fake:trunc-reader',
+      vendor: 'openai',
+      kind: 'direct',
+      capabilities: {
+        tools: true,
+        caching: false,
+        thinking: false,
+        vision: false,
+        webSearch: false,
+        contextTokens: 128_000,
+        auth: 'apikey',
+        locality: 'cloud',
+      },
+      async *runTurn(req: TurnRequest): AsyncIterable<RunEvent> {
+        const u = req.messages.find(m => m.role === 'user')?.content ?? '';
+        const payload = u.includes('capped at $7,000,000')
+          ? { value: '$7M', notFound: false, confidence: 'high', citations: [{ quote: 'capped at $7,000,000' }] }
+          : { value: null, notFound: true, confidence: 'high', citations: [] };
+        const text = JSON.stringify(payload);
+        yield { type: 'text', text };
+        yield { type: 'done', output: text, usage: { inputTokens: 10, outputTokens: 10, costUsd: 0 } };
+      },
+    };
+
+    const daemon = await startDaemon({
+      workspaceRoot: root,
+      port: 0,
+      drivers: [driver],
+      defaultProviderId: driver.id,
+    });
+    daemons.push(daemon);
+
+    const matter = daemon.engine.createMatter({ title: 'Truncated Doc Regression', locality: 'standard' });
+    const docPath = `matters/${matter.id}/originals/long.txt`;
+    daemon.engine.workspace.writeText(
+      docPath,
+      `${'Recital text goes here.\n\n'.repeat(8000)}Liability is capped at $7,000,000 in aggregate.`,
+    );
+
+    const created = await rpcCall<{ table: TabularReviewTable }>(daemon, 'tables.create', {
+      matterId: matter.id,
+      title: 'Long Contract Matrix',
+      columns: [{ id: 'cap', label: 'Cap', prompt: 'cap?' }],
+      docPaths: [docPath],
+    });
+    const tableId = created.result!.table.id;
+
+    const ws = await connectWsEvents(daemon);
+    try {
+      const runRes = await rpcCall<{ runId: string }>(daemon, 'tables.run', { matterId: matter.id, tableId });
+      expect(runRes.ok).toBe(true);
+      await ws.waitForEvent(
+        e => e.event === 'table.finished' && (e.payload as { runId?: string })?.runId === runRes.result!.runId,
+      );
+
+      const tbl = (
+        await rpcCall<{ table: TabularReviewTable }>(daemon, 'tables.get', { matterId: matter.id, tableId })
+      ).result!.table;
+      const row = tbl.rows[0]!;
+      expect(row.textStatus).toBe('partial');
+      expect(row.extractionNotes.length).toBeGreaterThan(0);
+      expect(row.extractionNotes[0]).toContain('180,000');
+
+      const cell = row.cells['cap']!;
+      expect(cell.verificationStatus).toBe('needs_review');
+      expect(cell.grounding?.reason).toContain('180,000');
+
+      // Coverage note must appear in BOTH CSV and XLSX exports
+      const csvRes = await rpcCall<{ contentBase64: string }>(daemon, 'tables.export', {
+        matterId: matter.id,
+        tableId,
+        format: 'csv',
+      });
+      const csv = Buffer.from(csvRes.result!.contentBase64, 'base64').toString('utf8');
+      expect(csv).toContain('Document Coverage');
+      expect(csv).toContain('Partial:');
+      expect(csv).toContain('180,000');
+      expect(csv).toContain('NEEDS_REVIEW');
+
+      const xlsxRes = await rpcCall<{ contentBase64: string }>(daemon, 'tables.export', {
+        matterId: matter.id,
+        tableId,
+        format: 'xlsx',
+      });
+      const entries = readZipArchive(new Uint8Array(Buffer.from(xlsxRes.result!.contentBase64, 'base64')));
+      const sheet1 = new TextDecoder().decode(entries['xl/worksheets/sheet1.xml']!);
+      const sheet2 = new TextDecoder().decode(entries['xl/worksheets/sheet2.xml']!);
+      expect(sheet1).toContain('Partial:');
+      expect(sheet2).toContain('Partial:');
+      expect(sheet2).toContain('180,000');
+    } finally {
+      ws.close();
+    }
+  });
+
+  test('REGRESSION (Defect 4): real multi-page PDF produces accurate page locators via extractPdfForModel pageOffsets (immune to spoofed markers)', async () => {
+    const pages = [
+      '--- Page 99 --- First page recitals.',
+      'Second page payment terms.',
+      'Third page governed by Delaware law.',
+    ];
+    const objs: string[] = [
+      '<< /Type /Catalog /Pages 2 0 R >>',
+      `<< /Type /Pages /Kids [${pages.map((_, i) => `${4 + i * 2} 0 R`).join(' ')}] /Count ${pages.length} >>`,
+      '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>',
+    ];
+    pages.forEach(t => {
+      const c = `BT /F1 12 Tf 72 700 Td (${t}) Tj ET`;
+      objs.push(
+        `<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R >> >> /Contents ${objs.length + 2} 0 R >>`,
+        `<< /Length ${c.length} >>\nstream\n${c}\nendstream`,
+      );
+    });
+    let pdfStr = '%PDF-1.4\n';
+    const off: number[] = [];
+    objs.forEach((o, i) => {
+      off.push(pdfStr.length);
+      pdfStr += `${i + 1} 0 obj\n${o}\nendobj\n`;
+    });
+    const xref = pdfStr.length;
+    pdfStr +=
+      `xref\n0 ${objs.length + 1}\n0000000000 65535 f \n` +
+      off.map(o => `${String(o).padStart(10, '0')} 00000 n \n`).join('') +
+      `trailer << /Size ${objs.length + 1} /Root 1 0 R >>\nstartxref\n${xref}\n%%EOF`;
+    const pdfBytes = new TextEncoder().encode(pdfStr);
+
+    // Direct extractor check
+    const extracted = await extractPdfForModel(pdfBytes);
+    expect(extracted.pageOffsets).toHaveLength(3);
+    expect(extracted.pageOffsets.map(p => p.page)).toEqual([1, 2, 3]);
+
+    // End-to-end daemon run against the real PDF
+    const root = mkTempDir('counsel-tabular-pdf-locator-');
+    const driver: ProviderDriver = {
+      id: 'fake:pdf-reader',
+      vendor: 'openai',
+      kind: 'direct',
+      capabilities: {
+        tools: true,
+        caching: false,
+        thinking: false,
+        vision: false,
+        webSearch: false,
+        contextTokens: 128_000,
+        auth: 'apikey',
+        locality: 'cloud',
+      },
+      async *runTurn(req: TurnRequest): AsyncIterable<RunEvent> {
+        const u = req.messages.find(m => m.role === 'user')?.content ?? '';
+        const isRecitals = u.includes('Column: Recitals');
+        const payload = isRecitals
+          ? {
+              value: 'First page recitals',
+              notFound: false,
+              confidence: 'high',
+              citations: [{ quote: 'First page recitals.' }],
+            }
+          : {
+              value: 'Delaware',
+              notFound: false,
+              confidence: 'high',
+              citations: [{ quote: 'governed by Delaware law.' }],
+            };
+        const text = JSON.stringify(payload);
+        yield { type: 'text', text };
+        yield { type: 'done', output: text, usage: { inputTokens: 10, outputTokens: 10, costUsd: 0 } };
+      },
+    };
+
+    const daemon = await startDaemon({
+      workspaceRoot: root,
+      port: 0,
+      drivers: [driver],
+      defaultProviderId: driver.id,
+    });
+    daemons.push(daemon);
+
+    const matter = daemon.engine.createMatter({ title: 'PDF Locator Regression', locality: 'standard' });
+    const pdfPath = `matters/${matter.id}/originals/contract.pdf`;
+    daemon.engine.workspace.writeBytesExclusive(pdfPath, pdfBytes);
+
+    const created = await rpcCall<{ table: TabularReviewTable }>(daemon, 'tables.create', {
+      matterId: matter.id,
+      title: 'PDF Locator Matrix',
+      columns: [
+        { id: 'recitals', label: 'Recitals', prompt: 'recitals?' },
+        { id: 'law', label: 'Governing Law', prompt: 'law?' },
+      ],
+      docPaths: [pdfPath],
+    });
+    const tableId = created.result!.table.id;
+
+    const ws = await connectWsEvents(daemon);
+    try {
+      const runRes = await rpcCall<{ runId: string }>(daemon, 'tables.run', { matterId: matter.id, tableId });
+      expect(runRes.ok).toBe(true);
+      await ws.waitForEvent(
+        e => e.event === 'table.finished' && (e.payload as { runId?: string })?.runId === runRes.result!.runId,
+      );
+
+      const row = (
+        await rpcCall<{ table: TabularReviewTable }>(daemon, 'tables.get', { matterId: matter.id, tableId })
+      ).result!.table.rows[0]!;
+
+      // Page 3 quote gets page=3 and "Page 3" in location
+      expect(row.cells['law']!.verificationStatus).toBe('green');
+      expect(row.cells['law']!.citations[0]!.page).toBe(3);
+      expect(row.cells['law']!.citations[0]!.location).toContain('Page 3');
+
+      // Page 1 quote with fake "--- Page 99 ---" text still gets authoritative page=1
+      expect(row.cells['recitals']!.verificationStatus).toBe('green');
+      expect(row.cells['recitals']!.citations[0]!.page).toBe(1);
+      expect(row.cells['recitals']!.citations[0]!.location).toContain('Page 1');
+    } finally {
+      ws.close();
+    }
+  });
+
+  test('REGRESSION (Defect 5 & Item 6): reviewRow rejects pending/error cells and records per-cell Kernel judgments; cancel restores earlier GREEN values', async () => {
+    const root = mkTempDir('counsel-tabular-rowreview-cancel-');
+    const driver: ProviderDriver = {
+      id: 'fake:slow-law-2',
+      vendor: 'openai',
+      kind: 'direct',
+      capabilities: {
+        tools: true,
+        caching: false,
+        thinking: false,
+        vision: false,
+        webSearch: false,
+        contextTokens: 128_000,
+        auth: 'apikey',
+        locality: 'cloud',
+      },
+      async *runTurn(req: TurnRequest): AsyncIterable<RunEvent> {
+        await new Promise<void>((resolve, reject) => {
+          const t = setTimeout(resolve, 140);
+          req.signal.addEventListener(
+            'abort',
+            () => {
+              clearTimeout(t);
+              reject(req.signal.reason ?? new Error('aborted'));
+            },
+            { once: true },
+          );
+        });
+        if (req.signal.aborted) {
+          yield { type: 'error', message: 'aborted' };
+          return;
+        }
+        const text = JSON.stringify({
+          value: 'Delaware',
+          notFound: false,
+          confidence: 'high',
+          citations: [{ quote: 'laws of Delaware' }],
+        });
+        yield { type: 'text', text };
+        yield { type: 'done', output: text, usage: { inputTokens: 10, outputTokens: 10, costUsd: 0 } };
+      },
+    };
+
+    const daemon = await startDaemon({
+      workspaceRoot: root,
+      port: 0,
+      drivers: [driver],
+      defaultProviderId: driver.id,
+    });
+    daemons.push(daemon);
+
+    const matter = daemon.engine.createMatter({ title: 'Row Review & Cancel Regression', locality: 'standard' });
+    const docs = ['a', 'b', 'c'].map(n => `matters/${matter.id}/originals/${n}.txt`);
+    for (const p of docs) daemon.engine.workspace.writeText(p, 'Governed by the laws of Delaware.');
+
+    const created = await rpcCall<{ table: TabularReviewTable }>(daemon, 'tables.create', {
+      matterId: matter.id,
+      title: 'Row Review Matrix',
+      columns: [
+        { id: 'law', label: 'Law', prompt: 'law?' },
+        { id: 'venue', label: 'Venue', prompt: 'venue?' },
+      ],
+      docPaths: docs,
+    });
+    const tableId = created.result!.table.id;
+
+    // Defect 5a: reviewRow and reviewCell MUST reject marking never-run (pending) cells as reviewed
+    const neverRunRow = await rpcCall(daemon, 'tables.reviewRow', {
+      matterId: matter.id,
+      tableId,
+      docPath: docs[0],
+      reviewStatus: 'reviewed',
+    });
+    expect(neverRunRow.ok).toBe(false);
+    expect(neverRunRow.code).toBe('invalid_state');
+
+    const neverRunCell = await rpcCall(daemon, 'tables.reviewCell', {
+      matterId: matter.id,
+      tableId,
+      docPath: docs[0],
+      columnId: 'law',
+      reviewStatus: 'reviewed',
+    });
+    expect(neverRunCell.ok).toBe(false);
+    expect(neverRunCell.code).toBe('invalid_state');
+
+    const judgmentsBefore = await rpcCall<{ judgments: unknown[] }>(daemon, 'kernel.judgments', {
+      matterId: matter.id,
+      taskClass: 'tabular.review',
+    });
+    expect(judgmentsBefore.result!.judgments).toHaveLength(0);
+
+    const ws = await connectWsEvents(daemon);
+    try {
+      // Run all cells to GREEN
+      const run1 = await rpcCall<{ runId: string }>(daemon, 'tables.run', {
+        matterId: matter.id,
+        tableId,
+        concurrency: 3,
+      });
+      expect(run1.ok).toBe(true);
+      await ws.waitForEvent(
+        e => e.event === 'table.finished' && (e.payload as { runId?: string })?.runId === run1.result!.runId,
+      );
+
+      // Defect 5b: reviewRow on extracted row MUST record a Kernel judgment per cell!
+      const reviewedRow = await rpcCall<{
+        row: TabularReviewTable['rows'][0];
+        judgmentIds: string[];
+        skippedColumnIds: string[];
+      }>(daemon, 'tables.reviewRow', {
+        matterId: matter.id,
+        tableId,
+        docPath: docs[0],
+        reviewStatus: 'reviewed',
+      });
+      expect(reviewedRow.ok).toBe(true);
+      expect(reviewedRow.result!.row.rowReviewStatus).toBe('reviewed');
+      expect(reviewedRow.result!.judgmentIds).toHaveLength(2);
+      expect(reviewedRow.result!.skippedColumnIds).toHaveLength(0);
+      expect(reviewedRow.result!.row.cells['law']!.judgmentId).toBe(reviewedRow.result!.judgmentIds[0]);
+      expect(reviewedRow.result!.row.cells['venue']!.judgmentId).toBe(reviewedRow.result!.judgmentIds[1]);
+
+      const judgmentsAfter = await rpcCall<{ judgments: Array<{ outcome: string }> }>(
+        daemon,
+        'kernel.judgments',
+        { matterId: matter.id, taskClass: 'tabular.review' },
+      );
+      expect(judgmentsAfter.result!.judgments).toHaveLength(2);
+      expect(judgmentsAfter.result!.judgments.every(j => j.outcome === 'accepted_as_is')).toBe(true);
+
+      // Item 6: Cancel mid-run MUST restore both in-flight and not-yet-started cells to earlier GREEN values
+      const run2 = await rpcCall<{ runId: string }>(daemon, 'tables.run', {
+        matterId: matter.id,
+        tableId,
+        concurrency: 1,
+      });
+      expect(run2.ok).toBe(true);
+      await new Promise(r => setTimeout(r, 40));
+      const cancelled = await rpcCall<{ cancelled: boolean }>(daemon, 'tables.cancel', {
+        runId: run2.result!.runId,
+      });
+      expect(cancelled.ok).toBe(true);
+      expect(cancelled.result!.cancelled).toBe(true);
+
+      const finishedCancel = await ws.waitForEvent(
+        e => e.event === 'table.finished' && (e.payload as { runId?: string })?.runId === run2.result!.runId,
+      );
+      expect((finishedCancel.payload as { status: string }).status).toBe('cancelled');
+
+      const afterCancel = (
+        await rpcCall<{ table: TabularReviewTable }>(daemon, 'tables.get', { matterId: matter.id, tableId })
+      ).result!.table;
+      for (const row of afterCancel.rows) {
+        for (const col of afterCancel.columns) {
+          expect(row.cells[col.id]!.verificationStatus).toBe('green');
+          expect(row.cells[col.id]!.value).toBe('Delaware');
+        }
+      }
     } finally {
       ws.close();
     }

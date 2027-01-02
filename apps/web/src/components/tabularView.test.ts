@@ -118,5 +118,15 @@ describe('TabularReviewPanel pure view helpers & Studio passage highlight', () =
       'Liability shall not exceed\n   five thousand dollars ($5,000).',
     );
     expect(findQuoteRangeInPreview(preview, 'nonexistent clause')).toBeNull();
+
+    // Quotes verified against accept-all DOCX text still locate across {--del--}{++ins++} and {>>comment<<} markup
+    const trackedPreview = 'The term is {--one--}{++two++} years {>>confirm<<}from signing.';
+    const fullTracked = findQuoteRangeInPreview(trackedPreview, 'The term is two years from signing.');
+    expect(fullTracked).not.toBeNull();
+    expect(trackedPreview.slice(fullTracked!.start, fullTracked!.end)).toBe(trackedPreview);
+
+    const partialTracked = findQuoteRangeInPreview(trackedPreview, 'two years');
+    expect(partialTracked).not.toBeNull();
+    expect(trackedPreview.slice(partialTracked!.start, partialTracked!.end)).toBe('two++} years');
   });
 });

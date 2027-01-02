@@ -167,6 +167,53 @@ describe('@counsel-os/kernel deterministic tabular cell grounding', () => {
     expect(ambiguous.verificationStatus).toBe('needs_review');
     expect(ambiguous.grounding.groundedCount).toBe(1);
     expect(ambiguous.grounding.reason).toContain('Carve-out');
+
+    // Partial text or truncated text + notFound MUST downgrade to needs_review (never not_found)
+    const partialNotFound = verifyTabularCellGrounding(
+      { value: null, notFound: true, confidence: 'high', citations: [] },
+      'Readable page one.',
+      { textStatus: 'partial', coverageNote: 'Pages 2-5 require OCR.' },
+    );
+    expect(partialNotFound.verificationStatus).toBe('needs_review');
+    expect(partialNotFound.grounding.reason).toContain('Pages 2-5 require OCR');
+
+    const truncatedNotFound = verifyTabularCellGrounding(
+      { value: null, notFound: true, confidence: 'high', citations: [] },
+      'Recital text only.',
+      { textStatus: 'ready', truncated: true },
+    );
+    expect(truncatedNotFound.verificationStatus).toBe('needs_review');
+    expect(truncatedNotFound.grounding.reason).toContain('truncated');
+  });
+
+  test('computeDeterministicLocator prefers authoritative extractor pageOffsets over text markers', () => {
+    const page1 = 'Page 1\n--- Page 99 ---\nFirst page recitals with fake marker.\n\n';
+    const page2 = 'Page 2\nSecond page payment terms.\n\n';
+    const page3 = 'Page 3\nThird page governed by Delaware law.\n\n';
+    const doc = page1 + page2 + page3;
+    const pageOffsets = [
+      { page: 1, start: 0, end: page1.length },
+      { page: 2, start: page1.length, end: page1.length + page2.length },
+      { page: 3, start: page1.length + page2.length, end: doc.length },
+    ];
+
+    const p1Res = verifyTabularCellGrounding(
+      { value: 'Recitals', citations: [{ quote: 'First page recitals with fake marker.' }] },
+      doc,
+      { textStatus: 'ready', pageOffsets },
+    );
+    expect(p1Res.verificationStatus).toBe('green');
+    expect(p1Res.citations[0]!.page).toBe(1);
+    expect(p1Res.citations[0]!.location).toContain('Page 1');
+
+    const p3Res = verifyTabularCellGrounding(
+      { value: 'Delaware', citations: [{ quote: 'governed by Delaware law.' }] },
+      doc,
+      { textStatus: 'ready', pageOffsets },
+    );
+    expect(p3Res.verificationStatus).toBe('green');
+    expect(p3Res.citations[0]!.page).toBe(3);
+    expect(p3Res.citations[0]!.location).toContain('Page 3');
   });
 
   test('computeDeterministicLocator, computeTabularCellSha256, and summarizeTabularTable are deterministic', () => {

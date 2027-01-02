@@ -3,6 +3,7 @@ import type {
   TabularCellVerificationStatus,
   TabularReviewStatus,
   TabularReviewTable,
+  TabularRow,
 } from '@counsel-os/contracts';
 import { createZipArchive } from './zip';
 
@@ -36,6 +37,32 @@ export function formatReviewStatusLabel(status: TabularReviewStatus): string {
     default:
       return 'Unreviewed';
   }
+}
+
+export function formatCellReviewStatusLabel(cell: TabularCell | undefined): string {
+  const base = formatReviewStatusLabel(cell?.reviewStatus ?? 'unreviewed');
+  if ((cell?.reviewStatus ?? 'unreviewed') === 'unreviewed' && cell?.priorReview) {
+    const priorLabel = cell.priorReview.reviewStatus === 'flagged' ? 'flag' : 'review';
+    return `Unreviewed (earlier ${priorLabel} out of date)`;
+  }
+  return base;
+}
+
+export function formatRowCoverageText(row: Pick<TabularRow, 'textStatus' | 'extractionNotes'>): string {
+  const notes = row.extractionNotes ?? [];
+  const specificNotes = notes.filter(n => !n.startsWith('Text extraction only.'));
+  if (row.textStatus === 'partial') {
+    const detail = (specificNotes.length > 0 ? specificNotes : notes).join(' | ');
+    return detail ? `Partial: ${detail}` : 'Partial text coverage';
+  }
+  if (row.textStatus === 'unavailable') {
+    const detail = notes.join(' | ');
+    return detail ? `Unavailable: ${detail}` : 'Unavailable (no extractable text)';
+  }
+  if (row.textStatus === 'ready') {
+    return specificNotes.length > 0 ? `Ready (${specificNotes.join(' | ')})` : 'Ready';
+  }
+  return notes.length > 0 ? notes.join(' | ') : '';
 }
 
 export function formatCellCitationsText(cell: TabularCell | undefined): string {
@@ -73,9 +100,9 @@ function escapeCsvField(raw: string): string {
   return safe;
 }
 
-/** Builds RFC 4180 UTF-8 CSV rows (wide Summary Grid with value, verification, review, and citation quote). */
+/** Builds RFC 4180 UTF-8 CSV rows (wide Summary Grid with value, verification, review, coverage, and citation quote). */
 export function exportTabularReviewToCsv(table: TabularReviewTable): string {
-  const headers: string[] = ['Document', 'Source File', 'Row Review Status'];
+  const headers: string[] = ['Document', 'Source File', 'Row Review Status', 'Document Coverage'];
   for (const col of table.columns) {
     headers.push(
       col.label,
@@ -92,6 +119,7 @@ export function exportTabularReviewToCsv(table: TabularReviewTable): string {
       row.docLabel,
       row.docPath,
       formatReviewStatusLabel(row.rowReviewStatus),
+      formatRowCoverageText(row),
     ];
     for (const col of table.columns) {
       const cell = row.cells[col.id];
@@ -105,7 +133,7 @@ export function exportTabularReviewToCsv(table: TabularReviewTable): string {
       fields.push(
         val,
         formatVerificationStatusLabel(cell?.verificationStatus ?? 'pending'),
-        formatReviewStatusLabel(cell?.reviewStatus ?? 'unreviewed'),
+        formatCellReviewStatusLabel(cell),
         formatCellCitationsText(cell),
       );
     }
@@ -319,8 +347,9 @@ export function exportTabularReviewToXlsx(table: TabularReviewTable): Uint8Array
     { value: 'Document', style: 1 },
     { value: 'Source File', style: 1 },
     { value: 'Row Review Status', style: 1 },
+    { value: 'Document Coverage', style: 1 },
   ];
-  const summaryWidths: number[] = [28, 34, 18];
+  const summaryWidths: number[] = [28, 34, 18, 34];
   for (const col of table.columns) {
     summaryHeaders.push(
       { value: col.label, style: 1 },
@@ -328,20 +357,25 @@ export function exportTabularReviewToXlsx(table: TabularReviewTable): Uint8Array
       { value: `${col.label} — Review`, style: 1 },
       { value: `${col.label} — Citation Quote`, style: 1 },
     );
-    summaryWidths.push(30, 16, 14, 44);
+    summaryWidths.push(30, 16, 18, 44);
   }
 
   const summaryRows: StyledCell[][] = [summaryHeaders];
   for (const row of table.rows) {
+    const coverageStyle =
+      row.textStatus === 'partial' ? 3 : row.textStatus === 'unavailable' ? 4 : 0;
     const cells: StyledCell[] = [
       { value: row.docLabel, style: 6 },
       { value: row.docPath },
       { value: formatReviewStatusLabel(row.rowReviewStatus), style: styleForReview(row.rowReviewStatus) },
+      { value: formatRowCoverageText(row), ...(coverageStyle ? { style: coverageStyle } : {}) },
     ];
     for (const col of table.columns) {
       const cell = row.cells[col.id];
       const vStatus = cell?.verificationStatus ?? 'pending';
       const rStatus = cell?.reviewStatus ?? 'unreviewed';
+      const reviewStyle =
+        rStatus === 'unreviewed' && cell?.priorReview ? 3 : styleForReview(rStatus);
       const val =
         cell?.value ??
         (vStatus === 'not_found'
@@ -352,7 +386,7 @@ export function exportTabularReviewToXlsx(table: TabularReviewTable): Uint8Array
       cells.push(
         { value: val },
         { value: formatVerificationStatusLabel(vStatus), style: styleForVerification(vStatus) },
-        { value: formatReviewStatusLabel(rStatus), style: styleForReview(rStatus) },
+        { value: formatCellReviewStatusLabel(cell), style: reviewStyle },
         { value: formatCellCitationsText(cell) },
       );
     }
@@ -363,6 +397,7 @@ export function exportTabularReviewToXlsx(table: TabularReviewTable): Uint8Array
   const auditHeaders: StyledCell[] = [
     'Document',
     'Source File',
+    'Document Coverage',
     'Column',
     'Extracted Value',
     'Verification Status',
@@ -375,14 +410,19 @@ export function exportTabularReviewToXlsx(table: TabularReviewTable): Uint8Array
     'Model / Provider',
     'Updated At',
   ].map(value => ({ value, style: 1 }));
-  const auditWidths = [26, 32, 22, 34, 18, 14, 28, 12, 48, 22, 36, 22, 22];
+  const auditWidths = [26, 32, 32, 22, 34, 18, 22, 32, 12, 48, 22, 38, 22, 22];
 
   const auditRows: StyledCell[][] = [auditHeaders];
   for (const row of table.rows) {
+    const coverageText = formatRowCoverageText(row);
+    const coverageStyle =
+      row.textStatus === 'partial' ? 3 : row.textStatus === 'unavailable' ? 4 : 0;
     for (const col of table.columns) {
       const cell = row.cells[col.id];
       const vStatus = cell?.verificationStatus ?? 'pending';
       const rStatus = cell?.reviewStatus ?? 'unreviewed';
+      const reviewStyle =
+        rStatus === 'unreviewed' && cell?.priorReview ? 3 : styleForReview(rStatus);
       const primaryQuote = cell?.citations[0]?.quote ?? '';
       const allQuotes =
         cell && cell.citations.length > 1
@@ -395,15 +435,21 @@ export function exportTabularReviewToXlsx(table: TabularReviewTable): Uint8Array
       const groundingDetails = cell?.grounding
         ? `${cell.grounding.groundedCount}/${cell.grounding.checkedCount} grounded${cell.grounding.reason ? ` — ${cell.grounding.reason}` : ''}`
         : cell?.error ?? '';
+      const reviewNote =
+        cell?.reviewNote ??
+        (cell?.priorReview
+          ? `[Outdated ${cell.priorReview.reviewStatus}] ${cell.priorReview.reason}${cell.priorReview.reviewNote ? ` Prior note: ${cell.priorReview.reviewNote}` : ''}`
+          : '');
 
       auditRows.push([
         { value: row.docLabel, style: 6 },
         { value: row.docPath },
+        { value: coverageText, ...(coverageStyle ? { style: coverageStyle } : {}) },
         { value: col.label },
         { value: cell?.value ?? (vStatus === 'not_found' ? 'Not found' : '') },
         { value: formatVerificationStatusLabel(vStatus), style: styleForVerification(vStatus) },
-        { value: formatReviewStatusLabel(rStatus), style: styleForReview(rStatus) },
-        { value: cell?.reviewNote ?? '' },
+        { value: formatCellReviewStatusLabel(cell), style: reviewStyle },
+        { value: reviewNote },
         { value: cell?.confidence ?? '' },
         { value: allQuotes },
         { value: locators },
