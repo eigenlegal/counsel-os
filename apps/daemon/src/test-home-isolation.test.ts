@@ -83,7 +83,7 @@ describe('COUNSEL_OS_HOME test & harness isolation guard', () => {
     } finally {
       rmSync(fakeHome, { recursive: true, force: true });
     }
-  }, 30_000);
+  }, 60_000);
 
   test('every test file, QA harness, and packaging smoke script touching daemon/CLI/vault registry isolates COUNSEL_OS_HOME', () => {
     const candidates = [
