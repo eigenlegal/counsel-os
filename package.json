@@ -1,6 +1,6 @@
 {
   "name": "counsel-os",
-  "version": "2.0.0-alpha.0",
+  "version": "2.0.0",
   "private": true,
   "description": "Provider-agnostic local legal workbench — document redlining, matter memory, and verifiable primary-law connectors for lawyers.",
   "license": "MIT",

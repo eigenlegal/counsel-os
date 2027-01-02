@@ -368,7 +368,7 @@ export class ExternalMcpManager {
       throw err;
     }
 
-    const client = new Client({ name: 'counsel-os-client', version: '2.0.0-alpha.0' }, { capabilities: {} });
+    const client = new Client({ name: 'counsel-os-client', version: '2.0.0' }, { capabilities: {} });
     let closeTransport: () => Promise<void> = async () => {
       await client.close().catch(() => {});
     };
