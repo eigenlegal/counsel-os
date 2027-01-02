@@ -83,6 +83,23 @@
         "vite": "^6.3.5",
       },
     },
+    "apps/word-addin": {
+      "name": "@counsel-os/word-addin",
+      "version": "2.0.0",
+      "dependencies": {
+        "@counsel-os/contracts": "workspace:*",
+        "lucide-react": "^0.511.0",
+        "react": "^19.1.0",
+        "react-dom": "^19.1.0",
+      },
+      "devDependencies": {
+        "@counsel-os/documents": "workspace:*",
+        "@types/react": "^19.1.2",
+        "@types/react-dom": "^19.1.2",
+        "@vitejs/plugin-react": "^4.4.1",
+        "vite": "^6.3.5",
+      },
+    },
     "packages/connectors": {
       "name": "@counsel-os/connectors",
       "version": "2.0.0",
@@ -317,6 +334,8 @@
     "@counsel-os/storage": ["@counsel-os/storage@workspace:packages/storage"],
 
     "@counsel-os/web": ["@counsel-os/web@workspace:apps/web"],
+
+    "@counsel-os/word-addin": ["@counsel-os/word-addin@workspace:apps/word-addin"],
 
     "@electron/asar": ["@electron/asar@3.4.1", "", { "dependencies": { "commander": "^5.0.0", "glob": "^7.1.6", "minimatch": "^3.0.4" }, "bin": { "asar": "bin/asar.js" } }, "sha512-i4/rNPRS84t0vSRa2HorerGRXWyF4vThfHesw0dmcWHp+cspK743UanA0suA5Q5y8kzY2y6YKrvbIUn69BCAiA=="],
 

@@ -106,6 +106,15 @@ export const RPC_METHODS = [
   'tables.reviewCell',
   'tables.reviewRow',
   'tables.export',
+  'word.sessionCreate',
+  'word.sessionList',
+  'word.sessionRevoke',
+  'word.checkDocument',
+  'word.review',
+  'word.explain',
+  'word.draftFallback',
+  'word.anonymizePlan',
+  'word.fillTemplatePlan',
 ] as const;
 
 export const RpcMethod = z.enum(RPC_METHODS);

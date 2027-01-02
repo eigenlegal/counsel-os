@@ -28,8 +28,11 @@ import {
   VaultActorIdentity,
   VaultId,
   VaultKind,
+  WordFallbackStance,
+  WordScope,
   type RpcResponse,
   type VaultManifest,
+  type WordSessionInfo,
 } from '@counsel-os/contracts';
 import {
   buildOAuthAuthorizeUrl,
@@ -109,6 +112,12 @@ import {
   runEvalSuite,
   runPlaybookExtraction,
   runTabularReviewExtraction,
+  runWordAnonymizePlan,
+  runWordCheckDocument,
+  runWordDraftFallback,
+  runWordExplain,
+  runWordFillTemplatePlan,
+  runWordReview,
   sentDocApprovalSourceContext,
   sessionReferencesMatter,
 } from '@counsel-os/engine';
@@ -223,9 +232,19 @@ import {
   verifyMatterProvenance,
   withTabularTableLock,
 } from '@counsel-os/storage';
+import {
+  normalizeStrictLoopbackOrigin,
+  WORD_SESSION_ALLOWED_RPC_METHODS,
+  WordSessionStore,
+} from './word-sessions';
 
 export const DAEMON_VERSION = '2.0.0';
 export { exportVaultZip, StateDb, WorkspaceStore };
+export {
+  normalizeStrictLoopbackOrigin,
+  WORD_SESSION_ALLOWED_RPC_METHODS,
+  WordSessionStore,
+};
 const MAX_UPLOAD_BYTES = 25_000_000;
 
 export interface DaemonOptions {
@@ -240,6 +259,8 @@ export interface DaemonOptions {
   partnerConnectors?: readonly PartnerConnectorPlugin[];
   semanticExtractor?: SemanticExtractor;
   webDistDir?: string;
+  wordAddinDistDir?: string;
+  tls?: { cert: string; key: string };
   writeStateFile?: boolean;
   registerInRegistry?: boolean;
   allowNullOrigin?: boolean;
@@ -617,6 +638,7 @@ function mimeForExt(ext: string): string {
     case '.css': return 'text/css; charset=utf-8';
     case '.svg': return 'image/svg+xml';
     case '.png': return 'image/png';
+    case '.xml': return 'application/xml; charset=utf-8';
     case '.json': return 'application/json; charset=utf-8';
     case '.docx': return 'application/vnd.openxmlformats-officedocument.wordprocessingml.document';
     case '.pdf': return 'application/pdf';
@@ -736,6 +758,8 @@ export async function dispatchRpc(
     env: NodeJS.ProcessEnv;
     vaultState: LoadedVaultManifest;
     registerInRegistry?: boolean;
+    wordSessions?: WordSessionStore;
+    wordSession?: WordSessionInfo;
   },
 ): Promise<RpcResponse> {
   const {
@@ -751,6 +775,8 @@ export async function dispatchRpc(
     env,
     vaultState,
     registerInRegistry,
+    wordSessions,
+    wordSession,
   } = ctx;
   const ephemeralKernel = ctx.kernel ? null : KernelStore.forWorkspace(engine.workspace.root);
   const kernel = ctx.kernel ?? ephemeralKernel!;
@@ -4547,6 +4573,161 @@ export async function dispatchRpc(
         });
       }
 
+      case 'word.sessionCreate': {
+        if (wordSession) {
+          return fail('forbidden_scope', 'Word Add-in sessions cannot mint new sessions.');
+        }
+        if (!wordSessions) {
+          return fail('unavailable', 'Word session store is not enabled on this daemon instance.');
+        }
+        const input = z
+          .object({
+            label: z.string().trim().min(1).max(120).optional(),
+            allowedOrigin: z.string().trim().min(1).optional(),
+            ttlMinutes: z.number().int().min(5).max(24 * 60).optional(),
+          })
+          .parse(req.params ?? {});
+        const origin = input.allowedOrigin ?? getBaseUrl();
+        return ok(
+          wordSessions.create({
+            label: input.label,
+            allowedOrigin: origin,
+            ttlMinutes: input.ttlMinutes,
+          }),
+        );
+      }
+
+      case 'word.sessionList': {
+        if (wordSession) {
+          return fail('forbidden_scope', 'Word Add-in sessions cannot list other sessions.');
+        }
+        return ok({ sessions: wordSessions?.list() ?? [] });
+      }
+
+      case 'word.sessionRevoke': {
+        if (!wordSessions) {
+          return fail('unavailable', 'Word session store is not enabled on this daemon instance.');
+        }
+        const input = z
+          .object({ sessionId: z.string().trim().min(1).optional() })
+          .parse(req.params ?? {});
+        if (wordSession) {
+          const targetId = input.sessionId ?? wordSession.sessionId;
+          if (targetId !== wordSession.sessionId) {
+            return fail('forbidden_scope', 'Word Add-in session can only revoke itself.');
+          }
+          return ok({ revoked: wordSessions.revoke(wordSession.sessionId), sessionId: wordSession.sessionId });
+        }
+        if (!input.sessionId) {
+          return fail('bad_request', 'sessionId is required.');
+        }
+        return ok({ revoked: wordSessions.revoke(input.sessionId), sessionId: input.sessionId });
+      }
+
+      case 'word.checkDocument': {
+        const input = z
+          .object({
+            text: z.string().default(''),
+            paragraphs: z.array(z.string()).max(10_000).optional(),
+            documentName: z.string().trim().max(240).optional(),
+          })
+          .parse(req.params);
+        return ok(runWordCheckDocument(input));
+      }
+
+      case 'word.review': {
+        const input = z
+          .object({
+            matterId: z.string().trim().min(1),
+            text: z.string().min(1),
+            scope: WordScope.default('selection'),
+            providerId: z.string().trim().min(1).optional(),
+            reasoningEffort: ReasoningEffort.optional(),
+            lawPackId: z.string().trim().min(1).optional(),
+            instructions: z.string().max(2000).optional(),
+          })
+          .parse(req.params);
+        let lawPackSummary: string | undefined;
+        if (input.lawPackId) {
+          const pack = processRunner.lawPacks
+            .listProcesses()
+            .find(p => p.processId === input.lawPackId || p.lawPackId === input.lawPackId);
+          if (!pack) {
+            return fail('not_found', `Unknown LawPack or process: ${input.lawPackId}`);
+          }
+          lawPackSummary = `${pack.name} (${pack.processId}, ${pack.lawPackId}@${pack.lawPackVersion}): ${pack.description}`;
+        }
+        const res = await runWordReview(engine, {
+          matterId: input.matterId,
+          text: input.text,
+          scope: input.scope,
+          providerId: input.providerId,
+          reasoningEffort: input.reasoningEffort,
+          lawPackId: input.lawPackId,
+          lawPackSummary,
+          instructions: input.instructions,
+        });
+        return ok(res);
+      }
+
+      case 'word.explain': {
+        const input = z
+          .object({
+            matterId: z.string().trim().min(1),
+            text: z.string().min(1),
+            scope: WordScope.default('selection'),
+            providerId: z.string().trim().min(1).optional(),
+            reasoningEffort: ReasoningEffort.optional(),
+          })
+          .parse(req.params);
+        return ok(await runWordExplain(engine, input));
+      }
+
+      case 'word.draftFallback': {
+        const input = z
+          .object({
+            matterId: z.string().trim().min(1),
+            text: z.string().min(1),
+            partySide: z.string().trim().min(1).max(80).default('customer'),
+            stance: WordFallbackStance.default('balanced'),
+            instructions: z.string().max(2000).optional(),
+            providerId: z.string().trim().min(1).optional(),
+            reasoningEffort: ReasoningEffort.optional(),
+          })
+          .parse(req.params);
+        return ok(await runWordDraftFallback(engine, input));
+      }
+
+      case 'word.anonymizePlan': {
+        const input = z
+          .object({
+            matterId: z.string().trim().min(1),
+            text: z.string().min(1),
+            useModel: z.boolean().default(false),
+            includeAmounts: z.boolean().default(false),
+            providerId: z.string().trim().min(1).optional(),
+            reasoningEffort: ReasoningEffort.optional(),
+          })
+          .parse(req.params);
+        return ok(await runWordAnonymizePlan(engine, input));
+      }
+
+      case 'word.fillTemplatePlan': {
+        const input = z
+          .object({
+            matterId: z.string().trim().min(1),
+            text: z.string().min(1),
+            termSheetText: z.string().max(50_000).optional(),
+            sourceDocPaths: z.array(z.string().trim().min(1)).max(4).optional(),
+            overrides: z.record(z.string(), z.string()).optional(),
+            useModel: z.boolean().default(true),
+            providerId: z.string().trim().min(1).optional(),
+            reasoningEffort: ReasoningEffort.optional(),
+          })
+          .parse(req.params);
+        return ok(await runWordFillTemplatePlan(engine, input));
+      }
+
       default:
         return fail('not_implemented', `RPC method not implemented: ${req.method}`);
     }
@@ -4576,7 +4757,10 @@ export async function startDaemon(opts: DaemonOptions): Promise<RunningDaemon> {
   const activeEvalRuns = new Map<string, AbortController>();
   const activePlaybookImports = new Map<string, AbortController>();
   const activeTabularRuns = new Map<string, ActiveTabularRunEntry>();
+  const wordSessions = new WordSessionStore();
   const allowNullOrigin = opts.allowNullOrigin === true;
+  const httpScheme = opts.tls ? 'https' : 'http';
+  const wsScheme = opts.tls ? 'wss' : 'ws';
 
   // Bind engine WITHOUT reconciling runs yet until the port bind succeeds (H6).
   // Enforce persisted `.counsel/vault.json` defaultLocality as the workspace floor.
@@ -4712,11 +4896,31 @@ export async function startDaemon(opts: DaemonOptions): Promise<RunningDaemon> {
     return safeEqual(header.slice(7), token);
   };
 
+  const authenticateRpcRequest = (
+    req: Request,
+  ):
+    | { kind: 'admin' }
+    | { kind: 'word'; session: WordSessionInfo }
+    | { kind: 'origin_mismatch'; message: string }
+    | { kind: 'unauthorized' } => {
+    const header = req.headers.get('authorization');
+    if (!header?.startsWith('Bearer ')) return { kind: 'unauthorized' };
+    const candidate = header.slice(7);
+    if (safeEqual(candidate, token)) return { kind: 'admin' };
+    const wordAuth = wordSessions.verify(req, candidate);
+    if (wordAuth.status === 'valid') return { kind: 'word', session: wordAuth.session };
+    if (wordAuth.status === 'origin_mismatch') {
+      return { kind: 'origin_mismatch', message: wordAuth.message };
+    }
+    return { kind: 'unauthorized' };
+  };
+
   let server: ReturnType<typeof Bun.serve<WsData>>;
   try {
     server = Bun.serve<WsData>({
       hostname: '127.0.0.1',
       port: opts.port ?? 0,
+      ...(opts.tls ? { tls: opts.tls } : {}),
       reusePort: false,
       development: false,
       maxRequestBodySize: MAX_UPLOAD_BYTES,
@@ -4802,12 +5006,32 @@ export async function startDaemon(opts: DaemonOptions): Promise<RunningDaemon> {
         }
 
         if (url.pathname === '/rpc' && req.method === 'POST') {
-          if (!authOk(req)) return Response.json({ error: 'unauthorized' }, { status: 401, headers: cors });
+          const auth = authenticateRpcRequest(req);
+          if (auth.kind === 'unauthorized') {
+            return Response.json({ error: 'unauthorized' }, { status: 401, headers: cors });
+          }
+          if (auth.kind === 'origin_mismatch') {
+            return Response.json(
+              { ok: false, code: 'forbidden_origin', message: auth.message },
+              { status: 403, headers: cors },
+            );
+          }
           const body = RpcRequest.safeParse(await req.json().catch(() => null));
           if (!body.success) {
             return Response.json(
               { ok: false, code: 'bad_request', message: body.error.message },
               { status: 400, headers: cors },
+            );
+          }
+          if (auth.kind === 'word' && !WORD_SESSION_ALLOWED_RPC_METHODS.has(body.data.method)) {
+            return Response.json(
+              {
+                id: body.data.id,
+                ok: false,
+                code: 'forbidden_scope',
+                message: `Word Add-in session token is not permitted to invoke "${body.data.method}".`,
+              },
+              { status: 403, headers: cors },
             );
           }
           const resp = await dispatchRpc(body.data, {
@@ -4822,11 +5046,13 @@ export async function startDaemon(opts: DaemonOptions): Promise<RunningDaemon> {
             activePlaybookImports,
             activeTabularRuns,
             broadcast,
-            getBaseUrl: () => `http://127.0.0.1:${srv.port}`,
+            getBaseUrl: () => `${httpScheme}://127.0.0.1:${srv.port}`,
             secrets,
             env,
             vaultState,
             registerInRegistry: opts.writeStateFile || opts.registerInRegistry,
+            wordSessions,
+            ...(auth.kind === 'word' ? { wordSession: auth.session } : {}),
           });
           return Response.json(resp, { headers: cors });
         }
@@ -5025,6 +5251,49 @@ export async function startDaemon(opts: DaemonOptions): Promise<RunningDaemon> {
           }
         }
 
+        if (opts.wordAddinDistDir && req.method === 'GET' && (url.pathname === '/word-addin' || url.pathname.startsWith('/word-addin/'))) {
+          const distRoot = realpathSync(resolve(opts.wordAddinDistDir));
+          const boundPort = srv.port;
+          const wordSecurityHeaders: Record<string, string> = {
+            'Content-Security-Policy': [
+              "default-src 'self'",
+              "script-src 'self' https://appsforoffice.microsoft.com",
+              "style-src 'self' 'unsafe-inline'",
+              "img-src 'self' data: blob:",
+              "font-src 'self' data:",
+              `connect-src 'self' http://127.0.0.1:${boundPort} https://127.0.0.1:${boundPort} http://localhost:${boundPort} https://localhost:${boundPort}`,
+              "base-uri 'self'",
+              "form-action 'self'",
+            ].join('; '),
+            'X-Content-Type-Options': 'nosniff',
+            'Referrer-Policy': 'no-referrer',
+          };
+          const subPath = url.pathname.replace(/^\/word-addin\/?/, '');
+          const rel = subPath === '' ? 'taskpane.html' : subPath;
+          const candidate = resolve(distRoot, rel);
+          if (
+            (candidate === distRoot || candidate.startsWith(`${distRoot}${sep}`)) &&
+            existsSync(candidate) &&
+            statSync(candidate).isFile()
+          ) {
+            const realCandidate = realpathSync(candidate);
+            if (realCandidate === distRoot || realCandidate.startsWith(`${distRoot}${sep}`)) {
+              return new Response(Bun.file(realCandidate), {
+                headers: { ...wordSecurityHeaders, 'Content-Type': mimeForExt(extname(realCandidate)) },
+              });
+            }
+          }
+          if (subPath.startsWith('assets/') || Boolean(extname(subPath))) {
+            return new Response('Not found', { status: 404, headers: wordSecurityHeaders });
+          }
+          const fallback = join(distRoot, 'taskpane.html');
+          if (existsSync(fallback)) {
+            return new Response(Bun.file(fallback), {
+              headers: { ...wordSecurityHeaders, 'Content-Type': 'text/html; charset=utf-8' },
+            });
+          }
+        }
+
         if (opts.webDistDir && req.method === 'GET') {
           const distRoot = realpathSync(resolve(opts.webDistDir));
           const boundPort = srv.port;
@@ -5137,11 +5406,12 @@ export async function startDaemon(opts: DaemonOptions): Promise<RunningDaemon> {
             activePlaybookImports,
             activeTabularRuns,
             broadcast,
-            getBaseUrl: () => `http://127.0.0.1:${server.port}`,
+            getBaseUrl: () => `${httpScheme}://127.0.0.1:${server.port}`,
             secrets,
             env,
             vaultState,
             registerInRegistry: opts.writeStateFile || opts.registerInRegistry,
+            wordSessions,
           });
           ws.send(JSON.stringify(resp));
         },
@@ -5210,8 +5480,8 @@ export async function startDaemon(opts: DaemonOptions): Promise<RunningDaemon> {
 
   return {
     port,
-    url: `http://127.0.0.1:${port}`,
-    wsUrl: `ws://127.0.0.1:${port}/ws`,
+    url: `${httpScheme}://127.0.0.1:${port}`,
+    wsUrl: `${wsScheme}://127.0.0.1:${port}/ws`,
     token,
     engine,
     kernel,
@@ -5241,6 +5511,7 @@ export async function startDaemon(opts: DaemonOptions): Promise<RunningDaemon> {
       activePlaybookImports.clear();
       for (const entry of activeTabularRuns.values()) entry.ac.abort(new Error('daemon stopping'));
       activeTabularRuns.clear();
+      wordSessions.clear();
       processRunner.abortRuns({ reason: 'daemon stopping' });
       await mcpManager.closeAll();
       for (const ws of sockets) ws.close();
