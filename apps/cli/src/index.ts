@@ -42,8 +42,10 @@ import {
   loadLoopbackAttestations,
   loadVaultManifest,
   loadVaultRegistry,
+  loadVaultRegistryWithStatus,
   normalizeLoopbackAttestationUrl,
   readKey,
+  removeVaultFromRegistry,
   resolveVaultRef,
   revokeLoopbackBaseUrl,
   revokeMcpServer,
@@ -342,7 +344,7 @@ export async function runCli(argv: string[]): Promise<number> {
   if (cmd === 'vault') {
     const sub = rest[0] ?? 'list';
     if (sub === 'list') {
-      const reg = loadVaultRegistry();
+      const reg = loadVaultRegistryWithStatus();
       if (values.json) {
         console.log(JSON.stringify(reg, null, 2));
       } else if (reg.vaults.length === 0) {
@@ -350,10 +352,38 @@ export async function runCli(argv: string[]): Promise<number> {
       } else {
         for (const v of reg.vaults) {
           const mark = reg.activeVaultId === v.id ? '*' : ' ';
+          const missingTag = v.existsOnDisk ? '' : ' [MISSING FOLDER]';
           console.log(
-            `${mark} ${v.id.padEnd(20)} [${v.kind.toUpperCase().padEnd(8)}] [${v.defaultLocality.padEnd(15)}] [${v.autonomyCeiling}] ${v.name} — ${v.path}`,
+            `${mark} ${v.id.padEnd(20)} [${v.kind.toUpperCase().padEnd(8)}] [${v.defaultLocality.padEnd(15)}] [${v.autonomyCeiling}] ${v.name}${missingTag} — ${v.path}`,
           );
         }
+      }
+      return 0;
+    }
+
+    if (sub === 'remove' || sub === 'forget') {
+      const ref = rest.slice(1).join(' ').trim();
+      if (!ref) {
+        console.error('vault remove requires a vault id or name: counsel-os vault remove <id|name>');
+        return 2;
+      }
+      const entry = resolveVaultRef(ref);
+      if (!entry) {
+        console.error(`Vault "${ref}" was not found in the vault registry.`);
+        return 1;
+      }
+      const reg = loadVaultRegistry();
+      if (reg.activeVaultId && reg.activeVaultId.toLowerCase() === entry.id.toLowerCase()) {
+        console.error(
+          `Cannot remove active vault "${entry.name}" (${entry.id}). Switch to another vault first.`,
+        );
+        return 1;
+      }
+      removeVaultFromRegistry(entry.id);
+      if (values.json) {
+        console.log(JSON.stringify({ removedVaultId: entry.id, registry: loadVaultRegistryWithStatus() }, null, 2));
+      } else {
+        console.log(`Removed vault "${entry.name}" (${entry.id}) from vault registry. Files on disk were not modified.`);
       }
       return 0;
     }
@@ -453,7 +483,7 @@ export async function runCli(argv: string[]): Promise<number> {
       return 0;
     }
 
-    console.error(`Unknown vault subcommand: ${sub}. Use "list", "create", or "export".`);
+    console.error(`Unknown vault subcommand: ${sub}. Use "list", "create", "remove", or "export".`);
     return 2;
   }
 

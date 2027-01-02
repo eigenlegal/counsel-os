@@ -9,20 +9,26 @@ import { FakeDriver } from '@counsel-os/providers';
 import { startDaemon, type RunningDaemon } from './index';
 
 let root: string;
+let daemonHome: string;
+let daemonEnv: NodeJS.ProcessEnv;
 let daemon: RunningDaemon;
 
 beforeEach(async () => {
   root = mkdtempSync(join(tmpdir(), 'counsel-v2-daemon-'));
+  daemonHome = mkdtempSync(join(tmpdir(), 'counsel-v2-daemon-home-'));
+  daemonEnv = { ...process.env, COUNSEL_OS_HOME: daemonHome };
   daemon = await startDaemon({
     workspaceRoot: root,
     drivers: [new FakeDriver([{ text: 'Reviewed NDA cleanly.' }])],
     secrets: memoryStore(),
+    env: daemonEnv,
   });
 });
 
 afterEach(async () => {
   await daemon.stop();
   rmSync(root, { recursive: true, force: true });
+  rmSync(daemonHome, { recursive: true, force: true });
 });
 
 describe('@counsel-os/daemon', () => {
@@ -165,7 +171,7 @@ describe('@counsel-os/daemon', () => {
     // H5: second daemon on the exact same port fails with EADDRINUSE instead of sharing port
     let secondBindFailed = false;
     try {
-      const d2 = await startDaemon({ workspaceRoot: root, port: daemon.port, secrets: memoryStore() });
+      const d2 = await startDaemon({ workspaceRoot: root, port: daemon.port, secrets: memoryStore(), env: daemonEnv });
       await d2.stop();
     } catch {
       secondBindFailed = true;
@@ -232,6 +238,7 @@ describe('@counsel-os/daemon', () => {
       workspaceRoot: root,
       drivers: [new FakeDriver([{ error: '401 Unauthorized API key' }])],
       secrets: memoryStore(),
+      env: daemonEnv,
     });
     try {
       const ws = new WebSocket(errDaemon.wsUrl);
@@ -687,6 +694,7 @@ describe('@counsel-os/daemon', () => {
       drivers: [cloudDriver, localDriver],
       defaultProviderId: 'ollama/legal-local',
       secrets: memoryStore(),
+      env: daemonEnv,
     });
 
     try {
@@ -871,6 +879,7 @@ describe('@counsel-os/daemon', () => {
       drivers: [cloudDriver, slowLocalDriver],
       defaultProviderId: 'ollama/qa-local',
       secrets: memoryStore(),
+      env: daemonEnv,
     });
     const rpc = async (method: string, params?: unknown) =>
       (await (await fetch(`${d.url}/rpc`, {

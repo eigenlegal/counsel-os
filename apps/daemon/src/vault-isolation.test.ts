@@ -1047,4 +1047,76 @@ describe('K1 Sovereign Multi-Vault Isolation (daemon)', () => {
       }
     }
   });
+
+  test('vault.list includes live existsOnDisk and vault.remove forgets entries without deleting files or removing active vault', async () => {
+    const activeDir = join(tmp, 'active-vault');
+    const inactiveDir = join(tmp, 'inactive-vault');
+    const missingDir = join(tmp, 'missing-vault');
+
+    const activeVault = createVault({ path: activeDir, name: 'Active Co', kind: 'company', setActive: true }, env);
+    const inactiveVault = createVault({ path: inactiveDir, name: 'Archive Co', kind: 'client' }, env);
+    const missingVault = createVault({ path: missingDir, name: 'Stale Synth', kind: 'company' }, env);
+
+    const sentinelPath = join(inactiveDir, 'important-note.md');
+    writeFileSync(sentinelPath, 'Synthetic file must remain on disk after forgetting vault.\n', 'utf8');
+    rmSync(missingDir, { recursive: true, force: true });
+
+    const d = await startDaemon({
+      workspaceRoot: activeDir,
+      secrets: memoryStore(),
+      env,
+      registerInRegistry: true,
+    });
+    try {
+      const listed = await callRpc<{
+        activeVaultId?: string;
+        vaults: Array<{ id: string; name: string; existsOnDisk: boolean }>;
+      }>(d.url, d.token, 'vault.list');
+      expect(listed.ok).toBe(true);
+      const byId = new Map(listed.result!.vaults.map(v => [v.id, v]));
+      expect(byId.get(activeVault.manifest.id)?.existsOnDisk).toBe(true);
+      expect(byId.get(inactiveVault.manifest.id)?.existsOnDisk).toBe(true);
+      expect(byId.get(missingVault.manifest.id)?.existsOnDisk).toBe(false);
+
+      // Refuses to remove the currently active vault
+      const removeActive = await callRpc(d.url, d.token, 'vault.remove', {
+        vaultId: activeVault.manifest.id,
+      });
+      expect(removeActive.ok).toBe(false);
+      expect(removeActive.code).toBe('vault_active');
+
+      // Removes missing vault entry cleanly
+      const removeMissing = await callRpc<{
+        removedVaultId: string;
+        registry: { vaults: Array<{ id: string; existsOnDisk: boolean }> };
+      }>(d.url, d.token, 'vault.remove', {
+        vaultId: missingVault.manifest.id,
+      });
+      expect(removeMissing.ok).toBe(true);
+      expect(removeMissing.result?.removedVaultId).toBe(missingVault.manifest.id);
+      expect(removeMissing.result?.registry.vaults.map(v => v.id)).not.toContain(missingVault.manifest.id);
+
+      // Forgets existing non-active vault from vaults.json ONLY (never deletes files on disk!)
+      const removeInactive = await callRpc<{
+        removedVaultId: string;
+        registry: { vaults: Array<{ id: string; existsOnDisk: boolean }> };
+      }>(d.url, d.token, 'vault.remove', {
+        vaultId: inactiveVault.manifest.id,
+      });
+      expect(removeInactive.ok).toBe(true);
+      expect(removeInactive.result?.registry.vaults.map(v => v.id)).toEqual([activeVault.manifest.id]);
+      expect(existsSync(inactiveDir)).toBe(true);
+      expect(existsSync(sentinelPath)).toBe(true);
+      expect(readFileSync(sentinelPath, 'utf8')).toContain('must remain on disk');
+
+      // Unknown vault returns vault_not_found
+      const removeUnknown = await callRpc(d.url, d.token, 'vault.remove', {
+        vaultId: 'does-not-exist-vault',
+      });
+      expect(removeUnknown.ok).toBe(false);
+      expect(removeUnknown.code).toBe('vault_not_found');
+    } finally {
+      await d.stop();
+    }
+  });
 });

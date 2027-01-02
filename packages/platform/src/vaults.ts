@@ -22,6 +22,7 @@ import {
   VaultRegistry,
   VaultRegistryEntry,
   type VaultActorIdentity,
+  type VaultListResponse,
 } from '@counsel-os/contracts';
 import { writeFileAtomic } from './atomic-write';
 import { counselHome } from './home';
@@ -597,6 +598,35 @@ export function loadVaultRegistry(env: NodeJS.ProcessEnv = process.env): VaultRe
   };
 }
 
+/**
+ * Checks whether a registered vault directory currently exists on disk.
+ * Uses `statSync` so symlinks to deleted targets and non-directory files return `false`.
+ */
+export function vaultPathExistsOnDisk(dirPath: string): boolean {
+  try {
+    return statSync(resolve(dirPath)).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Loads `<counselHome>/vaults.json` and annotates each vault with a live
+ * `existsOnDisk` boolean. The check is computed at read time and never written
+ * back into `vaults.json`.
+ */
+export function loadVaultRegistryWithStatus(env: NodeJS.ProcessEnv = process.env): VaultListResponse {
+  const reg = loadVaultRegistry(env);
+  return {
+    version: reg.version,
+    ...(reg.activeVaultId ? { activeVaultId: reg.activeVaultId } : {}),
+    vaults: reg.vaults.map(v => ({
+      ...v,
+      existsOnDisk: vaultPathExistsOnDisk(v.path),
+    })),
+  };
+}
+
 /** Atomically writes `<counselHome>/vaults.json` at mode 0600 inside a 0700 directory. */
 export function saveVaultRegistry(registry: VaultRegistry, env: NodeJS.ProcessEnv = process.env): void {
   const parsed = VaultRegistry.parse(registry);
@@ -848,14 +878,20 @@ export function resolveVaultRef(ref: string, env: NodeJS.ProcessEnv = process.en
   return null;
 }
 
+/**
+ * Removes a vault entry from `<counselHome>/vaults.json` ONLY.
+ * Never deletes or modifies any files in the vault folder on disk.
+ */
 export function removeVaultFromRegistry(vaultId: string, env: NodeJS.ProcessEnv = process.env): boolean {
+  const needle = vaultId.trim().toLowerCase();
+  if (!needle) return false;
   const reg = loadVaultRegistry(env);
-  const nextVaults = reg.vaults.filter(v => v.id !== vaultId);
+  const nextVaults = reg.vaults.filter(v => v.id.toLowerCase() !== needle);
   if (nextVaults.length === reg.vaults.length) return false;
   saveVaultRegistry(
     {
       version: 1,
-      ...(reg.activeVaultId && reg.activeVaultId !== vaultId ? { activeVaultId: reg.activeVaultId } : {}),
+      ...(reg.activeVaultId && reg.activeVaultId.toLowerCase() !== needle ? { activeVaultId: reg.activeVaultId } : {}),
       vaults: nextVaults,
     },
     env,

@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
-import { cpSync, existsSync, mkdirSync, mkdtempSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { CredentialScope } from '@counsel-os/contracts';
@@ -11,6 +11,7 @@ import {
   isStrictlyVaultScopedKey,
   loadVaultManifest,
   loadVaultRegistry,
+  loadVaultRegistryWithStatus,
   memoryStore,
   registerVault,
   removeVaultFromRegistry,
@@ -21,6 +22,7 @@ import {
   VaultAlreadyExistsError,
   VaultIdCollisionError,
   vaultManifestPath,
+  vaultPathExistsOnDisk,
   vaultSecretKey,
   vaultsRegistryPath,
 } from './index';
@@ -193,7 +195,7 @@ describe('vault registry and manifest persistence', () => {
       ),
     ).toThrow(VaultAlreadyExistsError);
 
-    const after = loadVaultManifest(dir);
+    const after = loadVaultManifest(dir, { env });
     expect(after.manifest.id).toBe(original.manifest.id);
     expect(after.manifest.kind).toBe('client');
     expect(after.manifest.defaultLocality).toBe('local_only');
@@ -235,10 +237,10 @@ describe('vault registry and manifest persistence', () => {
     expect(regBefore.vaults[0]?.path).toBe(original.path);
 
     // Opening the copy via ensureUniqueVaultManifest re-keys the copy without touching the original
-    const resolvedCopy = ensureUniqueVaultManifest(dirCopy, loadVaultManifest(dirCopy), env);
+    const resolvedCopy = ensureUniqueVaultManifest(dirCopy, loadVaultManifest(dirCopy, { env }), env);
     expect(resolvedCopy.manifest.id).not.toBe(original.manifest.id);
-    expect(loadVaultManifest(dirCopy).manifest.id).toBe(resolvedCopy.manifest.id);
-    expect(loadVaultManifest(dirA).manifest.id).toBe(original.manifest.id);
+    expect(loadVaultManifest(dirCopy, { env }).manifest.id).toBe(resolvedCopy.manifest.id);
+    expect(loadVaultManifest(dirA, { env }).manifest.id).toBe(original.manifest.id);
 
     // Registering the re-keyed copy keeps BOTH vaults distinct in vaults.json
     const regAfter = registerVault(dirCopy, resolvedCopy.manifest, { env });
@@ -259,7 +261,7 @@ describe('vault registry and manifest persistence', () => {
     mkdirSync(join(dir, '.counsel'), { recursive: true });
     writeFileSync(join(dir, '.counsel', 'vault.json'), '{not valid json', 'utf8');
 
-    const loaded = loadVaultManifest(dir);
+    const loaded = loadVaultManifest(dir, { env });
     expect(loaded.corrupt).toBe(true);
     expect(loaded.existsOnDisk).toBe(true);
     expect(loaded.manifest.defaultLocality).toBe('local_only');
@@ -274,7 +276,7 @@ describe('vault registry and manifest persistence', () => {
     mkdirSync(a, { recursive: true });
     mkdirSync(b, { recursive: true });
     expect(deriveLegacyVaultId(a)).not.toBe(deriveLegacyVaultId(b));
-    const la = loadVaultManifest(a);
+    const la = loadVaultManifest(a, { env });
     expect(la.existsOnDisk).toBe(false);
     expect(la.manifest.credentialScope).toBe('shared_local_only');
   });
@@ -349,5 +351,43 @@ describe('vault registry and manifest persistence', () => {
     expect(sanitizeUrlForExport('https://a:b@host.example.com:8443/s/SECRET/mcp?k=v#h', { originOnly: true })).toBe(
       'https://host.example.com:8443',
     );
+  });
+
+  test('loadVaultRegistryWithStatus reports live existsOnDisk without persisting it, and removeVaultFromRegistry never deletes files on disk', () => {
+    const keepDir = join(tmp, 'keep-vault');
+    const missingDir = join(tmp, 'missing-vault');
+    const keep = createVault({ path: keepDir, name: 'Keep Vault', kind: 'company' }, env);
+    const missing = createVault({ path: missingDir, name: 'Stale Temp Vault', kind: 'company' }, env);
+
+    const sentinelFile = join(keepDir, 'sentinel.md');
+    writeFileSync(sentinelFile, 'Do not delete this synthetic file.\n', 'utf8');
+    rmSync(missingDir, { recursive: true, force: true });
+
+    expect(vaultPathExistsOnDisk(keepDir)).toBe(true);
+    expect(vaultPathExistsOnDisk(missingDir)).toBe(false);
+
+    const withStatus = loadVaultRegistryWithStatus(env);
+    const keepEntry = withStatus.vaults.find(v => v.id === keep.manifest.id);
+    const missingEntry = withStatus.vaults.find(v => v.id === missing.manifest.id);
+    expect(keepEntry?.existsOnDisk).toBe(true);
+    expect(missingEntry?.existsOnDisk).toBe(false);
+
+    // existsOnDisk is computed on read and never written to vaults.json
+    const persistedRaw = JSON.parse(readFileSync(vaultsRegistryPath(env), 'utf8')) as {
+      vaults: Array<Record<string, unknown>>;
+    };
+    expect(persistedRaw.vaults.every(v => !('existsOnDisk' in v))).toBe(true);
+
+    // Removing an existing vault only removes the vaults.json row and keeps all files on disk
+    expect(removeVaultFromRegistry(keep.manifest.id.toUpperCase(), env)).toBe(true);
+    expect(existsSync(keepDir)).toBe(true);
+    expect(existsSync(sentinelFile)).toBe(true);
+    expect(existsSync(vaultManifestPath(keepDir))).toBe(true);
+    expect(loadVaultRegistry(env).vaults.map(v => v.id)).toEqual([missing.manifest.id]);
+
+    // Removing a missing vault cleans up vaults.json cleanly
+    expect(removeVaultFromRegistry(missing.manifest.id, env)).toBe(true);
+    expect(loadVaultRegistry(env).vaults).toHaveLength(0);
+    expect(removeVaultFromRegistry('nonexistent-vault', env)).toBe(false);
   });
 });

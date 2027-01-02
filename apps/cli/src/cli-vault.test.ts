@@ -129,4 +129,57 @@ describe('CLI sovereign vault commands & --vault flag', () => {
     expect(reports.find(r => r.vendor === 'openai')?.configured).toBe(false);
     expect(reports.find(r => r.vendor === 'google')?.configured).toBe(false);
   });
+
+  test('counsel-os vault list flags missing folders and vault remove forgets inactive entries without deleting disk files', () => {
+    const activeDir = join(tmp, 'cli-active-vault');
+    const staleDir = join(tmp, 'cli-stale-vault');
+    const keepDir = join(tmp, 'cli-keep-vault');
+
+    const activeRes = runCliSubprocess(['vault', 'create', 'Active Vault', '--path', activeDir, '--kind', 'company', '--json'], env);
+    const staleRes = runCliSubprocess(['vault', 'create', 'Stale Vault', '--path', staleDir, '--kind', 'company', '--json'], env);
+    const keepRes = runCliSubprocess(['vault', 'create', 'Archive Vault', '--path', keepDir, '--kind', 'client', '--json'], env);
+    expect([activeRes.code, staleRes.code, keepRes.code]).toEqual([0, 0, 0]);
+
+    const activeId = (JSON.parse(activeRes.stdout) as { manifest: { id: string } }).manifest.id;
+    const staleId = (JSON.parse(staleRes.stdout) as { manifest: { id: string } }).manifest.id;
+    const keepId = (JSON.parse(keepRes.stdout) as { manifest: { id: string } }).manifest.id;
+
+    // Mark active vault in vaults.json and delete stale folder from disk
+    const regPath = join(tmp, 'home', 'vaults.json');
+    const reg = JSON.parse(readFileSync(regPath, 'utf8')) as Record<string, unknown>;
+    reg['activeVaultId'] = activeId;
+    writeFileSync(regPath, JSON.stringify(reg, null, 2), 'utf8');
+    rmSync(staleDir, { recursive: true, force: true });
+
+    const listedJson = runCliSubprocess(['vault', 'list', '--json'], env);
+    expect(listedJson.code).toBe(0);
+    const parsed = JSON.parse(listedJson.stdout) as { vaults: Array<{ id: string; existsOnDisk: boolean }> };
+    expect(parsed.vaults.find(v => v.id === activeId)?.existsOnDisk).toBe(true);
+    expect(parsed.vaults.find(v => v.id === staleId)?.existsOnDisk).toBe(false);
+
+    const listedHuman = runCliSubprocess(['vault', 'list'], env);
+    expect(listedHuman.code).toBe(0);
+    expect(listedHuman.stdout).toContain('[MISSING FOLDER]');
+
+    // Refuses removing active vault
+    const rmActive = runCliSubprocess(['vault', 'remove', activeId], env);
+    expect(rmActive.code).toBe(1);
+    expect(rmActive.stderr).toMatch(/active vault/i);
+
+    // Removes stale vault cleanly
+    const rmStale = runCliSubprocess(['vault', 'remove', staleId, '--json'], env);
+    expect(rmStale.code).toBe(0);
+
+    // Removes existing inactive vault from registry without deleting files on disk
+    const sentinel = join(keepDir, 'keep-me.md');
+    writeFileSync(sentinel, 'synthetic\n', 'utf8');
+    const rmKeep = runCliSubprocess(['vault', 'remove', keepId], env);
+    expect(rmKeep.code).toBe(0);
+    expect(existsSync(sentinel)).toBe(true);
+
+    const finalList = JSON.parse(runCliSubprocess(['vault', 'list', '--json'], env).stdout) as {
+      vaults: Array<{ id: string }>;
+    };
+    expect(finalList.vaults.map(v => v.id)).toEqual([activeId]);
+  });
 });

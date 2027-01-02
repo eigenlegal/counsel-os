@@ -6,6 +6,7 @@ export const RPC_METHODS = [
   'vault.list',
   'vault.create',
   'vault.update',
+  'vault.remove',
   'vault.export',
   'matters.list',
   'matters.get',

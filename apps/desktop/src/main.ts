@@ -25,12 +25,15 @@ import {
   VaultKind,
 } from '@counsel-os/contracts';
 import {
+  canonicalVaultPath,
   counselHome,
   createVault,
   ensureUniqueVaultManifest,
   loadVaultManifest,
   loadVaultRegistry,
+  loadVaultRegistryWithStatus,
   registerVault,
+  removeVaultFromRegistry,
   resolveVaultRef,
   sanitizeVaultManifest,
   stripIsolatedVaultEnv,
@@ -877,7 +880,69 @@ ipcMain.handle('counsel:switchWorkspace', async event => {
 
 ipcMain.handle('counsel:listVaults', event => {
   assertAuthorizedSender(event);
-  return loadVaultRegistry();
+  return loadVaultRegistryWithStatus();
+});
+
+ipcMain.handle('counsel:removeVault', async (event, rawVaultId: unknown, rawOpts?: unknown) => {
+  assertAuthorizedSender(event);
+  if (typeof rawVaultId !== 'string' || !rawVaultId.trim()) {
+    return { ok: false, code: 'invalid_vault_id', error: 'Invalid vault identifier.' };
+  }
+  const vaultId = rawVaultId.trim();
+  const opts = rawOpts && typeof rawOpts === 'object' ? (rawOpts as { switchToVaultId?: unknown }) : {};
+  const switchToVaultId =
+    typeof opts.switchToVaultId === 'string' && opts.switchToVaultId.trim() ? opts.switchToVaultId.trim() : undefined;
+
+  const reg = loadVaultRegistryWithStatus();
+  const target = reg.vaults.find(v => v.id.toLowerCase() === vaultId.toLowerCase());
+  if (!target) {
+    return { ok: false, code: 'vault_not_found', error: `Vault "${vaultId}" was not found in the vault registry.` };
+  }
+
+  const activePath = activeConn?.workspaceRoot ? canonicalVaultPath(activeConn.workspaceRoot) : null;
+  const activeId = reg.activeVaultId?.toLowerCase();
+  const isTargetActive =
+    (activePath !== null && canonicalVaultPath(target.path) === activePath) ||
+    (activeId !== undefined && target.id.toLowerCase() === activeId);
+
+  let switchedToVaultId: string | undefined;
+  if (isTargetActive) {
+    const replacement = switchToVaultId
+      ? reg.vaults.find(
+          v =>
+            v.id.toLowerCase() === switchToVaultId.toLowerCase() &&
+            v.id.toLowerCase() !== target.id.toLowerCase() &&
+            v.existsOnDisk,
+        )
+      : undefined;
+    if (!replacement) {
+      return {
+        ok: false,
+        code: 'vault_active',
+        error: 'Cannot remove the currently active vault. Switch to another existing vault first.',
+      };
+    }
+    const switched = await switchToWorkspacePath(replacement.path);
+    if (!switched.ok) {
+      return {
+        ok: false,
+        code: 'switch_failed',
+        error: switched.error ?? `Failed to switch to "${replacement.name}" before removing "${target.name}".`,
+      };
+    }
+    switchedToVaultId = replacement.id;
+  }
+
+  const removed = removeVaultFromRegistry(target.id);
+  if (!removed) {
+    return { ok: false, code: 'vault_not_found', error: `Vault "${vaultId}" was not found in the vault registry.` };
+  }
+  return {
+    ok: true,
+    removedVaultId: target.id,
+    ...(switchedToVaultId ? { switchedToVaultId } : {}),
+    registry: loadVaultRegistryWithStatus(),
+  };
 });
 
 ipcMain.handle('counsel:switchVault', async (event, vaultId: unknown) => {
@@ -961,7 +1026,7 @@ ipcMain.handle('counsel:createVault', async (event, rawInput: unknown) => {
       ok: true,
       manifest: sanitizeVaultManifest(created.manifest),
       workspaceRoot: created.path,
-      registry: created.registry,
+      registry: loadVaultRegistryWithStatus(),
     };
   } catch (err) {
     if (err instanceof VaultAlreadyExistsError) {
@@ -983,7 +1048,7 @@ ipcMain.handle('counsel:createVault', async (event, rawInput: unknown) => {
           openedExisting: true,
           manifest: existingManifest,
           workspaceRoot: err.path,
-          registry: loadVaultRegistry(),
+          registry: loadVaultRegistryWithStatus(),
         };
       }
       return {

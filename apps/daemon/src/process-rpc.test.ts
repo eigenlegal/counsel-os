@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { saveVaultManifest } from '@counsel-os/platform';
+import { memoryStore, saveVaultManifest } from '@counsel-os/platform';
 import { startDaemon, type RunningDaemon } from './index';
 
 async function rpc<T = unknown>(
@@ -23,10 +23,12 @@ async function rpc<T = unknown>(
 
 describe('Daemon K3 Compiled Process RPCs (process.list, process.run, process.status, process.approve)', () => {
   let root: string;
+  let home: string;
   let daemon: RunningDaemon;
 
   beforeEach(async () => {
     root = mkdtempSync(join(tmpdir(), 'counsel-v2-daemon-process-'));
+    home = mkdtempSync(join(tmpdir(), 'counsel-v2-daemon-process-home-'));
     saveVaultManifest(root, {
       version: 1,
       id: 'synth-proc-co',
@@ -44,12 +46,18 @@ describe('Daemon K3 Compiled Process RPCs (process.list, process.run, process.st
       connectors: {},
       mcpServers: [],
     });
-    daemon = await startDaemon({ workspaceRoot: root, port: 0 });
+    daemon = await startDaemon({
+      workspaceRoot: root,
+      port: 0,
+      secrets: memoryStore(),
+      env: { ...process.env, COUNSEL_OS_HOME: home },
+    });
   });
 
   afterEach(async () => {
     await daemon.stop();
     rmSync(root, { recursive: true, force: true });
+    rmSync(home, { recursive: true, force: true });
   });
 
   test('runs synthetic LawPack over HTTP & WebSocket RPC, streams process events, pauses at L2 gate, and captures Disengagement on edit', async () => {

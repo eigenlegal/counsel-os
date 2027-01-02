@@ -6,10 +6,12 @@ import {
   ChevronDown,
   Download,
   FolderOpen,
+  FolderX,
   Lock,
   Plus,
   Settings2,
   Shield,
+  Trash2,
   User,
 } from 'lucide-react';
 import type {
@@ -17,8 +19,10 @@ import type {
   CredentialScope,
   MatterLocality,
   VaultKind,
+  VaultListEntry,
+  VaultListResponse,
   VaultManifest,
-  VaultRegistry,
+  VaultRegistryEntry,
 } from '@counsel-os/contracts';
 import { RpcError, type CounselClient } from '../client';
 import { Button, Separator } from './ui/primitives';
@@ -26,10 +30,57 @@ import { Button, Separator } from './ui/primitives';
 export interface VaultSwitcherProps {
   client: CounselClient;
   vault: VaultManifest | null;
-  registry: VaultRegistry | null;
+  registry: VaultListResponse | null;
   workspaceRoot: string;
   onVaultUpdated: (manifest: VaultManifest) => void;
   onRefreshRegistry: () => Promise<void>;
+  /** Optional test/preview override to render the popover open initially. */
+  initialOpen?: boolean;
+  /** Optional test/preview override for the initial popover view mode. */
+  initialMode?: 'list' | 'settings' | 'create';
+}
+
+export function isVaultMissingOnDisk(entry: VaultListEntry | VaultRegistryEntry): boolean {
+  return 'existsOnDisk' in entry && entry.existsOnDisk === false;
+}
+
+export function findFallbackVaultForActiveRemoval(
+  vaults: readonly VaultListEntry[],
+  activeVaultId: string | undefined,
+): VaultListEntry | null {
+  const activeLower = activeVaultId?.toLowerCase();
+  return (
+    vaults.find(v => v.id.toLowerCase() !== activeLower && !isVaultMissingOnDisk(v)) ?? null
+  );
+}
+
+export function canRemoveVaultEntry(
+  entry: VaultListEntry,
+  opts: {
+    activeVaultId?: string;
+    isDesktop: boolean;
+    allVaults: readonly VaultListEntry[];
+  },
+): { allowed: boolean; needsConfirmation: boolean; switchToVault?: VaultListEntry } {
+  const isActive = Boolean(opts.activeVaultId && opts.activeVaultId.toLowerCase() === entry.id.toLowerCase());
+  const isMissing = isVaultMissingOnDisk(entry);
+  if (!isActive) {
+    return {
+      allowed: true,
+      needsConfirmation: !isMissing,
+    };
+  }
+  if (isMissing && opts.isDesktop) {
+    const fallback = findFallbackVaultForActiveRemoval(opts.allVaults, opts.activeVaultId);
+    if (fallback) {
+      return {
+        allowed: true,
+        needsConfirmation: true,
+        switchToVault: fallback,
+      };
+    }
+  }
+  return { allowed: false, needsConfirmation: false };
 }
 
 const KIND_META: Record<VaultKind, { label: string; className: string; Icon: typeof Building2 }> = {
@@ -55,12 +106,15 @@ export function VaultSwitcher({
   workspaceRoot,
   onVaultUpdated,
   onRefreshRegistry,
+  initialOpen = false,
+  initialMode = 'list',
 }: VaultSwitcherProps) {
-  const [open, setOpen] = useState(false);
-  const [mode, setMode] = useState<'list' | 'settings' | 'create'>('list');
+  const [open, setOpen] = useState(initialOpen);
+  const [mode, setMode] = useState<'list' | 'settings' | 'create'>(initialMode);
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [pendingRemoveId, setPendingRemoveId] = useState<string | null>(null);
   /** The daemon refused a weaker privacy policy. The user must confirm it in a second step (H4). */
   const [needsDowngradeConfirmation, setNeedsDowngradeConfirmation] = useState(false);
 
@@ -106,7 +160,8 @@ export function VaultSwitcher({
   const activeName = vault?.name || workspaceRoot.split('/').pop() || 'Default Vault';
   const activeLocality: MatterLocality = vault?.defaultLocality ?? 'standard';
   const vaults = registry?.vaults ?? [];
-  const isDesktop = Boolean(window.counselDesktop?.switchVault);
+  const desktopBridge = typeof window !== 'undefined' ? window.counselDesktop : undefined;
+  const isDesktop = Boolean(desktopBridge?.switchVault);
 
   function openSettingsView() {
     setEditName(vault?.name ?? activeName);
@@ -118,6 +173,7 @@ export function VaultSwitcher({
     setError(null);
     setNeedsDowngradeConfirmation(false);
     setNotice(null);
+    setPendingRemoveId(null);
     setMode('settings');
   }
 
@@ -131,7 +187,42 @@ export function VaultSwitcher({
     setError(null);
     setNeedsDowngradeConfirmation(false);
     setNotice(null);
+    setPendingRemoveId(null);
     setMode('create');
+  }
+
+  async function handleRemoveVault(entry: VaultListEntry, switchToVaultId?: string) {
+    setBusy(true);
+    setError(null);
+    setNotice(null);
+    try {
+      if (desktopBridge?.removeVault) {
+        const res = await desktopBridge.removeVault(
+          entry.id,
+          switchToVaultId ? { switchToVaultId } : undefined,
+        );
+        if (!res.ok) {
+          setError(res.error ?? `Could not remove "${entry.name}".`);
+          return;
+        }
+        setPendingRemoveId(null);
+        if (res.switchedToVaultId) {
+          setOpen(false);
+          return;
+        }
+        await onRefreshRegistry();
+        setNotice(`Removed "${entry.name}" from vault list. Files on disk were not modified.`);
+      } else {
+        await client.call('vault.remove', { vaultId: entry.id });
+        setPendingRemoveId(null);
+        await onRefreshRegistry();
+        setNotice(`Removed "${entry.name}" from vault list. Files on disk were not modified.`);
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusy(false);
+    }
   }
 
   async function handleSwitchVault(vaultId: string) {
@@ -309,6 +400,7 @@ export function VaultSwitcher({
             setMode('list');
             setError(null);
             setNotice(null);
+            setPendingRemoveId(null);
             void onRefreshRegistry();
           }
         }}
@@ -390,28 +482,97 @@ export function VaultSwitcher({
                       const km = KIND_META[v.kind];
                       const Icon = km.Icon;
                       const isActive = vault?.id === v.id;
+                      const isMissing = isVaultMissingOnDisk(v);
+                      const removeInfo = canRemoveVaultEntry(v, {
+                        activeVaultId: vault?.id,
+                        isDesktop,
+                        allVaults: vaults,
+                      });
+                      const confirming = pendingRemoveId === v.id;
                       return (
-                        <button
-                          key={v.id}
-                          type="button"
-                          disabled={busy || (!isDesktop && !isActive)}
-                          className={`vault-list-item ${isActive ? 'active' : ''}`}
-                          title={v.path}
-                          onClick={() => void handleSwitchVault(v.id)}
-                        >
-                          <span className={`vault-kind-badge ${km.className}`}>
-                            <Icon size={10} strokeWidth={2.2} />
-                            {km.label}
-                          </span>
-                          <span className="vault-list-item-name">{v.name}</span>
-                          {v.defaultLocality === 'local_only' && (
-                            <Lock size={11} className="vault-list-lock" aria-label="Local Only" />
+                        <div key={v.id} className="vault-list-entry">
+                          <div className={`vault-list-row ${isActive ? 'active' : ''} ${isMissing ? 'missing' : ''}`}>
+                            <button
+                              type="button"
+                              disabled={busy || isMissing || (!isDesktop && !isActive)}
+                              className={`vault-list-item ${isActive ? 'active' : ''} ${isMissing ? 'missing' : ''}`}
+                              title={isMissing ? `Missing folder: ${v.path}` : v.path}
+                              onClick={() => void handleSwitchVault(v.id)}
+                            >
+                              <span className={`vault-kind-badge ${km.className}`}>
+                                <Icon size={10} strokeWidth={2.2} />
+                                {km.label}
+                              </span>
+                              <span className="vault-list-item-main">
+                                <span className="vault-list-item-name">{v.name}</span>
+                                {isMissing && (
+                                  <span className="vault-missing-badge">
+                                    <FolderX size={10} strokeWidth={2.2} />
+                                    Missing folder
+                                  </span>
+                                )}
+                              </span>
+                              {v.defaultLocality === 'local_only' && (
+                                <Lock size={11} className="vault-list-lock" aria-label="Local Only" />
+                              )}
+                              {v.defaultLocality === 'enterprise_only' && (
+                                <Shield size={11} className="vault-list-lock" aria-label="Enterprise Only" />
+                              )}
+                              {isActive && <Check size={13} style={{ color: 'var(--forest)', flexShrink: 0 }} />}
+                            </button>
+                            {removeInfo.allowed && (
+                              <button
+                                type="button"
+                                className={`vault-remove-btn ${isMissing ? 'vault-remove-btn-missing' : ''}`}
+                                disabled={busy}
+                                title={
+                                  isMissing
+                                    ? `Remove "${v.name}" from vault list`
+                                    : `Forget "${v.name}" from vault list (keeps files on disk)`
+                                }
+                                aria-label={isMissing ? `Remove ${v.name}` : `Forget ${v.name}`}
+                                onClick={() => {
+                                  if (removeInfo.needsConfirmation) {
+                                    setPendingRemoveId(prev => (prev === v.id ? null : v.id));
+                                    setError(null);
+                                    setNotice(null);
+                                  } else {
+                                    void handleRemoveVault(v);
+                                  }
+                                }}
+                              >
+                                <Trash2 size={13} />
+                              </button>
+                            )}
+                          </div>
+                          {confirming && (
+                            <div className="vault-remove-confirm" role="region" aria-label={`Confirm removing ${v.name}`}>
+                              <span className="vault-remove-confirm-text">
+                                {removeInfo.switchToVault
+                                  ? `Switch to "${removeInfo.switchToVault.name}" and remove "${v.name}" from this list? Files on disk are not deleted.`
+                                  : `Forget "${v.name}" from this list? Files on disk are not deleted.`}
+                              </span>
+                              <div className="vault-remove-confirm-actions">
+                                <Button
+                                  size="sm"
+                                  variant="danger"
+                                  disabled={busy}
+                                  onClick={() => void handleRemoveVault(v, removeInfo.switchToVault?.id)}
+                                >
+                                  {removeInfo.switchToVault ? 'Switch & Remove' : 'Forget'}
+                                </Button>
+                                <Button
+                                  size="sm"
+                                  variant="ghost"
+                                  disabled={busy}
+                                  onClick={() => setPendingRemoveId(null)}
+                                >
+                                  Cancel
+                                </Button>
+                              </div>
+                            </div>
                           )}
-                          {v.defaultLocality === 'enterprise_only' && (
-                            <Shield size={11} className="vault-list-lock" aria-label="Enterprise Only" />
-                          )}
-                          {isActive && <Check size={13} style={{ color: 'var(--forest)', flexShrink: 0 }} />}
-                        </button>
+                        </div>
                       );
                     })}
                   </div>
@@ -428,14 +589,14 @@ export function VaultSwitcher({
                   <Download size={12} />
                   Export Clean ZIP
                 </Button>
-                {window.counselDesktop?.switchWorkspace && (
+                {desktopBridge?.switchWorkspace && (
                   <Button
                     size="sm"
                     variant="ghost"
                     disabled={busy}
                     onClick={() => {
                       setOpen(false);
-                      void window.counselDesktop?.switchWorkspace();
+                      void desktopBridge?.switchWorkspace();
                     }}
                   >
                     <FolderOpen size={12} />
@@ -474,7 +635,7 @@ export function VaultSwitcher({
               </label>
               <label className="ui-field">
                 <span className="vault-meta-label">Vault Kind</span>
-                <select className="ui-input" value={editKind} onChange={e => setEditKind(e.target.value as VaultKind)}>
+                <select className="ui-select" value={editKind} onChange={e => setEditKind(e.target.value as VaultKind)}>
                   <option value="company">COMPANY (Organization / In-House)</option>
                   <option value="client">CLIENT (Outside Client Matter Vault)</option>
                   <option value="personal">PERSONAL (Individual / Family)</option>
@@ -492,7 +653,7 @@ export function VaultSwitcher({
               <label className="ui-field">
                 <span className="vault-meta-label">Privacy Floor (defaultLocality)</span>
                 <select
-                  className="ui-input"
+                  className="ui-select"
                   value={editLocality}
                   onChange={e => setEditLocality(e.target.value as MatterLocality)}
                 >
@@ -505,7 +666,7 @@ export function VaultSwitcher({
                 <label className="ui-field">
                   <span className="vault-meta-label">Autonomy Ceiling</span>
                   <select
-                    className="ui-input"
+                    className="ui-select"
                     value={editAutonomy}
                     onChange={e => setEditAutonomy(e.target.value as AutonomyCeiling)}
                   >
@@ -517,7 +678,7 @@ export function VaultSwitcher({
                 <label className="ui-field">
                   <span className="vault-meta-label">Credentials</span>
                   <select
-                    className="ui-input"
+                    className="ui-select"
                     value={editScope}
                     onChange={e => setEditScope(e.target.value as CredentialScope)}
                   >
@@ -563,7 +724,7 @@ export function VaultSwitcher({
               </label>
               <label className="ui-field">
                 <span className="vault-meta-label">Vault Kind</span>
-                <select className="ui-input" value={newKind} onChange={e => setNewKind(e.target.value as VaultKind)}>
+                <select className="ui-select" value={newKind} onChange={e => setNewKind(e.target.value as VaultKind)}>
                   <option value="company">COMPANY</option>
                   <option value="client">CLIENT</option>
                   <option value="personal">PERSONAL</option>
@@ -582,7 +743,7 @@ export function VaultSwitcher({
                 <label className="ui-field">
                   <span className="vault-meta-label">Privacy Floor</span>
                   <select
-                    className="ui-input"
+                    className="ui-select"
                     value={newLocality}
                     onChange={e => setNewLocality(e.target.value as MatterLocality)}
                   >
@@ -594,7 +755,7 @@ export function VaultSwitcher({
                 <label className="ui-field">
                   <span className="vault-meta-label">Credentials</span>
                   <select
-                    className="ui-input"
+                    className="ui-select"
                     value={newScope}
                     onChange={e => setNewScope(e.target.value as CredentialScope)}
                   >

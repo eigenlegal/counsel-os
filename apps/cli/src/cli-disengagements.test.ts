@@ -27,9 +27,15 @@ async function captureCli(argv: string[]): Promise<{ code: number; stdout: strin
 
 describe('CLI counsel-os disengagements', () => {
   let root: string;
+  let home: string;
+  const origHome = process.env['COUNSEL_OS_HOME'];
+  const origSecrets = process.env['COUNSEL_OS_SECRETS'];
 
   beforeEach(() => {
     root = mkdtempSync(join(tmpdir(), 'counsel-v2-cli-disengagements-'));
+    home = mkdtempSync(join(tmpdir(), 'counsel-v2-cli-disengagements-home-'));
+    process.env['COUNSEL_OS_HOME'] = home;
+    process.env['COUNSEL_OS_SECRETS'] = 'file';
     const kernel = KernelStore.forWorkspace(root);
     try {
       kernel.recordJudgment({
@@ -73,7 +79,12 @@ describe('CLI counsel-os disengagements', () => {
   });
 
   afterEach(() => {
+    if (origHome === undefined) delete process.env['COUNSEL_OS_HOME'];
+    else process.env['COUNSEL_OS_HOME'] = origHome;
+    if (origSecrets === undefined) delete process.env['COUNSEL_OS_SECRETS'];
+    else process.env['COUNSEL_OS_SECRETS'] = origSecrets;
     rmSync(root, { recursive: true, force: true });
+    rmSync(home, { recursive: true, force: true });
   });
 
   test('outputs deterministic JSON summary and supports --task, --matter, and --days filters', async () => {
