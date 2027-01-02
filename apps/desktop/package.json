@@ -1,6 +1,6 @@
 {
   "name": "@counsel-os/desktop",
-  "version": "2.0.0-alpha.0",
+  "version": "2.0.0",
   "description": "Counsel OS — provider-agnostic local-first legal workbench",
   "author": "Eigen Software LLC",
   "private": true,

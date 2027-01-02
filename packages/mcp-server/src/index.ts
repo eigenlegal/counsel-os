@@ -79,7 +79,7 @@ export function createCounselMcpServer(engine: CounselEngine, opts: CounselMcpOp
 
   const server = new McpServer({
     name: 'counsel-os',
-    version: '2.0.0-alpha.0',
+    version: '2.0.0',
   });
 
   const tools = buildEngineTools({
