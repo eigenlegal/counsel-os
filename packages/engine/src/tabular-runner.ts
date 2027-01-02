@@ -2,6 +2,7 @@ import { randomBytes } from 'node:crypto';
 import { extname } from 'node:path';
 import { z } from 'zod';
 import {
+  MAX_TABULAR_EXTRACTION_NOTE_CHARS,
   PrivacyViolationError,
   SEMANTIC_EXTRACTION_TIMEOUT_MS,
   TabularCell,
@@ -116,6 +117,12 @@ function makeFreshPendingCell(columnId: string): TabularCell {
     citations: [],
     reviewStatus: 'unreviewed',
   });
+}
+
+function truncateExtractionNote(note: string): string {
+  const trimmed = note.trim();
+  if (trimmed.length <= MAX_TABULAR_EXTRACTION_NOTE_CHARS) return trimmed;
+  return `${trimmed.slice(0, MAX_TABULAR_EXTRACTION_NOTE_CHARS - 1)}…`;
 }
 
 function parseJsonFromModelText(raw: string): unknown {
@@ -274,25 +281,31 @@ export function selectTabularRunTargets(
  */
 function reconcileCellReviewAfterExtraction(params: {
   docPath: string;
-  prevDocSha256: string | undefined;
+  prevRowDocSha256: string | undefined;
   nextDocSha256: string;
   prevCell: TabularCell | undefined;
   nextCell: TabularCell;
   now: string;
 }): { cell: TabularCell; invalidatedReview: boolean; contentChanged: boolean } {
-  const { docPath, prevDocSha256, nextDocSha256, prevCell, nextCell, now } = params;
+  const { docPath, prevRowDocSha256, nextDocSha256, prevCell, nextCell, now } = params;
+  const effectivePrevDocSha256 = prevCell?.docSha256 ?? prevRowDocSha256;
   const docUnchanged =
-    Boolean(prevDocSha256) && Boolean(nextDocSha256) && prevDocSha256 === nextDocSha256;
+    Boolean(effectivePrevDocSha256) &&
+    Boolean(nextDocSha256) &&
+    effectivePrevDocSha256 === nextDocSha256;
   const cellDigestUnchanged =
     prevCell !== undefined &&
     computeTabularCellSha256(docPath, prevCell) === computeTabularCellSha256(docPath, nextCell);
   const unchanged = docUnchanged && cellDigestUnchanged;
+  const resolvedDocSha256 = nextDocSha256 || nextCell.docSha256;
 
   if (prevCell && (prevCell.reviewStatus === 'reviewed' || prevCell.reviewStatus === 'flagged')) {
     if (unchanged) {
       return {
         cell: TabularCell.parse({
           ...nextCell,
+          preRunVerificationStatus: undefined,
+          ...(resolvedDocSha256 ? { docSha256: resolvedDocSha256 } : {}),
           reviewStatus: prevCell.reviewStatus,
           ...(prevCell.reviewNote ? { reviewNote: prevCell.reviewNote } : {}),
           ...(prevCell.reviewedAt ? { reviewedAt: prevCell.reviewedAt } : {}),
@@ -321,6 +334,8 @@ function reconcileCellReviewAfterExtraction(params: {
     return {
       cell: TabularCell.parse({
         ...nextCell,
+        preRunVerificationStatus: undefined,
+        ...(resolvedDocSha256 ? { docSha256: resolvedDocSha256 } : {}),
         reviewStatus: 'unreviewed',
         reviewNote: undefined,
         reviewedAt: undefined,
@@ -338,6 +353,8 @@ function reconcileCellReviewAfterExtraction(params: {
   return {
     cell: TabularCell.parse({
       ...nextCell,
+      preRunVerificationStatus: undefined,
+      ...(resolvedDocSha256 ? { docSha256: resolvedDocSha256 } : {}),
       reviewStatus: 'unreviewed',
       reviewNote: undefined,
       reviewedAt: undefined,
@@ -457,7 +474,7 @@ function finalizeExtractedDocEntry(params: {
 }): ExtractedDocCacheEntry {
   const { cleanText, docSha256, pageOffsets } = params;
   let { textStatus } = params;
-  const notes = [...params.notes];
+  const notes = params.notes.map(truncateExtractionNote).filter(Boolean);
   const originalCharCount = cleanText?.length ?? 0;
   const truncated = originalCharCount > MAX_CELL_DOC_CHARS;
   const modelText =
@@ -470,7 +487,9 @@ function finalizeExtractedDocEntry(params: {
   let coverageNote: string | undefined;
   if (truncated) {
     textStatus = 'partial';
-    const truncNote = `Document text (${originalCharCount.toLocaleString('en-US')} chars) exceeds the ${MAX_CELL_DOC_CHARS.toLocaleString('en-US')}-char per-cell extraction limit; only the first ${MAX_CELL_DOC_CHARS.toLocaleString('en-US')} chars were sent to the model. Clauses past that point were not read.`;
+    const truncNote = truncateExtractionNote(
+      `Document text (${originalCharCount.toLocaleString('en-US')} chars) exceeds the ${MAX_CELL_DOC_CHARS.toLocaleString('en-US')}-char per-cell extraction limit; only the first ${MAX_CELL_DOC_CHARS.toLocaleString('en-US')} chars were sent to the model. Clauses past that point were not read.`,
+    );
     notes.unshift(truncNote);
     coverageNote = truncNote;
   } else if (textStatus === 'partial') {
@@ -622,7 +641,7 @@ export async function runTabularReviewExtraction(
         modelText: null,
         textStatus: 'unavailable',
         docSha256: '',
-        extractionNotes: [`Document extraction failed: ${msg}`],
+        extractionNotes: [truncateExtractionNote(`Document extraction failed: ${msg}`)],
         truncated: false,
         originalCharCount: 0,
       });
@@ -649,7 +668,7 @@ export async function runTabularReviewExtraction(
         return false;
       }
 
-      for (const col of current.columns) columnsById.set(col.id, col);
+      for (const col of current.columns) columnsById.set(col.id, structuredClone(col));
       const rowsByPath = new Map(current.rows.map(r => [r.docPath, r]));
 
       for (const docPath of uniqueDocPaths) {
@@ -664,8 +683,26 @@ export async function runTabularReviewExtraction(
         if (!row || !columnsById.has(target.columnId)) continue;
         const prev = row.cells[target.columnId];
         const key = targetKey(target);
+        let preRunStatus: TabularCell['verificationStatus'] = 'pending';
         if (prev && prev.verificationStatus !== 'running') {
           previousCellSnapshots.set(key, structuredClone(prev));
+          preRunStatus = prev.verificationStatus;
+        } else if (prev && prev.verificationStatus === 'running') {
+          // Recovering an orphaned `running` cell (e.g. after crash/force-quit):
+          // preserve all prior value/citation/review metadata so flags & sign-offs are never dropped.
+          const recoveredStatus =
+            prev.preRunVerificationStatus && prev.preRunVerificationStatus !== 'running'
+              ? prev.preRunVerificationStatus
+              : 'pending';
+          preRunStatus = recoveredStatus;
+          previousCellSnapshots.set(
+            key,
+            TabularCell.parse({
+              ...structuredClone(prev),
+              verificationStatus: recoveredStatus,
+              preRunVerificationStatus: undefined,
+            }),
+          );
         } else {
           previousCellSnapshots.set(key, makeFreshPendingCell(target.columnId));
         }
@@ -673,6 +710,8 @@ export async function runTabularReviewExtraction(
           columnId: target.columnId,
           value: prev?.value ?? null,
           verificationStatus: 'running',
+          preRunVerificationStatus: preRunStatus,
+          ...(prev?.docSha256 ? { docSha256: prev.docSha256 } : {}),
           confidence: prev?.confidence ?? null,
           citations: prev?.citations ?? [],
           ...(prev?.grounding ? { grounding: prev.grounding } : {}),
@@ -749,6 +788,7 @@ export async function runTabularReviewExtraction(
           columnId: col.id,
           value: verified.value,
           verificationStatus: verified.verificationStatus,
+          ...(docEntry?.docSha256 ? { docSha256: docEntry.docSha256 } : {}),
           confidence: verified.confidence,
           citations: verified.citations,
           grounding: verified.grounding,
@@ -778,6 +818,7 @@ export async function runTabularReviewExtraction(
           columnId: col.id,
           value: null,
           verificationStatus: 'error',
+          ...(docEntry.docSha256 ? { docSha256: docEntry.docSha256 } : {}),
           confidence: null,
           citations: [],
           error: msg.slice(0, 600),
@@ -871,6 +912,7 @@ export async function runTabularReviewExtraction(
           columnId: col.id,
           value: verified.value,
           verificationStatus: verified.verificationStatus,
+          ...(docEntry.docSha256 ? { docSha256: docEntry.docSha256 } : {}),
           confidence: verified.confidence,
           citations: verified.citations,
           grounding: verified.grounding,
@@ -894,6 +936,7 @@ export async function runTabularReviewExtraction(
           columnId: col.id,
           value: null,
           verificationStatus: 'error',
+          ...(docEntry.docSha256 ? { docSha256: docEntry.docSha256 } : {}),
           confidence: null,
           citations: [],
           providerId: driver.id,
@@ -906,6 +949,17 @@ export async function runTabularReviewExtraction(
     } finally {
       clearTimeout(timer);
     }
+  };
+
+  const isColumnUnchanged = (current: TabularReviewTable, columnId: string): boolean => {
+    const startCol = columnsById.get(columnId);
+    const currentCol = current.columns.find(c => c.id === columnId);
+    return Boolean(
+      startCol &&
+        currentCol &&
+        currentCol.prompt === startCol.prompt &&
+        currentCol.outputFormat === startCol.outputFormat,
+    );
   };
 
   const commitSingleTarget = async (
@@ -923,8 +977,8 @@ export async function runTabularReviewExtraction(
       committedKeys.add(key);
 
       const currentRow = current.rows.find(r => r.docPath === target.docPath);
-      const colStillExists = current.columns.some(c => c.id === target.columnId);
-      if (!currentRow || !colStillExists) {
+      if (!currentRow || !isColumnUnchanged(current, target.columnId)) {
+        // Discard stale result/restore when the row/column was removed or its prompt/format changed mid-run.
         latestTable = current;
         return null;
       }
@@ -933,9 +987,15 @@ export async function runTabularReviewExtraction(
       let finalCell: TabularCell;
 
       if (outcome.kind === 'restore') {
-        finalCell = structuredClone(
+        if (currentRow.cells[target.columnId]?.verificationStatus !== 'running') {
+          latestTable = current;
+          return null;
+        }
+        const restored = structuredClone(
           previousCellSnapshots.get(key) ?? makeFreshPendingCell(target.columnId),
         );
+        restored.preRunVerificationStatus = undefined;
+        finalCell = TabularCell.parse(restored);
         currentRow.cells[target.columnId] = finalCell;
         const saved = saveMatterTable(engine.workspace, current);
         latestTable = saved.table;
@@ -944,7 +1004,7 @@ export async function runTabularReviewExtraction(
 
       const reconciled = reconcileCellReviewAfterExtraction({
         docPath: target.docPath,
-        prevDocSha256: previousDocSha256ByPath.get(target.docPath),
+        prevRowDocSha256: previousDocSha256ByPath.get(target.docPath),
         nextDocSha256: outcome.docSha256,
         prevCell: previousCellSnapshots.get(key),
         nextCell: outcome.cell,
@@ -955,7 +1015,7 @@ export async function runTabularReviewExtraction(
       if (docEntry) {
         if (docEntry.docSha256) currentRow.docSha256 = docEntry.docSha256;
         currentRow.textStatus = docEntry.textStatus;
-        currentRow.extractionNotes = docEntry.extractionNotes;
+        currentRow.extractionNotes = docEntry.extractionNotes.map(truncateExtractionNote).slice(0, 20);
       }
 
       finalCell = reconciled.cell;
@@ -976,6 +1036,61 @@ export async function runTabularReviewExtraction(
     });
   };
 
+  const commitFallbackErrorCell = async (
+    target: TabularCellTarget,
+    err: unknown,
+  ): Promise<{ table: TabularReviewTable; cell: TabularCell; completed: number } | null> => {
+    const key = targetKey(target);
+    const msg = err instanceof Error ? err.message : String(err);
+    try {
+      return await withTabularTableLock(engine.workspace, request.matterId, request.tableId, () => {
+        const current = readMatterTable(engine.workspace, request.matterId, request.tableId);
+        if (!current) {
+          deletedDuringRun = true;
+          return null;
+        }
+        committedKeys.add(key);
+        const currentRow = current.rows.find(r => r.docPath === target.docPath);
+        if (!currentRow || !isColumnUnchanged(current, target.columnId)) {
+          latestTable = current;
+          return null;
+        }
+        const now = new Date().toISOString();
+        const docSha = docCache.get(target.docPath)?.docSha256 ?? '';
+        const errCell = TabularCell.parse({
+          columnId: target.columnId,
+          value: null,
+          verificationStatus: 'error',
+          ...(docSha ? { docSha256: docSha } : {}),
+          confidence: null,
+          citations: [],
+          error: `Cell commit failed: ${msg}`.slice(0, 600),
+          updatedAt: now,
+        });
+        const reconciled = reconcileCellReviewAfterExtraction({
+          docPath: target.docPath,
+          prevRowDocSha256: previousDocSha256ByPath.get(target.docPath),
+          nextDocSha256: docSha,
+          prevCell: previousCellSnapshots.get(key),
+          nextCell: errCell,
+          now,
+        });
+        currentRow.cells[target.columnId] = reconciled.cell;
+        if (reconciled.invalidatedReview || reconciled.contentChanged) {
+          currentRow.rowReviewStatus = 'unreviewed';
+          currentRow.rowReviewedAt = undefined;
+        }
+        completedCount += 1;
+        current.lastRunAt = now;
+        const saved = saveMatterTable(engine.workspace, current);
+        latestTable = saved.table;
+        return { table: saved.table, cell: reconciled.cell, completed: completedCount };
+      });
+    } catch {
+      return null;
+    }
+  };
+
   const worker = async () => {
     while (true) {
       if (deletedDuringRun || request.signal?.aborted) return;
@@ -983,8 +1098,17 @@ export async function runTabularReviewExtraction(
       if (idx >= targets.length) return;
       const target = targets[idx]!;
       request.onCellStart?.(target);
-      const outcome = await extractSingleCell(target);
-      const committed = await commitSingleTarget(target, outcome);
+      let committed: { table: TabularReviewTable; cell: TabularCell; completed: number } | null = null;
+      try {
+        const outcome = await extractSingleCell(target);
+        try {
+          committed = await commitSingleTarget(target, outcome);
+        } catch (commitErr) {
+          committed = await commitFallbackErrorCell(target, commitErr);
+        }
+      } catch (err) {
+        committed = await commitFallbackErrorCell(target, err);
+      }
       if (committed) {
         request.onCellComplete?.({
           docPath: target.docPath,
@@ -1011,18 +1135,19 @@ export async function runTabularReviewExtraction(
         return;
       }
       const rowsByPath = new Map(current.rows.map(r => [r.docPath, r]));
-      const colIds = new Set(current.columns.map(c => c.id));
       let dirty = false;
       for (const target of targets) {
         const key = targetKey(target);
         if (committedKeys.has(key)) continue;
         committedKeys.add(key);
         const row = rowsByPath.get(target.docPath);
-        if (!row || !colIds.has(target.columnId)) continue;
+        if (!row || !isColumnUnchanged(current, target.columnId)) continue;
         if (row.cells[target.columnId]?.verificationStatus === 'running') {
-          row.cells[target.columnId] = structuredClone(
+          const restored = structuredClone(
             previousCellSnapshots.get(key) ?? makeFreshPendingCell(target.columnId),
           );
+          restored.preRunVerificationStatus = undefined;
+          row.cells[target.columnId] = TabularCell.parse(restored);
           dirty = true;
         }
       }

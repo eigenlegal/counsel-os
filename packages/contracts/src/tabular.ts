@@ -93,10 +93,20 @@ export const TabularPriorReview = z.object({
 });
 export type TabularPriorReview = z.infer<typeof TabularPriorReview>;
 
+/** Maximum characters allowed per row extraction note in persisted tabular review tables. */
+export const MAX_TABULAR_EXTRACTION_NOTE_CHARS = 600;
+
 export const TabularCell = z.object({
   columnId: TabularId,
   value: z.string().max(4000).nullable().default(null),
   verificationStatus: TabularCellVerificationStatus.default('pending'),
+  /**
+   * Preserves the cell's pre-run verification status on disk while `verificationStatus === 'running'`
+   * so crash recovery can accurately reconcile prior lawyer sign-offs and restore state on cancel.
+   */
+  preRunVerificationStatus: TabularCellVerificationStatus.optional(),
+  /** SHA-256 digest of the source document version from which this cell was extracted. */
+  docSha256: z.string().max(64).optional(),
   confidence: TabularCellConfidence.nullable().default(null),
   citations: z.array(TabularCitation).max(12).default([]),
   grounding: TabularCellGrounding.optional(),
@@ -120,7 +130,7 @@ export const TabularRow = z.object({
   docExt: z.string().trim().max(20).default(''),
   docSha256: z.string().max(64).optional(),
   textStatus: z.enum(['ready', 'partial', 'unavailable']).optional(),
-  extractionNotes: z.array(z.string().max(600)).max(20).default([]),
+  extractionNotes: z.array(z.string().max(MAX_TABULAR_EXTRACTION_NOTE_CHARS)).max(20).default([]),
   rowReviewStatus: TabularReviewStatus.default('unreviewed'),
   rowReviewedAt: z.string().optional(),
   cells: z.record(z.string(), TabularCell).default({}),

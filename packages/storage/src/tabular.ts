@@ -382,7 +382,7 @@ export function updateMatterTable(
     const prev = prevColsById.get(col.id);
     if (!prev) {
       addedColIds.add(col.id);
-    } else if (prev.prompt !== col.prompt) {
+    } else if (prev.prompt !== col.prompt || prev.outputFormat !== col.outputFormat) {
       changedPromptColIds.add(col.id);
     }
   }

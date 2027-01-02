@@ -707,6 +707,15 @@ async function getValidCloudAccessToken(
   }
 }
 
+interface ActiveTabularRunEntry {
+  runId: string;
+  matterId: string;
+  tableId: string;
+  ac: AbortController;
+  completed: number;
+  total: number;
+}
+
 export async function dispatchRpc(
   req: z.infer<typeof RpcRequest>,
   ctx: {
@@ -720,7 +729,7 @@ export async function dispatchRpc(
     activeBatches: Map<string, AbortController>;
     activeEvalRuns: Map<string, AbortController>;
     activePlaybookImports?: Map<string, AbortController>;
-    activeTabularRuns?: Map<string, { matterId: string; tableId: string; ac: AbortController }>;
+    activeTabularRuns?: Map<string, ActiveTabularRunEntry>;
     broadcast: (notif: { event: string; payload: unknown }) => void;
     getBaseUrl: () => string;
     secrets: SecretStore;
@@ -765,8 +774,13 @@ export async function dispatchRpc(
       });
     })();
   const activePlaybookImports = ctx.activePlaybookImports ?? new Map<string, AbortController>();
-  const activeTabularRuns =
-    ctx.activeTabularRuns ?? new Map<string, { matterId: string; tableId: string; ac: AbortController }>();
+  const activeTabularRuns = ctx.activeTabularRuns ?? new Map<string, ActiveTabularRunEntry>();
+  const findActiveTabularRun = (matterId: string, tableId: string): ActiveTabularRunEntry | null => {
+    for (const entry of activeTabularRuns.values()) {
+      if (entry.matterId === matterId && entry.tableId === tableId) return entry;
+    }
+    return null;
+  };
   const effectiveEnv = envForVault(env, vaultState);
   const ok = (result: unknown): RpcResponse => ({ id: req.id, ok: true, result });
   const fail = (code: string, message: string): RpcResponse => ({ id: req.id, ok: false, code, message });
@@ -786,7 +800,6 @@ export async function dispatchRpc(
       for (const ac of activePlaybookImports.values()) ac.abort(new Error(reason));
       activePlaybookImports.clear();
       for (const entry of activeTabularRuns.values()) entry.ac.abort(new Error(reason));
-      activeTabularRuns.clear();
       processRunner.abortRuns({ reason });
     }
 
@@ -803,7 +816,6 @@ export async function dispatchRpc(
       active.clear();
     }
     for (const entry of activeTabularRuns.values()) entry.ac.abort(new Error(reason));
-    activeTabularRuns.clear();
 
     const nextEffectiveEnv = envForVault(env, vaultState);
     const rebuilt = loadPersistedRuntimeConfig(secrets, env, vaultState, engine.workspace.root);
@@ -1212,10 +1224,9 @@ export async function dispatchRpc(
               ac.abort(new Error(`matter policy updated to ${updated.locality}`));
             }
           }
-          for (const [rid, entry] of activeTabularRuns.entries()) {
+          for (const entry of activeTabularRuns.values()) {
             if (entry.matterId === input.id) {
               entry.ac.abort(new Error(`matter policy updated to ${updated.locality}`));
-              activeTabularRuns.delete(rid);
             }
           }
         }
@@ -3948,7 +3959,14 @@ export async function dispatchRpc(
         if (!engine.db.getMatter(matterId)) return fail('not_found', `Unknown matter: ${matterId}`);
         const table = readMatterTable(engine.workspace, matterId, tableId);
         if (!table) return fail('not_found', `Tabular review table not found: ${tableId}`);
-        return ok({ table, summary: summarizeTabularTable(table) });
+        const active = findActiveTabularRun(matterId, tableId);
+        return ok({
+          table,
+          summary: summarizeTabularTable(table),
+          activeRun: active
+            ? { runId: active.runId, completed: active.completed, total: active.total }
+            : null,
+        });
       }
 
       case 'tables.create': {
@@ -4054,18 +4072,24 @@ export async function dispatchRpc(
           .parse(req.params);
 
         // Reject starting a second concurrent run on the same table.
-        for (const entry of activeTabularRuns.values()) {
-          if (entry.matterId === input.matterId && entry.tableId === input.tableId) {
-            return fail(
-              'conflict',
-              'A tabular review run is already active for this table. Cancel or wait for it to finish before starting another run.',
-            );
-          }
+        if (findActiveTabularRun(input.matterId, input.tableId)) {
+          return fail(
+            'conflict',
+            'A tabular review run is already active for this table. Cancel or wait for it to finish before starting another run.',
+          );
         }
 
         const runId = randomUUID();
         const ac = new AbortController();
-        activeTabularRuns.set(runId, { matterId: input.matterId, tableId: input.tableId, ac });
+        const runEntry: ActiveTabularRunEntry = {
+          runId,
+          matterId: input.matterId,
+          tableId: input.tableId,
+          ac,
+          completed: 0,
+          total: 0,
+        };
+        activeTabularRuns.set(runId, runEntry);
 
         // Pre-validate matter policy (fail-closed Local Only / Enterprise Cloud Only),
         // provider locality (M2), and document paths synchronously BEFORE launching workers.
@@ -4087,6 +4111,8 @@ export async function dispatchRpc(
           });
         }
 
+        runEntry.total = preflight.targets.length;
+
         broadcast({
           event: 'table.started',
           payload: {
@@ -4105,6 +4131,8 @@ export async function dispatchRpc(
               ...input,
               signal: ac.signal,
               onCellComplete(ev) {
+                runEntry.completed = ev.completed;
+                runEntry.total = ev.total;
                 broadcast({
                   event: 'table.progress',
                   payload: {
@@ -4187,8 +4215,17 @@ export async function dispatchRpc(
           const cell = row.cells[input.columnId];
           if (!cell) return fail('not_found', `Cell not found for column: ${input.columnId}`);
 
+          const runActive = Boolean(findActiveTabularRun(input.matterId, input.tableId));
           if (cell.verificationStatus === 'running') {
-            return fail('conflict', 'Cannot review a cell while extraction is currently running.');
+            if (runActive) {
+              return fail('conflict', 'Cannot review a cell while extraction is currently running.');
+            }
+            if (input.reviewStatus === 'reviewed') {
+              return fail(
+                'invalid_state',
+                'Cannot mark an interrupted cell as reviewed. Re-run extraction first.',
+              );
+            }
           }
           if (
             input.reviewStatus === 'reviewed' &&
@@ -4219,7 +4256,14 @@ export async function dispatchRpc(
 
           let judgmentId: string | undefined;
           if (input.reviewStatus === 'reviewed' || input.reviewStatus === 'flagged') {
-            const receiptHash = computeTabularCellSha256(row.docPath, cell);
+            const effectiveStatus =
+              cell.verificationStatus === 'running' && cell.preRunVerificationStatus
+                ? cell.preRunVerificationStatus
+                : cell.verificationStatus;
+            const receiptHash = computeTabularCellSha256(row.docPath, {
+              ...cell,
+              verificationStatus: effectiveStatus,
+            });
             const judgment = kernel.recordJudgment({
               proposalId: `table:${table.id}:${row.docLabel}:${cell.columnId}`,
               matterId: input.matterId,
@@ -4284,7 +4328,8 @@ export async function dispatchRpc(
           const anyRunning = table.columns.some(
             col => row.cells[col.id]?.verificationStatus === 'running',
           );
-          if (anyRunning) {
+          const runActive = Boolean(findActiveTabularRun(input.matterId, input.tableId));
+          if (anyRunning && runActive) {
             return fail('conflict', 'Cannot review row while cells are currently running.');
           }
 
@@ -4308,7 +4353,8 @@ export async function dispatchRpc(
               }
             }
           } else if (input.reviewStatus === 'reviewed') {
-            const eligibleColIds: string[] = [];
+            const toReviewColIds: string[] = [];
+            const alreadyReviewedColIds: string[] = [];
             for (const col of table.columns) {
               const cell = row.cells[col.id];
               if (!cell || !isReviewable(cell.verificationStatus)) {
@@ -4319,17 +4365,21 @@ export async function dispatchRpc(
                 skippedColumnIds.push(col.id);
                 continue;
               }
-              eligibleColIds.push(col.id);
+              if (cell.reviewStatus === 'reviewed') {
+                alreadyReviewedColIds.push(col.id);
+                continue;
+              }
+              toReviewColIds.push(col.id);
             }
 
-            if (eligibleColIds.length === 0) {
+            if (toReviewColIds.length === 0 && (alreadyReviewedColIds.length === 0 || skippedColumnIds.length > 0)) {
               return fail(
                 'invalid_state',
                 'Cannot mark row as reviewed: no extracted cells are eligible (pending, running, error, and flagged cells cannot be marked reviewed).',
               );
             }
 
-            for (const colId of eligibleColIds) {
+            for (const colId of toReviewColIds) {
               const cell = row.cells[colId]!;
               if (input.applyToCells) {
                 cell.reviewStatus = 'reviewed';
@@ -4370,31 +4420,38 @@ export async function dispatchRpc(
             // Only mark row-level status as `reviewed` when every column in the row is reviewed.
             if (skippedColumnIds.length === 0) {
               row.rowReviewStatus = 'reviewed';
-              row.rowReviewedAt = now;
+              if (!row.rowReviewedAt || toReviewColIds.length > 0) {
+                row.rowReviewedAt = now;
+              }
             } else {
               row.rowReviewStatus = 'unreviewed';
               row.rowReviewedAt = undefined;
             }
           } else {
             // flagged
-            const eligibleColIds: string[] = [];
+            const toFlagColIds: string[] = [];
+            const alreadyFlaggedColIds: string[] = [];
             for (const col of table.columns) {
               const cell = row.cells[col.id];
-              if (!cell || cell.verificationStatus === 'pending' || cell.verificationStatus === 'running') {
+              if (!cell || cell.verificationStatus === 'pending' || (cell.verificationStatus === 'running' && runActive)) {
                 skippedColumnIds.push(col.id);
                 continue;
               }
-              eligibleColIds.push(col.id);
+              if (cell.reviewStatus === 'flagged' && input.reviewNote === undefined) {
+                alreadyFlaggedColIds.push(col.id);
+                continue;
+              }
+              toFlagColIds.push(col.id);
             }
 
-            if (eligibleColIds.length === 0) {
+            if (toFlagColIds.length === 0 && alreadyFlaggedColIds.length === 0) {
               return fail(
                 'invalid_state',
                 'Cannot flag row: no extracted cells are available to flag.',
               );
             }
 
-            for (const colId of eligibleColIds) {
+            for (const colId of toFlagColIds) {
               const cell = row.cells[colId]!;
               if (input.applyToCells) {
                 cell.reviewStatus = 'flagged';
@@ -4405,7 +4462,14 @@ export async function dispatchRpc(
                 cell.reviewedBy = actor.name;
                 cell.priorReview = undefined;
               }
-              const receiptHash = computeTabularCellSha256(row.docPath, cell);
+              const effectiveStatus =
+                cell.verificationStatus === 'running' && cell.preRunVerificationStatus
+                  ? cell.preRunVerificationStatus
+                  : cell.verificationStatus;
+              const receiptHash = computeTabularCellSha256(row.docPath, {
+                ...cell,
+                verificationStatus: effectiveStatus,
+              });
               const judgment = kernel.recordJudgment({
                 proposalId: `table:${table.id}:${row.docLabel}:${cell.columnId}`,
                 matterId: input.matterId,
@@ -4413,11 +4477,11 @@ export async function dispatchRpc(
                 verifierResults: [
                   {
                     verifier: 'kernel.tabular.grounding',
-                    passed: cell.verificationStatus === 'green',
-                    severity: cell.verificationStatus === 'green' ? 'info' : 'warning',
+                    passed: effectiveStatus === 'green',
+                    severity: effectiveStatus === 'green' ? 'info' : 'warning',
                     message:
                       cell.grounding?.reason ??
-                      `Cell verification status: ${cell.verificationStatus} (${cell.grounding?.groundedCount ?? 0}/${cell.grounding?.checkedCount ?? 0} quotes grounded)`,
+                      `Cell verification status: ${effectiveStatus} (${cell.grounding?.groundedCount ?? 0}/${cell.grounding?.checkedCount ?? 0} quotes grounded)`,
                   },
                 ],
                 decidedByActorId: actor.id,
@@ -4434,7 +4498,9 @@ export async function dispatchRpc(
             }
 
             row.rowReviewStatus = 'flagged';
-            row.rowReviewedAt = now;
+            if (!row.rowReviewedAt || toFlagColIds.length > 0) {
+              row.rowReviewedAt = now;
+            }
           }
 
           const saved = saveMatterTable(engine.workspace, table);
@@ -4509,7 +4575,7 @@ export async function startDaemon(opts: DaemonOptions): Promise<RunningDaemon> {
   const activeBatches = new Map<string, AbortController>();
   const activeEvalRuns = new Map<string, AbortController>();
   const activePlaybookImports = new Map<string, AbortController>();
-  const activeTabularRuns = new Map<string, { matterId: string; tableId: string; ac: AbortController }>();
+  const activeTabularRuns = new Map<string, ActiveTabularRunEntry>();
   const allowNullOrigin = opts.allowNullOrigin === true;
 
   // Bind engine WITHOUT reconciling runs yet until the port bind succeeds (H6).

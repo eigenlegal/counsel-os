@@ -182,13 +182,26 @@ export function TabularReviewPanel({
   const loadTable = useCallback(
     async (targetMatterId: string, targetTableId: string) => {
       try {
-        const res = await client.call<{ table: TabularReviewTable }>('tables.get', {
+        const res = await client.call<{
+          table: TabularReviewTable;
+          activeRun?: { runId: string; completed: number; total: number } | null;
+        }>('tables.get', {
           matterId: targetMatterId,
           tableId: targetTableId,
         });
         if (matterIdRef.current !== targetMatterId) return;
         setTable(res.table);
         setActiveTableId(res.table.id);
+        if (res.activeRun?.runId) {
+          setActiveRunId(res.activeRun.runId);
+          setRunProgress({
+            completed: res.activeRun.completed,
+            total: res.activeRun.total,
+          });
+        } else {
+          setActiveRunId(null);
+          setRunProgress(null);
+        }
       } catch (err) {
         if (matterIdRef.current !== targetMatterId) return;
         setError(err instanceof Error ? err.message : String(err));
@@ -270,9 +283,13 @@ export function TabularReviewPanel({
           setSummaries(prev => prev.map(s => (s.id === summary.id ? summary : s)));
         }
         if (tid === activeTableIdRef.current) {
+          const runId = typeof payload['runId'] === 'string' ? payload['runId'] : '';
           const docPath = String(payload['docPath'] ?? '');
           const columnId = String(payload['columnId'] ?? '');
           const cell = payload['cell'] as TabularCell | undefined;
+          if (runId) {
+            setActiveRunId(prev => prev ?? runId);
+          }
           setRunProgress({
             completed: Number(payload['completed'] ?? 0),
             total: Number(payload['total'] ?? 0),
@@ -1583,7 +1600,7 @@ export function TabularReviewPanel({
                 <Button
                   size="sm"
                   variant="danger"
-                  disabled={savingReview || selectedContext.cell.verificationStatus === 'running'}
+                  disabled={savingReview || (isRunning && selectedContext.cell.verificationStatus === 'running')}
                   onClick={() =>
                     void handleReviewCell(
                       selectedContext.row.docPath,
@@ -1598,7 +1615,7 @@ export function TabularReviewPanel({
                   <Button
                     size="sm"
                     variant="ghost"
-                    disabled={savingReview || selectedContext.cell.verificationStatus === 'running'}
+                    disabled={savingReview || (isRunning && selectedContext.cell.verificationStatus === 'running')}
                     onClick={() =>
                       void handleReviewCell(
                         selectedContext.row.docPath,
