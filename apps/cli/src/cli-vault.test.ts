@@ -166,11 +166,16 @@ describe('CLI sovereign vault commands & --vault flag', () => {
     expect(rmActive.code).toBe(1);
     expect(rmActive.stderr).toMatch(/active vault/i);
 
-    // Removes stale vault cleanly
-    const rmStale = runCliSubprocess(['vault', 'remove', staleId, '--json'], env);
+    // Missing isolated vault refuses without --confirm-privacy-downgrade (unmounted drive H4 protection)
+    const rmStaleBlocked = runCliSubprocess(['vault', 'remove', staleId], env);
+    expect(rmStaleBlocked.code).toBe(1);
+    expect(rmStaleBlocked.stderr).toContain('--confirm-privacy-downgrade');
+
+    // Removes stale vault cleanly once confirmed
+    const rmStale = runCliSubprocess(['vault', 'remove', staleId, '--confirm-privacy-downgrade', '--json'], env);
     expect(rmStale.code).toBe(0);
 
-    // Removes existing inactive vault from registry without deleting files on disk
+    // Removes existing inactive vault with intact manifest from registry without deleting files on disk
     const sentinel = join(keepDir, 'keep-me.md');
     writeFileSync(sentinel, 'synthetic\n', 'utf8');
     const rmKeep = runCliSubprocess(['vault', 'remove', keepId], env);
@@ -181,5 +186,82 @@ describe('CLI sovereign vault commands & --vault flag', () => {
       vaults: Array<{ id: string }>;
     };
     expect(finalList.vaults.map(v => v.id)).toEqual([activeId]);
+  });
+
+  test('counsel-os vault remove refuses ambiguous duplicate names, lists ids/paths/[MISSING FOLDER], and preserves live vault', () => {
+    const liveDir = join(tmp, 'dup-live-synth');
+    const missingDir = join(tmp, 'dup-missing-synth');
+
+    const liveRes = runCliSubprocess(['vault', 'create', 'Synth', '--path', liveDir, '--kind', 'company', '--json'], env);
+    const missingRes = runCliSubprocess(['vault', 'create', 'Synth', '--path', missingDir, '--kind', 'company', '--json'], env);
+    expect([liveRes.code, missingRes.code]).toEqual([0, 0]);
+
+    const liveId = (JSON.parse(liveRes.stdout) as { manifest: { id: string } }).manifest.id;
+    const missingId = (JSON.parse(missingRes.stdout) as { manifest: { id: string } }).manifest.id;
+    rmSync(missingDir, { recursive: true, force: true });
+
+    // Removing by ambiguous name MUST fail and leave BOTH vaults untouched
+    const ambig = runCliSubprocess(['vault', 'remove', 'Synth'], env);
+    expect(ambig.code).toBe(1);
+    expect(ambig.stderr).toContain(liveId);
+    expect(ambig.stderr).toContain(missingId);
+    expect(ambig.stderr).toContain(liveDir);
+    expect(ambig.stderr).toContain(missingDir);
+    expect(ambig.stderr).toContain('[MISSING FOLDER]');
+
+    const afterAmbig = JSON.parse(runCliSubprocess(['vault', 'list', '--json'], env).stdout) as {
+      vaults: Array<{ id: string }>;
+    };
+    expect(afterAmbig.vaults.map(v => v.id).sort()).toEqual([liveId, missingId].sort());
+
+    // Removing by exact missing ID succeeds and keeps the live vault intact
+    const rmExact = runCliSubprocess(['vault', 'remove', missingId, '--confirm-privacy-downgrade'], env);
+    expect(rmExact.code).toBe(0);
+    const afterExact = JSON.parse(runCliSubprocess(['vault', 'list', '--json'], env).stdout) as {
+      vaults: Array<{ id: string }>;
+    };
+    expect(afterExact.vaults.map(v => v.id)).toEqual([liveId]);
+  });
+
+  test('counsel-os vault remove refuses dropping H4 privacy floor when vault.json on disk is weakened until --confirm-privacy-downgrade', () => {
+    const strictDir = join(tmp, 'cli-h4-strict');
+    const created = runCliSubprocess(
+      [
+        'vault',
+        'create',
+        'Strict CLI Vault',
+        '--path',
+        strictDir,
+        '--kind',
+        'client',
+        '--locality',
+        'local_only',
+        '--credential-scope',
+        'isolated',
+        '--json',
+      ],
+      env,
+    );
+    expect(created.code).toBe(0);
+    const strictId = (JSON.parse(created.stdout) as { manifest: { id: string } }).manifest.id;
+
+    // Weaken .counsel/vault.json on disk
+    const manifestPath = join(strictDir, '.counsel', 'vault.json');
+    const raw = JSON.parse(readFileSync(manifestPath, 'utf8')) as Record<string, unknown>;
+    raw['defaultLocality'] = 'standard';
+    raw['credentialScope'] = 'shared_local_only';
+    writeFileSync(manifestPath, JSON.stringify(raw, null, 2), 'utf8');
+
+    const blocked = runCliSubprocess(['vault', 'remove', strictId], env);
+    expect(blocked.code).toBe(1);
+    expect(blocked.stderr).toContain('defaultLocality: local_only → standard');
+    expect(blocked.stderr).toContain('--confirm-privacy-downgrade');
+
+    const confirmed = runCliSubprocess(['vault', 'remove', strictId, '--confirm-privacy-downgrade'], env);
+    expect(confirmed.code).toBe(0);
+    const finalList = JSON.parse(runCliSubprocess(['vault', 'list', '--json'], env).stdout) as {
+      vaults: Array<{ id: string }>;
+    };
+    expect(finalList.vaults).toHaveLength(0);
   });
 });

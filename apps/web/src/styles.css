@@ -852,6 +852,14 @@ body,
   white-space: nowrap;
   font-weight: 500;
 }
+.vault-list-item-path {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 10.5px;
+  color: var(--muted);
+  font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+}
 .vault-missing-badge {
   display: inline-flex;
   align-items: center;

@@ -96,12 +96,15 @@ describe('COUNSEL_OS_HOME test & harness isolation guard', () => {
           rel.startsWith('apps/daemon/qa/') ||
           /^apps\/desktop\/scripts\/smoke-.*\.ts$/.test(rel),
       ),
-      ...collectFiles(join(REPO_ROOT, 'scripts'), rel => rel.endsWith('.test.ts')),
+      ...collectFiles(join(REPO_ROOT, 'scripts'), rel => rel.endsWith('.ts') || rel.endsWith('.tsx')),
     ].filter(rel => rel !== SELF_REL_PATH);
 
     const platformRegistryFnRe =
       /\b(?:createVault|registerVault|loadVaultRegistry|loadVaultRegistryWithStatus|saveVaultRegistry|removeVaultFromRegistry|loadVaultManifest|updateVaultManifest|loadCounselConfig|saveCounselConfig|approveMcpServer|attestLoopbackBaseUrl)\b/;
     const importStatementRe = /import\s+(?:type\s+)?\{([^}]+)\}\s+from\s+['"]([^'"]+)['"]/g;
+    // Require an actual assignment/property binding (not a mere comment mention of COUNSEL_OS_HOME).
+    const assignsCounselHomeRe =
+      /(?:\bCOUNSEL_OS_HOME\s*:|['"]COUNSEL_OS_HOME['"]\s*\]\s*=|process\.env\.COUNSEL_OS_HOME\s*=|\bCOUNSEL_OS_HOME\s*=)/;
 
     const offenders: string[] = [];
     for (const rel of candidates) {
@@ -124,7 +127,7 @@ describe('COUNSEL_OS_HOME test & harness isolation guard', () => {
         }
       }
 
-      if ((touchesDaemonOrCli || importsPlatformRegistry) && !content.includes('COUNSEL_OS_HOME')) {
+      if ((touchesDaemonOrCli || importsPlatformRegistry) && !assignsCounselHomeRe.test(content)) {
         offenders.push(rel);
       }
     }

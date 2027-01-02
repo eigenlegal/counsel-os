@@ -16,11 +16,13 @@ import {
   registerVault,
   removeVaultFromRegistry,
   resolveVaultRef,
+  resolveVaultRefStrict,
   sanitizeUrlForExport,
   sanitizeVaultManifest,
   saveVaultManifest,
   VaultAlreadyExistsError,
   VaultIdCollisionError,
+  VaultPrivacyDowngradeError,
   vaultManifestPath,
   vaultPathExistsOnDisk,
   vaultSecretKey,
@@ -160,7 +162,7 @@ describe('vault registry and manifest persistence', () => {
     expect(resolveVaultRef('Northstar Holdings', env)?.id).toBe(created.manifest.id);
     expect(loadVaultRegistry(env).vaults).toHaveLength(1);
 
-    expect(removeVaultFromRegistry(created.manifest.id, env)).toBe(true);
+    expect(removeVaultFromRegistry(created.manifest.id, { env })).toBe(true);
     expect(loadVaultRegistry(env).vaults).toHaveLength(0);
   });
 
@@ -213,7 +215,7 @@ describe('vault registry and manifest persistence', () => {
     storeA.set('oauth:google_drive', '{"accessToken":"first-vault-drive-token"}');
 
     // Simulate lost/removed registry row
-    removeVaultFromRegistry(first.manifest.id, env);
+    removeVaultFromRegistry(first.manifest.id, { env });
 
     const second = createVault({ path: dirB, name: 'Acme Legal', kind: 'company' }, env);
     expect(second.manifest.id).not.toBe(first.manifest.id);
@@ -378,16 +380,40 @@ describe('vault registry and manifest persistence', () => {
     };
     expect(persistedRaw.vaults.every(v => !('existsOnDisk' in v))).toBe(true);
 
-    // Removing an existing vault only removes the vaults.json row and keeps all files on disk
-    expect(removeVaultFromRegistry(keep.manifest.id.toUpperCase(), env)).toBe(true);
+    // Removing an existing vault with an intact manifest only removes the vaults.json row and keeps all files on disk
+    expect(removeVaultFromRegistry(keep.manifest.id.toUpperCase(), { env })).toBe(true);
     expect(existsSync(keepDir)).toBe(true);
     expect(existsSync(sentinelFile)).toBe(true);
     expect(existsSync(vaultManifestPath(keepDir))).toBe(true);
     expect(loadVaultRegistry(env).vaults.map(v => v.id)).toEqual([missing.manifest.id]);
 
-    // Removing a missing vault cleans up vaults.json cleanly
-    expect(removeVaultFromRegistry(missing.manifest.id, env)).toBe(true);
+    // Removing a missing isolated vault requires privacy-downgrade confirmation (unmounted drive protection)
+    expect(() => removeVaultFromRegistry(missing.manifest.id, { env })).toThrow(VaultPrivacyDowngradeError);
+    expect(removeVaultFromRegistry(missing.manifest.id, { env, confirmPrivacyDowngrade: true })).toBe(true);
     expect(loadVaultRegistry(env).vaults).toHaveLength(0);
-    expect(removeVaultFromRegistry('nonexistent-vault', env)).toBe(false);
+    expect(removeVaultFromRegistry('nonexistent-vault', { env })).toBe(false);
+  });
+
+  test('resolveVaultRefStrict reports ambiguous duplicate vault names while resolving exact IDs cleanly', () => {
+    const dirA = join(tmp, 'dup-synth-a');
+    const dirB = join(tmp, 'dup-synth-b');
+    const vaultA = createVault({ path: dirA, name: 'Synth', kind: 'company' }, env);
+    const vaultB = createVault({ path: dirB, name: 'Synth', kind: 'company' }, env);
+    rmSync(dirB, { recursive: true, force: true });
+
+    const byName = resolveVaultRefStrict('Synth', env);
+    expect(byName.status).toBe('ambiguous');
+    if (byName.status === 'ambiguous') {
+      expect(byName.matches).toHaveLength(2);
+      expect(byName.matches.find(m => m.id === vaultA.manifest.id)?.existsOnDisk).toBe(true);
+      expect(byName.matches.find(m => m.id === vaultB.manifest.id)?.existsOnDisk).toBe(false);
+    }
+
+    const byId = resolveVaultRefStrict(vaultB.manifest.id, env);
+    expect(byId.status).toBe('found');
+    if (byId.status === 'found') {
+      expect(byId.entry.id).toBe(vaultB.manifest.id);
+      expect(byId.entry.existsOnDisk).toBe(false);
+    }
   });
 });

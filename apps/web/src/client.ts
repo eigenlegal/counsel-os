@@ -23,10 +23,11 @@ export interface DesktopBridge {
   switchVault?: (vaultId: string) => Promise<{ ok: boolean; workspaceRoot?: string; error?: string }>;
   removeVault?: (
     vaultId: string,
-    opts?: { switchToVaultId?: string },
+    opts?: { switchToVaultId?: string; confirmPrivacyDowngrade?: boolean },
   ) => Promise<{
     ok: boolean;
     code?: string;
+    downgrades?: string[];
     removedVaultId?: string;
     switchedToVaultId?: string;
     registry?: VaultListResponse;

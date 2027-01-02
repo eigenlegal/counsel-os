@@ -44,6 +44,27 @@ export function isVaultMissingOnDisk(entry: VaultListEntry | VaultRegistryEntry)
   return 'existsOnDisk' in entry && entry.existsOnDisk === false;
 }
 
+export function formatVaultShortPath(fullPath: string): string {
+  const normalized = fullPath.replace(/\\/g, '/').replace(/\/+$/, '');
+  if (!normalized) return fullPath;
+  const parts = normalized.split('/').filter(Boolean);
+  if (parts.length <= 3) return normalized;
+  return `…/${parts.slice(-3).join('/')}`;
+}
+
+export function duplicateVaultNameSet(vaults: readonly VaultListEntry[]): Set<string> {
+  const counts = new Map<string, number>();
+  for (const v of vaults) {
+    const key = v.name.trim().toLowerCase();
+    counts.set(key, (counts.get(key) ?? 0) + 1);
+  }
+  const dupes = new Set<string>();
+  for (const [key, count] of counts) {
+    if (count > 1) dupes.add(key);
+  }
+  return dupes;
+}
+
 export function findFallbackVaultForActiveRemoval(
   vaults: readonly VaultListEntry[],
   activeVaultId: string | undefined,
@@ -115,6 +136,10 @@ export function VaultSwitcher({
   const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [pendingRemoveId, setPendingRemoveId] = useState<string | null>(null);
+  const [pendingRemoveDowngrade, setPendingRemoveDowngrade] = useState<{
+    vaultId: string;
+    message: string;
+  } | null>(null);
   /** The daemon refused a weaker privacy policy. The user must confirm it in a second step (H4). */
   const [needsDowngradeConfirmation, setNeedsDowngradeConfirmation] = useState(false);
 
@@ -160,6 +185,7 @@ export function VaultSwitcher({
   const activeName = vault?.name || workspaceRoot.split('/').pop() || 'Default Vault';
   const activeLocality: MatterLocality = vault?.defaultLocality ?? 'standard';
   const vaults = registry?.vaults ?? [];
+  const duplicateNames = duplicateVaultNameSet(vaults);
   const desktopBridge = typeof window !== 'undefined' ? window.counselDesktop : undefined;
   const isDesktop = Boolean(desktopBridge?.switchVault);
 
@@ -174,6 +200,7 @@ export function VaultSwitcher({
     setNeedsDowngradeConfirmation(false);
     setNotice(null);
     setPendingRemoveId(null);
+    setPendingRemoveDowngrade(null);
     setMode('settings');
   }
 
@@ -188,24 +215,44 @@ export function VaultSwitcher({
     setNeedsDowngradeConfirmation(false);
     setNotice(null);
     setPendingRemoveId(null);
+    setPendingRemoveDowngrade(null);
     setMode('create');
   }
 
-  async function handleRemoveVault(entry: VaultListEntry, switchToVaultId?: string) {
+  async function handleRemoveVault(
+    entry: VaultListEntry,
+    switchToVaultId?: string,
+    confirmPrivacyDowngrade = false,
+  ) {
     setBusy(true);
     setError(null);
     setNotice(null);
     try {
       if (desktopBridge?.removeVault) {
-        const res = await desktopBridge.removeVault(
-          entry.id,
-          switchToVaultId ? { switchToVaultId } : undefined,
-        );
+        const removeOpts =
+          switchToVaultId || confirmPrivacyDowngrade
+            ? {
+                ...(switchToVaultId ? { switchToVaultId } : {}),
+                ...(confirmPrivacyDowngrade ? { confirmPrivacyDowngrade: true } : {}),
+              }
+            : undefined;
+        const res = await desktopBridge.removeVault(entry.id, removeOpts);
         if (!res.ok) {
+          if (res.code === 'privacy_downgrade_requires_confirmation') {
+            setPendingRemoveId(entry.id);
+            setPendingRemoveDowngrade({
+              vaultId: entry.id,
+              message:
+                res.error ??
+                `Removing "${entry.name}" weakens the recorded privacy policy floor. Confirm to continue.`,
+            });
+            return;
+          }
           setError(res.error ?? `Could not remove "${entry.name}".`);
           return;
         }
         setPendingRemoveId(null);
+        setPendingRemoveDowngrade(null);
         if (res.switchedToVaultId) {
           setOpen(false);
           return;
@@ -213,12 +260,24 @@ export function VaultSwitcher({
         await onRefreshRegistry();
         setNotice(`Removed "${entry.name}" from vault list. Files on disk were not modified.`);
       } else {
-        await client.call('vault.remove', { vaultId: entry.id });
+        await client.call('vault.remove', {
+          vaultId: entry.id,
+          ...(confirmPrivacyDowngrade ? { confirmPrivacyDowngrade: true } : {}),
+        });
         setPendingRemoveId(null);
+        setPendingRemoveDowngrade(null);
         await onRefreshRegistry();
         setNotice(`Removed "${entry.name}" from vault list. Files on disk were not modified.`);
       }
     } catch (err) {
+      if (isDowngradeRefusal(err)) {
+        setPendingRemoveId(entry.id);
+        setPendingRemoveDowngrade({
+          vaultId: entry.id,
+          message: err instanceof Error ? err.message : String(err),
+        });
+        return;
+      }
       setError(err instanceof Error ? err.message : String(err));
     } finally {
       setBusy(false);
@@ -401,6 +460,7 @@ export function VaultSwitcher({
             setError(null);
             setNotice(null);
             setPendingRemoveId(null);
+            setPendingRemoveDowngrade(null);
             void onRefreshRegistry();
           }
         }}
@@ -489,6 +549,10 @@ export function VaultSwitcher({
                         allVaults: vaults,
                       });
                       const confirming = pendingRemoveId === v.id;
+                      const downgradeConfirm =
+                        pendingRemoveDowngrade?.vaultId === v.id ? pendingRemoveDowngrade : null;
+                      const showShortPath =
+                        isMissing || duplicateNames.has(v.name.trim().toLowerCase());
                       return (
                         <div key={v.id} className="vault-list-entry">
                           <div className={`vault-list-row ${isActive ? 'active' : ''} ${isMissing ? 'missing' : ''}`}>
@@ -505,6 +569,11 @@ export function VaultSwitcher({
                               </span>
                               <span className="vault-list-item-main">
                                 <span className="vault-list-item-name">{v.name}</span>
+                                {showShortPath && (
+                                  <span className="vault-list-item-path" title={v.path}>
+                                    {formatVaultShortPath(v.path)}
+                                  </span>
+                                )}
                                 {isMissing && (
                                   <span className="vault-missing-badge">
                                     <FolderX size={10} strokeWidth={2.2} />
@@ -534,9 +603,11 @@ export function VaultSwitcher({
                                 onClick={() => {
                                   if (removeInfo.needsConfirmation) {
                                     setPendingRemoveId(prev => (prev === v.id ? null : v.id));
+                                    setPendingRemoveDowngrade(null);
                                     setError(null);
                                     setNotice(null);
                                   } else {
+                                    setPendingRemoveDowngrade(null);
                                     void handleRemoveVault(v);
                                   }
                                 }}
@@ -548,24 +619,43 @@ export function VaultSwitcher({
                           {confirming && (
                             <div className="vault-remove-confirm" role="region" aria-label={`Confirm removing ${v.name}`}>
                               <span className="vault-remove-confirm-text">
-                                {removeInfo.switchToVault
-                                  ? `Switch to "${removeInfo.switchToVault.name}" and remove "${v.name}" from this list? Files on disk are not deleted.`
-                                  : `Forget "${v.name}" from this list? Files on disk are not deleted.`}
+                                {downgradeConfirm
+                                  ? downgradeConfirm.message
+                                  : removeInfo.switchToVault
+                                    ? `Switch to "${removeInfo.switchToVault.name}" and remove "${v.name}" from this list? Files on disk are not deleted.`
+                                    : `Forget "${v.name}" from this list? Files on disk are not deleted.`}
                               </span>
                               <div className="vault-remove-confirm-actions">
                                 <Button
                                   size="sm"
                                   variant="danger"
                                   disabled={busy}
-                                  onClick={() => void handleRemoveVault(v, removeInfo.switchToVault?.id)}
+                                  onClick={() =>
+                                    void handleRemoveVault(
+                                      v,
+                                      removeInfo.switchToVault?.id,
+                                      Boolean(downgradeConfirm),
+                                    )
+                                  }
                                 >
-                                  {removeInfo.switchToVault ? 'Switch & Remove' : 'Forget'}
+                                  {downgradeConfirm
+                                    ? removeInfo.switchToVault
+                                      ? 'Switch & Confirm Downgrade'
+                                      : isMissing
+                                        ? 'Remove Anyway'
+                                        : 'Forget & Confirm Downgrade'
+                                    : removeInfo.switchToVault
+                                      ? 'Switch & Remove'
+                                      : 'Forget'}
                                 </Button>
                                 <Button
                                   size="sm"
                                   variant="ghost"
                                   disabled={busy}
-                                  onClick={() => setPendingRemoveId(null)}
+                                  onClick={() => {
+                                    setPendingRemoveId(null);
+                                    setPendingRemoveDowngrade(null);
+                                  }}
                                 >
                                   Cancel
                                 </Button>

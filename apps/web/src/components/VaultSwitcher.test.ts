@@ -7,7 +7,9 @@ import type { VaultListEntry, VaultListResponse, VaultManifest } from '@counsel-
 import type { CounselClient } from '../client';
 import {
   canRemoveVaultEntry,
+  duplicateVaultNameSet,
   findFallbackVaultForActiveRemoval,
+  formatVaultShortPath,
   isVaultMissingOnDisk,
   VaultSwitcher,
 } from './VaultSwitcher';
@@ -149,6 +151,53 @@ describe('VaultSwitcher missing-folder & remove/forget UX', () => {
     expect(html).toContain('aria-label="Forget Archive Client"');
     expect(html).not.toContain('aria-label="Remove Northstar Co"');
     expect(html).not.toContain('aria-label="Forget Northstar Co"');
+  });
+
+  test('renders short paths to disambiguate duplicate vault names and missing folders', () => {
+    expect(formatVaultShortPath('/tmp/deleted-synth-vault')).toBe('/tmp/deleted-synth-vault');
+    expect(formatVaultShortPath('/Users/synthetic/workspace/deep/nested/Synth')).toBe('…/deep/nested/Synth');
+
+    const duplicateVaults: VaultListEntry[] = [
+      vaultsFixture[0]!,
+      {
+        id: 'synth-live-4444dddd',
+        name: 'Synth',
+        kind: 'company',
+        path: '/Users/synthetic/projects/live/Synth',
+        defaultLocality: 'local_only',
+        autonomyCeiling: 'L2',
+        credentialScope: 'isolated',
+        existsOnDisk: true,
+      },
+      {
+        id: 'synth-stale-5555eeee',
+        name: 'Synth',
+        kind: 'company',
+        path: '/var/folders/tmp/stale/Synth',
+        defaultLocality: 'standard',
+        autonomyCeiling: 'L2',
+        credentialScope: 'isolated',
+        existsOnDisk: false,
+      },
+    ];
+    expect(duplicateVaultNameSet(duplicateVaults).has('synth')).toBe(true);
+    expect(duplicateVaultNameSet(duplicateVaults).has('northstar co')).toBe(false);
+
+    const html = renderToStaticMarkup(
+      React.createElement(VaultSwitcher, {
+        client: mockClient,
+        vault: activeManifest,
+        registry: { version: 1, activeVaultId: activeManifest.id, vaults: duplicateVaults },
+        workspaceRoot: '/synthetic/northstar',
+        onVaultUpdated: () => {},
+        onRefreshRegistry: async () => {},
+        initialOpen: true,
+        initialMode: 'list',
+      }),
+    );
+
+    expect(html).toContain('…/projects/live/Synth');
+    expect(html).toContain('…/tmp/stale/Synth');
   });
 
   test('uses custom inset .ui-select styling (>= 12px right caret inset) on every <select> in Settings and Create views', () => {

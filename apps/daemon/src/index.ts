@@ -954,6 +954,7 @@ export async function dispatchRpc(
         const input = z
           .object({
             vaultId: VaultId,
+            confirmPrivacyDowngrade: z.boolean().optional(),
           })
           .parse(req.params);
         const reg = loadVaultRegistry(env);
@@ -964,13 +965,26 @@ export async function dispatchRpc(
         const isCurrentDaemonVault =
           target.id.toLowerCase() === vaultState.manifest.id.toLowerCase() ||
           canonicalVaultPath(target.path) === canonicalVaultPath(engine.workspace.root);
-        if (isCurrentDaemonVault) {
+        const isRegistryActiveVault =
+          Boolean(reg.activeVaultId) && reg.activeVaultId!.toLowerCase() === target.id.toLowerCase();
+        if (isCurrentDaemonVault || isRegistryActiveVault) {
           return fail(
             'vault_active',
             'Cannot remove the currently active vault. Switch to another vault first before removing this one.',
           );
         }
-        const removed = removeVaultFromRegistry(target.id, env);
+        let removed: boolean;
+        try {
+          removed = removeVaultFromRegistry(target.id, {
+            env,
+            confirmPrivacyDowngrade: input.confirmPrivacyDowngrade,
+          });
+        } catch (err) {
+          if (err instanceof VaultPrivacyDowngradeError) {
+            return fail('privacy_downgrade_requires_confirmation', err.message);
+          }
+          throw err;
+        }
         if (!removed) {
           return fail('vault_not_found', `Vault "${input.vaultId}" was not found in the vault registry.`);
         }
