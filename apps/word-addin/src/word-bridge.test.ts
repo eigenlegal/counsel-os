@@ -409,6 +409,55 @@ describe('Real createOfficeWordBridge() against simulated Office.js host (B1-B5)
     );
   });
 
+  test('R3: fails closed when >20 head or tail matches exist for a multi-paragraph quote instead of silently hiding duplicates', async () => {
+    const targetClause = [
+      'Notice',
+      'All notices under this Agreement must be delivered in writing to the party address.',
+    ].join('\n');
+
+    const fillerNotices = Array.from({ length: 22 }, (_, idx) => `Notice item ${idx + 1} for scheduling.`);
+    const paragraphs = [
+      'Notice',
+      'All notices under this Agreement must be delivered in writing to the party address.',
+      ...fillerNotices,
+      'Notice',
+      'All notices under this Agreement must be delivered in writing to the party address.',
+    ];
+    const host = installFakeWordHost({ paragraphs });
+    const bridge = createOfficeWordBridge();
+
+    // Without selection: 24 head matches ("Notice") exceeds the 20-match cap -> MUST fail closed!
+    const refusedEdit = await bridge.applyTrackedEdit({
+      targetQuote: targetClause,
+      replacementText: 'Notice\nAll notices must be delivered by email with read receipt.',
+      trackChanges: true,
+    });
+    expect(refusedEdit.applied).toBe(false);
+    expect(refusedEdit.message).toMatch(/Too many candidate matches|Select the exact clause/i);
+    expect(host.mutations).toHaveLength(0);
+
+    const refusedComment = await bridge.insertComment(targetClause, 'Verify notice channel.');
+    expect(refusedComment.applied).toBe(false);
+    expect(refusedComment.message).toMatch(/Too many candidate matches|Select the exact clause/i);
+    expect(host.comments).toHaveLength(0);
+
+    // Once the lawyer selects the SECOND occurrence directly in Word, ONLY the second occurrence is updated!
+    const full = host.getText();
+    const secondIdx = full.lastIndexOf(targetClause);
+    host.setSelectionRange(secondIdx, secondIdx + targetClause.length);
+
+    const applied = await bridge.applyTrackedEdit({
+      targetQuote: targetClause,
+      replacementText: 'Notice\nAll notices must be delivered by email with read receipt.',
+      trackChanges: true,
+    });
+    expect(applied.applied).toBe(true);
+    expect(applied.trackedChangesEnabled).toBe(true);
+    expect(host.mutations).toHaveLength(1);
+    expect(host.getText().indexOf(targetClause)).toBe(0); // First occurrence untouched
+    expect(host.getText().endsWith('Notice\nAll notices must be delivered by email with read receipt.')).toBe(true);
+  });
+
   test('B3: fails closed in both applyTrackedEdit and applyBatchReplacements when Track Changes API is unavailable', async () => {
     const clause = 'Customer pays within thirty (30) days.';
 

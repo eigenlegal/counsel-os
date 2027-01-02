@@ -362,7 +362,8 @@ export function App({ bridge: providedBridge }: AppProps) {
       if (anonUseModel && !providerPolicyCheck.allowed) {
         throw new Error(providerPolicyCheck.reason ?? 'Provider blocked by matter privacy policy.');
       }
-      const snap = await bridge.getDocumentSnapshot(scope);
+      // Always scan the full document body so preview occurrence counts match full-body batch apply
+      const snap = await bridge.getDocumentSnapshot('document');
       const res = await client.anonymizePlan({
         matterId: selectedMatterId,
         text: snap.text,
@@ -375,7 +376,7 @@ export function App({ bridge: providedBridge }: AppProps) {
       setLiveLocality(res.locality);
       setStatusMessage({
         tone: 'info',
-        text: `Detected ${res.items.length} candidate replacement(s). Inspect and uncheck anything to keep, then click Apply.`,
+        text: `Detected ${res.items.length} candidate replacement(s) across the full document. Inspect and uncheck anything to keep, then click Apply.`,
       });
     });
 
@@ -417,7 +418,8 @@ export function App({ bridge: providedBridge }: AppProps) {
       if (fillUseModel && !providerPolicyCheck.allowed) {
         throw new Error(providerPolicyCheck.reason ?? 'Provider blocked by matter privacy policy.');
       }
-      const snap = await bridge.getDocumentSnapshot(scope);
+      // Always scan the full document body so preview occurrence counts match full-body batch apply
+      const snap = await bridge.getDocumentSnapshot('document');
       const res = await client.fillTemplatePlan({
         matterId: selectedMatterId,
         text: snap.text,
@@ -430,7 +432,7 @@ export function App({ bridge: providedBridge }: AppProps) {
       setLiveLocality(res.locality);
       setStatusMessage({
         tone: 'info',
-        text: `Scanned ${res.items.length} placeholder(s): ${res.resolvedCount} resolved, ${res.unresolvedCount} need input. Review before applying.`,
+        text: `Scanned ${res.items.length} placeholder(s) across the full document: ${res.resolvedCount} resolved, ${res.unresolvedCount} need input. Review before applying.`,
       });
     });
 
@@ -635,22 +637,26 @@ export function App({ bridge: providedBridge }: AppProps) {
 
       <div className="scope-bar">
         <span className="muted">Target Scope</span>
-        <div className="segmented" role="group" aria-label="Word text scope">
-          <button
-            type="button"
-            className={scope === 'selection' ? 'active' : ''}
-            onClick={() => setScope('selection')}
-          >
-            Selection
-          </button>
-          <button
-            type="button"
-            className={scope === 'document' ? 'active' : ''}
-            onClick={() => setScope('document')}
-          >
-            Full Document
-          </button>
-        </div>
+        {activeTab === 'review' || activeTab === 'clause' ? (
+          <div className="segmented" role="group" aria-label="Word text scope">
+            <button
+              type="button"
+              className={scope === 'selection' ? 'active' : ''}
+              onClick={() => setScope('selection')}
+            >
+              Selection
+            </button>
+            <button
+              type="button"
+              className={scope === 'document' ? 'active' : ''}
+              onClick={() => setScope('document')}
+            >
+              Full Document
+            </button>
+          </div>
+        ) : (
+          <span className="pill neutral">Full Document</span>
+        )}
       </div>
 
       <nav className="tabs-bar" role="tablist">
@@ -1143,7 +1149,7 @@ export function App({ bridge: providedBridge }: AppProps) {
               <div className="banner warn" role="note" data-testid="anonymize-safety-warning">
                 <AlertTriangle size={14} style={{ flexShrink: 0, marginTop: 1 }} />
                 <span>
-                  <strong>Not safe to share until tracked changes are accepted:</strong> applying with Track Changes ON keeps original names/PII in the file as tracked deletions. Scan covers <strong>body paragraphs only</strong> (not headers, footers, comments, footnotes, text boxes, existing tracked changes, or document properties/metadata). Without AI model enhancement, personal names and codenames are not detected automatically.
+                  <strong>Not safe to share until tracked changes are accepted:</strong> applying with Track Changes ON keeps original names/PII in the file as tracked deletions. Scan covers <strong>full-document body paragraphs only</strong> (not headers, footers, comments, footnotes, text boxes, existing tracked changes, or document properties/metadata). Without AI model enhancement, personal names, project codenames, and short party references (e.g., “Acme shall pay”) are not detected automatically.
                 </span>
               </div>
               <label style={{ display: 'flex', alignItems: 'center', gap: 7, fontSize: 12 }}>
@@ -1167,7 +1173,7 @@ export function App({ bridge: providedBridge }: AppProps) {
                 disabled={busy || !selectedMatterId || (anonUseModel && !providerPolicyCheck.allowed)}
                 onClick={() => void handleScanAnonymize()}
               >
-                <EyeOff size={14} /> Preview Anonymization Plan
+                <EyeOff size={14} /> Preview Full-Document Anonymization Plan
               </button>
             </div>
 
@@ -1262,7 +1268,7 @@ export function App({ bridge: providedBridge }: AppProps) {
                 disabled={busy || !selectedMatterId || (fillUseModel && !providerPolicyCheck.allowed)}
                 onClick={() => void handleScanFillTemplate()}
               >
-                <Sparkles size={14} /> Scan & Preview Template Fills
+                <Sparkles size={14} /> Scan Full Document & Preview Fills
               </button>
             </div>
 

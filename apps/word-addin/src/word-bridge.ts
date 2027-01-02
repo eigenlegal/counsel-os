@@ -310,8 +310,20 @@ async function resolveVerifiedAnchorRanges(
     return { matchedSelection: false, ranges: [] };
   }
 
-  const maxHeads = Math.min(headResults.items.length, 20);
-  const maxTails = Math.min(tailResults.items.length, 20);
+  const MAX_ANCHOR_SEARCH_MATCHES = 20;
+  if (
+    headResults.items.length > MAX_ANCHOR_SEARCH_MATCHES ||
+    tailResults.items.length > MAX_ANCHOR_SEARCH_MATCHES
+  ) {
+    return {
+      matchedSelection: false,
+      ranges: [],
+      error: `Too many candidate matches found (${headResults.items.length} start / ${tailResults.items.length} end) to verify uniqueness safely. Select the exact clause directly in Word and try again.`,
+    };
+  }
+
+  const maxHeads = headResults.items.length;
+  const maxTails = tailResults.items.length;
   if (typeof headResults.items[0]!.expandTo !== 'function') {
     return {
       matchedSelection: false,

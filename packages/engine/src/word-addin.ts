@@ -838,19 +838,27 @@ const SSN_RE = /\b\d{3}-\d{2}-\d{4}\b/g;
 const EIN_RE = /\b\d{2}-\d{7}\b/g;
 const ISO_DATE_RE = /\b(?:19|20)\d{2}-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12]\d|3[01])\b/g;
 const US_DATE_RE =
-  /\b(?:January|February|March|April|May|June|July|August|September|October|November|December|Jan\.?|Feb\.?|Mar\.?|Apr\.?|Jun\.?|Jul\.?|Aug\.?|Sep\.?|Sept\.?|Oct\.?|Nov\.?|Dec\.?)\s+\d{1,2}(?:st|nd|rd|th)?,\s+(?:19|20)\d{2}\b/g;
+  /\b(?:January|February|March|April|May|June|July|August|September|October|November|December|Jan\.?|Feb\.?|Mar\.?|Apr\.?|Jun\.?|Jul\.?|Aug\.?|Sep\.?|Sept\.?|Oct\.?|Nov\.?|Dec\.?)[ \t]+\d{1,2}(?:st|nd|rd|th)?,[ \t]+(?:19|20)\d{2}\b/g;
 const SLASH_DATE_RE = /\b(?:0?[1-9]|1[0-2])\/(?:0?[1-9]|[12]\d|3[01])\/(?:19|20)\d{2}\b/g;
 const STREET_ADDRESS_RE =
-  /\b\d{1,6}\s+[A-Z][A-Za-z0-9.'-]+(?:\s+[A-Z][A-Za-z0-9.'-]+){0,4}\s+(?:Street|St\.|Avenue|Ave\.|Boulevard|Blvd\.|Road|Rd\.|Drive|Dr\.|Lane|Ln\.|Way|Parkway|Pkwy\.|Plaza|Suite|Ste\.|Floor)\b(?:[,\s]+(?:Suite|Ste\.|Floor|Unit|#)\s*[A-Za-z0-9-]+)?(?:,\s*[A-Z][A-Za-z.\s]+,\s*[A-Z]{2}\s+\d{5}(?:-\d{4})?)?/g;
+  /\b\d{1,6}[ \t]+[A-Z][A-Za-z0-9.'-]+(?:[ \t]+[A-Z][A-Za-z0-9.'-]+){0,4}[ \t]+(?:Street|St\.|Avenue|Ave\.|Boulevard|Blvd\.|Road|Rd\.|Drive|Dr\.|Lane|Ln\.|Way|Parkway|Pkwy\.|Plaza|Suite|Ste\.|Floor)\b(?:[, \t]+(?:Suite|Ste\.|Floor|Unit|#)[ \t]*[A-Za-z0-9-]+)?(?:,[ \t]*[A-Z][A-Za-z. \t]+,[ \t]*[A-Z]{2}[ \t]+\d{5}(?:-\d{4})?)?/g;
 const CURRENCY_AMOUNT_RE =
-  /(?:USD|EUR|GBP)\s*[\d,]+(?:\.\d{1,2})?(?:\s*(?:million|thousand))?|(?:[$€£])\s*[\d,]+(?:\.\d{1,2})?(?:\s*(?:million|thousand))?/gi;
-// Legal entity pattern: strictly horizontal whitespace, never crosses periods/newlines,
-// and never swallows an earlier corporate suffix into a later entity.
-const LEGAL_ENTITY_RE =
-  /\b((?!Inc\b|LLC\b|Ltd\b|Corp\b|Corporation\b|LLP\b|GmbH\b|PLC\b)[A-Z][A-Za-z0-9&'-]*(?:[ \t]+(?:&|(?!Inc\b|LLC\b|Ltd\b|Corp\b|Corporation\b|LLP\b|GmbH\b|PLC\b)[A-Z][A-Za-z0-9&'-]*)){0,5})(,[ \t]*|[ \t]+)(Inc\.|Inc\b|L\.L\.C\.|LLC\b|Ltd\.|Ltd\b|Corp\.|Corp\b|Corporation\b|L\.P\.|LLP\b|GmbH\b|S\.A\.|PLC\b)(?=[ \t,;.)\]"':?!\n]|$)/g;
+  /(?:USD|EUR|GBP)[ \t]*[\d,]+(?:\.\d{1,2})?(?:[ \t]*(?:million|thousand))?|(?:[$€£])[ \t]*[\d,]+(?:\.\d{1,2})?(?:[ \t]*(?:million|thousand))?/gi;
+// Legal entity pattern: strictly horizontal whitespace, allows internal periods
+// (e.g., "Amazing.com, Inc.") and multi-letter initials (e.g., "J.P. Synthetic Inc.",
+// "U.S. Widget Corp."), supports both Title/Mixed-case and ALL-CAPS suffixes
+// (e.g., "ACME HOLDINGS INC."), and never crosses a sentence end or earlier suffix.
+const CORP_SUFFIX_LOOKAHEAD =
+  '(?!(?:Inc|INC|L\\.L\\.C|LLC|Ltd|LTD|Corp|CORP|Corporation|CORPORATION|L\\.L\\.P|LLP|L\\.P|GmbH|GMBH|S\\.A|PLC|Plc)\\b)';
+const ENTITY_TOKEN = `${CORP_SUFFIX_LOOKAHEAD}(?:(?:[A-Z]\\.){2,}|[A-Z][A-Za-z0-9&'-]*(?:\\.[A-Za-z0-9&'-]+)*)`;
+const LEGAL_ENTITY_RE = new RegExp(
+  `\\b(${ENTITY_TOKEN}(?:[ \\t]+(?:&|${ENTITY_TOKEN})){0,5})(,[ \\t]*|[ \\t]+)(Inc\\.|Inc\\b|INC\\.|INC\\b|L\\.L\\.C\\.|LLC\\b|Ltd\\.|Ltd\\b|LTD\\.|LTD\\b|Corp\\.|Corp\\b|CORP\\.|CORP\\b|Corporation\\b|CORPORATION\\b|L\\.L\\.P\\.|LLP\\b|L\\.P\\.|GmbH\\b|GMBH\\b|S\\.A\\.|PLC\\b|Plc\\b)(?![A-Za-z0-9_])`,
+  'g',
+);
 
 const ANON_ENTITY_LEADING_STOP = new Set([
   'between',
+  'among',
   'by',
   'and',
   'with',
@@ -858,9 +866,13 @@ const ANON_ENTITY_LEADING_STOP = new Set([
   'of',
   'the',
   'this',
+  'that',
+  'these',
+  'those',
   'whereas',
   'agreement',
   'in',
+  'into',
   'to',
   'on',
   'at',
@@ -868,10 +880,48 @@ const ANON_ENTITY_LEADING_STOP = new Set([
   'or',
   'as',
   'if',
-  'that',
   'where',
   'such',
+  'is',
+  'are',
+  'was',
+  'were',
+  'be',
+  'been',
+  'made',
+  'entered',
+  'dated',
+  'effective',
+  'signed',
+  'executed',
+  'shall',
+  'will',
+  'may',
+  'must',
+  'hereby',
+  'hereto',
+  'herein',
+  'thereof',
 ]);
+
+function escapeRegExp(raw: string): string {
+  return raw.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function findCaseInsensitiveTokenBoundedVariants(haystack: string, needle: string): string[] {
+  const trimmed = needle.trim();
+  if (!trimmed) return [];
+  const re = new RegExp(escapeRegExp(trimmed), 'gi');
+  const seen = new Set<string>();
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(haystack)) !== null) {
+    const matched = m[0];
+    if (matched && hasTokenBoundaries(haystack, m.index, matched.length)) {
+      seen.add(matched);
+    }
+  }
+  return [...seen];
+}
 
 function canonicalizeEntityForLabel(category: WordAnonymizeCategory, original: string): string {
   const trimmed = original.trim();
@@ -912,11 +962,15 @@ function detectDeterministicAnonymizeCandidates(
     }
   };
 
-  // Explicit matter frontmatter party names (client / counterparty) if present verbatim in Word text
+  // Explicit matter frontmatter party names (client / counterparty), matched
+  // case-insensitively on token boundaries so ALL-CAPS preamble variants are
+  // captured verbatim and unified under a single [PARTY X] label.
   for (const field of ['counterparty', 'client', 'party', 'company', 'vendor', 'customer']) {
     const val = matterFrontmatter[field];
-    if (typeof val === 'string' && val.trim().length >= 3 && countOccurrences(text, val.trim()).count > 0) {
-      out.push({ original: val.trim(), category: 'organization', source: 'deterministic' });
+    if (typeof val === 'string' && val.trim().length >= 3) {
+      for (const variant of findCaseInsensitiveTokenBoundedVariants(text, val.trim())) {
+        out.push({ original: variant, category: 'organization', source: 'deterministic' });
+      }
     }
   }
 
@@ -1139,7 +1193,7 @@ export async function runWordAnonymizePlan(
   );
   if (!usedModel) {
     ctx.warnings.push(
-      'Local deterministic scan does not detect personal names or project codenames. Enable AI model enhancement or review manually before sharing.',
+      'Local deterministic scan does not detect personal names, project codenames, or short party references (e.g., "Acme shall pay" without a corporate suffix or exact matter.md entry). Enable AI model enhancement and review manually before sharing.',
     );
   }
 
@@ -1181,16 +1235,41 @@ function normalizePlaceholderKey(raw: string): string {
 }
 
 /**
+ * Explicit allowlist of contract-fact keys eligible for deterministic exact-key
+ * template resolution from `matter.md`. System/internal matter metadata keys
+ * (`title`, `stage`, `locality`, `interaction_mode`, `stays_local`, etc.) are
+ * deliberately excluded so internal matter names/states can never leak into
+ * outbound contracts (e.g., `Title: [TITLE]` in a signature block).
+ */
+const ALLOWED_MATTER_FILL_KEYS = new Set<string>([
+  'client',
+  'counterparty',
+  'effective_date',
+  'execution_date',
+  'governing_law',
+  'jurisdiction',
+  'venue',
+  'payment_terms',
+  'initial_term',
+  'renewal_term',
+  'notice_period',
+  'liability_cap',
+  'contract_value',
+  'currency',
+  'notice_email',
+  'notice_address',
+]);
+
+/**
  * Small exact-match alias table for unambiguous non-role frontmatter fields only.
- * Never performs substring matching or party-role attribution (e.g., never guesses
- * whether "licensor" or "receiving party" is the client or counterparty).
+ * Never performs substring matching, party-role attribution, or conflating distinct
+ * legal dates (e.g., `execution_date` is never aliased to `effective_date`).
  */
 const EXACT_PLACEHOLDER_ALIASES: Readonly<Record<string, readonly string[]>> = {
   counterparty_name: ['counterparty'],
   client_name: ['client'],
   governing_law_jurisdiction: ['governing_law'],
   agreement_date: ['effective_date'],
-  execution_date: ['effective_date'],
   date_of_agreement: ['effective_date'],
   invoice_payment_terms: ['payment_terms'],
 };
@@ -1217,12 +1296,12 @@ function deterministicResolvePlaceholder(
     }
   }
 
-  // Build normalized exact frontmatter lookup map
+  // Build normalized exact frontmatter lookup map restricted strictly to contract-fact keys
   const frontmatterByNormKey = new Map<string, { rawKey: string; value: string }>();
   for (const [rawKey, rawVal] of Object.entries(matterFrontmatter)) {
     if (typeof rawVal !== 'string' || !rawVal.trim()) continue;
     const nk = normalizePlaceholderKey(rawKey);
-    if (nk && !frontmatterByNormKey.has(nk)) {
+    if (nk && ALLOWED_MATTER_FILL_KEYS.has(nk) && !frontmatterByNormKey.has(nk)) {
       frontmatterByNormKey.set(nk, { rawKey, value: rawVal.trim() });
     }
   }

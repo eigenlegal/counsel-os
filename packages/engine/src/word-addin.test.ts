@@ -346,9 +346,10 @@ describe('word.anonymizePlan & word.fillTemplatePlan', () => {
     expect(acmeNoComma?.replacement).toBe(acmeWithComma?.replacement);
     expect(northwind?.replacement).not.toBe(acmeNoComma?.replacement);
 
-    // Without model, personal name "Dana Roe" is not detected AND warning explicitly discloses this
+    // Without model, personal name "Dana Roe" is not detected AND warning explicitly discloses this + short party names
     expect(detPlan.items.some(i => i.original === 'Dana Roe')).toBe(false);
     expect(detPlan.warnings.some(w => /personal names/i.test(w))).toBe(true);
+    expect(detPlan.warnings.some(w => /short party references/i.test(w))).toBe(true);
 
     // With model returning "Ann", token-bounded preview count MUST be 1 (excluding announce/annual/Annex)
     const modelPlan = await runWordAnonymizePlan(engine, {
@@ -358,6 +359,135 @@ describe('word.anonymizePlan & word.fillTemplatePlan', () => {
     });
     const annItem = modelPlan.items.find(i => i.original === 'Ann');
     expect(annItem?.occurrences).toBe(1);
+  });
+
+  test('R2: anonymizePlan detects dotted/initial party names in full, all-caps suffixes, and case-insensitive matter.md party names with unified labels', async () => {
+    engine = new CounselEngine({ workspaceRoot: tmp, drivers: [] });
+    const matter = engine.createMatter({
+      title: 'Dotted & All-Caps Entities',
+      counterparty: 'Northwind Cloud LLC',
+      locality: 'local_only',
+    });
+    const existingMd = engine.workspace.readText(`matters/${matter.id}/matter.md`);
+    engine.workspace.writeText(
+      `matters/${matter.id}/matter.md`,
+      existingMd.replace(/^---\n/, '---\nclient: Brightleaf Partners\n'),
+    );
+
+    const contract = [
+      'THIS AGREEMENT IS MADE BY AND BETWEEN ACME HOLDINGS INC. AND NORTHWIND CLOUD LLC. ACME HOLDINGS, INC. shall pay Acme Holdings Inc. under this Agreement.',
+      'Subcontractors include Amazing.com, Inc., J.P. Synthetic Inc., and Exhibit A. U.S. Widget Corp. Northwind Cloud LLC shall notify BRIGHTLEAF PARTNERS and Brightleaf Partners.',
+    ].join('\n');
+
+    const plan = await runWordAnonymizePlan(engine, {
+      matterId: matter.id,
+      text: contract,
+      useModel: false,
+    });
+
+    const orgItems = plan.items.filter(i => i.category === 'organization');
+    const orgOriginals = orgItems.map(i => i.original);
+
+    // R2a: Dotted & initial party names MUST be captured in full (no leftover "J.P." / "U.S.")
+    expect(orgOriginals).toContain('Amazing.com, Inc.');
+    expect(orgOriginals).toContain('J.P. Synthetic Inc.');
+    expect(orgOriginals).toContain('U.S. Widget Corp.');
+    expect(orgOriginals).not.toContain('Synthetic Inc.');
+    expect(orgOriginals).not.toContain('Widget Corp.');
+
+    // R2b: ALL-CAPS corporate suffixes and case-insensitive matter.md party names MUST be captured cleanly
+    expect(orgOriginals).toContain('ACME HOLDINGS INC.');
+    expect(orgOriginals).toContain('ACME HOLDINGS, INC.');
+    expect(orgOriginals).toContain('Acme Holdings Inc.');
+    expect(orgOriginals).toContain('NORTHWIND CLOUD LLC');
+    expect(orgOriginals).toContain('Northwind Cloud LLC');
+    expect(orgOriginals).toContain('BRIGHTLEAF PARTNERS');
+    expect(orgOriginals).toContain('Brightleaf Partners');
+
+    // B7 preserved: never cross sentence boundaries, suffixes, or "Exhibit A."
+    expect(orgOriginals.some(o => o.includes('Exhibit A'))).toBe(false);
+    expect(orgOriginals.some(o => o.includes('LLC.') || (o.includes('NORTHWIND') && o.includes('ACME')))).toBe(false);
+    expect(orgOriginals.some(o => /^BY\b|^AND\b|^BETWEEN\b|^MADE\b/i.test(o))).toBe(false);
+
+    // Variants of the same entity (case & comma) MUST share ONE unified [PARTY X] label
+    const acmeUpper = orgItems.find(i => i.original === 'ACME HOLDINGS INC.');
+    const acmeUpperComma = orgItems.find(i => i.original === 'ACME HOLDINGS, INC.');
+    const acmeMixed = orgItems.find(i => i.original === 'Acme Holdings Inc.');
+    expect(acmeUpper?.replacement).toBeTruthy();
+    expect(acmeUpper?.replacement).toBe(acmeUpperComma?.replacement);
+    expect(acmeUpper?.replacement).toBe(acmeMixed?.replacement);
+
+    const nwUpper = orgItems.find(i => i.original === 'NORTHWIND CLOUD LLC');
+    const nwMixed = orgItems.find(i => i.original === 'Northwind Cloud LLC');
+    expect(nwUpper?.replacement).toBeTruthy();
+    expect(nwUpper?.replacement).toBe(nwMixed?.replacement);
+    expect(nwUpper?.replacement).not.toBe(acmeUpper?.replacement);
+
+    const blUpper = orgItems.find(i => i.original === 'BRIGHTLEAF PARTNERS');
+    const blMixed = orgItems.find(i => i.original === 'Brightleaf Partners');
+    expect(blUpper?.replacement).toBeTruthy();
+    expect(blUpper?.replacement).toBe(blMixed?.replacement);
+  });
+
+  test('R1: fillTemplatePlan never fills system matter.md keys (title, stage, interaction_mode, locality, stays_local) into signature blocks or aliases execution_date to effective_date', async () => {
+    engine = new CounselEngine({ workspaceRoot: tmp, drivers: [] });
+    const matter = engine.createMatter({
+      title: 'Project Synthetic MSA',
+      counterparty: 'Northwind Cloud LLC',
+      locality: 'local_only',
+    });
+    const existingMd = engine.workspace.readText(`matters/${matter.id}/matter.md`);
+    engine.workspace.writeText(
+      `matters/${matter.id}/matter.md`,
+      existingMd.replace(/^---\n/, '---\neffective_date: March 1, 2027\n'),
+    );
+
+    const signatureBlock = [
+      'Effective as of [EFFECTIVE DATE] with [COUNTERPARTY].',
+      'IN WITNESS WHEREOF, the parties have executed this Agreement:',
+      'By: ___________________________',
+      'Name: [NAME]',
+      'Title: [TITLE]',
+      'Date: [EXECUTION DATE]',
+      'Internal metadata traps: [STAGE] [INTERACTION MODE] [LOCALITY] [STAYS LOCAL]',
+    ].join('\n');
+
+    const plan = await runWordFillTemplatePlan(engine, {
+      matterId: matter.id,
+      text: signatureBlock,
+      useModel: false,
+    });
+
+    const byPlaceholder = new Map(plan.items.map(i => [i.placeholder, i]));
+    expect(byPlaceholder.get('[EFFECTIVE DATE]')?.proposedValue).toBe('March 1, 2027');
+    expect(byPlaceholder.get('[COUNTERPARTY]')?.proposedValue).toBe('Northwind Cloud LLC');
+
+    // System metadata keys and distinct execution_date MUST NEVER be filled from matter.md
+    for (const mustStayUnresolved of [
+      '[NAME]',
+      '[TITLE]',
+      '[EXECUTION DATE]',
+      '[STAGE]',
+      '[INTERACTION MODE]',
+      '[LOCALITY]',
+      '[STAYS LOCAL]',
+    ]) {
+      const item = byPlaceholder.get(mustStayUnresolved);
+      expect(item).toBeDefined();
+      expect(item?.status).toBe('unresolved');
+      expect(item?.proposedValue).toBeNull();
+      expect(item?.approved).toBe(false);
+    }
+
+    // Explicit lawyer override for [TITLE] still works when intentionally supplied
+    const withOverride = await runWordFillTemplatePlan(engine, {
+      matterId: matter.id,
+      text: 'Title: [TITLE]',
+      overrides: { '[TITLE]': 'General Counsel' },
+      useModel: false,
+    });
+    expect(withOverride.items[0]?.proposedValue).toBe('General Counsel');
+    expect(withOverride.items[0]?.source).toBe('User override');
   });
 
   test('B6: fillTemplatePlan uses exact normalized keys only and never guesses unrelated fields or party roles via regex', async () => {

@@ -36,7 +36,7 @@ Counsel OS ships a local-first Microsoft Word Task-Pane Add-in (`apps/word-addin
 
 - **Not safe to share externally until all tracked changes are accepted:** Applying anonymization with Track Changes enabled keeps the original names, emails, and PII inside the `.docx` file as tracked deletions. Before sharing an anonymized file externally, you MUST **Accept All Changes**, disable Track Changes if appropriate, and run Word's Document Inspector to strip metadata/properties.
 - **What is NOT scanned:** The Word task pane scans **body paragraphs only**. It does **not** scan headers, footers, margin comments, footnotes/endnotes, text boxes/shapes, existing tracked changes, or document properties/metadata.
-- **Personal names & codenames:** Local deterministic mode detects structured patterns (emails, phone numbers, SSN/EIN, street addresses, dates, corporate-suffix legal entities, and explicit `matter.md` party names). It does **not** automatically detect individual personal names or project codenames unless you enable AI model enhancement, and human review of the final document is always required.
+- **Personal names, short party names & codenames:** Local deterministic mode detects structured patterns (emails, phone numbers, SSN/EIN, street addresses, dates, corporate-suffix legal entities including dotted/initial and all-caps names, and case-insensitive `matter.md` party names). It does **not** automatically detect individual personal names, project codenames, or short/informal party references (for example, `"Acme shall pay"` when the full legal name is `"Acme Holdings Inc."`) unless you enable AI model enhancement, and human review of the final document is always required.
 
 ---
 

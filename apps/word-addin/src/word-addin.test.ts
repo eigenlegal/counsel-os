@@ -161,10 +161,11 @@ describe('Mock Office.js WordHostBridge & OOXML tracked changes', () => {
     expect(rendered).toContain('https://localhost:8443');
     expect(rendered).not.toContain(':7432');
 
-    // Verify docs/word-addin.md discloses Office.js CDN and Anonymize tracked-deletion/unscanned warnings
+    // Verify docs/word-addin.md discloses Office.js CDN and Anonymize tracked-deletion/unscanned/short-name warnings
     const docs = readFileSync(join(import.meta.dir, '..', '..', '..', 'docs', 'word-addin.md'), 'utf8');
     expect(docs).toContain('appsforoffice.microsoft.com/lib/1/hosted/office.js');
     expect(docs).toMatch(/Not safe to share externally until all tracked changes are accepted/i);
     expect(docs).toMatch(/headers, footers, margin comments/i);
+    expect(docs).toMatch(/short\/informal party references/i);
   });
 });
