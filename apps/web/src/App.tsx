@@ -36,6 +36,7 @@ import type {
   VaultManifest,
   VaultRegistry,
 } from '@counsel-os/contracts';
+import { isCustomLoopbackEndpoint, isLoopbackEndpointAttested } from './components/loopback';
 import { CounselClient, type ConnectionStatus } from './client';
 import {
   Badge,
@@ -203,6 +204,8 @@ interface ProviderInfo {
   vendor: string;
   locality: string;
   capabilities?: { auth?: string };
+  baseURL?: string;
+  localityReason?: string;
 }
 
 type ActiveSurface = 'matter' | 'general' | 'practice' | 'docket' | 'approvals' | 'processes' | 'models' | 'connectors';
@@ -515,6 +518,9 @@ export function App({ client }: { client: CounselClient }) {
   const [cfgBedrockSecretKey, setCfgBedrockSecretKey] = useState('');
   const [cfgVertexProject, setCfgVertexProject] = useState('');
   const [cfgVertexLocation, setCfgVertexLocation] = useState('us-central1');
+  const [attestedLoopbackUrls, setAttestedLoopbackUrls] = useState<string[]>([]);
+  const [cfgAttestLocalOnly, setCfgAttestLocalOnly] = useState(false);
+  const [cfgAttestTouched, setCfgAttestTouched] = useState(false);
   const [cfgMessage, setCfgMessage] = useState('');
   const [cfgError, setCfgError] = useState(false);
 
@@ -693,6 +699,7 @@ export function App({ client }: { client: CounselClient }) {
         secretStorage?: 'keychain' | 'libsecret' | 'file';
         defaultProviderId?: string | null;
         reasoningEffort?: ReasoningEffort;
+        attestedLoopbackUrls?: string[];
         vault?: VaultManifest;
         providers: ProviderInfo[];
       }>('workspace.info'),
@@ -704,6 +711,7 @@ export function App({ client }: { client: CounselClient }) {
     if (info.workspaceRoot) setWorkspaceRoot(info.workspaceRoot);
     if (info.vault) setVaultManifest(info.vault);
     if (info.secretStorage) setSecretStorage(info.secretStorage);
+    if (Array.isArray(info.attestedLoopbackUrls)) setAttestedLoopbackUrls(info.attestedLoopbackUrls);
     void refreshVaultRegistry();
     setProviders(info.providers);
     setDefaultProviderId(info.defaultProviderId ?? info.providers[0]?.id ?? null);
@@ -1772,30 +1780,35 @@ export function App({ client }: { client: CounselClient }) {
       topLevelKey = undefined;
     }
 
+    const showLoopbackAttest = isCustomLoopbackEndpoint(cfgVendor, cfgBaseUrl);
+    const sendLoopbackAttest = showLoopbackAttest && (cfgAttestTouched || cfgAttestLocalOnly);
+
     try {
-      const testRes = await client.call<{ verified: boolean }>('providers.test', {
+      const testRes = await client.call<{ verified: boolean; localityReason?: string }>('providers.test', {
         id: providerId,
         ...(topLevelKey ? { apiKey: topLevelKey } : {}),
         ...(cfgBaseUrl.trim() ? { baseURL: cfgBaseUrl.trim() } : {}),
         ...(Object.keys(extra).length > 0 ? { extra } : {}),
         ...(Object.keys(secrets).length > 0 ? { secrets } : {}),
+        ...(sendLoopbackAttest ? { attestLocalOnly: cfgAttestLocalOnly } : {}),
       });
-      const res = await client.call<{ id: string; locality: string }>('providers.configure', {
+      const res = await client.call<{ id: string; locality: string; localityReason?: string }>('providers.configure', {
         id: providerId,
         ...(topLevelKey ? { apiKey: topLevelKey } : {}),
         ...(cfgBaseUrl.trim() ? { baseURL: cfgBaseUrl.trim() } : {}),
         ...(Object.keys(extra).length > 0 ? { extra } : {}),
         ...(Object.keys(secrets).length > 0 ? { secrets } : {}),
+        ...(sendLoopbackAttest ? { attestLocalOnly: cfgAttestLocalOnly } : {}),
         makeDefault: true,
       });
+      setCfgAttestTouched(false);
       setCfgApiKey('');
       setCfgBedrockAccessKey('');
       setCfgBedrockSecretKey('');
       setCfgError(false);
+      const reasonNote = res.localityReason ?? testRes.localityReason;
       setCfgMessage(
-        testRes.verified
-          ? `Verified and connected ${res.id} (${res.locality}).`
-          : `Saved ${res.id} (${res.locality} — not live-verified).`,
+        `${testRes.verified ? `Verified and connected ${res.id} (${res.locality}).` : `Saved ${res.id} (${res.locality} — not live-verified).`}${reasonNote ? ` ${reasonNote}` : ''}`,
       );
       await refreshAll();
       setSelectedProvider(res.id);
@@ -2170,6 +2183,7 @@ export function App({ client }: { client: CounselClient }) {
         <OnboardingWizard
           client={client}
           probeReports={probeReports}
+          attestedLoopbackUrls={attestedLoopbackUrls}
           providers={providers.map(
             (p): PlaybookProviderOption => ({
               id: p.id,
@@ -3976,7 +3990,12 @@ export function App({ client }: { client: CounselClient }) {
                           const live = liveModelsByVendor[nextVendor];
                           const report = probeReports.find(r => r.vendor === nextVendor);
                           setCfgModel(live?.models[0]?.id ?? report?.models[0]?.id ?? '');
-                          setCfgBaseUrl(report?.baseURL ?? '');
+                          const nextBaseUrl = report?.baseURL ?? '';
+                          setCfgBaseUrl(nextBaseUrl);
+                          setCfgAttestLocalOnly(
+                            isLoopbackEndpointAttested(nextVendor, nextBaseUrl, attestedLoopbackUrls),
+                          );
+                          setCfgAttestTouched(false);
                           setCfgMessage('');
                           if (report?.configured && !live) {
                             void handleRefreshVendorModels(nextVendor, { baseURL: report.baseURL });
@@ -4102,11 +4121,53 @@ export function App({ client }: { client: CounselClient }) {
                               : 'Custom Base URL (optional, e.g. firm private gateway)'
                         }
                         value={cfgBaseUrl}
-                        onChange={e => setCfgBaseUrl(e.target.value)}
+                        onChange={e => {
+                          const nextUrl = e.target.value;
+                          setCfgBaseUrl(nextUrl);
+                          setCfgAttestLocalOnly(
+                            isLoopbackEndpointAttested(cfgVendor, nextUrl, attestedLoopbackUrls),
+                          );
+                          setCfgAttestTouched(false);
+                        }}
                       />
                     )}
 
-                    <div style={{ display: 'flex', gap: 10, alignItems: 'center' }}>
+                    {isCustomLoopbackEndpoint(cfgVendor, cfgBaseUrl) && (
+                      <label
+                        style={{
+                          display: 'flex',
+                          alignItems: 'flex-start',
+                          gap: 8,
+                          padding: '9px 11px',
+                          borderRadius: 8,
+                          border: '1px solid var(--border)',
+                          background: 'var(--bg-subtle, rgba(0,0,0,0.02))',
+                          fontSize: 12.5,
+                          cursor: 'pointer',
+                        }}
+                      >
+                        <input
+                          type="checkbox"
+                          aria-label="Attest local-only loopback gateway"
+                          checked={cfgAttestLocalOnly}
+                          onChange={e => {
+                            setCfgAttestLocalOnly(e.target.checked);
+                            setCfgAttestTouched(true);
+                          }}
+                          style={{ marginTop: 2 }}
+                        />
+                        <span>
+                          <strong>Attest this local endpoint stays on this computer</strong> (allow for{' '}
+                          <em>Local Only</em> matters)
+                          <div className="muted" style={{ fontSize: 11.5, marginTop: 2 }}>
+                            Saved only on this computer (never inside vault files). Check only if this
+                            loopback server runs weights locally and does not forward prompts to a cloud API.
+                          </div>
+                        </span>
+                      </label>
+                    )}
+
+                    <div style={{ display: 'flex', gap: 10, alignItems: 'center', flexWrap: 'wrap' }}>
                       <Button variant="primary" type="submit" disabled={!cfgModel.trim()}>
                         Save &amp; Set Default
                       </Button>
@@ -4118,6 +4179,53 @@ export function App({ client }: { client: CounselClient }) {
                     </div>
                   </form>
                 </Card>
+
+                {providers.some(p => p.localityReason) && (
+                  <Card style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                    <strong>Configured Models with Restricted Local-Only Status</strong>
+                    {providers
+                      .filter(p => p.localityReason)
+                      .map(p => (
+                        <div
+                          key={p.id}
+                          style={{
+                            display: 'flex',
+                            justifyContent: 'space-between',
+                            alignItems: 'center',
+                            gap: 10,
+                            fontSize: 13,
+                            padding: '6px 0',
+                            borderBottom: '1px solid var(--border)',
+                            flexWrap: 'wrap',
+                          }}
+                        >
+                          <div>
+                            <strong>{p.id}</strong>{' '}
+                            <Badge tone="neutral">{p.locality}</Badge>
+                            <div className="muted" style={{ fontSize: 12, marginTop: 2 }}>
+                              {p.localityReason}
+                            </div>
+                          </div>
+                          {p.baseURL && isCustomLoopbackEndpoint(p.vendor, p.baseURL) && (
+                            <Button
+                              size="sm"
+                              variant="secondary"
+                              onClick={() => {
+                                const slash = p.id.indexOf('/');
+                                setCfgVendor(p.vendor);
+                                setCfgModel(slash !== -1 ? p.id.slice(slash + 1) : '');
+                                setCfgBaseUrl(p.baseURL ?? '');
+                                setCfgAttestLocalOnly(false);
+                                setCfgMessage('');
+                              }}
+                            >
+                              Configure &amp; Attest
+                            </Button>
+                          )}
+                        </div>
+                      ))}
+                  </Card>
+                )}
 
                 <Card style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
                   <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12, flexWrap: 'wrap' }}>
@@ -4189,7 +4297,28 @@ export function App({ client }: { client: CounselClient }) {
                           <strong>{r.name}</strong>
                           <Badge tone={r.locality === 'local' ? 'local' : 'neutral'}>{r.locality}</Badge>
                         </span>
-                        <span className="muted">{r.statusMessage}</span>
+                        <span style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
+                          <span className="muted">{r.statusMessage}</span>
+                          {r.vendor === 'ollama' &&
+                            r.available &&
+                            r.locality === 'cloud' &&
+                            r.baseURL &&
+                            isCustomLoopbackEndpoint('ollama', r.baseURL) && (
+                              <Button
+                                size="sm"
+                                variant="secondary"
+                                onClick={() => {
+                                  setCfgVendor('ollama');
+                                  setCfgBaseUrl(r.baseURL ?? '');
+                                  setCfgModel(r.models[0]?.id ?? '');
+                                  setCfgAttestLocalOnly(false);
+                                  setCfgMessage('');
+                                }}
+                              >
+                                Configure &amp; Attest
+                              </Button>
+                            )}
+                        </span>
                       </div>
                     ))}
                   </div>

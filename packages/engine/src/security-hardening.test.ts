@@ -2,14 +2,19 @@ import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import type { RunEvent } from '@counsel-os/contracts';
-import { FakeDriver, type FakeTurnScript } from '@counsel-os/providers';
+import { PrivacyViolationError, type RunEvent } from '@counsel-os/contracts';
+import { createDirectDriver, FakeDriver, ProviderRouter, type FakeTurnScript } from '@counsel-os/providers';
 import {
   CounselEngine,
+  createPlaybookImportSession,
+  generateEvalSuite,
+  loadSampleRedlinesIntoSession,
   resolveCounterpartyLocality,
   resolveCounterpartyPolicy,
   resolveMatterPolicyLive,
   resolvePracticePathPolicy,
+  runEvalSuite,
+  runPlaybookExtraction,
 } from './index';
 
 /** Privacy and prompt-injection regressions of the chat tools. Every fixture is synthetic. */
@@ -557,5 +562,228 @@ describe('Duplicate privacy keys: strictest value wins with a warning across mat
     expect(turn.system).toContain('OKPRACTICE');
     expect(turn.system).toContain('OKDOSSIER');
     expect(turn.warnings).toEqual([]);
+  });
+});
+
+describe('M2: playbook import and evals enforce live Ollama /api/show locality check before dispatch', () => {
+  test('runPlaybookExtraction, runEvalSuite, and generateEvalSuite block a re-aliased Ollama cloud model before sending any chat request', async () => {
+    let modelMode: 'local' | 'cloud_alias' = 'local';
+    let chatRequests = 0;
+    const fakeOllama = Bun.serve({
+      port: 0,
+      hostname: '127.0.0.1',
+      async fetch(req) {
+        const url = new URL(req.url);
+        if (url.pathname === '/api/show') {
+          if (modelMode === 'cloud_alias') {
+            return Response.json({ remote_model: 'deepseek-r1:cloud' });
+          }
+          return Response.json({
+            details: { format: 'gguf', family: 'qwen3', quantization_level: 'Q4_K_M' },
+            model_info: { 'general.architecture': 'qwen3' },
+          });
+        }
+        if (url.pathname === '/api/chat' || url.pathname === '/api/generate') {
+          chatRequests += 1;
+          return Response.json({ message: { role: 'assistant', content: '{}' }, done: true });
+        }
+        return new Response('not found', { status: 404 });
+      },
+    });
+
+    const engine = new CounselEngine({ workspaceRoot: root });
+    try {
+      const baseURL = `http://127.0.0.1:${fakeOllama.port}`;
+      // Initially verified local on an attested custom loopback port
+      const driver = createDirectDriver('ollama/alias', {
+        baseURL,
+        attestLocalOnly: true,
+        ollamaVerifiedLocal: true,
+      });
+      expect(driver.capabilities.locality).toBe('local');
+
+      // Flip Ollama /api/show to reveal cloud forwarding AFTER driver creation
+      modelMode = 'cloud_alias';
+
+      // 1. Playbook import with keepLocalOnly MUST fail closed BEFORE sending /api/chat
+      const session = createPlaybookImportSession({
+        workspace: engine.workspace,
+        db: engine.db,
+        defaultKeepLocalOnly: true,
+      });
+      loadSampleRedlinesIntoSession({
+        workspace: engine.workspace,
+        db: engine.db,
+        sessionId: session.sessionId,
+      });
+      const router = new ProviderRouter([driver], driver.id);
+      await expect(
+        runPlaybookExtraction({
+          workspace: engine.workspace,
+          db: engine.db,
+          router,
+          sessionId: session.sessionId,
+          config: { includeAllAuthors: true, keepLocalOnly: true, providerId: driver.id },
+          workspaceLocality: 'local_only',
+        }),
+      ).rejects.toThrow(PrivacyViolationError);
+      expect(chatRequests).toBe(0);
+
+      // 2. Eval suite generation (--use-model) on local_only skips the re-aliased driver without sending /api/chat
+      engine.workspace.writeText(
+        'practice/practice.md',
+        '---\nstays_local: true\n---\n# Practice\nCap liability at 12 months of fees.\n',
+      );
+      const suite = await generateEvalSuite({
+        workspace: engine.workspace,
+        db: engine.db,
+        workspaceLocality: 'local_only',
+        generatorDriver: driver,
+      });
+      expect(suite.cases.every(c => c.source !== 'model_generated')).toBe(true);
+      expect(chatRequests).toBe(0);
+
+      // 3. Eval suite execution on local_only skips the re-aliased driver with skipped_privacy and zero /api/chat calls
+      const evalReport = await runEvalSuite({
+        suite: { ...suite, cases: suite.cases.slice(0, 1) },
+        drivers: [driver],
+        workspace: engine.workspace,
+        db: engine.db,
+        workspaceLocality: 'local_only',
+        persistReport: false,
+      });
+      expect(evalReport.results).toHaveLength(1);
+      expect(evalReport.results[0]?.status).toBe('skipped_privacy');
+      expect(evalReport.results[0]?.error).toMatch(/Refusing to send local_only data|remote_model/i);
+      expect(chatRequests).toBe(0);
+    } finally {
+      engine.close();
+      fakeOllama.stop(true);
+    }
+  });
+
+  test('enterprise_only: runPlaybookExtraction, generateEvalSuite, and runEvalSuite block a re-aliased Ollama cloud model before sending protected text', async () => {
+    let modelMode: 'local' | 'cloud_alias' = 'local';
+    const chatBodies: string[] = [];
+    const fakeOllama = Bun.serve({
+      port: 0,
+      hostname: '127.0.0.1',
+      async fetch(req) {
+        const url = new URL(req.url);
+        if (url.pathname === '/api/show') {
+          if (modelMode === 'cloud_alias') {
+            return Response.json({ remote_model: 'deepseek-r1:cloud' });
+          }
+          return Response.json({
+            details: { format: 'gguf', family: 'qwen3', quantization_level: 'Q4_K_M' },
+            model_info: { 'general.architecture': 'qwen3' },
+          });
+        }
+        if (url.pathname === '/api/chat' || url.pathname === '/api/generate') {
+          chatBodies.push(await req.text());
+          return new Response(
+            JSON.stringify({
+              model: 'alias',
+              created_at: '2026-01-01T00:00:00Z',
+              message: { role: 'assistant', content: 'Standard response.' },
+              done: true,
+              done_reason: 'stop',
+            }) + '\n',
+            { headers: { 'Content-Type': 'application/x-ndjson' } },
+          );
+        }
+        return new Response('not found', { status: 404 });
+      },
+    });
+
+    const engine = new CounselEngine({ workspaceRoot: root });
+    try {
+      const baseURL = `http://127.0.0.1:${fakeOllama.port}`;
+      const driver = createDirectDriver('ollama/alias', {
+        baseURL,
+        attestLocalOnly: true,
+        ollamaVerifiedLocal: true,
+      });
+      expect(driver.capabilities.locality).toBe('local');
+
+      modelMode = 'cloud_alias';
+
+      // 1. Playbook import in enterprise_only vault (keepLocalOnly: false) MUST fail closed with 0 /api/chat calls
+      const session = createPlaybookImportSession({
+        workspace: engine.workspace,
+        db: engine.db,
+        workspaceLocality: 'enterprise_only',
+        defaultKeepLocalOnly: false,
+      });
+      loadSampleRedlinesIntoSession({
+        workspace: engine.workspace,
+        db: engine.db,
+        sessionId: session.sessionId,
+        workspaceLocality: 'enterprise_only',
+      });
+      const router = new ProviderRouter([driver], driver.id);
+      await expect(
+        runPlaybookExtraction({
+          workspace: engine.workspace,
+          db: engine.db,
+          router,
+          sessionId: session.sessionId,
+          config: { includeAllAuthors: true, keepLocalOnly: false, providerId: driver.id },
+          workspaceLocality: 'enterprise_only',
+        }),
+      ).rejects.toThrow(/Refusing to send enterprise_only data/);
+      expect(router.get(driver.id)?.capabilities.locality).toBe('cloud');
+      expect(chatBodies).toHaveLength(0);
+
+      // 2. Eval suite generation on enterprise_only skips the re-aliased driver with 0 /api/chat calls
+      const ENTERPRISE_PRACTICE_CANARY = 'ENTERPRISE_PRACTICE_SECRET_CANARY_42';
+      engine.workspace.writeText(
+        'practice/practice.md',
+        `---\nlocality: enterprise_only\n---\n# Practice\n${ENTERPRISE_PRACTICE_CANARY}\n`,
+      );
+      const suite = await generateEvalSuite({
+        workspace: engine.workspace,
+        db: engine.db,
+        workspaceLocality: 'enterprise_only',
+        generatorDriver: driver,
+      });
+      expect(suite.cases.every(c => c.source !== 'model_generated')).toBe(true);
+      expect(chatBodies).toHaveLength(0);
+
+      // 3. Eval suite execution on enterprise_only skips with skipped_privacy and enterprise_only error text
+      const evalReport = await runEvalSuite({
+        suite: { ...suite, cases: suite.cases.slice(0, 1) },
+        drivers: [driver],
+        workspace: engine.workspace,
+        db: engine.db,
+        workspaceLocality: 'enterprise_only',
+        persistReport: false,
+      });
+      expect(evalReport.results).toHaveLength(1);
+      expect(evalReport.results[0]?.status).toBe('skipped_privacy');
+      expect(evalReport.results[0]?.error).toMatch(/Refusing to send enterprise_only data/);
+      expect(chatBodies).toHaveLength(0);
+
+      // 4. Standard eval case with enterprise_only Practice MUST NOT leak Practice text to a re-aliased driver
+      const standardSuite = await generateEvalSuite({
+        workspace: engine.workspace,
+        db: engine.db,
+        workspaceLocality: 'standard',
+      });
+      const standardCase = standardSuite.cases.find(c => c.locality === 'standard' && c.source === 'builtin')!;
+      expect(standardCase).toBeDefined();
+      await runEvalSuite({
+        suite: { ...standardSuite, cases: [standardCase] },
+        drivers: [driver],
+        workspace: engine.workspace,
+        db: engine.db,
+        workspaceLocality: 'standard',
+        persistReport: false,
+      });
+      expect(chatBodies.join('\n')).not.toContain(ENTERPRISE_PRACTICE_CANARY);
+    } finally {
+      engine.close();
+      fakeOllama.stop(true);
+    }
   });
 });

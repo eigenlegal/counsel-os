@@ -36,17 +36,29 @@ import {
 import { runMcpStdio } from '@counsel-os/mcp-server';
 import {
   approveMcpServer,
+  attestLoopbackBaseUrl,
   createVault,
+  isLoopbackBaseUrlAttested,
+  loadLoopbackAttestations,
   loadVaultManifest,
   loadVaultRegistry,
+  normalizeLoopbackAttestationUrl,
   readKey,
   resolveVaultRef,
+  revokeLoopbackBaseUrl,
   revokeMcpServer,
   sanitizeVaultManifest,
   VaultAlreadyExistsError,
   VaultPrivacyDowngradeError,
 } from '@counsel-os/platform';
-import { createDirectDriver, FakeDriver, probeProviders, ProviderRouter } from '@counsel-os/providers';
+import {
+  createDirectDriver,
+  FakeDriver,
+  normalizeOllamaBaseURL,
+  probeProviders,
+  ProviderRouter,
+  refreshOllamaDriversLocality,
+} from '@counsel-os/providers';
 
 function defaultWorkspaceDir(): string {
   if (process.env['COUNSEL_OS_WORKSPACE']) return process.env['COUNSEL_OS_WORKSPACE'];
@@ -77,6 +89,9 @@ Usage:
   counsel-os vault create <name> --path <dir> [--kind company|client|personal] [--principal <text>] [--locality standard|enterprise_only|local_only] [--autonomy L1|L2|L3] [--credential-scope isolated|shared_local_only] [--confirm-privacy-downgrade] [--json]
   counsel-os vault export [--vault <id|name> | --workspace <dir>] [--out <file.zip>] [--json]
   counsel-os providers [--vault <id|name> | --workspace <dir>] [--json]
+  counsel-os providers attest <loopback-url> [--json]
+  counsel-os providers revoke <loopback-url> [--json]
+  counsel-os providers attestations [--json]
   counsel-os docx read|extract|check|apply|compare|rounds ...
   counsel-os version`;
 
@@ -447,10 +462,73 @@ export async function runCli(argv: string[]): Promise<number> {
   const workspaceRoot = selected.root;
 
   if (cmd === 'providers') {
+    const sub = rest[0];
+    if (sub === 'attest') {
+      const rawUrl = rest[1];
+      if (!rawUrl) {
+        console.error('Usage: counsel-os providers attest <loopback-url> [--json]');
+        return 2;
+      }
+      const normalizedInput = rawUrl.trim().replace(/\/+$/, '');
+      const canonical = normalizeLoopbackAttestationUrl(
+        normalizedInput.endsWith('/api') ? normalizedInput.slice(0, -4) : normalizedInput,
+      );
+      if (!canonical) {
+        console.error(`Cannot attest "${rawUrl}": URL must be a valid loopback http:// or https:// endpoint.`);
+        return 2;
+      }
+      const entry = attestLoopbackBaseUrl(canonical);
+      if (values.json) {
+        console.log(JSON.stringify(entry, null, 2));
+      } else {
+        console.log(`Attested local-only loopback gateway on this machine: ${entry.baseURL}`);
+        console.log('Stored outside vaults in your Counsel OS machine config; revoke anytime with `counsel-os providers revoke`.');
+      }
+      return 0;
+    }
+    if (sub === 'revoke') {
+      const rawUrl = rest[1];
+      if (!rawUrl) {
+        console.error('Usage: counsel-os providers revoke <loopback-url> [--json]');
+        return 2;
+      }
+      const normalizedInput = rawUrl.trim().replace(/\/+$/, '');
+      const target = normalizedInput.endsWith('/api') ? normalizedInput.slice(0, -4) : normalizedInput;
+      const removed = revokeLoopbackBaseUrl(target);
+      if (values.json) {
+        console.log(JSON.stringify({ baseURL: target, revoked: removed }, null, 2));
+      } else {
+        console.log(
+          removed
+            ? `Revoked local-only loopback attestation for ${target}.`
+            : `No per-machine loopback attestation found for ${target}.`,
+        );
+      }
+      return 0;
+    }
+    if (sub === 'attestations') {
+      const list = loadLoopbackAttestations();
+      if (values.json) {
+        console.log(JSON.stringify(list, null, 2));
+      } else if (list.length === 0) {
+        console.log('No custom loopback gateways attested on this machine.');
+      } else {
+        for (const a of list) {
+          console.log(`✓ ${a.baseURL} (attested ${a.attestedAt})`);
+        }
+      }
+      return 0;
+    }
+
     const runtime = loadWorkspaceRuntime(workspaceRoot);
+    const ollamaHostRaw = runtime.effectiveEnv['OLLAMA_HOST'] ?? 'http://127.0.0.1:11434';
+    const ollamaHostUrl = normalizeOllamaBaseURL(
+      ollamaHostRaw.startsWith('http') ? ollamaHostRaw : `http://${ollamaHostRaw}`,
+    );
     const reports = await probeProviders({
       secrets: runtime.vaultSecrets,
       env: runtime.effectiveEnv,
+      attestLocalOnly: isLoopbackBaseUrlAttested(ollamaHostUrl),
     });
     if (values.json) {
       console.log(JSON.stringify(reports, null, 2));
@@ -618,6 +696,7 @@ export async function runCli(argv: string[]): Promise<number> {
           ? persisted.defaultProviderId
           : undefined,
       );
+      await refreshOllamaDriversLocality(providerRouter);
       const runner = new ProcessRunner({
         workspace,
         kernel,
@@ -1027,6 +1106,7 @@ export async function runCli(argv: string[]): Promise<number> {
       connectors: persisted.connectors,
       workspaceLocality: vaultState.manifest.defaultLocality,
     });
+    await refreshOllamaDriversLocality(engine.router);
     try {
       const thread = engine.createThread({
         title: prompt.slice(0, 60),

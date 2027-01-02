@@ -125,6 +125,7 @@ import {
   sweepDocketAsClocks,
 } from '@counsel-os/kernel';
 import {
+  attestLoopbackBaseUrl,
   counselHome,
   createVault,
   createVaultSecretStore,
@@ -132,14 +133,17 @@ import {
   ensureUniqueVaultManifest,
   findMcpApproval,
   ExternalMcpServerEntry,
+  isLoopbackBaseUrlAttested,
   keyIdFor,
   loadCounselConfig,
+  loadLoopbackAttestations,
   isVaultRegistered,
   loadVaultManifest,
   loadVaultRegistry,
   openSecretStore,
   readKey,
   registerVault,
+  revokeLoopbackBaseUrl,
   revokeMcpServer,
   stricterVaultPolicy,
   updateVaultManifest,
@@ -164,11 +168,18 @@ import {
 import {
   createDirectDriver,
   createLoopbackNoProxyFetch,
+  DirectDriver,
   discoverVendorModels,
+  findVendor,
+  inspectOllamaModelLocality,
+  isCustomLoopbackGateway,
   isLocalServerReachable,
+  LOCAL_LOOPBACK_ATTESTATION_KEY,
   normalizeOllamaBaseURL,
   parseProviderId,
   probeProviders,
+  refreshOllamaDriversLocality,
+  verifyDriverLocality,
   VENDOR_CATALOG,
   type ProviderDriver,
 } from '@counsel-os/providers';
@@ -337,10 +348,11 @@ export function resolveEvalTarget(
   const driver = createDirectDriver(id, {
     apiKey: derived.apiKey,
     baseURL: derived.baseURL,
-    extra: derived.extra,
+    extra: stripLegacyAttestationKey(derived.extra),
     ...(Object.keys(derived.extraSecrets).length > 0 ? { secrets: derived.extraSecrets } : {}),
     env: envForVault(ctx.env, ctx.vaultState),
     isolated: ctx.vaultState.manifest.credentialScope === 'isolated',
+    checkLoopbackAttestation: makeLoopbackAttestationChecker(prefix, ctx.env),
   });
   return { driver, providerId: target.providerId, modelId };
 }
@@ -375,6 +387,29 @@ export function envForVault(env: NodeJS.ProcessEnv, vault?: LoadedVaultManifest)
  * - Legacy single-folder workspaces without `.counsel/vault.json` fall back to
  *   `<counselHome>/config.json` while keeping OAuth & MCP credentials vault-scoped.
  */
+function canonicalAttestationUrlForVendor(vendorPrefix: string, baseURL?: string): string | undefined {
+  if (vendorPrefix === 'ollama') {
+    return normalizeOllamaBaseURL(baseURL);
+  }
+  const trimmed = baseURL?.trim();
+  if (trimmed) return trimmed;
+  return findVendor(vendorPrefix)?.defaultBaseURL;
+}
+
+function makeLoopbackAttestationChecker(
+  vendorPrefix: string,
+  env: NodeJS.ProcessEnv,
+): (baseURL: string) => boolean {
+  return (url: string) => isLoopbackBaseUrlAttested(canonicalAttestationUrlForVendor(vendorPrefix, url), env);
+}
+
+function stripLegacyAttestationKey(extra?: Record<string, string>): Record<string, string> | undefined {
+  if (!extra) return undefined;
+  const copy = { ...extra };
+  delete copy[LOCAL_LOOPBACK_ATTESTATION_KEY];
+  return Object.keys(copy).length > 0 ? copy : undefined;
+}
+
 export function loadPersistedRuntimeConfig(
   secrets: SecretStore,
   env: NodeJS.ProcessEnv = process.env,
@@ -419,6 +454,7 @@ export function loadPersistedRuntimeConfig(
   const isolated = vault?.manifest.credentialScope === 'isolated';
   for (const entry of providerEntries) {
     try {
+      const { prefix } = parseProviderId(entry.id);
       const apiKey = readKey(secrets, entry.id, { baseURL: entry.baseURL }) ?? undefined;
       const baseKeyId = keyIdFor(entry.id, { baseURL: entry.baseURL });
       const extraSecrets: Record<string, string> = {};
@@ -426,14 +462,16 @@ export function loadPersistedRuntimeConfig(
         const val = secrets.get(`${baseKeyId}:${field}`);
         if (val) extraSecrets[field] = val;
       }
+      const sanitizedExtra = stripLegacyAttestationKey(entry.extra);
       drivers.push(
         createDirectDriver(entry.id, {
           apiKey,
           baseURL: entry.baseURL,
-          extra: entry.extra,
+          extra: sanitizedExtra,
           ...(Object.keys(extraSecrets).length > 0 ? { secrets: extraSecrets } : {}),
           env: effectiveEnv,
           isolated,
+          checkLoopbackAttestation: makeLoopbackAttestationChecker(prefix, env),
         }),
       );
     } catch {
@@ -743,6 +781,7 @@ export async function dispatchRpc(
     const nextEffectiveEnv = envForVault(env, vaultState);
     const rebuilt = loadPersistedRuntimeConfig(secrets, env, vaultState, engine.workspace.root);
     engine.router.replaceAll(rebuilt.drivers, rebuilt.defaultProviderId ?? null);
+    await refreshOllamaDriversLocality(engine.router);
     engine.setReasoningEffort(rebuilt.reasoningEffort);
     connectors.reconfigure({
       env: nextEffectiveEnv,
@@ -797,12 +836,28 @@ export async function dispatchRpc(
           pendingApprovals: engine.listApprovals('pending').length,
           defaultProviderId: engine.router.getDefaultId(),
           reasoningEffort: engine.getReasoningEffort(),
-          providers: engine.router.list().map(d => ({
-            id: d.id,
-            vendor: d.vendor,
-            locality: d.capabilities.locality,
-            capabilities: d.capabilities,
-          })),
+          attestedLoopbackUrls: loadLoopbackAttestations(env).map(a => a.baseURL),
+          providers: engine.router.list().map(d => {
+            let localityReason: string | undefined;
+            if (d instanceof DirectDriver && d.capabilities.locality === 'cloud') {
+              const v = findVendor(d.vendor);
+              if (v && isCustomLoopbackGateway(v, d.baseURL) && !d.isLoopbackAttestedLive()) {
+                localityReason =
+                  'Custom loopback gateway defaults to non-local (cloud) until explicitly attested on this computer.';
+              } else if (d.vendor === 'ollama' && v && !isCustomLoopbackGateway(v, d.baseURL)) {
+                localityReason =
+                  'Ollama model is not verified as local (cloud tag, remote alias, or Ollama not reachable).';
+              }
+            }
+            return {
+              id: d.id,
+              vendor: d.vendor,
+              locality: d.capabilities.locality,
+              capabilities: d.capabilities,
+              ...(d instanceof DirectDriver && d.baseURL ? { baseURL: d.baseURL } : {}),
+              ...(localityReason ? { localityReason } : {}),
+            };
+          }),
         });
 
       case 'vault.info':
@@ -1893,6 +1948,7 @@ export async function dispatchRpc(
             baseURL: z.string().optional(),
             extra: z.record(z.string(), z.string()).optional(),
             secrets: z.record(z.string(), z.string()).optional(),
+            attestLocalOnly: z.boolean().optional(),
           })
           .parse(req.params);
         const baseKeyId = keyIdFor(input.id, { baseURL: input.baseURL });
@@ -1903,18 +1959,46 @@ export async function dispatchRpc(
           const val = input.secrets?.[field] ?? secrets.get(`${baseKeyId}:${field}`) ?? undefined;
           if (val) mergedTestSecrets[field] = val;
         }
+        const { prefix, model } = parseProviderId(input.id);
+        const testExtra = stripLegacyAttestationKey(input.extra);
+        const testVendorDef = findVendor(prefix);
+        const testAttestUrl = canonicalAttestationUrlForVendor(prefix, input.baseURL);
+        const testAttested =
+          input.attestLocalOnly !== undefined
+            ? input.attestLocalOnly
+            : isLoopbackBaseUrlAttested(testAttestUrl, env);
+        const signal = AbortSignal.timeout(6_000);
+        const loopbackFetch = createLoopbackNoProxyFetch();
+
+        let ollamaInspection: Awaited<ReturnType<typeof inspectOllamaModelLocality>> | undefined;
+        if (prefix === 'ollama') {
+          ollamaInspection = await inspectOllamaModelLocality({
+            model,
+            baseURL: input.baseURL,
+            fetch: loopbackFetch,
+            timeoutMs: 2_500,
+          });
+        }
         // Validate credentials & URL rules first.
         const driver = createDirectDriver(input.id, {
           apiKey: effectiveKey,
           baseURL: input.baseURL,
-          extra: input.extra,
+          extra: testExtra,
           ...(Object.keys(mergedTestSecrets).length > 0 ? { secrets: mergedTestSecrets } : {}),
           env: effectiveEnv,
           isolated: vaultState.manifest.credentialScope === 'isolated',
+          attestLocalOnly: testAttested,
+          ...(ollamaInspection ? { ollamaVerifiedLocal: ollamaInspection.verifiedLocal } : {}),
         });
-        const { prefix, model } = parseProviderId(input.id);
-        const signal = AbortSignal.timeout(6_000);
-        const loopbackFetch = createLoopbackNoProxyFetch();
+        let testLocalityReason: string | undefined;
+        if (driver.capabilities.locality === 'cloud' && testVendorDef) {
+          if (isCustomLoopbackGateway(testVendorDef, input.baseURL) && !testAttested) {
+            testLocalityReason =
+              'Custom loopback gateway defaults to non-local (cloud) until you explicitly attest local-only execution on this computer.';
+          } else if (ollamaInspection && !ollamaInspection.verifiedLocal) {
+            testLocalityReason = ollamaInspection.reason;
+          }
+        }
 
         if (prefix === 'ollama') {
           const base = normalizeOllamaBaseURL(input.baseURL);
@@ -1925,13 +2009,23 @@ export async function dispatchRpc(
           if (installed.length > 0 && !installed.some(n => n === model || n === `${model}:latest`)) {
             return fail('model_not_found', `Model "${model}" is not installed in Ollama (found: ${installed.slice(0, 5).join(', ')}).`);
           }
-          return ok({ verified: true, mode: 'live', locality: driver.capabilities.locality });
+          return ok({
+            verified: true,
+            mode: 'live',
+            locality: driver.capabilities.locality,
+            ...(testLocalityReason ? { localityReason: testLocalityReason } : {}),
+          });
         }
         if (prefix === 'lmstudio') {
           const base = (input.baseURL ?? 'http://127.0.0.1:1234/v1').replace(/\/+$/, '');
           const res = await loopbackFetch(`${base}/models`, { signal, redirect: 'error', credentials: 'omit' });
           if (!res.ok) return fail('provider_unreachable', `LM Studio returned HTTP ${res.status}.`);
-          return ok({ verified: true, mode: 'live', locality: driver.capabilities.locality });
+          return ok({
+            verified: true,
+            mode: 'live',
+            locality: driver.capabilities.locality,
+            ...(testLocalityReason ? { localityReason: testLocalityReason } : {}),
+          });
         }
         if (prefix === 'openai' && effectiveKey) {
           const base = (input.baseURL ?? 'https://api.openai.com/v1').replace(/\/+$/, '');
@@ -1977,7 +2071,12 @@ export async function dispatchRpc(
           return ok({ verified: true, mode: 'live', locality: driver.capabilities.locality });
         }
         // Vendors without a live check return verified: false so the UI never claims live verification (H6).
-        return ok({ verified: false, mode: 'config', locality: driver.capabilities.locality });
+        return ok({
+          verified: false,
+          mode: 'config',
+          locality: driver.capabilities.locality,
+          ...(testLocalityReason ? { localityReason: testLocalityReason } : {}),
+        });
       }
 
       case 'providers.setDefault': {
@@ -2069,8 +2168,20 @@ export async function dispatchRpc(
         );
       }
 
-      case 'providers.probe':
-        return ok(await probeProviders({ secrets, env: effectiveEnv }));
+      case 'providers.probe': {
+        const ollamaHostRaw = effectiveEnv['OLLAMA_HOST'] ?? 'http://127.0.0.1:11434';
+        const ollamaHostUrl = normalizeOllamaBaseURL(
+          ollamaHostRaw.startsWith('http') ? ollamaHostRaw : `http://${ollamaHostRaw}`,
+        );
+        const ollamaAttested = isLoopbackBaseUrlAttested(ollamaHostUrl, env);
+        // M2: Refresh persisted Ollama / custom loopback driver localities whenever the user probes
+        // (e.g. if Ollama was started after daemon boot).
+        const changed = await refreshOllamaDriversLocality(engine.router).catch(() => false);
+        if (changed) {
+          broadcast({ event: 'providers.updated', payload: { defaultProviderId: engine.router.getDefaultId() } });
+        }
+        return ok(await probeProviders({ secrets, env: effectiveEnv, attestLocalOnly: ollamaAttested }));
+      }
 
       case 'providers.configure': {
         const input = z
@@ -2082,10 +2193,11 @@ export async function dispatchRpc(
             secrets: z.record(z.string(), z.string()).optional(),
             fromProviderId: z.string().trim().min(1).optional(),
             makeDefault: z.boolean().optional(),
+            attestLocalOnly: z.boolean().optional(),
           })
           .parse(req.params);
 
-        const { prefix: targetVendor } = parseProviderId(input.id);
+        const { prefix: targetVendor, model: targetModel } = parseProviderId(input.id);
         const derivedSource = input.fromProviderId
           ? resolveConfiguredProviderSource(input.fromProviderId, targetVendor, {
               secrets,
@@ -2096,16 +2208,23 @@ export async function dispatchRpc(
           : null;
 
         const effectiveBaseURL = input.baseURL ?? derivedSource?.baseURL;
-        const effectiveExtra =
+        const effectiveExtra = stripLegacyAttestationKey(
           input.extra !== undefined
-            ? input.extra
+            ? { ...input.extra }
             : derivedSource?.extra
               ? { ...derivedSource.extra }
-              : undefined;
+              : undefined,
+        );
         const canInheritCreds =
           derivedSource !== null &&
           (input.baseURL === undefined ||
             input.baseURL.trim().replace(/\/+$/, '') === (derivedSource.baseURL ?? '').trim().replace(/\/+$/, ''));
+        const targetVendorDef = findVendor(targetVendor);
+        const attestUrl = canonicalAttestationUrlForVendor(targetVendor, effectiveBaseURL);
+        const effectiveAttested =
+          input.attestLocalOnly !== undefined
+            ? input.attestLocalOnly
+            : isLoopbackBaseUrlAttested(attestUrl, env);
 
         // Use exact keyIdFor scoping & validate/build driver BEFORE persisting key or config (H4, H5, H9).
         const baseKeyId = keyIdFor(input.id, { baseURL: effectiveBaseURL });
@@ -2121,6 +2240,15 @@ export async function dispatchRpc(
             undefined;
           if (val) mergedSecrets[field] = val;
         }
+        // M2: Inspect live Ollama /api/show metadata before classifying an Ollama model as local.
+        let ollamaInspection: Awaited<ReturnType<typeof inspectOllamaModelLocality>> | undefined;
+        if (targetVendor === 'ollama') {
+          ollamaInspection = await inspectOllamaModelLocality({
+            model: targetModel,
+            baseURL: effectiveBaseURL,
+            timeoutMs: 2_000,
+          });
+        }
         const driver = createDirectDriver(input.id, {
           apiKey: effectiveKey,
           baseURL: effectiveBaseURL,
@@ -2128,7 +2256,28 @@ export async function dispatchRpc(
           ...(Object.keys(mergedSecrets).length > 0 ? { secrets: mergedSecrets } : {}),
           env: effectiveEnv,
           isolated: vaultState.manifest.credentialScope === 'isolated',
+          attestLocalOnly: effectiveAttested,
+          checkLoopbackAttestation: makeLoopbackAttestationChecker(targetVendor, env),
+          ...(ollamaInspection ? { ollamaVerifiedLocal: ollamaInspection.verifiedLocal } : {}),
         });
+        let localityReason: string | undefined;
+        if (driver.capabilities.locality === 'cloud' && targetVendorDef) {
+          if (isCustomLoopbackGateway(targetVendorDef, effectiveBaseURL) && !effectiveAttested) {
+            localityReason =
+              'Custom loopback gateway defaults to non-local (cloud) until you explicitly attest local-only execution on this computer.';
+          } else if (ollamaInspection && !ollamaInspection.verifiedLocal) {
+            localityReason = ollamaInspection.reason;
+          }
+        }
+
+        // Persist per-machine loopback attestation OUTSIDE every vault (M2).
+        if (targetVendorDef && isCustomLoopbackGateway(targetVendorDef, effectiveBaseURL) && attestUrl) {
+          if (input.attestLocalOnly === true) {
+            attestLoopbackBaseUrl(attestUrl, env);
+          } else if (input.attestLocalOnly === false) {
+            revokeLoopbackBaseUrl(attestUrl, env);
+          }
+        }
 
         if (input.apiKey) {
           secrets.set(baseKeyId, input.apiKey);
@@ -2148,6 +2297,9 @@ export async function dispatchRpc(
         }
         engine.router.register(driver);
         if (input.makeDefault) engine.router.setDefault(driver.id);
+        if (input.attestLocalOnly !== undefined) {
+          await refreshOllamaDriversLocality(engine.router).catch(() => false);
+        }
 
         const nextEntry = {
           id: input.id,
@@ -2174,7 +2326,11 @@ export async function dispatchRpc(
             env,
           );
         }
-        return ok({ id: driver.id, locality: driver.capabilities.locality });
+        return ok({
+          id: driver.id,
+          locality: driver.capabilities.locality,
+          ...(localityReason ? { localityReason } : {}),
+        });
       }
 
       case 'connectors.list':
@@ -3000,7 +3156,23 @@ export async function dispatchRpc(
         const input = z
           .object({ defaultKeepLocalOnly: z.boolean().optional() })
           .parse(req.params ?? {});
-        const hasLocalProvider = engine.router.list().some(d => d.capabilities.locality === 'local');
+        let hasLocalProvider = engine.router.list().some(d => d.capabilities.locality === 'local');
+        if (
+          !hasLocalProvider &&
+          engine.router
+            .list()
+            .some(
+              d =>
+                d instanceof DirectDriver &&
+                (d.vendor === 'ollama' || Boolean(d.checkLoopbackAttestation)),
+            )
+        ) {
+          const changed = await refreshOllamaDriversLocality(engine.router).catch(() => false);
+          if (changed) {
+            broadcast({ event: 'providers.updated', payload: { defaultProviderId: engine.router.getDefaultId() } });
+            hasLocalProvider = engine.router.list().some(d => d.capabilities.locality === 'local');
+          }
+        }
         const defaultKeepLocalOnly =
           input.defaultKeepLocalOnly ??
           (hasLocalProvider || engine.getWorkspaceLocality() === 'local_only');
@@ -3104,11 +3276,48 @@ export async function dispatchRpc(
         const keepLocal = input.config.keepLocalOnly ?? current.config.keepLocalOnly;
         const preflightLocality: MatterLocality = keepLocal ? 'local_only' : current.effectiveLocality;
         const providerId = input.config.providerId ?? current.config.providerId;
-        const preflightRoute = engine.router.route({
-          requestedId: providerId,
-          locality: preflightLocality,
-          task: 'extract',
-        });
+        let preflightRoute;
+        try {
+          preflightRoute = engine.router.route({
+            requestedId: providerId,
+            locality: preflightLocality,
+            task: 'extract',
+          });
+        } catch (routeErr) {
+          // M2/late-start Ollama: re-inspect live Ollama / custom loopback drivers before refusing.
+          const hasRefreshable = engine.router
+            .list()
+            .some(
+              d =>
+                d instanceof DirectDriver &&
+                (d.vendor === 'ollama' || Boolean(d.checkLoopbackAttestation)),
+            );
+          if (routeErr instanceof PrivacyViolationError && hasRefreshable) {
+            const changed = await refreshOllamaDriversLocality(engine.router).catch(() => false);
+            if (changed) {
+              broadcast({ event: 'providers.updated', payload: { defaultProviderId: engine.router.getDefaultId() } });
+              preflightRoute = engine.router.route({
+                requestedId: providerId,
+                locality: preflightLocality,
+                task: 'extract',
+              });
+            } else {
+              throw routeErr;
+            }
+          } else {
+            throw routeErr;
+          }
+        }
+
+        try {
+          await verifyDriverLocality(preflightRoute.driver, preflightLocality);
+        } catch (verifyErr) {
+          if (verifyErr instanceof PrivacyViolationError && preflightRoute.driver instanceof DirectDriver) {
+            engine.router.register(preflightRoute.driver.withVerifiedLocality('cloud'));
+            broadcast({ event: 'providers.updated', payload: { defaultProviderId: engine.router.getDefaultId() } });
+          }
+          throw verifyErr;
+        }
 
         const ac = new AbortController();
         activePlaybookImports.set(input.sessionId, ac);
@@ -3554,7 +3763,26 @@ export async function dispatchRpc(
             providerId: z.string().min(1).optional(),
           })
           .parse(req.params ?? {});
-        const preflight = processRunner.preflight(input);
+        let preflight = processRunner.preflight(input);
+        const hasRefreshable = engine.router
+          .list()
+          .some(
+            d =>
+              d instanceof DirectDriver &&
+              (d.vendor === 'ollama' || Boolean(d.checkLoopbackAttestation)),
+          );
+        if (
+          hasRefreshable &&
+          (preflight.code === 'no_allowed_provider' ||
+            preflight.code === 'requested_provider_blocked' ||
+            preflight.effectiveLocality !== 'standard')
+        ) {
+          const changed = await refreshOllamaDriversLocality(engine.router).catch(() => false);
+          if (changed) {
+            broadcast({ event: 'providers.updated', payload: { defaultProviderId: engine.router.getDefaultId() } });
+            preflight = processRunner.preflight(input);
+          }
+        }
         const driver = preflight.selected ? engine.router.get(preflight.selected.id) : undefined;
         const localServerReachable = driver ? await isLocalServerReachable(driver) : null;
         return ok({ ...preflight, localServerReachable });
@@ -4227,9 +4455,10 @@ export async function startDaemon(opts: DaemonOptions): Promise<RunningDaemon> {
     throw err;
   }
 
-  // Port bind succeeded — now safely reconcile stale dead-PID runs, clean expired playbook staging, warm FTS5 index, and connect enabled external MCP servers (H3, H6, H10).
+  // Port bind succeeded — now safely reconcile stale dead-PID runs, clean expired playbook staging, warm FTS5 index, verify persisted Ollama models, and connect enabled external MCP servers (H3, H6, H10, M2).
   engine.db.reconcileStaleRuns();
   cleanupExpiredPlaybookImports(engine.workspace);
+  await refreshOllamaDriversLocality(engine.router).catch(() => {});
   void engine.reindex().catch(() => {});
   void mcpManager.connectAllEnabled().catch(() => {});
 

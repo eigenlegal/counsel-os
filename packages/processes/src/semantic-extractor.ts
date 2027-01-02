@@ -2,8 +2,13 @@ import { randomBytes } from 'node:crypto';
 import { z, type ZodError, type ZodType } from 'zod';
 import { SEMANTIC_EXTRACTION_TIMEOUT_MS, type MatterLocality } from '@counsel-os/contracts';
 import {
+  DirectDriver,
   isProviderAllowedByLocality,
   ProviderRouter,
+  refreshOllamaDriverLocality,
+  refreshOllamaDriversLocality,
+  runVerifiedDriverTurn,
+  verifyDriverLocality,
   type ProviderDriver,
 } from '@counsel-os/providers';
 import { stricterLocality } from '@counsel-os/storage';
@@ -534,7 +539,32 @@ export class ProviderSemanticExtractor implements SemanticExtractor {
       };
     }
 
-    const resolved = this.resolveDriver(request.matterLocality);
+    let resolved = this.resolveDriver(request.matterLocality);
+    if (!resolved.driver && request.matterLocality !== 'standard') {
+      if (this.router) {
+        const hasRefreshable = this.router
+          .list()
+          .some(
+            d =>
+              d instanceof DirectDriver &&
+              (d.vendor === 'ollama' || Boolean(d.checkLoopbackAttestation)),
+          );
+        if (hasRefreshable) {
+          const changed = await refreshOllamaDriversLocality(this.router);
+          if (changed) {
+            resolved = this.resolveDriver(request.matterLocality);
+          }
+        }
+      } else if (
+        this.singleProvider instanceof DirectDriver &&
+        (this.singleProvider.vendor === 'ollama' || Boolean(this.singleProvider.checkLoopbackAttestation))
+      ) {
+        const refreshed = await refreshOllamaDriverLocality(this.singleProvider);
+        if (isProviderAllowedByLocality(refreshed, request.matterLocality)) {
+          resolved = { driver: refreshed };
+        }
+      }
+    }
     if (!resolved.driver) {
       return {
         status: 'not_run',
@@ -544,6 +574,20 @@ export class ProviderSemanticExtractor implements SemanticExtractor {
 
     const driver = resolved.driver;
     const modelLocality = driver.capabilities.locality;
+    try {
+      // M2: Live pre-dispatch verification of Ollama /api/show metadata & per-machine loopback attestation.
+      await verifyDriverLocality(driver, request.matterLocality);
+    } catch (err) {
+      if (this.router && driver instanceof DirectDriver) {
+        this.router.register(driver.withVerifiedLocality('cloud'));
+      }
+      return {
+        status: 'not_run',
+        reason: boundReason(err instanceof Error ? err.message : String(err)),
+        providerId: driver.id,
+        modelLocality: 'cloud',
+      };
+    }
     const fail = (reason: string): SemanticExtractionResult<T> => ({
       status: 'error',
       reason: boundReason(reason),
@@ -610,19 +654,17 @@ export class ProviderSemanticExtractor implements SemanticExtractor {
     const stop = new AbortController();
     const boundary = createUntrustedBoundary();
     const system = buildExtractionSystemPrompt(request, boundary);
-    const events = driver
-      .runTurn({
-        system: opts.constrained
-          ? system
-          : `${system}\n\n## JSON Schema\n${JSON.stringify(z.toJSONSchema(request.outputSchema, { io: 'input' }))}`,
-        messages: [{ role: 'user', content: buildExtractionUserMessage(request, boundary) }],
-        tools: [],
-        ...(opts.constrained ? { outputSchema: request.outputSchema } : {}),
-        ...(this.maxTokens ? { maxTokens: this.maxTokens } : {}),
-        maxToolSteps: 1,
-        signal: AbortSignal.any([opts.signal, stop.signal]),
-      })
-      [Symbol.asyncIterator]();
+    const events = runVerifiedDriverTurn(driver, request.matterLocality, {
+      system: opts.constrained
+        ? system
+        : `${system}\n\n## JSON Schema\n${JSON.stringify(z.toJSONSchema(request.outputSchema, { io: 'input' }))}`,
+      messages: [{ role: 'user', content: buildExtractionUserMessage(request, boundary) }],
+      tools: [],
+      ...(opts.constrained ? { outputSchema: request.outputSchema } : {}),
+      ...(this.maxTokens ? { maxTokens: this.maxTokens } : {}),
+      maxToolSteps: 1,
+      signal: AbortSignal.any([opts.signal, stop.signal]),
+    })[Symbol.asyncIterator]();
     try {
       let streamedText = '';
       let whitespaceRun = 0;

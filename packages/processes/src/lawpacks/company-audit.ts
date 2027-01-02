@@ -17,18 +17,20 @@ import {
   addDaysIso,
   collectSemanticDocuments,
   computeNoticeDeadlineIso,
+  dateAmbiguityClockMeta,
   daysBetweenIso,
   factFileLabel,
   normIdsByCitation,
   orderFactIds,
-  parseDateToIso,
   resolveExtractedNoticeWindows,
+  resolveGroundedDate,
   safeSlug,
   scanBracketsByFile,
   semanticAnalysisMissing,
   semanticAnalysisNotRunOutput,
   textDerivedClockMeta,
   toSemanticEnvelope,
+  type ParsedDateResult,
   type StoredSemanticEnvelope,
 } from './shared';
 
@@ -458,27 +460,32 @@ export const COMPANY_AUDIT_LAWPACK: LawPack = {
         for (const contract of envelope.data.commercialContracts.contracts) {
           const sourceFact = factById.get(contract.factId);
           if (!sourceFact) continue;
-          const isoDates = [
-            ...new Set(
-              contract.expirationDates
-                .map(d => parseDateToIso(d.rawDateText))
-                .filter((d): d is string => d !== null),
-            ),
-          ].sort();
-          if (isoDates.length === 0) continue;
+          const byIso = new Map<string, ParsedDateResult>();
+          for (const d of contract.expirationDates) {
+            const parsed = resolveGroundedDate(d.rawDateText, d.citation.quote);
+            if (!parsed) continue;
+            const prev = byIso.get(parsed.iso);
+            if (!prev || (!prev.ambiguous && parsed.ambiguous)) {
+              byIso.set(parsed.iso, parsed);
+            }
+          }
+          const parsedDates = [...byIso.values()].sort((a, b) => a.iso.localeCompare(b.iso));
+          if (parsedDates.length === 0) continue;
 
           const notice = resolveExtractedNoticeWindows(contract.noticeWindows, 30, {
             unparsedNoticeClause: contract.unparsedRenewalNoticeClause,
           });
           const slug = safeSlug(factFileLabel(sourceFact), 20);
 
-          for (const exp of isoDates) {
+          for (const parsedExp of parsedDates) {
+            const exp = parsedExp.iso;
             const computed = computeNoticeDeadlineIso(exp, notice);
             if (!computed) continue;
             const { deadline, effectiveDays: noticeDays } = computed;
             const id = `clk:${matterId}:co-renewal:${slug}:${deadline}`;
             if (seen.has(id)) continue;
             seen.add(id);
+            const extraNotes = [notice.reason, parsedExp.warning].filter((s): s is string => Boolean(s));
             clocks.push({
               id,
               matterId,
@@ -488,7 +495,7 @@ export const COMPANY_AUDIT_LAWPACK: LawPack = {
               computedDeadline: deadline,
               consequenceSeverity: 'auto_renew',
               status: 'open',
-              description: `Advance non-renewal notice due ${noticeDays} days prior to ${exp} (from ${sourceFact.sourceRef.uri})${notice.reason ? ` — ${notice.reason}` : ' — confirm this date'}.`,
+              description: `Advance non-renewal notice due ${noticeDays} days prior to ${exp} (from ${sourceFact.sourceRef.uri})${extraNotes.length > 0 ? ` — ${extraNotes.join(' ')}` : ' — confirm this date'}.`,
               sourceRef: sourceFact.sourceRef,
               metadata: textDerivedClockMeta({
                 expirationDate: exp,
@@ -499,6 +506,7 @@ export const COMPANY_AUDIT_LAWPACK: LawPack = {
                 ...(notice.isBusinessDays ? { noticeWindowBusinessDays: true } : {}),
                 ...(notice.candidates.length > 0 ? { noticeWindowCandidates: notice.candidates } : {}),
                 ...(notice.reason ? { noticeWindowReason: notice.reason } : {}),
+                ...dateAmbiguityClockMeta(parsedExp),
                 sourceFactId: sourceFact.id,
               }),
             });
@@ -524,8 +532,9 @@ export const COMPANY_AUDIT_LAWPACK: LawPack = {
         const seen = new Set<string>();
 
         for (const item of envelope.data.governance.filingDeadlines) {
-          const due = parseDateToIso(item.rawDateText);
-          if (!due) continue;
+          const parsedDue = resolveGroundedDate(item.rawDateText, item.citation.quote);
+          if (!parsedDue) continue;
+          const due = parsedDue.iso;
           const sourceFact = factById.get(item.citation.factId);
           if (!sourceFact) continue;
           const reminder = addDaysIso(due, -15) ?? due;
@@ -542,10 +551,11 @@ export const COMPANY_AUDIT_LAWPACK: LawPack = {
             computedDeadline: reminder,
             consequenceSeverity: 'penalty',
             status: 'open',
-            description: `${item.description} (due ${due}; 15-day prep clock derived from ${sourceFact.sourceRef.uri}) — confirm this date.`,
+            description: `${item.description} (due ${due}; 15-day prep clock derived from ${sourceFact.sourceRef.uri})${parsedDue.warning ? ` — ${parsedDue.warning}` : ' — confirm this date.'}`,
             sourceRef: sourceFact.sourceRef,
             metadata: textDerivedClockMeta({
               dueDate: due,
+              ...dateAmbiguityClockMeta(parsedDue),
               sourceFactId: sourceFact.id,
               citationQuote: item.citation.quote,
             }),
@@ -604,14 +614,44 @@ export const COMPANY_AUDIT_LAWPACK: LawPack = {
         // Deterministic cap-table staleness math (> 365 days or explicit stale flag)
         const nowIso = now.toISOString().slice(0, 10);
         let staleCapTableReason: string | null = null;
+        let ambiguousCapTableUnconfirmed: string | null = null;
+        const ambiguousDates: Array<{
+          field: string;
+          raw: string;
+          candidates: string[];
+          warning: string;
+        }> = [];
         if (gov.capTable.isExplicitlyStale) {
           staleCapTableReason = 'Capitalization table is marked outdated or unreconciled';
         } else if (gov.capTable.lastUpdatedRawDate) {
-          const parsedIso = parseDateToIso(gov.capTable.lastUpdatedRawDate);
-          if (parsedIso) {
-            const ageDays = daysBetweenIso(parsedIso, nowIso);
-            if (ageDays !== null && ageDays > 365) {
-              staleCapTableReason = `Capitalization table appears stale (last updated ${parsedIso}) — current reconciliation required`;
+          const parsed = resolveGroundedDate(
+            gov.capTable.lastUpdatedRawDate,
+            gov.capTable.citation?.quote,
+          );
+          if (parsed) {
+            if (parsed.ambiguous) {
+              ambiguousDates.push({
+                field: 'capTable.lastUpdatedRawDate',
+                raw: parsed.raw,
+                candidates: parsed.candidates,
+                warning:
+                  parsed.warning ??
+                  `Ambiguous numeric slash date "${parsed.raw}" could be ${parsed.candidates.join(' or ')} — confirm this date manually.`,
+              });
+              const staleFlags = parsed.candidates.map(iso => {
+                const ageDays = daysBetweenIso(iso, nowIso);
+                return ageDays !== null && ageDays > 365;
+              });
+              if (staleFlags.every(Boolean)) {
+                staleCapTableReason = `Capitalization table appears stale (last updated "${parsed.raw}": ${parsed.candidates.join(' or ')}) — current reconciliation required`;
+              } else {
+                ambiguousCapTableUnconfirmed = `capitalization table last-updated date "${parsed.raw}" is ambiguous (${parsed.candidates.join(' or ')}) — confirm exact date to verify whether reconciliation is stale (> 365 days)`;
+              }
+            } else {
+              const ageDays = daysBetweenIso(parsed.iso, nowIso);
+              if (ageDays !== null && ageDays > 365) {
+                staleCapTableReason = `Capitalization table appears stale (last updated ${parsed.iso}) — current reconciliation required`;
+              }
             }
           } else if (/^\d{4}$/.test(gov.capTable.lastUpdatedRawDate.trim())) {
             const year = Number(gov.capTable.lastUpdatedRawDate.trim());
@@ -623,6 +663,9 @@ export const COMPANY_AUDIT_LAWPACK: LawPack = {
 
         const gaps: string[] = [];
         const unconfirmed: string[] = [];
+        if (ambiguousCapTableUnconfirmed) {
+          unconfirmed.push(ambiguousCapTableUnconfirmed);
+        }
 
         if (gov.charter.status === 'not_found' || gov.charter.status === 'missing_or_negated') {
           gaps.push('Missing or unlocated charter / certificate of incorporation');
@@ -694,6 +737,7 @@ export const COMPANY_AUDIT_LAWPACK: LawPack = {
               hasDelinquentFiling: gov.filingStatus.isDelinquent,
               gaps,
               unconfirmed,
+              ...(ambiguousDates.length > 0 ? { ambiguousDates } : {}),
               groundingIssues: envelope.groundingIssues,
               providerId: envelope.providerId,
             },
@@ -716,6 +760,7 @@ export const COMPANY_AUDIT_LAWPACK: LawPack = {
               hasBoardConsent,
               hasCapTable,
               unconfirmed,
+              ...(ambiguousDates.length > 0 ? { ambiguousDates } : {}),
               groundingIssues: envelope.groundingIssues,
               providerId: envelope.providerId,
             },

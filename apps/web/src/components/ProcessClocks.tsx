@@ -57,12 +57,22 @@ export function ProcessClocks({
                   <ClockIcon size={14} aria-hidden="true" />
                   <strong className="process-clock-date">{clock.computedDeadline}</strong>
                   <Badge tone={STATE_BADGE[state].tone}>{STATE_BADGE[state].label}</Badge>
+                  {state === 'unconfirmed' && clock.metadata?.['dateAmbiguous'] === true && (
+                    <Badge tone="warning">Ambiguous date</Badge>
+                  )}
                   <Badge tone={clock.consequenceSeverity === 'fatal' ? 'danger' : 'neutral'}>
                     {clock.consequenceSeverity.replaceAll('_', ' ')}
                   </Badge>
                   {state === 'corrected' && <span className="muted">Extracted as {String(extracted)}</span>}
                 </div>
                 <p className="process-finding-summary">{clock.triggerEvent}</p>
+                {state === 'unconfirmed' &&
+                  clock.metadata?.['dateAmbiguous'] === true &&
+                  typeof clock.metadata?.['dateAmbiguityWarning'] === 'string' && (
+                    <p className="process-finding-summary" role="alert">
+                      {clock.metadata['dateAmbiguityWarning']}
+                    </p>
+                  )}
                 {quotes.length > 0 && <SourceQuotes citations={quotes} onOpenSource={onOpenSource} />}
                 {state !== 'replaced' && (
                   <DecisionControls

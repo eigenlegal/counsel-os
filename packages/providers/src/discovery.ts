@@ -7,9 +7,11 @@ import { readKey, redact, type SecretStore } from '@counsel-os/platform';
 import {
   createLoopbackNoProxyFetch,
   findVendor,
+  inspectOllamaModelLocality,
   isOllamaCloudModel,
   normalizeOllamaBaseURL,
   validateProviderBaseURL,
+  type OllamaModelDescriptor,
 } from './catalog';
 
 export interface DiscoverModelsOptions {
@@ -163,7 +165,8 @@ export async function discoverVendorModels(opts: DiscoverModelsOptions): Promise
       const base = normalizeOllamaBaseURL(rawHost.startsWith('http') ? rawHost : `http://${rawHost}`);
       validateProviderBaseURL(base);
       const localOnly = isLoopbackURL(base);
-      const res = await selectFetch(base)(`${base}/api/tags`, {
+      const ollamaFetch = selectFetch(base);
+      const res = await ollamaFetch(`${base}/api/tags`, {
         method: 'GET',
         signal,
         redirect: 'error',
@@ -172,20 +175,42 @@ export async function discoverVendorModels(opts: DiscoverModelsOptions): Promise
       if (!res.ok) {
         return fallback(`Ollama returned HTTP ${res.status}. Is Ollama running?`);
       }
-      const body = (await res.json()) as { models?: Array<{ name?: string }> };
-      const models = dedupeModels(
-        (body.models ?? [])
-          .map(m => m.name ?? '')
-          .filter(id => isChatCapableModel('ollama', id, { localOnly }))
-          .map(id => ({ id, label: id })),
-      );
+      const body = (await res.json()) as { models?: OllamaModelDescriptor[] };
+      const candidates = (body.models ?? []).filter(m => {
+        const id = (m.name ?? m.model ?? '').trim();
+        if (!isChatCapableModel('ollama', id, { localOnly })) return false;
+        if (localOnly) {
+          if (typeof m.remote_model === 'string' && m.remote_model.trim().length > 0) return false;
+          if (typeof m.remote_host === 'string' && m.remote_host.trim().length > 0) return false;
+          if (m.details?.parent_model && isOllamaCloudModel(m.details.parent_model)) return false;
+        }
+        return true;
+      });
+      const verifiedIds = localOnly
+        ? (
+            await Promise.all(
+              candidates.map(async m => {
+                const id = (m.name ?? m.model ?? '').trim();
+                const inspection = await inspectOllamaModelLocality({
+                  model: id,
+                  baseURL: base,
+                  fetch: ollamaFetch,
+                  timeoutMs: Math.min(timeoutMs, 2_000),
+                });
+                return inspection.verifiedLocal ? id : null;
+              }),
+            )
+          ).filter((id): id is string => id !== null)
+        : candidates.map(m => (m.name ?? m.model ?? '').trim()).filter(Boolean);
+
+      const models = dedupeModels(verifiedIds.map(id => ({ id, label: id })));
       if (models.length === 0) {
         return {
           vendor: vendor.prefix,
           models: [],
           source: 'live',
           warning: localOnly
-            ? 'Ollama is running, but no local chat models are installed yet.'
+            ? 'Ollama is running, but no verified local chat models are installed yet.'
             : 'Ollama returned no chat models.',
         };
       }

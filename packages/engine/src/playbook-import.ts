@@ -39,7 +39,15 @@ import {
   openDocx,
   type CommentRecord,
 } from '@counsel-os/documents';
-import { isProviderAllowedByLocality, type ProviderDriver, type ProviderRouter } from '@counsel-os/providers';
+import {
+  DirectDriver,
+  isProviderAllowedByLocality,
+  refreshOllamaDriversLocality,
+  runVerifiedDriverTurn,
+  verifyDriverLocality,
+  type ProviderDriver,
+  type ProviderRouter,
+} from '@counsel-os/providers';
 import {
   parseDocumentPrivacyPolicy,
   parseFrontmatter,
@@ -896,18 +904,19 @@ function nextWithAbort<T>(iterator: AsyncIterator<T>, signal: AbortSignal): Prom
 
 async function runJsonTurn<T>(opts: {
   driver: ProviderDriver;
+  locality: MatterLocality;
   system: string;
   userPrompt: string;
   schema: z.ZodType<T>;
   signal?: AbortSignal;
   timeoutMs?: number;
-  beforeCall?: () => void;
+  beforeCall?: () => void | Promise<void>;
 }): Promise<T> {
   const callOnce = async (prompt: string): Promise<string> => {
     if (opts.signal?.aborted) {
       throw opts.signal.reason instanceof Error ? opts.signal.reason : new Error('extraction cancelled');
     }
-    opts.beforeCall?.();
+    await opts.beforeCall?.();
     const ac = new AbortController();
     const onParentAbort = () => ac.abort(opts.signal?.reason ?? new Error('extraction cancelled'));
     if (opts.signal) {
@@ -921,7 +930,7 @@ async function runJsonTurn<T>(opts: {
 
     let raw = '';
     try {
-      const stream = opts.driver.runTurn({
+      const stream = runVerifiedDriverTurn(opts.driver, opts.locality, {
         system: opts.system,
         messages: [{ role: 'user', content: prompt }],
         tools: [],
@@ -1082,21 +1091,54 @@ export async function runPlaybookExtraction(opts: {
 
   session.config = mergedConfig;
 
-  // Fail-closed locality check BEFORE Phase A
+  // Fail-closed locality check BEFORE Phase A (refreshing late-starting Ollama before refusing)
   const preLoc = computeEffectiveSessionLocality(opts.workspace, opts.db, session, getWorkspaceLocality());
-  const routed = opts.router.route({
-    requestedId: mergedConfig.providerId,
-    locality: preLoc.effectiveLocality,
-    task: 'extract',
-  });
+  let routed;
+  try {
+    routed = opts.router.route({
+      requestedId: mergedConfig.providerId,
+      locality: preLoc.effectiveLocality,
+      task: 'extract',
+    });
+  } catch (routeErr) {
+    const hasRefreshableDriver = opts.router
+      .list()
+      .some(
+        d =>
+          d instanceof DirectDriver &&
+          (d.vendor === 'ollama' || Boolean(d.checkLoopbackAttestation)),
+      );
+    if (routeErr instanceof PrivacyViolationError && hasRefreshableDriver) {
+      const changed = await refreshOllamaDriversLocality(opts.router);
+      if (changed) {
+        routed = opts.router.route({
+          requestedId: mergedConfig.providerId,
+          locality: preLoc.effectiveLocality,
+          task: 'extract',
+        });
+      } else {
+        throw routeErr;
+      }
+    } else {
+      throw routeErr;
+    }
+  }
   const driver = routed.driver;
   if (!isProviderAllowedByLocality(driver, preLoc.effectiveLocality)) {
     throw new PrivacyViolationError(
       `Session locality is "${preLoc.effectiveLocality}", so "${driver.id}" cannot be used.`,
     );
   }
+  try {
+    await verifyDriverLocality(driver, preLoc.effectiveLocality);
+  } catch (err) {
+    if (err instanceof PrivacyViolationError && driver instanceof DirectDriver) {
+      opts.router.register(driver.withVerifiedLocality('cloud'));
+    }
+    throw err;
+  }
 
-  const assertLiveDriverAllowed = (phaseLabel: string): void => {
+  const assertLiveDriverAllowed = async (phaseLabel: string): Promise<MatterLocality> => {
     const liveLoc = computeEffectiveSessionLocality(
       opts.workspace,
       opts.db,
@@ -1108,6 +1150,15 @@ export async function runPlaybookExtraction(opts: {
         `Privacy policy tightened to "${liveLoc.effectiveLocality}" — aborted ${phaseLabel} on "${driver.id}".`,
       );
     }
+    try {
+      await verifyDriverLocality(driver, liveLoc.effectiveLocality);
+    } catch (err) {
+      if (err instanceof PrivacyViolationError && driver instanceof DirectDriver) {
+        opts.router.register(driver.withVerifiedLocality('cloud'));
+      }
+      throw err;
+    }
+    return liveLoc.effectiveLocality;
   };
 
   session.status = 'running';
@@ -1134,7 +1185,7 @@ export async function runPlaybookExtraction(opts: {
       }
 
       // Re-verify live locality before each document in case policy tightened mid-run
-      assertLiveDriverAllowed('cloud model');
+      const docLocality = await assertLiveDriverAllowed('cloud model');
 
       const file = filesWithRedlines[i]!;
       opts.onProgress?.({
@@ -1205,12 +1256,15 @@ export async function runPlaybookExtraction(opts: {
       try {
         const res = await runJsonTurn({
           driver,
+          locality: docLocality,
           system: phaseASystem,
           userPrompt: phaseAUser,
           schema: PhaseAResponseSchema,
           signal: opts.signal,
           timeoutMs: opts.callTimeoutMs,
-          beforeCall: () => assertLiveDriverAllowed('cloud model'),
+          beforeCall: async () => {
+            await assertLiveDriverAllowed('cloud model');
+          },
         });
 
         for (const obs of res.observations) {
@@ -1254,7 +1308,7 @@ export async function runPlaybookExtraction(opts: {
     }
 
     // Re-verify live locality BEFORE Phase B
-    assertLiveDriverAllowed('synthesis');
+    const synthLocality = await assertLiveDriverAllowed('synthesis');
 
     opts.onProgress?.({
       sessionId: session.sessionId,
@@ -1305,12 +1359,15 @@ export async function runPlaybookExtraction(opts: {
 
     const synth = await runJsonTurn({
       driver,
+      locality: synthLocality,
       system: phaseBSystem,
       userPrompt: phaseBUser,
       schema: PhaseBResponseSchema,
       signal: opts.signal,
       timeoutMs: opts.callTimeoutMs,
-      beforeCall: () => assertLiveDriverAllowed('synthesis'),
+      beforeCall: async () => {
+        await assertLiveDriverAllowed('synthesis');
+      },
     });
 
     const sensitiveTerms = collectSensitiveTerms(session);

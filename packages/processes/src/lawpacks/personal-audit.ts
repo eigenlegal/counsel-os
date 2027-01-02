@@ -21,16 +21,18 @@ import {
   addYearsIso,
   collectSemanticDocuments,
   computeNoticeDeadlineIso,
+  dateAmbiguityClockMeta,
   daysBetweenIso,
   factFileLabel,
   normIdsByCitation,
-  parseDateToIso,
   resolveExtractedNoticeWindows,
+  resolveGroundedDate,
   safeSlug,
   semanticAnalysisMissing,
   semanticAnalysisNotRunOutput,
   textDerivedClockMeta,
   toSemanticEnvelope,
+  type ParsedDateResult,
   type StoredSemanticEnvelope,
 } from './shared';
 
@@ -351,20 +353,89 @@ function citedFactIdsOrAll(
  * Deterministic IRC § 83(b) 30-day statutory window & 1:1 receipt-matching evaluator.
  * Operates exclusively on grounded LLM-extracted equity grants and IRS filings.
  */
+interface AmbiguousDateEvidence {
+  field: string;
+  raw: string;
+  candidates: string[];
+  warning: string;
+  sourceLabel?: string;
+}
+
+type FilingOutcomeForGrant = 'timely' | 'late' | 'before_grant' | 'other_grant';
+
 interface NormalizedFiling {
   id: string;
   /** The file, not the chunk: a long file has one Fact for each part. */
   sourceUri: string;
   sourceLabel: string;
   filingDate: string | null;
+  parsedFilingDate: ParsedDateResult | null;
   isDatelessReceipt: boolean;
   isStandaloneReceipt: boolean;
   referencedGrantDate: string | null;
+  parsedReferencedGrantDate: ParsedDateResult | null;
   /** True only when a grounded quote states the complete referenced grant date. */
   referencedGrantVerified: boolean;
   /** Every date that the filing quote states. */
   quotedDates: string[];
   referencedGrantYear: string | null;
+}
+
+function evaluateCandidateFilingOutcomes(
+  parsedGrant: ParsedDateResult,
+  filing: NormalizedFiling,
+): { outcomes: Set<FilingOutcomeForGrant>; maxWindowEnd: string | null } {
+  const outcomes = new Set<FilingOutcomeForGrant>();
+  let maxWindowEnd: string | null = null;
+  const filingCandidates = filing.parsedFilingDate?.candidates ?? [];
+  const refCandidates: Array<string | null> = filing.parsedReferencedGrantDate
+    ? filing.parsedReferencedGrantDate.candidates
+    : [null];
+
+  for (const gIso of parsedGrant.candidates) {
+    const windowEnd = addDaysIso(gIso, 30);
+    if (!windowEnd) continue;
+    if (maxWindowEnd === null || windowEnd > maxWindowEnd) maxWindowEnd = windowEnd;
+
+    for (const rIso of refCandidates) {
+      const matchesRef =
+        (rIso === null || rIso === gIso) &&
+        (!filing.referencedGrantYear || filing.referencedGrantYear === gIso.slice(0, 4));
+      for (const fIso of filingCandidates) {
+        if (!matchesRef) {
+          outcomes.add('other_grant');
+        } else if (fIso < gIso) {
+          outcomes.add('before_grant');
+        } else if (fIso <= windowEnd) {
+          outcomes.add('timely');
+        } else {
+          outcomes.add('late');
+        }
+      }
+    }
+  }
+  return { outcomes, maxWindowEnd };
+}
+
+function describeAmbiguous83bReadings(
+  parsedGrant: ParsedDateResult,
+  filing: NormalizedFiling,
+): string {
+  const parts: string[] = [];
+  if (parsedGrant.ambiguous) {
+    parts.push(`grant date "${parsedGrant.raw}" (${parsedGrant.candidates.join(' or ')})`);
+  }
+  if (filing.parsedFilingDate?.ambiguous) {
+    parts.push(
+      `filing date "${filing.parsedFilingDate.raw}" (${filing.parsedFilingDate.candidates.join(' or ')})`,
+    );
+  }
+  if (filing.parsedReferencedGrantDate?.ambiguous) {
+    parts.push(
+      `referenced grant date "${filing.parsedReferencedGrantDate.raw}" (${filing.parsedReferencedGrantDate.candidates.join(' or ')})`,
+    );
+  }
+  return parts.join(' and ');
 }
 
 function filingMatchesGrant(f: NormalizedFiling, grantDate: string): boolean {
@@ -570,8 +641,9 @@ export const PERSONAL_AUDIT_LAWPACK: LawPack = {
 
         for (const grant of envelope.data.employmentEquity.equityGrants) {
           if (!grant.subjectTo83b || !grant.grantRawDate) continue;
-          const gd = parseDateToIso(grant.grantRawDate);
-          if (!gd) continue;
+          const parsedGrant = resolveGroundedDate(grant.grantRawDate, grant.citation.quote);
+          if (!parsedGrant) continue;
+          const gd = parsedGrant.iso;
           const deadline = addDaysIso(gd, 30);
           if (!deadline) continue;
           const sourceFact = factById.get(grant.citation.factId);
@@ -589,10 +661,11 @@ export const PERSONAL_AUDIT_LAWPACK: LawPack = {
             computedDeadline: deadline,
             consequenceSeverity: 'fatal',
             status: 'open',
-            description: `Strict 30-day statutory deadline under IRC § 83(b) from grant/purchase date ${gd} (${sourceFact.sourceRef.uri}) — confirm this date.`,
+            description: `Strict 30-day statutory deadline under IRC § 83(b) from grant/purchase date ${gd} (${sourceFact.sourceRef.uri})${parsedGrant.warning ? ` — ${parsedGrant.warning}` : ' — confirm this date.'}`,
             sourceRef: sourceFact.sourceRef,
             metadata: textDerivedClockMeta({
               grantDate: gd,
+              ...dateAmbiguityClockMeta(parsedGrant),
               sourceFactId: sourceFact.id,
               citationQuote: grant.citation.quote,
             }),
@@ -620,17 +693,17 @@ export const PERSONAL_AUDIT_LAWPACK: LawPack = {
         for (const grant of envelope.data.employmentEquity.equityGrants) {
           const sourceFact = factById.get(grant.citation.factId);
           if (!sourceFact) continue;
-          const cliffDates: string[] = [];
+          const cliffEntries: Array<{ cliff: string; parsed: ParsedDateResult }> = [];
           if (grant.explicitCliffRawDate) {
-            const parsed = parseDateToIso(grant.explicitCliffRawDate);
-            if (parsed) cliffDates.push(parsed);
+            const parsed = resolveGroundedDate(grant.explicitCliffRawDate, grant.citation.quote);
+            if (parsed) cliffEntries.push({ cliff: parsed.iso, parsed });
           }
           if (grant.vestingCommencementRawDate) {
-            const start = parseDateToIso(grant.vestingCommencementRawDate);
-            const plusOne = start ? addYearsIso(start, 1) : null;
-            if (plusOne) cliffDates.push(plusOne);
+            const parsedStart = resolveGroundedDate(grant.vestingCommencementRawDate, grant.citation.quote);
+            const plusOne = parsedStart ? addYearsIso(parsedStart.iso, 1) : null;
+            if (parsedStart && plusOne) cliffEntries.push({ cliff: plusOne, parsed: parsedStart });
           }
-          for (const cliff of cliffDates) {
+          for (const { cliff, parsed } of cliffEntries) {
             const id = `clk:${matterId}:pers-vesting-cliff:${cliff}`;
             if (seen.has(id)) continue;
             seen.add(id);
@@ -643,9 +716,13 @@ export const PERSONAL_AUDIT_LAWPACK: LawPack = {
               computedDeadline: cliff,
               consequenceSeverity: 'forfeiture',
               status: 'open',
-              description: `Equity cliff vesting milestone derived from ${sourceFact.sourceRef.uri} — confirm this date.`,
+              description: `Equity cliff vesting milestone derived from ${sourceFact.sourceRef.uri}${parsed.warning ? ` — ${parsed.warning}` : ' — confirm this date.'}`,
               sourceRef: sourceFact.sourceRef,
-              metadata: textDerivedClockMeta({ cliffDate: cliff, sourceFactId: sourceFact.id }),
+              metadata: textDerivedClockMeta({
+                cliffDate: cliff,
+                ...dateAmbiguityClockMeta(parsed),
+                sourceFactId: sourceFact.id,
+              }),
             });
           }
         }
@@ -669,8 +746,9 @@ export const PERSONAL_AUDIT_LAWPACK: LawPack = {
         const seen = new Set<string>();
 
         for (const item of envelope.data.lease.leaseEndDates) {
-          const endDate = parseDateToIso(item.rawDateText);
-          if (!endDate) continue;
+          const parsedEnd = resolveGroundedDate(item.rawDateText, item.citation.quote);
+          if (!parsedEnd) continue;
+          const endDate = parsedEnd.iso;
           const sourceFact = factById.get(item.citation.factId);
           if (!sourceFact) continue;
 
@@ -684,6 +762,7 @@ export const PERSONAL_AUDIT_LAWPACK: LawPack = {
           if (seen.has(id)) continue;
           seen.add(id);
 
+          const extraNotes = [notice.reason, parsedEnd.warning].filter((s): s is string => Boolean(s));
           clocks.push({
             id,
             matterId,
@@ -693,7 +772,7 @@ export const PERSONAL_AUDIT_LAWPACK: LawPack = {
             computedDeadline: deadline,
             consequenceSeverity: 'auto_renew',
             status: 'open',
-            description: `Lease ends ${endDate}; ${noticeDays}-day advance opt-out notice due ${deadline} (${sourceFact.sourceRef.uri})${notice.reason ? ` — ${notice.reason}` : ' — confirm this date'}.`,
+            description: `Lease ends ${endDate}; ${noticeDays}-day advance opt-out notice due ${deadline} (${sourceFact.sourceRef.uri})${extraNotes.length > 0 ? ` — ${extraNotes.join(' ')}` : ' — confirm this date'}.`,
             sourceRef: sourceFact.sourceRef,
             metadata: textDerivedClockMeta({
               leaseEndDate: endDate,
@@ -704,6 +783,7 @@ export const PERSONAL_AUDIT_LAWPACK: LawPack = {
               ...(notice.isBusinessDays ? { noticeWindowBusinessDays: true } : {}),
               ...(notice.candidates.length > 0 ? { noticeWindowCandidates: notice.candidates } : {}),
               ...(notice.reason ? { noticeWindowReason: notice.reason } : {}),
+              ...dateAmbiguityClockMeta(parsedEnd),
               sourceFactId: sourceFact.id,
               citationQuote: item.citation.quote,
             }),
@@ -729,8 +809,9 @@ export const PERSONAL_AUDIT_LAWPACK: LawPack = {
         const seen = new Set<string>();
 
         for (const pe of envelope.data.insurance.policyExpirations) {
-          const exp = parseDateToIso(pe.rawDateText);
-          if (!exp) continue;
+          const parsedExp = resolveGroundedDate(pe.rawDateText, pe.citation.quote);
+          if (!parsedExp) continue;
+          const exp = parsedExp.iso;
           const deadline = addDaysIso(exp, -30);
           if (!deadline) continue;
           const sourceFact = factById.get(pe.citation.factId);
@@ -749,9 +830,13 @@ export const PERSONAL_AUDIT_LAWPACK: LawPack = {
             computedDeadline: deadline,
             consequenceSeverity: 'penalty',
             status: 'open',
-            description: `Policy expires ${exp}; 30-day coverage review clock derived from ${sourceFact.sourceRef.uri} — confirm this date.`,
+            description: `Policy expires ${exp}; 30-day coverage review clock derived from ${sourceFact.sourceRef.uri}${parsedExp.warning ? ` — ${parsedExp.warning}` : ' — confirm this date.'}`,
             sourceRef: sourceFact.sourceRef,
-            metadata: textDerivedClockMeta({ expirationDate: exp, sourceFactId: sourceFact.id }),
+            metadata: textDerivedClockMeta({
+              expirationDate: exp,
+              ...dateAmbiguityClockMeta(parsedExp),
+              sourceFactId: sourceFact.id,
+            }),
           });
         }
         return clocks;
@@ -925,6 +1010,28 @@ export const PERSONAL_AUDIT_LAWPACK: LawPack = {
 
         const uriOf = (c: SemanticCitation) => factById.get(c.factId)?.sourceRef.uri ?? c.sourceUri;
 
+        const ambiguousDates: AmbiguousDateEvidence[] = [];
+        const seenAmbiguous = new Set<string>();
+        const recordAmbiguousDate = (
+          field: string,
+          parsed: ParsedDateResult | null,
+          sourceLabel?: string,
+        ) => {
+          if (!parsed?.ambiguous) return;
+          const key = `${field}|${parsed.raw}|${sourceLabel ?? ''}`;
+          if (seenAmbiguous.has(key)) return;
+          seenAmbiguous.add(key);
+          ambiguousDates.push({
+            field,
+            raw: parsed.raw,
+            candidates: parsed.candidates,
+            warning:
+              parsed.warning ??
+              `Ambiguous numeric slash date "${parsed.raw}" could be ${parsed.candidates.join(' or ')} — confirm this date manually.`,
+            ...(sourceLabel ? { sourceLabel } : {}),
+          });
+        };
+
         // Normalize ONLY affirmative, past-tense, IRS-recipient grounded filings
         const validFilings: NormalizedFiling[] = [];
         let fIdx = 0;
@@ -932,17 +1039,30 @@ export const PERSONAL_AUDIT_LAWPACK: LawPack = {
           if (!f.filedDirectlyWithIrs || !f.isPastTenseActualFiling) continue;
           fIdx += 1;
           const sf = factById.get(f.citation.factId);
-          const referencedGrantDate = f.referencedGrantRawDate
-            ? parseDateToIso(f.referencedGrantRawDate)
+          const sourceLabel = sf ? factFileLabel(sf) : f.citation.sourceUri;
+          const parsedReferencedGrantDate = f.referencedGrantRawDate
+            ? resolveGroundedDate(f.referencedGrantRawDate, f.citation.quote)
             : null;
+          const parsedFilingDate = f.filingRawDate
+            ? resolveGroundedDate(f.filingRawDate, f.citation.quote)
+            : null;
+          recordAmbiguousDate('section83bFiling.filingRawDate', parsedFilingDate, sourceLabel);
+          recordAmbiguousDate(
+            'section83bFiling.referencedGrantRawDate',
+            parsedReferencedGrantDate,
+            sourceLabel,
+          );
+          const referencedGrantDate = parsedReferencedGrantDate?.iso ?? null;
           validFilings.push({
             id: `${f.citation.factId}:83b:${fIdx}`,
             sourceUri: uriOf(f.citation),
-            sourceLabel: sf ? factFileLabel(sf) : f.citation.sourceUri,
-            filingDate: f.filingRawDate ? parseDateToIso(f.filingRawDate) : null,
+            sourceLabel,
+            filingDate: parsedFilingDate?.iso ?? null,
+            parsedFilingDate,
             isDatelessReceipt: f.isDatelessReceipt || !f.filingRawDate,
             isStandaloneReceipt: f.isStandaloneReceipt,
             referencedGrantDate,
+            parsedReferencedGrantDate,
             // A partial reference, such as a year, does not identify a grant.
             referencedGrantVerified: f.referencedGrantVerified && referencedGrantDate !== null,
             quotedDates: datesInText(f.citation.quote),
@@ -969,6 +1089,7 @@ export const PERSONAL_AUDIT_LAWPACK: LawPack = {
         interface PendingGrant {
           grant: (typeof grants83b)[number];
           grantDate: string;
+          parsedGrantDate: ParsedDateResult;
           windowEnd: string;
           inDocFilings: NormalizedFiling[];
           inDocMatchedFilings: NormalizedFiling[];
@@ -978,22 +1099,35 @@ export const PERSONAL_AUDIT_LAWPACK: LawPack = {
         const allDatedGrants: Array<{
           grant: (typeof grants83b)[number];
           grantDate: string;
+          parsedGrantDate: ParsedDateResult;
           windowEnd: string;
         }> = [];
         const consumedReceiptIds = new Set<string>();
         let openUnconfirmed83b = false;
 
+        const parsedGrantByGrant = new Map<(typeof grants83b)[number], ParsedDateResult | null>();
         for (const grant of grants83b) {
-          const gd = grant.grantRawDate ? parseDateToIso(grant.grantRawDate) : null;
-          if (!gd) continue;
+          const sf = factById.get(grant.citation.factId);
+          const parsedGrant = grant.grantRawDate
+            ? resolveGroundedDate(grant.grantRawDate, grant.citation.quote)
+            : null;
+          parsedGrantByGrant.set(grant, parsedGrant);
+          recordAmbiguousDate(
+            'equityGrant.grantRawDate',
+            parsedGrant,
+            sf ? factFileLabel(sf) : grant.citation.sourceUri,
+          );
+          if (!parsedGrant) continue;
+          const gd = parsedGrant.iso;
           const windowEnd = addDaysIso(gd, 30);
-          if (windowEnd) allDatedGrants.push({ grant, grantDate: gd, windowEnd });
+          if (windowEnd) allDatedGrants.push({ grant, grantDate: gd, parsedGrantDate: parsedGrant, windowEnd });
         }
 
         // Pass 1: In-document IRS filings and explicitly grant-linked standalone receipts (1:1)
         for (const grant of grants83b) {
-          const gd = grant.grantRawDate ? parseDateToIso(grant.grantRawDate) : null;
-          if (!gd) {
+          const parsedGrant = parsedGrantByGrant.get(grant) ?? null;
+          const gd = parsedGrant?.iso ?? null;
+          if (!parsedGrant || !gd) {
             if (grant.explicitlyUnfiled83b) {
               unfiled83bGrants.push(`${grant.label} (grant date missing; election marked unfiled)`);
             } else {
@@ -1016,14 +1150,20 @@ export const PERSONAL_AUDIT_LAWPACK: LawPack = {
           );
           const inDocMatched = inDocFilings.filter(f => filingMatchesGrant(f, gd));
 
-          const timelyCandidates = inDocMatched.filter(
-            f => f.filingDate! >= gd && f.filingDate! <= windowEnd,
-          );
+          const unambiguousInDocTimely = !parsedGrant.ambiguous
+            ? inDocMatched.filter(
+                f =>
+                  !f.parsedFilingDate?.ambiguous &&
+                  !f.parsedReferencedGrantDate?.ambiguous &&
+                  f.filingDate! >= gd &&
+                  f.filingDate! <= windowEnd,
+              )
+            : [];
           const blockerOf = (f: NormalizedFiling) =>
             filingClearanceBlocker(f, { grantDate: gd, windowEnd }, allDatedGrants, inDocFilings);
-          const timelyInDoc = timelyCandidates.find(f => blockerOf(f) === null);
+          const timelyInDoc = unambiguousInDocTimely.find(f => blockerOf(f) === null);
           const inDocBlocker =
-            !timelyInDoc && timelyCandidates.length > 0 ? blockerOf(timelyCandidates[0]!) : null;
+            !timelyInDoc && unambiguousInDocTimely.length > 0 ? blockerOf(unambiguousInDocTimely[0]!) : null;
           if (inDocBlocker) {
             if (nowIso <= windowEnd) openUnconfirmed83b = true;
             unconfirmed83bGrants.push(`${grant.label} (${inDocBlocker})`);
@@ -1035,6 +1175,85 @@ export const PERSONAL_AUDIT_LAWPACK: LawPack = {
               grantDate: gd,
               filingDate: timelyInDoc.filingDate!,
               daysElapsed: daysBetweenIso(gd, timelyInDoc.filingDate!) ?? 0,
+            });
+            continue;
+          }
+
+          // M8: If any in-document filing or explicitly referencing standalone receipt involves an
+          // ambiguous slash date whose candidate readings include 'timely' alongside a non-timely
+          // outcome (e.g. timely vs before_grant, timely vs late, or matching vs other_grant), NEVER
+          // classify as timely, late, or unfiled — surface both readings in unconfirmed83bGrants for
+          // human verification. Conversely, when NO candidate reading is timely (e.g. before_grant vs
+          // late), never downgrade to a warning: let it fail critically below while still showing both
+          // candidate readings.
+          const candidateExplicitReceipts = datedStandaloneReceipts.filter(
+            r =>
+              !consumedReceiptIds.has(r.id) &&
+              r.parsedReferencedGrantDate !== null &&
+              r.parsedReferencedGrantDate.candidates.some(rc => parsedGrant.candidates.includes(rc)),
+          );
+          let divergentAmbiguous: {
+            filing: NormalizedFiling;
+            maxWindowEnd: string | null;
+          } | null = null;
+          let lateAmbiguous: {
+            filing: NormalizedFiling;
+            maxWindowEnd: string | null;
+          } | null = null;
+          for (const f of [...inDocFilings, ...candidateExplicitReceipts]) {
+            const involvesAmbiguity =
+              parsedGrant.ambiguous ||
+              f.parsedFilingDate?.ambiguous === true ||
+              f.parsedReferencedGrantDate?.ambiguous === true;
+            if (!involvesAmbiguity) continue;
+            const evalRes = evaluateCandidateFilingOutcomes(parsedGrant, f);
+            if (evalRes.outcomes.size > 1 && evalRes.outcomes.has('timely')) {
+              divergentAmbiguous = { filing: f, maxWindowEnd: evalRes.maxWindowEnd };
+              break;
+            }
+            if (!evalRes.outcomes.has('timely') && evalRes.outcomes.has('late') && !lateAmbiguous) {
+              lateAmbiguous = { filing: f, maxWindowEnd: evalRes.maxWindowEnd };
+            }
+          }
+          if (divergentAmbiguous) {
+            if (divergentAmbiguous.filing.isStandaloneReceipt) {
+              consumedReceiptIds.add(divergentAmbiguous.filing.id);
+            }
+            const effectiveMaxWindow = divergentAmbiguous.maxWindowEnd ?? windowEnd;
+            if (nowIso <= effectiveMaxWindow) openUnconfirmed83b = true;
+            const readings = describeAmbiguous83bReadings(parsedGrant, divergentAmbiguous.filing);
+            unconfirmed83bGrants.push(
+              `${grant.label} (ambiguous ${readings} yields conflicting IRC § 83(b) timeliness readings — confirm exact date before relying on filing status)`,
+            );
+            continue;
+          }
+
+          // If an ambiguous in-document filing has all candidate readings inside the 30-day window,
+          // still run normal clearance checks on it (all readings agree on 'timely').
+          const agreedAmbiguousTimelyInDoc = inDocMatched.filter(
+            f =>
+              (parsedGrant.ambiguous ||
+                f.parsedFilingDate?.ambiguous === true ||
+                f.parsedReferencedGrantDate?.ambiguous === true) &&
+              evaluateCandidateFilingOutcomes(parsedGrant, f).outcomes.size === 1 &&
+              evaluateCandidateFilingOutcomes(parsedGrant, f).outcomes.has('timely'),
+          );
+          const agreedTimely = agreedAmbiguousTimelyInDoc.find(f => blockerOf(f) === null);
+          const agreedBlocker =
+            !agreedTimely && agreedAmbiguousTimelyInDoc.length > 0
+              ? blockerOf(agreedAmbiguousTimelyInDoc[0]!)
+              : null;
+          if (agreedBlocker) {
+            if (nowIso <= windowEnd) openUnconfirmed83b = true;
+            unconfirmed83bGrants.push(`${grant.label} (${agreedBlocker})`);
+            continue;
+          }
+          if (agreedTimely) {
+            timely83bGrants.push({
+              label: grant.label,
+              grantDate: gd,
+              filingDate: agreedTimely.filingDate!,
+              daysElapsed: daysBetweenIso(gd, agreedTimely.filingDate!) ?? 0,
             });
             continue;
           }
@@ -1068,6 +1287,17 @@ export const PERSONAL_AUDIT_LAWPACK: LawPack = {
             continue;
           }
 
+          if (lateAmbiguous) {
+            if (lateAmbiguous.filing.isStandaloneReceipt) {
+              consumedReceiptIds.add(lateAmbiguous.filing.id);
+            }
+            const readings = describeAmbiguous83bReadings(parsedGrant, lateAmbiguous.filing);
+            late83bGrants.push(
+              `${grant.label} (ambiguous ${readings}; no reading falls within the fatal 30-day statutory window ending ${lateAmbiguous.maxWindowEnd ?? windowEnd})`,
+            );
+            continue;
+          }
+
           const lateInDoc = inDocMatched.find(f => f.filingDate! > windowEnd);
           const lateExplicitReceipt = datedStandaloneReceipts.find(
             r =>
@@ -1088,6 +1318,7 @@ export const PERSONAL_AUDIT_LAWPACK: LawPack = {
           pendingGrants.push({
             grant,
             grantDate: gd,
+            parsedGrantDate: parsedGrant,
             windowEnd,
             inDocFilings,
             inDocMatchedFilings: inDocMatched,
@@ -1104,6 +1335,27 @@ export const PERSONAL_AUDIT_LAWPACK: LawPack = {
         );
 
         for (const r of unlinkedReceipts) {
+          // M8: Check if any pending grant has divergent candidate outcomes with this unlinked receipt
+          const divergentPending = pendingGrants.filter(p => {
+            if (resolvedInPass2.has(p)) return false;
+            if (!p.parsedGrantDate.ambiguous && !r.parsedFilingDate?.ambiguous) return false;
+            const { outcomes } = evaluateCandidateFilingOutcomes(p.parsedGrantDate, r);
+            return outcomes.size > 1 && outcomes.has('timely');
+          });
+          if (divergentPending.length > 0) {
+            consumedReceiptIds.add(r.id);
+            for (const p of divergentPending) {
+              resolvedInPass2.add(p);
+              const { maxWindowEnd } = evaluateCandidateFilingOutcomes(p.parsedGrantDate, r);
+              if (nowIso <= (maxWindowEnd ?? p.windowEnd)) openUnconfirmed83b = true;
+              const readings = describeAmbiguous83bReadings(p.parsedGrantDate, r);
+              unconfirmed83bGrants.push(
+                `${p.grant.label} (unlinked IRS receipt ${r.sourceLabel} has ambiguous ${readings} yielding conflicting IRC § 83(b) timeliness readings — confirm exact date)`,
+              );
+            }
+            continue;
+          }
+
           const allMatching = allDatedGrants.filter(
             g => r.filingDate! >= g.grantDate && r.filingDate! <= g.windowEnd,
           );
@@ -1158,8 +1410,15 @@ export const PERSONAL_AUDIT_LAWPACK: LawPack = {
             inDocMatchedFilings.length > 0 &&
             inDocMatchedFilings.every(f => f.filingDate! < grantDate)
           ) {
+            const detail = inDocMatchedFilings
+              .map(f =>
+                f.parsedFilingDate?.ambiguous
+                  ? `${f.parsedFilingDate.raw} (${f.parsedFilingDate.candidates.join(' or ')})`
+                  : f.filingDate,
+              )
+              .join(', ');
             unfiled83bGrants.push(
-              `${grant.label} (only earlier filing date ${inDocMatchedFilings.map(f => f.filingDate).join(', ')} found before grant date ${grantDate}; no timely election for this grant)`,
+              `${grant.label} (only earlier filing date ${detail} found before grant date ${grantDate}; no timely election for this grant)`,
             );
             continue;
           }
@@ -1253,6 +1512,7 @@ export const PERSONAL_AUDIT_LAWPACK: LawPack = {
               hasNonCompete: emp.hasNonCompete,
               missingOutsideInventionCarveout: emp.hasBroadIpAssignmentWithoutOutsideCarveout,
               gaps,
+              ...(ambiguousDates.length > 0 ? { ambiguousDates } : {}),
               groundingIssues: envelope.groundingIssues,
               providerId: envelope.providerId,
             },
@@ -1285,6 +1545,7 @@ export const PERSONAL_AUDIT_LAWPACK: LawPack = {
             timely83bGrants,
             empClockCount: empClockIds.length,
             proseConfirmOnly: true,
+            ...(ambiguousDates.length > 0 ? { ambiguousDates } : {}),
             providerId: envelope.providerId,
           },
         };

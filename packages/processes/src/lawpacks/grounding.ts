@@ -4,7 +4,7 @@ import {
   type SemanticCitation,
   type SemanticDocumentInput,
 } from '../semantic-extractor';
-import { clipText, MONTH_MAP, parseDateToIso } from './shared';
+import { clipText, MONTH_MAP, parseDateWithAmbiguity } from './shared';
 
 /**
  * Deterministic binding of an extracted VALUE to its own citation quote.
@@ -35,8 +35,10 @@ const DATE_IN_TEXT_RE = new RegExp(
 export function datesInText(text: string): string[] {
   const out = new Set<string>();
   for (const m of text.replace(/\s+/g, ' ').matchAll(DATE_IN_TEXT_RE)) {
-    const iso = parseDateToIso(m[0].replace(/\bday\s+/i, ''));
-    if (iso) out.add(iso);
+    const parsed = parseDateWithAmbiguity(m[0].replace(/\bday\s+/i, ''));
+    if (parsed) {
+      for (const iso of parsed.candidates) out.add(iso);
+    }
   }
   return [...out];
 }
@@ -46,8 +48,11 @@ export function datesInText(text: string): string[] {
  * ("March 1, 2027" supports "2027-03-01"). A partial date ("2024") must occur literally.
  */
 export function quoteStatesDate(quote: string, rawDate: string): boolean {
-  const iso = parseDateToIso(rawDate);
-  if (iso) return datesInText(quote).includes(iso);
+  const parsed = parseDateWithAmbiguity(rawDate);
+  if (parsed) {
+    const quoted = datesInText(quote);
+    return parsed.candidates.some(iso => quoted.includes(iso));
+  }
   const needle = rawDate.replace(/\s+/g, ' ').trim().toLowerCase();
   if (!needle) return false;
   const hay = quote.replace(/\s+/g, ' ').toLowerCase();
