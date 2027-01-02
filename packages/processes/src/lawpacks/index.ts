@@ -24,6 +24,14 @@ export {
   PersonalAuditExtractionSchema,
   type PersonalAuditExtraction,
 } from './personal-audit';
+export {
+  dateAmbiguityClockMeta,
+  isAmbiguousSlashDate,
+  parseDateToIso,
+  parseDateWithAmbiguity,
+  resolveGroundedDate,
+  type ParsedDateResult,
+} from './shared';
 
 /**
  * All built-in declarative LawPacks shipped with Counsel OS v2:

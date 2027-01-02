@@ -174,10 +174,237 @@ export function normalizeOllamaBaseURL(raw?: string): string {
   return base.endsWith('/api') ? base.slice(0, -4) : base;
 }
 
+/**
+ * Legacy provider `extra` key that MUST be stripped from persisted vault/config files.
+ * Loopback attestations are stored strictly per-machine in `<counselHome>/loopback-attestations.json`
+ * so a portable `vault.json` can never smuggle a local-only attestation onto another computer (M2).
+ */
+export const LOCAL_LOOPBACK_ATTESTATION_KEY = 'localOnlyAttested';
+
+/** Subset of Ollama `/api/show` or `/api/tags` model descriptor fields used to verify local execution. */
+export interface OllamaModelDescriptor {
+  name?: string;
+  model?: string;
+  size?: number;
+  digest?: string;
+  remote_model?: string;
+  remote_host?: string;
+  modelfile?: string;
+  details?: {
+    parent_model?: string;
+    format?: string;
+    family?: string;
+    families?: string[];
+    parameter_size?: string;
+    quantization_level?: string;
+  };
+  model_info?: Record<string, unknown>;
+}
+
+export interface OllamaLocalityInspection {
+  locality: Locality;
+  verifiedLocal: boolean;
+  reason: string;
+}
+
+export interface ResolveLocalityOptions {
+  extra?: Record<string, string>;
+  /** Explicit user attestation that a custom loopback gateway does not forward prompts off-machine. */
+  attestLocalOnly?: boolean;
+  /** Inspected Ollama model descriptor (from `/api/show` or `/api/tags`). */
+  ollamaDescriptor?: OllamaModelDescriptor | null;
+  /** Explicit result of Ollama `/api/show` verification (`true` = verified local, `false` = cloud/unverified). */
+  ollamaVerifiedLocal?: boolean;
+}
+
 /** Ollama forwards `-cloud` / `:cloud` tagged models to Ollama cloud servers. */
 export function isOllamaCloudModel(model: string): boolean {
   const lower = model.trim().toLowerCase();
   return lower.endsWith('-cloud') || lower.endsWith(':cloud') || lower.includes('-cloud:');
+}
+
+/**
+ * True when the caller explicitly passed a verified per-machine local-only attestation.
+ * Never trusts `extra.localOnlyAttested` from portable vault/config manifests (M2).
+ */
+export function isLocalLoopbackAttested(opts?: {
+  attestLocalOnly?: boolean;
+}): boolean {
+  return opts?.attestLocalOnly === true;
+}
+
+function normalizedUrlPort(u: URL): string {
+  if (u.port) return u.port;
+  return u.protocol === 'https:' ? '443' : '80';
+}
+
+/**
+ * True when `baseURL` points to a loopback endpoint that could be a custom local proxy/gateway
+ * (any loopback `openai-compatible` server, or an `ollama`/`lmstudio` endpoint on a non-default
+ * loopback port or path). Custom loopback gateways require explicit user attestation before
+ * Counsel OS treats them as `local` for `local_only` matters.
+ */
+export function isCustomLoopbackGateway(vendor: VendorDefinition, baseURL?: string): boolean {
+  const effectiveUrl = baseURL || vendor.defaultBaseURL;
+  if (!effectiveUrl || !isLoopbackURL(effectiveUrl)) return false;
+  if (vendor.locality === 'by-baseURL') return true;
+  if (!vendor.defaultBaseURL) return true;
+  try {
+    const normActual =
+      vendor.prefix === 'ollama' ? normalizeOllamaBaseURL(effectiveUrl) : effectiveUrl.trim().replace(/\/+$/, '');
+    const normDefault =
+      vendor.prefix === 'ollama'
+        ? normalizeOllamaBaseURL(vendor.defaultBaseURL)
+        : vendor.defaultBaseURL.trim().replace(/\/+$/, '');
+    const actual = new URL(normActual);
+    const def = new URL(normDefault);
+    if (actual.protocol !== def.protocol) return true;
+    if (normalizedUrlPort(actual) !== normalizedUrlPort(def)) return true;
+    if (actual.pathname.replace(/\/+$/, '') !== def.pathname.replace(/\/+$/, '')) return true;
+    return false;
+  } catch {
+    return true;
+  }
+}
+
+/**
+ * Inspects an Ollama model descriptor (from `/api/show` or `/api/tags`) to determine whether the
+ * model is verifiably local. Fails closed to `'cloud'` if the descriptor indicates cloud forwarding
+ * (`remote_model`, `remote_host`, cloud `parent_model`, or cloud/HTTP `FROM` directive in Modelfile)
+ * or lacks positive metadata confirming local weights.
+ */
+export function inspectOllamaModelDescriptor(
+  model: string,
+  descriptor: OllamaModelDescriptor | null | undefined,
+): OllamaLocalityInspection {
+  if (model && isOllamaCloudModel(model)) {
+    return {
+      locality: 'cloud',
+      verifiedLocal: false,
+      reason: `Ollama model "${model}" uses a cloud-forwarding tag.`,
+    };
+  }
+  if (!descriptor || typeof descriptor !== 'object') {
+    return {
+      locality: 'cloud',
+      verifiedLocal: false,
+      reason: 'Ollama model metadata is unavailable; failing closed to cloud for local_only safety.',
+    };
+  }
+  if (typeof descriptor.remote_model === 'string' && descriptor.remote_model.trim().length > 0) {
+    return {
+      locality: 'cloud',
+      verifiedLocal: false,
+      reason: `Ollama model "${model || descriptor.name || 'unknown'}" forwards to remote_model "${descriptor.remote_model.trim()}".`,
+    };
+  }
+  if (typeof descriptor.remote_host === 'string' && descriptor.remote_host.trim().length > 0) {
+    return {
+      locality: 'cloud',
+      verifiedLocal: false,
+      reason: `Ollama model "${model || descriptor.name || 'unknown'}" forwards to remote_host "${descriptor.remote_host.trim()}".`,
+    };
+  }
+  const parentModel = descriptor.details?.parent_model?.trim();
+  if (parentModel && isOllamaCloudModel(parentModel)) {
+    return {
+      locality: 'cloud',
+      verifiedLocal: false,
+      reason: `Ollama model "${model || descriptor.name || 'unknown'}" inherits from cloud parent_model "${parentModel}".`,
+    };
+  }
+  if (typeof descriptor.modelfile === 'string' && descriptor.modelfile.trim().length > 0) {
+    for (const match of descriptor.modelfile.matchAll(/^\s*FROM\s+([^\s#]+)/gim)) {
+      const target = (match[1] ?? '').trim();
+      if (!target) continue;
+      if (isOllamaCloudModel(target) || /^https?:\/\//i.test(target) || /(?:^|\/)ollama\.com\//i.test(target)) {
+        return {
+          locality: 'cloud',
+          verifiedLocal: false,
+          reason: `Ollama Modelfile FROM directive references remote/cloud model "${target}".`,
+        };
+      }
+    }
+  }
+
+  const hasLocalModelInfo =
+    descriptor.model_info !== undefined &&
+    typeof descriptor.model_info === 'object' &&
+    descriptor.model_info !== null &&
+    !Array.isArray(descriptor.model_info) &&
+    Object.keys(descriptor.model_info).length > 0;
+  const hasLocalDetails = Boolean(
+    descriptor.details?.format?.trim() ||
+      descriptor.details?.family?.trim() ||
+      descriptor.details?.quantization_level?.trim() ||
+      (Array.isArray(descriptor.details?.families) && descriptor.details.families.length > 0),
+  );
+  const hasPositiveSize = typeof descriptor.size === 'number' && Number.isFinite(descriptor.size) && descriptor.size > 0;
+
+  if (!hasLocalModelInfo && !hasLocalDetails && !hasPositiveSize) {
+    return {
+      locality: 'cloud',
+      verifiedLocal: false,
+      reason: 'Ollama model metadata does not confirm local model weights; failing closed to cloud.',
+    };
+  }
+
+  return {
+    locality: 'local',
+    verifiedLocal: true,
+    reason: 'Verified local Ollama model metadata.',
+  };
+}
+
+/**
+ * Queries a loopback Ollama server's `/api/show` endpoint (read-only metadata inspection, zero
+ * prompts sent) to verify that an alias or model runs strictly locally before allowing `local_only`
+ * classification. Fails closed to `'cloud'` on any error, timeout, or ambiguous response.
+ */
+export async function inspectOllamaModelLocality(opts: {
+  model: string;
+  baseURL?: string;
+  fetch?: typeof fetch;
+  timeoutMs?: number;
+}): Promise<OllamaLocalityInspection> {
+  if (isOllamaCloudModel(opts.model)) {
+    return inspectOllamaModelDescriptor(opts.model, null);
+  }
+  const base = normalizeOllamaBaseURL(opts.baseURL);
+  if (!isLoopbackURL(base)) {
+    return {
+      locality: 'cloud',
+      verifiedLocal: false,
+      reason: `Ollama baseURL "${base}" is not a loopback address.`,
+    };
+  }
+  const doFetch = opts.fetch ?? LOOPBACK_FETCH;
+  const timeoutMs = opts.timeoutMs ?? 2_000;
+  try {
+    const res = await doFetch(`${base}/api/show`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ model: opts.model }),
+      signal: AbortSignal.timeout(timeoutMs),
+      redirect: 'error',
+      credentials: 'omit',
+    });
+    if (!res.ok) {
+      return {
+        locality: 'cloud',
+        verifiedLocal: false,
+        reason: `Ollama /api/show returned HTTP ${res.status} for "${opts.model}"; failing closed to cloud.`,
+      };
+    }
+    const body = (await res.json()) as OllamaModelDescriptor | null;
+    return inspectOllamaModelDescriptor(opts.model, body);
+  } catch (err) {
+    return {
+      locality: 'cloud',
+      verifiedLocal: false,
+      reason: `Could not verify Ollama model "${opts.model}" via /api/show (${err instanceof Error ? err.message : String(err)}); failing closed to cloud.`,
+    };
+  }
 }
 const CLOUD_CAPS = { tools: true, caching: true, thinking: true, vision: true, webSearch: false, contextTokens: 200_000 };
 const LOCAL_CAPS = { tools: true, caching: false, thinking: false, vision: false, webSearch: false, contextTokens: 32_768 };
@@ -547,15 +774,35 @@ export function findVendor(prefix: string): VendorDefinition | undefined {
 }
 
 /**
- * Effective locality: returns `'local'` ONLY when the vendor is local/by-baseURL,
- * the resolved baseURL is strictly loopback, AND (for Ollama) the model is not
- * a cloud-forwarded `-cloud` / `:cloud` tag.
+ * Effective locality: fail-closed classification returning `'local'` ONLY when:
+ * 1. The vendor is local/by-baseURL AND the resolved baseURL is strictly loopback,
+ * 2. Any custom loopback gateway (`openai-compatible` on loopback, or non-default loopback
+ *    port/path for `ollama`/`lmstudio`) carries explicit per-machine local-only attestation
+ *    (`attestLocalOnly: true`, persisted outside vaults in `loopback-attestations.json`), AND
+ * 3. For Ollama, the model name is not cloud-tagged AND Ollama model metadata (`/api/show` or
+ *    local descriptor) has affirmatively verified local weights (`ollamaVerifiedLocal: true` or
+ *    verified `ollamaDescriptor`). Uncertain or unverified Ollama models fail closed to `'cloud'`.
  */
-export function resolveLocality(vendor: VendorDefinition, baseURL?: string, model?: string): Locality {
+export function resolveLocality(
+  vendor: VendorDefinition,
+  baseURL?: string,
+  model?: string,
+  opts?: ResolveLocalityOptions,
+): Locality {
   if (vendor.locality === 'cloud') return 'cloud';
   const effectiveUrl = baseURL || vendor.defaultBaseURL;
   if (!isLoopbackURL(effectiveUrl)) return 'cloud';
-  if (vendor.prefix === 'ollama' && model && isOllamaCloudModel(model)) return 'cloud';
+  if (isCustomLoopbackGateway(vendor, effectiveUrl) && !isLocalLoopbackAttested(opts)) {
+    return 'cloud';
+  }
+  if (vendor.prefix === 'ollama') {
+    if (model && isOllamaCloudModel(model)) return 'cloud';
+    if (opts?.ollamaDescriptor !== undefined) {
+      return inspectOllamaModelDescriptor(model ?? '', opts.ollamaDescriptor).locality;
+    }
+    if (opts?.ollamaVerifiedLocal === true) return 'local';
+    return 'cloud';
+  }
   return 'local';
 }
 

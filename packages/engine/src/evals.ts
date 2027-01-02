@@ -7,6 +7,7 @@ import {
   EvalSuite,
   evalTargetKey,
   isUsageEvalSource,
+  PrivacyViolationError,
   type EvalCaseRunResult,
   type EvalCheck,
   type EvalCheckOutcome,
@@ -14,7 +15,14 @@ import {
   type MatterLocality,
   type RunEvent,
 } from '@counsel-os/contracts';
-import { isProviderAllowedByLocality, type ProviderDriver } from '@counsel-os/providers';
+import {
+  DirectDriver,
+  isProviderAllowedByLocality,
+  refreshOllamaDriverLocality,
+  runVerifiedDriverTurn,
+  verifyDriverLocality,
+  type ProviderDriver,
+} from '@counsel-os/providers';
 import {
   foldSegment,
   parseFrontmatter,
@@ -891,8 +899,22 @@ async function generateModelAssistedCases(opts: {
   baseLocality: MatterLocality;
   signal?: AbortSignal;
 }): Promise<EvalCase[]> {
-  if (!isProviderAllowedByLocality(opts.driver, opts.baseLocality)) return [];
+  let activeDriver = opts.driver;
+  if (
+    !isProviderAllowedByLocality(activeDriver, opts.baseLocality) &&
+    activeDriver instanceof DirectDriver &&
+    (activeDriver.vendor === 'ollama' || Boolean(activeDriver.checkLoopbackAttestation))
+  ) {
+    activeDriver = await refreshOllamaDriverLocality(activeDriver);
+  }
+  if (!isProviderAllowedByLocality(activeDriver, opts.baseLocality)) return [];
   if (!opts.practiceText.trim()) return [];
+  try {
+    await verifyDriverLocality(activeDriver, opts.baseLocality);
+  } catch (err) {
+    if (err instanceof PrivacyViolationError) return [];
+    throw err;
+  }
 
   const system = [
     'You generate concise legal benchmark test cases for Counsel OS.',
@@ -912,7 +934,7 @@ async function generateModelAssistedCases(opts: {
 
   let raw = '';
   try {
-    const stream = opts.driver.runTurn({
+    const stream = runVerifiedDriverTurn(activeDriver, opts.baseLocality, {
       system,
       messages: [
         {
@@ -932,6 +954,9 @@ async function generateModelAssistedCases(opts: {
       if (next.value.type === 'text') raw += next.value.text;
       if (next.value.type === 'done' || next.value.type === 'error') break;
     }
+  } catch (err) {
+    if (err instanceof PrivacyViolationError) return [];
+    throw err;
   } finally {
     clearTimeout(genTimer);
     if (opts.signal) opts.signal.removeEventListener('abort', onParentAbort);
@@ -1502,14 +1527,46 @@ export async function runEvalSuite(opts: RunEvalSuiteOptions): Promise<EvalRunRe
       liveWorkspaceLocality(),
       opts.kernel,
     );
+    const practiceLocality = resolvePracticeLocality(opts.workspace, liveWorkspaceLocality());
     const targetFields = {
       providerId: target.providerId,
       ...(target.modelId ? { modelId: target.modelId } : {}),
       targetKey: target.targetKey,
     };
 
-    // STRICT PRIVACY GATE: never send a local_only or enterprise_only case to a disallowed provider (C1).
-    if (!isProviderAllowedByLocality(driver, effectiveLocality)) {
+    // Refresh late-starting Ollama or dynamically attested custom loopback drivers before refusing (M2).
+    let activeDriver = driver;
+    if (
+      (!isProviderAllowedByLocality(activeDriver, effectiveLocality) ||
+        !isProviderAllowedByLocality(activeDriver, practiceLocality)) &&
+      activeDriver instanceof DirectDriver &&
+      (activeDriver.vendor === 'ollama' || Boolean(activeDriver.checkLoopbackAttestation))
+    ) {
+      activeDriver = await refreshOllamaDriverLocality(activeDriver);
+    }
+
+    // M2: Even when the eval case itself is 'standard', if Practice is restricted ('local_only'
+    // or 'enterprise_only') and the driver is cached as 'local', verify live locality before
+    // buildSystemPrompt could include protected Practice text. Downgrade to 'cloud' if re-aliased or revoked.
+    if (
+      effectiveLocality === 'standard' &&
+      practiceLocality !== 'standard' &&
+      activeDriver instanceof DirectDriver &&
+      activeDriver.capabilities.locality === 'local'
+    ) {
+      try {
+        await verifyDriverLocality(activeDriver, practiceLocality);
+      } catch (err) {
+        if (err instanceof PrivacyViolationError) {
+          activeDriver = activeDriver.withVerifiedLocality('cloud');
+        } else {
+          throw err;
+        }
+      }
+    }
+
+    // STRICT PRIVACY GATE: never send a local_only or enterprise_only case to a disallowed provider (C1, M2).
+    if (!isProviderAllowedByLocality(activeDriver, effectiveLocality)) {
       return {
         caseId: evalCase.id,
         caseTitle: evalCase.title,
@@ -1525,8 +1582,33 @@ export async function runEvalSuite(opts: RunEvalSuiteOptions): Promise<EvalRunRe
         costUsd: null,
         responseText: '',
         checks: [],
-        error: `Skipped: case requires "${effectiveLocality}" locality; "${driver.id}" is ${driver.capabilities.locality}.`,
+        error: `Skipped: case requires "${effectiveLocality}" locality; "${activeDriver.id}" is ${activeDriver.capabilities.locality}.`,
       };
+    }
+
+    try {
+      await verifyDriverLocality(activeDriver, effectiveLocality);
+    } catch (err) {
+      if (err instanceof PrivacyViolationError) {
+        return {
+          caseId: evalCase.id,
+          caseTitle: evalCase.title,
+          task: evalCase.task,
+          source: evalCase.source,
+          locality: effectiveLocality,
+          ...targetFields,
+          status: 'skipped_privacy',
+          score: null,
+          durationMs: 0,
+          inputTokens: 0,
+          outputTokens: 0,
+          costUsd: null,
+          responseText: '',
+          checks: [],
+          error: `Skipped: ${err.message}`,
+        };
+      }
+      throw err;
     }
 
     if (opts.signal?.aborted) {
@@ -1571,8 +1653,8 @@ export async function runEvalSuite(opts: RunEvalSuiteOptions): Promise<EvalRunRe
     let iterator: AsyncIterator<RunEvent> | null = null;
 
     try {
-      const stream = driver.runTurn({
-        system: buildSystemPrompt(driver),
+      const stream = runVerifiedDriverTurn(activeDriver, effectiveLocality, {
+        system: buildSystemPrompt(activeDriver),
         messages: [{ role: 'user', content: userContent }],
         tools: [],
         enableWebSearch: false,

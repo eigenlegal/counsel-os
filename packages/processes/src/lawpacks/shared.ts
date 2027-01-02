@@ -54,39 +54,145 @@ function formatValidUtcDate(year: number, month: number, day: number): string | 
   return dt.toISOString().slice(0, 10);
 }
 
+export interface ParsedDateResult {
+  /**
+   * Canonical `YYYY-MM-DD` ISO date.
+   * For ambiguous numeric slash dates (e.g. `03/04/2027` where both MM/DD and DD/MM
+   * are valid and differ), this is the EARLIER valid date so computed deadline clocks
+   * stay conservative while flagging `ambiguous: true` and `dateConfirmed: false`.
+   */
+  iso: string;
+  ambiguous: boolean;
+  /** Distinct valid ISO interpretations, sorted earliest-first. */
+  candidates: string[];
+  raw: string;
+  warning?: string;
+}
+
+const SLASH_DATE_RE = /^(\d{1,2})\/(\d{1,2})\/(\d{4})$/;
+const MONTH_ALT = Object.keys(MONTH_MAP)
+  .sort((a, b) => b.length - a.length)
+  .join('|');
+const EMBEDDED_DATE_RE = new RegExp(
+  [
+    String.raw`(?<!\d)\d{4}-\d{2}-\d{2}(?!\d)`,
+    String.raw`(?<![\d/])\d{1,2}\/\d{1,2}\/\d{4}(?![\d/])`,
+    String.raw`\b(?:${MONTH_ALT})\.?\s+\d{1,2}(?:st|nd|rd|th)?,?\s+\d{4}\b`,
+    String.raw`\b\d{1,2}(?:st|nd|rd|th)?\s+(?:day\s+)?(?:of\s+)?(?:${MONTH_ALT})\.?,?\s+\d{4}\b`,
+  ].join('|'),
+  'gi',
+);
+
 /**
- * Deterministically normalizes a single extracted date string (`YYYY-MM-DD`, `MM/DD/YYYY`,
- * `March 1, 2027`, `Mar. 1st, 2027`, `1 March 2027`) into a canonical `YYYY-MM-DD` ISO date.
+ * Deterministically parses a single extracted date string (`YYYY-MM-DD`, `March 1, 2027`,
+ * `1 March 2027`, `MM/DD/YYYY`, or `DD/MM/YYYY`), detecting ambiguous numeric slash dates
+ * (e.g. `03/04/2027` where both month and day are 1–12 and differ) instead of silently
+ * assuming US MM/DD order (M8).
  */
-export function parseDateToIso(raw: string): string | null {
+export function parseDateWithAmbiguity(raw: string): ParsedDateResult | null {
   const s = raw.trim().replace(/\s+/g, ' ');
   if (!s) return null;
 
   const iso = /^(\d{4})-(\d{2})-(\d{2})$/.exec(s);
   if (iso) {
-    return formatValidUtcDate(Number(iso[1]), Number(iso[2]), Number(iso[3]));
+    const valid = formatValidUtcDate(Number(iso[1]), Number(iso[2]), Number(iso[3]));
+    return valid ? { iso: valid, ambiguous: false, candidates: [valid], raw: s } : null;
   }
 
   const mdy = /^([A-Za-z]+)\.?\s+(\d{1,2})(?:st|nd|rd|th)?,?\s+(\d{4})$/.exec(s);
   if (mdy) {
     const month = MONTH_MAP[mdy[1]!.toLowerCase()];
     if (!month) return null;
-    return formatValidUtcDate(Number(mdy[3]), month, Number(mdy[2]));
+    const valid = formatValidUtcDate(Number(mdy[3]), month, Number(mdy[2]));
+    return valid ? { iso: valid, ambiguous: false, candidates: [valid], raw: s } : null;
   }
 
   const dmy = /^(\d{1,2})(?:st|nd|rd|th)?\s+(?:of\s+)?([A-Za-z]+)\.?,?\s+(\d{4})$/.exec(s);
   if (dmy) {
     const month = MONTH_MAP[dmy[2]!.toLowerCase()];
     if (!month) return null;
-    return formatValidUtcDate(Number(dmy[3]), month, Number(dmy[1]));
+    const valid = formatValidUtcDate(Number(dmy[3]), month, Number(dmy[1]));
+    return valid ? { iso: valid, ambiguous: false, candidates: [valid], raw: s } : null;
   }
 
-  const slash = /^(\d{1,2})\/(\d{1,2})\/(\d{4})$/.exec(s);
+  const slash = SLASH_DATE_RE.exec(s);
   if (slash) {
-    return formatValidUtcDate(Number(slash[3]), Number(slash[1]), Number(slash[2]));
+    const first = Number(slash[1]);
+    const second = Number(slash[2]);
+    const year = Number(slash[3]);
+    const asMmDd = formatValidUtcDate(year, first, second);
+    const asDdMm = formatValidUtcDate(year, second, first);
+    if (asMmDd && asDdMm && asMmDd !== asDdMm) {
+      const candidates = [asMmDd, asDdMm].sort();
+      const earliest = candidates[0]!;
+      return {
+        iso: earliest,
+        ambiguous: true,
+        candidates,
+        raw: s,
+        warning: `Ambiguous numeric slash date "${s}" could be ${asMmDd} (MM/DD/YYYY) or ${asDdMm} (DD/MM/YYYY); using earlier date ${earliest} — confirm this date manually.`,
+      };
+    }
+    const single = asMmDd ?? asDdMm;
+    return single ? { iso: single, ambiguous: false, candidates: [single], raw: s } : null;
   }
 
   return null;
+}
+
+/** True when `raw` is a numeric slash date where both MM/DD and DD/MM are distinct valid calendar dates. */
+export function isAmbiguousSlashDate(raw: string): boolean {
+  return parseDateWithAmbiguity(raw)?.ambiguous === true;
+}
+
+/**
+ * Resolves an extracted date string together with its verbatim citation quote so ambiguity
+ * is detected both when the extractor preserves `"03/04/2027"` AND when it silently normalized
+ * `"03/04/2027"` from the source quote into an ISO date like `"2027-03-04"` (M8).
+ */
+export function resolveGroundedDate(rawDate: string, citationQuote?: string): ParsedDateResult | null {
+  const parsed = parseDateWithAmbiguity(rawDate);
+  if (!parsed) return null;
+  if (parsed.ambiguous || !citationQuote) return parsed;
+
+  let unambiguousMatch = false;
+  let ambiguousMatch: ParsedDateResult | null = null;
+  for (const m of citationQuote.replace(/\s+/g, ' ').matchAll(EMBEDDED_DATE_RE)) {
+    const token = parseDateWithAmbiguity(m[0].replace(/\bday\s+/i, ''));
+    if (!token || !token.candidates.includes(parsed.iso)) continue;
+    if (!token.ambiguous) {
+      unambiguousMatch = true;
+      break;
+    }
+    if (!ambiguousMatch) ambiguousMatch = token;
+  }
+  if (!unambiguousMatch && ambiguousMatch) {
+    return ambiguousMatch;
+  }
+  return parsed;
+}
+
+/** Clock metadata fields emitted whenever a date came from an ambiguous numeric slash date. */
+export function dateAmbiguityClockMeta(parsed: ParsedDateResult | null | undefined): Record<string, unknown> {
+  if (!parsed?.ambiguous) return {};
+  return {
+    dateAmbiguous: true,
+    ambiguousRawDate: parsed.raw,
+    ambiguousDateCandidates: parsed.candidates,
+    ...(parsed.warning ? { dateAmbiguityWarning: parsed.warning } : {}),
+  };
+}
+
+/**
+ * Deterministically normalizes a single extracted date string (`YYYY-MM-DD`, `MM/DD/YYYY`,
+ * `DD/MM/YYYY`, `March 1, 2027`, `Mar. 1st, 2027`, `1 March 2027`) into a canonical `YYYY-MM-DD`
+ * ISO date. Pass `{ rejectAmbiguous: true }` to reject ambiguous numeric slash dates like `03/04/2027`.
+ */
+export function parseDateToIso(raw: string, opts?: { rejectAmbiguous?: boolean }): string | null {
+  const parsed = parseDateWithAmbiguity(raw);
+  if (!parsed) return null;
+  if (opts?.rejectAmbiguous && parsed.ambiguous) return null;
+  return parsed.iso;
 }
 
 /** Subtracts `businessDays` weekdays (Mon–Fri; public holidays not subtracted) from a `YYYY-MM-DD` ISO date. */
@@ -495,6 +601,10 @@ export interface UnconfirmedClockNotice {
     triggerEvent: string;
     severity: string;
     confirmationPrompt: string;
+    ambiguous?: boolean;
+    ambiguousRawDate?: string;
+    ambiguousDateCandidates?: string[];
+    ambiguityWarning?: string;
   }>;
   summarySuffix: string;
 }
@@ -510,25 +620,44 @@ export function formatUnconfirmedClockNotice(clocks: readonly Clock[]): Unconfir
         c.metadata?.['dateConfirmed'] !== true &&
         (c.metadata?.['dateConfirmed'] === false ||
           c.metadata?.['dateSource'] === 'document_text' ||
-          c.metadata?.['requiresDateConfirmation'] === true),
+          c.metadata?.['requiresDateConfirmation'] === true ||
+          c.metadata?.['dateAmbiguous'] === true),
     )
-    .map(c => ({
-      id: c.id,
-      deadline: c.computedDeadline,
-      triggerEvent: c.triggerEvent,
-      severity: c.consequenceSeverity,
-      confirmationPrompt: 'Confirm this date',
-    }));
+    .map(c => {
+      const ambiguous = c.metadata?.['dateAmbiguous'] === true;
+      const ambiguousRawDate =
+        typeof c.metadata?.['ambiguousRawDate'] === 'string' ? c.metadata['ambiguousRawDate'] : undefined;
+      const ambiguousDateCandidates = Array.isArray(c.metadata?.['ambiguousDateCandidates'])
+        ? c.metadata['ambiguousDateCandidates'].filter((v): v is string => typeof v === 'string')
+        : undefined;
+      const ambiguityWarning =
+        typeof c.metadata?.['dateAmbiguityWarning'] === 'string' ? c.metadata['dateAmbiguityWarning'] : undefined;
+      return {
+        id: c.id,
+        deadline: c.computedDeadline,
+        triggerEvent: c.triggerEvent,
+        severity: c.consequenceSeverity,
+        confirmationPrompt: 'Confirm this date',
+        ...(ambiguous ? { ambiguous: true } : {}),
+        ...(ambiguousRawDate ? { ambiguousRawDate } : {}),
+        ...(ambiguousDateCandidates?.length ? { ambiguousDateCandidates } : {}),
+        ...(ambiguityWarning ? { ambiguityWarning } : {}),
+      };
+    });
 
   if (unconfirmed.length === 0) {
     return { unconfirmedClocks: [], summarySuffix: '' };
   }
 
   const datesList = unconfirmed.map(c => c.deadline).join(', ');
-  const summarySuffix =
+  const ambiguityNotes = unconfirmed
+    .map(c => c.ambiguityWarning)
+    .filter((w): w is string => Boolean(w));
+  const baseSuffix =
     unconfirmed.length === 1
       ? `Clock date ${datesList} was derived from document text — confirm this date before relying on it.`
       : `Clock dates (${datesList}) were derived from document text — confirm this date for each clock before relying on it.`;
+  const summarySuffix = ambiguityNotes.length > 0 ? `${baseSuffix} ${ambiguityNotes.join(' ')}` : baseSuffix;
 
   return { unconfirmedClocks: unconfirmed, summarySuffix };
 }

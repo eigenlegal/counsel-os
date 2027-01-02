@@ -12,10 +12,16 @@ import {
 import { ConnectorRegistry } from '@counsel-os/connectors';
 import { assembleSystemPrompt } from '@counsel-os/methodology';
 import {
+  DirectDriver,
   ProviderRouter,
   isProviderAllowedByLocality,
+  refreshOllamaDriverLocality,
+  refreshOllamaDriversLocality,
+  runVerifiedDriverTurn,
+  verifyDriverLocality,
   type ImageAttachment,
   type ProviderDriver,
+  type ToolExecutionContext,
   type TurnMessage,
 } from '@counsel-os/providers';
 import {
@@ -459,10 +465,74 @@ export class CounselEngine {
     let basePolicy: MatterPolicy;
     let policy: MatterPolicy;
     try {
-      const res = this.routeForThread(thread.id, { requestedId: input.providerId, task });
+      let res;
+      try {
+        res = this.routeForThread(thread.id, { requestedId: input.providerId, task });
+      } catch (routeErr) {
+        // M2/late-start Ollama: if a local/enterprise route was refused while an Ollama or
+        // custom loopback driver is cached as 'cloud', re-inspect live before failing closed.
+        const hasRefreshableDriver = this.router
+          .list()
+          .some(
+            d =>
+              d instanceof DirectDriver &&
+              (d.vendor === 'ollama' || Boolean(d.checkLoopbackAttestation)),
+          );
+        if (routeErr instanceof PrivacyViolationError && hasRefreshableDriver) {
+          const changed = await refreshOllamaDriversLocality(this.router);
+          if (changed) {
+            res = this.routeForThread(thread.id, { requestedId: input.providerId, task });
+          } else {
+            throw routeErr;
+          }
+        } else {
+          throw routeErr;
+        }
+      }
       routed = res.routed;
       basePolicy = res.basePolicy;
       policy = res.dispatchPolicy;
+      // M2: Verify live Ollama model metadata & per-machine loopback attestation before creating run.
+      // Even on a standard thread, a driver cached as 'local' could load local_only practice,
+      // counterparty, or matter files during prompt assembly or tool calls. Re-verify live whenever
+      // the cached locality is 'local': if re-aliased or revoked, downgrade the driver to 'cloud'
+      // in the router (refusing local_only/enterprise_only turns, or continuing standard turns with
+      // local_only resources blocked).
+      if (routed.driver instanceof DirectDriver && routed.driver.capabilities.locality === 'local') {
+        try {
+          await verifyDriverLocality(
+            routed.driver,
+            policy.locality === 'standard' ? 'local_only' : policy.locality,
+          );
+        } catch (verifyErr) {
+          if (verifyErr instanceof PrivacyViolationError) {
+            const downgraded = routed.driver.withVerifiedLocality('cloud');
+            this.router.register(downgraded);
+            if (!isProviderAllowedByLocality(downgraded, policy.locality)) {
+              throw verifyErr;
+            }
+            routed = { ...routed, driver: downgraded };
+          } else {
+            throw verifyErr;
+          }
+        }
+      } else if (
+        policy.locality === 'standard' &&
+        routed.driver instanceof DirectDriver &&
+        routed.driver.capabilities.locality === 'cloud' &&
+        (routed.driver.vendor === 'ollama' || Boolean(routed.driver.checkLoopbackAttestation))
+      ) {
+        // M2: Recover from a transient /api/show failure or late-starting Ollama/attested loopback
+        // gateway on standard turns so local_only Practice/counterparty context isn't stuck omitted
+        // until the next providers.probe. Still fails closed to 'cloud' if unreachable or cloud-aliased.
+        const refreshed = await refreshOllamaDriverLocality(routed.driver);
+        if (refreshed !== routed.driver) {
+          this.router.register(refreshed);
+          routed = { ...routed, driver: refreshed };
+        }
+      } else {
+        await verifyDriverLocality(routed.driver, policy.locality);
+      }
     } catch (err) {
       const runId = randomUUID();
       const message = err instanceof Error ? err.message : String(err);
@@ -690,10 +760,36 @@ export class CounselEngine {
         this.db.setThreadReasoningEffort(thread.id, input.reasoningEffort);
       }
 
-      const stream = routed.driver.runTurn({
+      // M2: Guard mid-turn tool results too — if a tool tightens effectivePolicy to local_only or
+      // enterprise_only (or runs inside a non-standard turn), re-verify live Ollama metadata &
+      // loopback attestation BEFORE returning the tool output to the model's next step, aborting on
+      // violation so zero protected content can be sent even on a mid-turn re-alias or revocation.
+      const guardedTools =
+        routed.driver instanceof DirectDriver
+          ? tools.map(t => ({
+              ...t,
+              execute: async (toolInput: unknown, toolCtx: ToolExecutionContext) => {
+                const result = await t.execute(toolInput, toolCtx);
+                if (effectivePolicy.locality !== 'standard') {
+                  try {
+                    await verifyDriverLocality(routed.driver, effectivePolicy.locality);
+                  } catch (verifyErr) {
+                    if (verifyErr instanceof PrivacyViolationError && routed.driver instanceof DirectDriver) {
+                      this.router.register(routed.driver.withVerifiedLocality('cloud'));
+                    }
+                    ac.abort(verifyErr);
+                    throw verifyErr;
+                  }
+                }
+                return result;
+              },
+            }))
+          : tools;
+
+      const stream = runVerifiedDriverTurn(routed.driver, effectivePolicy.locality, {
         system,
         messages: history,
-        tools,
+        tools: guardedTools,
         enableWebSearch: allowNativeWebSearch,
         reasoningEffort: effectiveEffort,
         signal: ac.signal,

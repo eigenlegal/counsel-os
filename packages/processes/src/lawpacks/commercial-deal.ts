@@ -46,16 +46,18 @@ import {
   clipText,
   collectSemanticDocuments,
   computeNoticeDeadlineIso,
+  dateAmbiguityClockMeta,
   factFileLabel,
   normIdsByCitation,
   orderFactIds,
-  parseDateToIso,
   resolveExtractedNoticeWindows,
+  resolveGroundedDate,
   safeSlug,
   semanticAnalysisMissing,
   semanticAnalysisNotRunOutput,
   textDerivedClockMeta,
   toSemanticEnvelope,
+  type ParsedDateResult,
   type StoredSemanticEnvelope,
 } from './shared';
 
@@ -880,8 +882,9 @@ export const COMMERCIAL_DEAL_LAWPACK: LawPack = {
         const seen = new Set<string>();
 
         for (const item of envelope.data.obligations.expirationDates) {
-          const exp = parseDateToIso(item.rawDateText);
-          if (!exp) continue;
+          const parsedExp = resolveGroundedDate(item.rawDateText, item.citation.quote);
+          if (!parsedExp) continue;
+          const exp = parsedExp.iso;
           const sourceFact = factById.get(item.citation.factId);
           if (!sourceFact) continue;
 
@@ -895,6 +898,7 @@ export const COMMERCIAL_DEAL_LAWPACK: LawPack = {
           if (seen.has(id)) continue;
           seen.add(id);
 
+          const extraNotes = [notice.reason, parsedExp.warning].filter((s): s is string => Boolean(s));
           clocks.push({
             id,
             matterId,
@@ -904,7 +908,7 @@ export const COMMERCIAL_DEAL_LAWPACK: LawPack = {
             computedDeadline: deadline,
             consequenceSeverity: 'auto_renew',
             status: 'open',
-            description: `Compiled from ${sourceFact.sourceRef.uri} (expires ${exp}, notice window ${noticeDays} days)${notice.reason ? ` — ${notice.reason}` : ' — confirm this date'}.`,
+            description: `Compiled from ${sourceFact.sourceRef.uri} (expires ${exp}, notice window ${noticeDays} days)${extraNotes.length > 0 ? ` — ${extraNotes.join(' ')}` : ' — confirm this date'}.`,
             sourceRef: sourceFact.sourceRef,
             metadata: textDerivedClockMeta({
               expirationDate: exp,
@@ -915,6 +919,7 @@ export const COMMERCIAL_DEAL_LAWPACK: LawPack = {
               ...(notice.isBusinessDays ? { noticeWindowBusinessDays: true } : {}),
               ...(notice.candidates.length > 0 ? { noticeWindowCandidates: notice.candidates } : {}),
               ...(notice.reason ? { noticeWindowReason: notice.reason } : {}),
+              ...dateAmbiguityClockMeta(parsedExp),
               sourceFactId: sourceFact.id,
               citationQuote: item.citation.quote,
             }),
@@ -952,8 +957,9 @@ export const COMMERCIAL_DEAL_LAWPACK: LawPack = {
         const clocks: UpsertClockInput[] = [];
         const seen = new Set<string>();
         for (const a of anchors) {
-          const anchor = parseDateToIso(a.raw);
-          if (!anchor) continue;
+          const parsedAnchor = resolveGroundedDate(a.raw, a.citation.quote);
+          if (!parsedAnchor) continue;
+          const anchor = parsedAnchor.iso;
           const sourceFact = factById.get(a.citation.factId);
           if (!sourceFact) continue;
           const sunset = addYearsIso(anchor, survivalYears);
@@ -970,11 +976,12 @@ export const COMMERCIAL_DEAL_LAWPACK: LawPack = {
             computedDeadline: sunset,
             consequenceSeverity: 'advisory',
             status: 'open',
-            description: `Confidentiality obligation expires ${survivalYears} year(s) after ${anchor} (${sourceFact.sourceRef.uri}) — confirm this date.`,
+            description: `Confidentiality obligation expires ${survivalYears} year(s) after ${anchor} (${sourceFact.sourceRef.uri})${parsedAnchor.warning ? ` — ${parsedAnchor.warning}` : ' — confirm this date.'}`,
             sourceRef: sourceFact.sourceRef,
             metadata: textDerivedClockMeta({
               anchorDate: anchor,
               survivalYears,
+              ...dateAmbiguityClockMeta(parsedAnchor),
               sourceFactId: sourceFact.id,
             }),
           });
@@ -1000,23 +1007,23 @@ export const COMMERCIAL_DEAL_LAWPACK: LawPack = {
         const clocks: UpsertClockInput[] = [];
         const seen = new Set<string>();
 
-        const candidates: Array<{ due: string; sourceFact: Fact }> = [];
+        const candidates: Array<{ due: string; sourceFact: Fact; parsed: ParsedDateResult }> = [];
         for (const explicit of envelope.data.obligations.paymentDueDates) {
-          const due = parseDateToIso(explicit.rawDateText);
+          const parsedDue = resolveGroundedDate(explicit.rawDateText, explicit.citation.quote);
           const sourceFact = factById.get(explicit.citation.factId);
-          if (due && sourceFact) candidates.push({ due, sourceFact });
+          if (parsedDue && sourceFact) candidates.push({ due: parsedDue.iso, sourceFact, parsed: parsedDue });
         }
         if (netDays && netDays > 0) {
           for (const inv of envelope.data.obligations.invoiceDates) {
-            const invIso = parseDateToIso(inv.rawDateText);
+            const parsedInv = resolveGroundedDate(inv.rawDateText, inv.citation.quote);
             const sourceFact = factById.get(inv.citation.factId);
-            if (!invIso || !sourceFact) continue;
-            const due = addDaysIso(invIso, netDays);
-            if (due) candidates.push({ due, sourceFact });
+            if (!parsedInv || !sourceFact) continue;
+            const due = addDaysIso(parsedInv.iso, netDays);
+            if (due) candidates.push({ due, sourceFact, parsed: parsedInv });
           }
         }
 
-        for (const { due, sourceFact } of candidates) {
+        for (const { due, sourceFact, parsed } of candidates) {
           const id = `clk:${matterId}:deal-payment:${due}`;
           if (seen.has(id)) continue;
           seen.add(id);
@@ -1029,11 +1036,12 @@ export const COMMERCIAL_DEAL_LAWPACK: LawPack = {
             computedDeadline: due,
             consequenceSeverity: 'penalty',
             status: 'open',
-            description: `Compiled payment obligation due ${due} from ${sourceFact.sourceRef.uri} — confirm this date.`,
+            description: `Compiled payment obligation due ${due} from ${sourceFact.sourceRef.uri}${parsed.warning ? ` — ${parsed.warning}` : ' — confirm this date.'}`,
             sourceRef: sourceFact.sourceRef,
             metadata: textDerivedClockMeta({
               dueDate: due,
               ...(netDays ? { netDays } : {}),
+              ...dateAmbiguityClockMeta(parsed),
               sourceFactId: sourceFact.id,
             }),
           });

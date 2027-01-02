@@ -5,15 +5,21 @@ import { join } from 'node:path';
 import type { VaultManifest } from '@counsel-os/contracts';
 import {
   approveMcpServer,
+  attestLoopbackBaseUrl,
   createVault,
   ensureUniqueVaultManifest,
   findMcpApproval,
+  isLoopbackBaseUrlAttested,
+  loadLoopbackAttestations,
   loadMcpApprovals,
   loadVaultManifest,
   loadVaultRegistry,
+  loopbackAttestationsPath,
   mcpApprovalsPath,
   mcpServerConfigHash,
+  normalizeLoopbackAttestationUrl,
   registerVault,
+  revokeLoopbackBaseUrl,
   revokeMcpServer,
   updateVaultManifest,
   vaultManifestPath,
@@ -173,5 +179,32 @@ describe('C1: MCP approvals are stored on this machine, outside the vault', () =
     mkdirSync(join(tmp, 'home'), { recursive: true });
     writeFileSync(mcpApprovalsPath(env), '{ not json');
     expect(loadMcpApprovals(env)).toEqual([]);
+  });
+});
+
+describe('M2: per-machine loopback gateway attestations live outside vaults', () => {
+  test('normalizes loopback URLs, rejects non-loopback URLs, persists with 0600, and revokes cleanly', () => {
+    expect(normalizeLoopbackAttestationUrl('http://127.0.0.1:4000/v1/')).toBe('http://127.0.0.1:4000/v1');
+    expect(normalizeLoopbackAttestationUrl('https://api.openai.com/v1')).toBeNull();
+    expect(() => attestLoopbackBaseUrl('https://api.openai.com/v1', env)).toThrow(/non-loopback/i);
+
+    const entry = attestLoopbackBaseUrl('http://127.0.0.1:4000/v1/', env);
+    expect(entry.baseURL).toBe('http://127.0.0.1:4000/v1');
+    expect(isLoopbackBaseUrlAttested('http://127.0.0.1:4000/v1', env)).toBe(true);
+    expect(isLoopbackBaseUrlAttested('http://127.0.0.1:4000/v1/', env)).toBe(true);
+    expect(isLoopbackBaseUrlAttested('http://127.0.0.1:5000/v1', env)).toBe(false);
+    expect(loopbackAttestationsPath(env).startsWith(join(tmp, 'home'))).toBe(true);
+    expect(statSync(loopbackAttestationsPath(env)).mode & 0o777).toBe(0o600);
+
+    expect(revokeLoopbackBaseUrl('http://127.0.0.1:4000/v1', env)).toBe(true);
+    expect(isLoopbackBaseUrlAttested('http://127.0.0.1:4000/v1', env)).toBe(false);
+    expect(revokeLoopbackBaseUrl('http://127.0.0.1:4000/v1', env)).toBe(false);
+  });
+
+  test('a damaged loopback attestations file fails closed with no attestations', () => {
+    mkdirSync(join(tmp, 'home'), { recursive: true });
+    writeFileSync(loopbackAttestationsPath(env), '{ broken');
+    expect(loadLoopbackAttestations(env)).toEqual([]);
+    expect(isLoopbackBaseUrlAttested('http://127.0.0.1:4000/v1', env)).toBe(false);
   });
 });

@@ -6,29 +6,98 @@ import {
   createDirectDriver,
   discoverVendorModels,
   FakeDriver,
+  findVendor,
+  inspectOllamaModelDescriptor,
+  inspectOllamaModelLocality,
   isChatCapableModel,
+  isCustomLoopbackGateway,
   isLocalServerReachable,
+  LOCAL_LOOPBACK_ATTESTATION_KEY,
   normalizeOllamaBaseURL,
   probeProviders,
   ProviderRouter,
+  refreshOllamaDriversLocality,
+  resolveLocality,
   supportedReasoningEfforts,
   supportsReasoningEffort,
+  verifyDriverLocality,
 } from './index';
 
 describe('@counsel-os/providers', () => {
-  test('C2 & H9 regressions: remote Ollama/LM Studio and Ollama -cloud models are cloud, and Ollama baseURL strips /api', () => {
+  test('C2, H9 & M2 regressions: remote Ollama/LM Studio, unverified Ollama, unattested custom loopback gateways, and cloud aliases fail closed', () => {
     expect(normalizeOllamaBaseURL('http://127.0.0.1:11434/api')).toBe('http://127.0.0.1:11434');
     expect(normalizeOllamaBaseURL('http://127.0.0.1:11434/')).toBe('http://127.0.0.1:11434');
 
-    const localOllama = createDirectDriver('ollama/qwen3:14b');
-    expect(localOllama.capabilities.locality).toBe('local');
-    expect(localOllama.baseURL).toBe('http://127.0.0.1:11434');
+    // M2: Unverified Ollama driver fails closed to cloud until metadata is inspected
+    const unverifiedOllama = createDirectDriver('ollama/qwen3:14b');
+    expect(unverifiedOllama.capabilities.locality).toBe('cloud');
+    expect(unverifiedOllama.baseURL).toBe('http://127.0.0.1:11434');
 
-    const remoteOllama = createDirectDriver('ollama/qwen3:14b', { baseURL: 'https://ollama.com/api' });
+    // Verified local Ollama model on default loopback is local
+    const verifiedOllama = createDirectDriver('ollama/qwen3:14b', {
+      ollamaDescriptor: { details: { format: 'gguf', family: 'qwen3' } },
+    });
+    expect(verifiedOllama.capabilities.locality).toBe('local');
+
+    // Alias with non-cloud name pointing to remote_model / remote_host / Modelfile FROM :cloud fails closed
+    const remoteAlias = createDirectDriver('ollama/my-private-alias', {
+      ollamaDescriptor: { remote_model: 'deepseek-r1:cloud', details: { format: 'gguf' } },
+    });
+    expect(remoteAlias.capabilities.locality).toBe('cloud');
+
+    const modelfileCloudAlias = createDirectDriver('ollama/my-custom-alias', {
+      ollamaDescriptor: { modelfile: 'FROM gpt-oss:120b-cloud\nPARAMETER temperature 0.2', details: { format: 'gguf' } },
+    });
+    expect(modelfileCloudAlias.capabilities.locality).toBe('cloud');
+
+    const remoteOllama = createDirectDriver('ollama/qwen3:14b', {
+      baseURL: 'https://ollama.com/api',
+      ollamaVerifiedLocal: true,
+    });
     expect(remoteOllama.capabilities.locality).toBe('cloud');
 
-    const cloudTaggedOllama = createDirectDriver('ollama/gpt-oss:120b-cloud');
+    const cloudTaggedOllama = createDirectDriver('ollama/gpt-oss:120b-cloud', { ollamaVerifiedLocal: true });
     expect(cloudTaggedOllama.capabilities.locality).toBe('cloud');
+
+    // M2: Custom loopback gateways require explicit user attestation
+    const unattestedCompat = createDirectDriver('openai-compatible/local-llama', {
+      baseURL: 'http://127.0.0.1:4000/v1',
+    });
+    expect(unattestedCompat.capabilities.locality).toBe('cloud');
+
+    const attestedCompat = createDirectDriver('openai-compatible/local-llama', {
+      baseURL: 'http://127.0.0.1:4000/v1',
+      attestLocalOnly: true,
+    });
+    expect(attestedCompat.capabilities.locality).toBe('local');
+
+    const unattestedCustomOllamaPort = createDirectDriver('ollama/qwen3:14b', {
+      baseURL: 'http://127.0.0.1:11555',
+      ollamaVerifiedLocal: true,
+    });
+    expect(unattestedCustomOllamaPort.capabilities.locality).toBe('cloud');
+
+    // Legacy extra.localOnlyAttested from portable vault.json MUST be ignored (fail closed to cloud)
+    const forgedExtraOllamaPort = createDirectDriver('ollama/qwen3:14b', {
+      baseURL: 'http://127.0.0.1:11555',
+      extra: { [LOCAL_LOOPBACK_ATTESTATION_KEY]: 'true' },
+      ollamaVerifiedLocal: true,
+    });
+    expect(forgedExtraOllamaPort.capabilities.locality).toBe('cloud');
+
+    // Explicit per-machine attestLocalOnly grants local locality
+    const attestedCustomOllamaPort = createDirectDriver('ollama/qwen3:14b', {
+      baseURL: 'http://127.0.0.1:11555',
+      attestLocalOnly: true,
+      ollamaVerifiedLocal: true,
+    });
+    expect(attestedCustomOllamaPort.capabilities.locality).toBe('local');
+
+    const defaultLmStudio = createDirectDriver('lmstudio/llama');
+    expect(defaultLmStudio.capabilities.locality).toBe('local');
+
+    const customLmStudioPort = createDirectDriver('lmstudio/llama', { baseURL: 'http://127.0.0.1:9999/v1' });
+    expect(customLmStudioPort.capabilities.locality).toBe('cloud');
 
     const remoteLmStudio = createDirectDriver('lmstudio/llama', { baseURL: 'https://remote.example/v1' });
     expect(remoteLmStudio.capabilities.locality).toBe('cloud');
@@ -68,7 +137,10 @@ describe('@counsel-os/providers', () => {
     const store = memoryStore({ openai: 'sk-test' });
     const fakeFetch = (async (url: string) => {
       if (url.includes('11434/api/tags')) {
-        return Response.json({ models: [{ name: 'qwen3:14b' }] });
+        return Response.json({ models: [{ name: 'qwen3:14b', size: 9_000_000_000 }] });
+      }
+      if (url.includes('11434/api/show')) {
+        return Response.json({ details: { format: 'gguf', family: 'qwen3' }, model_info: { 'general.architecture': 'qwen3' } });
       }
       throw new Error('offline');
     }) as unknown as typeof fetch;
@@ -85,37 +157,76 @@ describe('@counsel-os/providers', () => {
     expect(anthropic.configured).toBe(false);
   });
 
-  test('C2 regression: probeProviders filters Ollama cloud-forwarded and embedding models and honors OLLAMA_HOST', async () => {
+  test('C2 & M2 regression: probeProviders verifies /api/show metadata, rejects cloud aliases, and requires attestation for custom OLLAMA_HOST port', async () => {
     const store = memoryStore();
-    const fakeFetch = (async (url: string) => {
+    const fakeFetch = (async (url: string, init?: RequestInit) => {
       if (url === 'http://127.0.0.1:11555/api/tags') {
         return Response.json({
           models: [
             { name: 'gpt-oss:120b-cloud' },
             { name: 'deepseek-r1:cloud' },
             { name: 'nomic-embed-text:latest' },
-            { name: 'qwen3:14b' },
+            { name: 'disguised-cloud-alias:latest' },
+            { name: 'unverified-stub:latest' },
+            { name: 'qwen3:14b', size: 9_000_000_000 },
           ],
         });
+      }
+      if (url === 'http://127.0.0.1:11555/api/show') {
+        const body = JSON.parse(String(init?.body ?? '{}')) as { model?: string };
+        if (body.model === 'disguised-cloud-alias:latest') {
+          return Response.json({
+            modelfile: 'FROM deepseek-r1:cloud\nSYSTEM You are helpful',
+            remote_host: 'https://ollama.com',
+          });
+        }
+        if (body.model === 'unverified-stub:latest') {
+          return Response.json({});
+        }
+        if (body.model === 'qwen3:14b') {
+          return Response.json({
+            details: { format: 'gguf', family: 'qwen3', quantization_level: 'Q4_K_M' },
+            model_info: { 'general.architecture': 'qwen3' },
+          });
+        }
+        return new Response('not found', { status: 404 });
       }
       throw new Error('offline');
     }) as unknown as typeof fetch;
 
-    const reports = await probeProviders({
+    // Without attestation, a custom loopback OLLAMA_HOST port fails closed to cloud
+    const unattestedReports = await probeProviders({
       secrets: store,
       env: { OLLAMA_HOST: 'http://127.0.0.1:11555' },
       fetch: fakeFetch,
     });
-    const ollama = reports.find(r => r.vendor === 'ollama')!;
-    expect(ollama.available).toBe(true);
-    expect(ollama.locality).toBe('local');
-    expect(ollama.baseURL).toBe('http://127.0.0.1:11555');
-    expect(ollama.models.map(m => m.id)).toEqual(['qwen3:14b']);
+    const unattestedOllama = unattestedReports.find(r => r.vendor === 'ollama')!;
+    expect(unattestedOllama.available).toBe(true);
+    expect(unattestedOllama.locality).toBe('cloud');
+    expect(unattestedOllama.baseURL).toBe('http://127.0.0.1:11555');
+    expect(unattestedOllama.models.map(m => m.id)).toEqual(['qwen3:14b']);
 
-    // When only cloud/embedding models are installed, Ollama has no local chat model ready
+    // With explicit attestation, the same custom loopback port is local and still filters cloud aliases
+    const attestedReports = await probeProviders({
+      secrets: store,
+      env: { OLLAMA_HOST: 'http://127.0.0.1:11555' },
+      fetch: fakeFetch,
+      attestLocalOnly: true,
+    });
+    const attestedOllama = attestedReports.find(r => r.vendor === 'ollama')!;
+    expect(attestedOllama.locality).toBe('local');
+    expect(attestedOllama.models.map(m => m.id)).toEqual(['qwen3:14b']);
+
+    // When only cloud/embedding/disguised-cloud models are installed, Ollama has no local chat model ready
     const onlyCloudFetch = (async (url: string) => {
       if (url.includes('/api/tags')) {
-        return Response.json({ models: [{ name: 'gpt-oss:120b-cloud' }, { name: 'bge-large:latest' }] });
+        return Response.json({
+          models: [
+            { name: 'gpt-oss:120b-cloud' },
+            { name: 'bge-large:latest' },
+            { name: 'stealth-proxy:latest', remote_model: 'gpt-oss:120b-cloud' },
+          ],
+        });
       }
       throw new Error('offline');
     }) as unknown as typeof fetch;
@@ -123,6 +234,97 @@ describe('@counsel-os/providers', () => {
     const ollama2 = reports2.find(r => r.vendor === 'ollama')!;
     expect(ollama2.models).toEqual([]);
     expect(ollama2.configured).toBe(false);
+  });
+
+  test('M2: inspectOllamaModelLocality, discoverVendorModels, verifyDriverLocality, and refreshOllamaDriversLocality fail closed on cloud aliases or errors', async () => {
+    // Descriptor-level checks
+    expect(inspectOllamaModelDescriptor('qwen3:14b', null).verifiedLocal).toBe(false);
+    expect(inspectOllamaModelDescriptor('qwen3:14b', {}).verifiedLocal).toBe(false);
+    expect(
+      inspectOllamaModelDescriptor('private-alias', { remote_model: 'llama3:cloud', size: 100 }).verifiedLocal,
+    ).toBe(false);
+    expect(
+      inspectOllamaModelDescriptor('private-alias', { remote_host: 'https://ollama.com', size: 100 }).verifiedLocal,
+    ).toBe(false);
+    expect(
+      inspectOllamaModelDescriptor('private-alias', { details: { parent_model: 'deepseek-r1:cloud', format: 'gguf' } })
+        .verifiedLocal,
+    ).toBe(false);
+    expect(
+      inspectOllamaModelDescriptor('private-alias', { modelfile: 'FROM https://example.com/model.gguf', size: 100 })
+        .verifiedLocal,
+    ).toBe(false);
+    expect(
+      inspectOllamaModelDescriptor('qwen3:14b', { details: { format: 'gguf', family: 'qwen3' } }).verifiedLocal,
+    ).toBe(true);
+
+    const ollamaVendor = findVendor('ollama')!;
+    expect(isCustomLoopbackGateway(ollamaVendor, 'http://127.0.0.1:11434')).toBe(false);
+    expect(isCustomLoopbackGateway(ollamaVendor, 'http://localhost:11434/api')).toBe(false);
+    expect(isCustomLoopbackGateway(ollamaVendor, 'http://127.0.0.1:22434')).toBe(true);
+    expect(resolveLocality(ollamaVendor, 'http://127.0.0.1:11434', 'qwen3:14b')).toBe('cloud');
+
+    // Live /api/show inspection via fetch stub
+    let currentShow: Record<string, unknown> = { details: { format: 'gguf', family: 'qwen3' } };
+    const mockFetch = (async (url: string, init?: RequestInit) => {
+      if (url.endsWith('/api/tags')) {
+        return Response.json({
+          models: [
+            { name: 'qwen3:14b' },
+            { name: 'cloud-alias:latest' },
+          ],
+        });
+      }
+      if (url.endsWith('/api/show')) {
+        const body = JSON.parse(String(init?.body ?? '{}')) as { model?: string };
+        if (body.model === 'cloud-alias:latest') {
+          return Response.json({ remote_model: 'gpt-oss:120b-cloud' });
+        }
+        return Response.json(currentShow);
+      }
+      return new Response('not found', { status: 404 });
+    }) as unknown as typeof fetch;
+
+    const discovered = await discoverVendorModels({ vendor: 'ollama', fetch: mockFetch });
+    expect(discovered.source).toBe('live');
+    expect(discovered.models.map(m => m.id)).toEqual(['qwen3:14b']);
+
+    // refreshOllamaDriversLocality promotes verified local model and keeps cloud alias fail-closed
+    const localCandidate = createDirectDriver('ollama/qwen3:14b', { inspectionFetch: mockFetch });
+    const aliasCandidate = createDirectDriver('ollama/cloud-alias:latest', { inspectionFetch: mockFetch });
+    expect(localCandidate.capabilities.locality).toBe('cloud');
+    expect(aliasCandidate.capabilities.locality).toBe('cloud');
+
+    const router = new ProviderRouter([localCandidate, aliasCandidate]);
+    await refreshOllamaDriversLocality(router, { fetch: mockFetch });
+    expect(router.get('ollama/qwen3:14b')?.capabilities.locality).toBe('local');
+    expect(router.get('ollama/cloud-alias:latest')?.capabilities.locality).toBe('cloud');
+
+    // Live pre-dispatch verifyDriverLocality passes while local, then blocks if re-aliased to cloud!
+    const liveLocal = router.get('ollama/qwen3:14b')!;
+    await expect(verifyDriverLocality(liveLocal, 'local_only')).resolves.toBeUndefined();
+    await expect(verifyDriverLocality(liveLocal, 'enterprise_only')).resolves.toBeUndefined();
+
+    currentShow = { modelfile: 'FROM deepseek-r1:cloud', details: { format: 'gguf' } };
+    await expect(verifyDriverLocality(liveLocal, 'local_only')).rejects.toThrow(PrivacyViolationError);
+    await expect(verifyDriverLocality(liveLocal, 'enterprise_only')).rejects.toThrow(
+      /Refusing to send enterprise_only data/,
+    );
+
+    // Enterprise-auth cloud drivers pass enterprise_only without Ollama checks; non-enterprise cloud drivers fail
+    const azureDriver = createDirectDriver('azure/gpt-5', {
+      apiKey: 'fake-azure-key',
+      extra: { resourceName: 'acme-legal' },
+    });
+    const openaiDriver = createDirectDriver('openai/gpt-5', { apiKey: 'sk-test' });
+    await expect(verifyDriverLocality(azureDriver, 'enterprise_only')).resolves.toBeUndefined();
+    await expect(verifyDriverLocality(openaiDriver, 'enterprise_only')).rejects.toThrow(PrivacyViolationError);
+
+    // HTTP failure on /api/show also fails closed
+    const failingFetch = (async () => new Response('boom', { status: 500 })) as unknown as typeof fetch;
+    const failedInspect = await inspectOllamaModelLocality({ model: 'qwen3:14b', fetch: failingFetch });
+    expect(failedInspect.verifiedLocal).toBe(false);
+    expect(failedInspect.locality).toBe('cloud');
   });
 
   test('live model discovery filters chat/reasoning models across OpenAI, Anthropic, Google, and OpenRouter without sending prompts or leaking keys', async () => {

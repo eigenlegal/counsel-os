@@ -1389,11 +1389,25 @@ describe('@counsel-os/daemon', () => {
       expect(azB.ok).toBe(true);
       expect(azB.result?.id).toBe('azure/dep-b');
 
-      // 2. OpenAI-compatible: listModels and configure derive baseURL + row-scoped key from openai-compatible/m1
+      // 2. OpenAI-compatible: custom loopback gateway fails closed to cloud until explicitly attested (M2),
+      //    and listModels + configure derive baseURL, attestation (on same baseURL), and row-scoped key from openai-compatible/m1
+      const compatUnattested = await rpc<{ id: string; locality: string; localityReason?: string }>(
+        'providers.configure',
+        {
+          id: 'openai-compatible/unattested',
+          baseURL: compatBase,
+          apiKey: 'sk-compat-row-key',
+        },
+      );
+      expect(compatUnattested.ok).toBe(true);
+      expect(compatUnattested.result?.locality).toBe('cloud');
+      expect(compatUnattested.result?.localityReason).toMatch(/attest/i);
+
       const compatA = await rpc<{ id: string; locality: string }>('providers.configure', {
         id: 'openai-compatible/m1',
         baseURL: compatBase,
         apiKey: 'sk-compat-row-key',
+        attestLocalOnly: true,
       });
       expect(compatA.ok).toBe(true);
       expect(compatA.result?.locality).toBe('local');
@@ -1414,6 +1428,15 @@ describe('@counsel-os/daemon', () => {
       expect(compatB.ok).toBe(true);
       expect(compatB.result?.id).toBe('openai-compatible/m2');
       expect(compatB.result?.locality).toBe('local');
+
+      // Changing baseURL when deriving from an attested row MUST drop localOnlyAttested (fail closed)
+      const compatMoved = await rpc<{ id: string; locality: string }>('providers.configure', {
+        id: 'openai-compatible/moved',
+        fromProviderId: 'openai-compatible/m1',
+        baseURL: privateOpenAiBase,
+      });
+      expect(compatMoved.ok).toBe(true);
+      expect(compatMoved.result?.locality).toBe('cloud');
 
       // 3. Bedrock: derive region + AWS SigV4 credentials
       const bedA = await rpc<{ id: string }>('providers.configure', {

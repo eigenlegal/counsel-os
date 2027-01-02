@@ -1,7 +1,24 @@
 import { jsonSchema, Output, stepCountIs, streamText, tool, type LanguageModel, type ModelMessage } from 'ai';
-import { isLoopbackURL, type ProviderCapabilities, type RunEvent } from '@counsel-os/contracts';
-import { findVendor, parseProviderId, parseVertexCredentialsJson, resolveLocality, validateProviderBaseURL } from './catalog';
+import {
+  isLoopbackURL,
+  PrivacyViolationError,
+  type MatterLocality,
+  type ProviderCapabilities,
+  type RunEvent,
+} from '@counsel-os/contracts';
+import {
+  findVendor,
+  inspectOllamaModelLocality,
+  isCustomLoopbackGateway,
+  LOCAL_LOOPBACK_ATTESTATION_KEY,
+  parseProviderId,
+  parseVertexCredentialsJson,
+  resolveLocality,
+  validateProviderBaseURL,
+  type OllamaModelDescriptor,
+} from './catalog';
 import { buildReasoningProviderOptions, type ReasoningProviderOptions } from './reasoning';
+import { isProviderAllowedByLocality, type ProviderRouter } from './router';
 import { runToolSafely, type ProviderDriver, type TurnMessage, type TurnRequest } from './types';
 
 function toSdkMessages(messages: TurnMessage[]): ModelMessage[] {
@@ -52,6 +69,10 @@ export class DirectDriver implements ProviderDriver {
   readonly kind = 'direct' as const;
   readonly capabilities: ProviderCapabilities;
   readonly baseURL?: string;
+  readonly extra?: Record<string, string>;
+  readonly attestLocalOnly?: boolean;
+  readonly checkLoopbackAttestation?: (baseURL: string) => boolean;
+  readonly inspectionFetch?: typeof fetch;
   private readonly model: LanguageModel;
 
   constructor(opts: {
@@ -61,6 +82,10 @@ export class DirectDriver implements ProviderDriver {
     model: LanguageModel;
     capabilities: ProviderCapabilities;
     baseURL?: string;
+    extra?: Record<string, string>;
+    attestLocalOnly?: boolean;
+    checkLoopbackAttestation?: (baseURL: string) => boolean;
+    inspectionFetch?: typeof fetch;
   }) {
     this.id = opts.id;
     this.vendor = opts.vendor;
@@ -68,6 +93,36 @@ export class DirectDriver implements ProviderDriver {
     this.model = opts.model;
     this.capabilities = opts.capabilities;
     this.baseURL = opts.baseURL;
+    this.extra = opts.extra ? { ...opts.extra } : undefined;
+    this.attestLocalOnly = opts.attestLocalOnly;
+    this.checkLoopbackAttestation = opts.checkLoopbackAttestation;
+    this.inspectionFetch = opts.inspectionFetch;
+  }
+
+  /** Live check of whether this driver's loopback baseURL is attested on this machine. */
+  isLoopbackAttestedLive(): boolean {
+    if (!this.baseURL) return false;
+    if (this.checkLoopbackAttestation) {
+      return this.checkLoopbackAttestation(this.baseURL);
+    }
+    return this.attestLocalOnly === true;
+  }
+
+  /** Returns a shallow clone with updated locality after live metadata verification. */
+  withVerifiedLocality(locality: ProviderCapabilities['locality']): DirectDriver {
+    if (this.capabilities.locality === locality) return this;
+    return new DirectDriver({
+      id: this.id,
+      vendor: this.vendor,
+      modelId: this.modelId,
+      model: this.model,
+      capabilities: { ...this.capabilities, locality },
+      ...(this.baseURL ? { baseURL: this.baseURL } : {}),
+      ...(this.extra ? { extra: this.extra } : {}),
+      ...(this.attestLocalOnly !== undefined ? { attestLocalOnly: this.attestLocalOnly } : {}),
+      ...(this.checkLoopbackAttestation ? { checkLoopbackAttestation: this.checkLoopbackAttestation } : {}),
+      ...(this.inspectionFetch ? { inspectionFetch: this.inspectionFetch } : {}),
+    });
   }
 
   async *runTurn(req: TurnRequest): AsyncIterable<RunEvent> {
@@ -172,6 +227,11 @@ export function createDirectDriver(
     capabilities?: Partial<ProviderCapabilities>;
     env?: NodeJS.ProcessEnv;
     isolated?: boolean;
+    attestLocalOnly?: boolean;
+    checkLoopbackAttestation?: (baseURL: string) => boolean;
+    ollamaDescriptor?: OllamaModelDescriptor | null;
+    ollamaVerifiedLocal?: boolean;
+    inspectionFetch?: typeof fetch;
   } = {},
 ): DirectDriver {
   const { prefix, model } = parseProviderId(id);
@@ -261,16 +321,34 @@ export function createDirectDriver(
     }
   }
 
+  // Strip any legacy vault-portable attestation key so vault.json can never forge local locality (M2).
+  let sanitizedExtra: Record<string, string> | undefined;
+  if (opts.extra) {
+    const rest = { ...opts.extra };
+    delete rest[LOCAL_LOOPBACK_ATTESTATION_KEY];
+    if (Object.keys(rest).length > 0) sanitizedExtra = rest;
+  }
+
+  const effectiveAttested =
+    opts.attestLocalOnly !== undefined
+      ? opts.attestLocalOnly
+      : Boolean(effectiveBaseURL && opts.checkLoopbackAttestation?.(effectiveBaseURL));
+
   const sdkModel = vendor.make({
     model,
     apiKey: resolvedApiKey,
     baseURL: effectiveBaseURL,
-    extra: opts.extra,
+    extra: sanitizedExtra,
     secrets: opts.secrets,
     env,
     isolated,
   });
-  const locality = resolveLocality(vendor, effectiveBaseURL, model);
+  const locality = resolveLocality(vendor, effectiveBaseURL, model, {
+    extra: sanitizedExtra,
+    attestLocalOnly: effectiveAttested,
+    ollamaDescriptor: opts.ollamaDescriptor,
+    ollamaVerifiedLocal: opts.ollamaVerifiedLocal,
+  });
   const capabilities: ProviderCapabilities = {
     ...vendor.capabilities,
     auth: vendor.auth,
@@ -284,5 +362,127 @@ export function createDirectDriver(
     model: sdkModel,
     capabilities,
     ...(effectiveBaseURL ? { baseURL: effectiveBaseURL } : {}),
+    ...(sanitizedExtra ? { extra: sanitizedExtra } : {}),
+    ...(effectiveAttested ? { attestLocalOnly: true } : {}),
+    ...(opts.checkLoopbackAttestation ? { checkLoopbackAttestation: opts.checkLoopbackAttestation } : {}),
+    ...(opts.inspectionFetch ? { inspectionFetch: opts.inspectionFetch } : {}),
   });
+}
+
+/**
+ * Live pre-dispatch locality verification for `local_only` and `enterprise_only` matters (M2).
+ * Re-checks per-machine loopback gateway attestation and re-queries Ollama `/api/show`
+ * right before sending document text whenever a driver is authorized by `'local'` locality,
+ * so even a locally re-aliased cloud model (e.g. `ollama cp deepseek-r1:cloud my-alias`)
+ * or revoked loopback attestation fails closed with `PrivacyViolationError`.
+ */
+export async function verifyDriverLocality(
+  driver: ProviderDriver,
+  locality: MatterLocality,
+  opts: { fetch?: typeof fetch; timeoutMs?: number } = {},
+): Promise<void> {
+  if (locality === 'standard') return;
+  if (!isProviderAllowedByLocality(driver, locality)) {
+    throw new PrivacyViolationError(
+      `Matter locality is "${locality}", so "${driver.id}" (${driver.capabilities.locality}) cannot be used.`,
+    );
+  }
+  if (locality === 'enterprise_only' && driver.capabilities.locality !== 'local') return;
+  if (!(driver instanceof DirectDriver)) return;
+
+  const vendor = findVendor(driver.vendor);
+  if (vendor && isCustomLoopbackGateway(vendor, driver.baseURL) && !driver.isLoopbackAttestedLive()) {
+    throw new PrivacyViolationError(
+      `Refusing to send ${locality} data to custom loopback gateway "${driver.baseURL}" without explicit per-machine local-only attestation.`,
+    );
+  }
+  if (driver.vendor !== 'ollama') return;
+
+  const inspection = await inspectOllamaModelLocality({
+    model: driver.modelId,
+    baseURL: driver.baseURL,
+    fetch: opts.fetch ?? driver.inspectionFetch,
+    timeoutMs: opts.timeoutMs,
+  });
+  if (!inspection.verifiedLocal) {
+    throw new PrivacyViolationError(
+      `Refusing to send ${locality} data to Ollama model "${driver.modelId}": ${inspection.reason}`,
+    );
+  }
+}
+
+/**
+ * Shared verified dispatch entry point: enforces live locality verification (M2)
+ * right before invoking `driver.runTurn(req)` so no dispatch path can send `local_only`
+ * or `enterprise_only` content to a re-aliased cloud model or unattested custom loopback gateway.
+ */
+export async function* runVerifiedDriverTurn(
+  driver: ProviderDriver,
+  locality: MatterLocality,
+  req: TurnRequest,
+  opts: { fetch?: typeof fetch; timeoutMs?: number } = {},
+): AsyncIterable<RunEvent> {
+  await verifyDriverLocality(driver, locality, opts);
+  yield* driver.runTurn(req);
+}
+
+/**
+ * Inspects a single `DirectDriver` via live per-machine attestation and (for Ollama)
+ * `/api/show` metadata, returning an updated `DirectDriver` with verified `'local'` or
+ * fail-closed `'cloud'` locality.
+ */
+export async function refreshOllamaDriverLocality(
+  driver: DirectDriver,
+  opts: { fetch?: typeof fetch; timeoutMs?: number } = {},
+): Promise<DirectDriver> {
+  const vendor = findVendor(driver.vendor);
+  if (!vendor) return driver;
+  if (vendor.locality === 'cloud' || !isLoopbackURL(driver.baseURL)) {
+    return driver.withVerifiedLocality('cloud');
+  }
+  if (isCustomLoopbackGateway(vendor, driver.baseURL) && !driver.isLoopbackAttestedLive()) {
+    return driver.withVerifiedLocality('cloud');
+  }
+  if (driver.vendor !== 'ollama') {
+    return driver.withVerifiedLocality('local');
+  }
+  const inspection = await inspectOllamaModelLocality({
+    model: driver.modelId,
+    baseURL: driver.baseURL,
+    fetch: opts.fetch ?? driver.inspectionFetch,
+    timeoutMs: opts.timeoutMs ?? 1200,
+  });
+  return driver.withVerifiedLocality(inspection.verifiedLocal ? 'local' : 'cloud');
+}
+
+/**
+ * Inspects persisted Ollama (and dynamically-attested custom loopback) `DirectDriver`
+ * instances in a `ProviderRouter` via `/api/show` and per-machine attestation, promoting
+ * verified local models to `locality: 'local'` and keeping cloud/unverified/unattested
+ * models fail-closed at `'cloud'`. Returns `true` when any driver's locality changed.
+ */
+export async function refreshOllamaDriversLocality(
+  router: ProviderRouter,
+  opts: { fetch?: typeof fetch; timeoutMs?: number } = {},
+): Promise<boolean> {
+  const targets = router
+    .list()
+    .filter(
+      (d): d is DirectDriver =>
+        d instanceof DirectDriver &&
+        (d.vendor === 'ollama' || Boolean(d.checkLoopbackAttestation)),
+    );
+  if (targets.length === 0) return false;
+
+  let changed = false;
+  await Promise.all(
+    targets.map(async driver => {
+      const updated = await refreshOllamaDriverLocality(driver, opts);
+      if (updated !== driver) {
+        changed = true;
+        router.register(updated);
+      }
+    }),
+  );
+  return changed;
 }

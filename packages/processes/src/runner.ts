@@ -48,7 +48,10 @@ import {
 } from '@counsel-os/kernel';
 import { loadVaultManifest, type SecretStore } from '@counsel-os/platform';
 import {
+  DirectDriver,
   isProviderAllowedByLocality,
+  refreshOllamaDriversLocality,
+  verifyDriverLocality,
   type ProviderDriver,
   type ProviderRouter,
 } from '@counsel-os/providers';
@@ -84,7 +87,7 @@ import {
 } from './partner-connector';
 import { collectFindingCitations } from './finding-citations';
 import { computeProcessPreflight, type ProcessPreflight } from './preflight';
-import { parseDateToIso } from './lawpacks/shared';
+import { parseDateWithAmbiguity } from './lawpacks/shared';
 import {
   actToRemediationLink,
   buildFactLinks,
@@ -558,6 +561,7 @@ const CLOCK_CONFIRMATION_KEYS = [
   'dateConfirmedByActorId',
   'dateConfirmedAt',
   'dateRejected',
+  'dateAmbiguityResolved',
   'extractedDeadline',
   'confirmedSourceSha256',
 ] as const;
@@ -2837,12 +2841,41 @@ export class ProcessRunner {
 
         if (input.providerId) {
           // Stop before any run file or model call when the selected model is not permitted.
-          const check = this.preflight({ matterId, providerId: input.providerId });
+          // M2/late-start Ollama: refresh Ollama / custom loopback driver localities before refusing.
+          let check = this.preflight({ matterId, providerId: input.providerId });
+          if (check.code === 'requested_provider_blocked' && this.providerRouter) {
+            const hasRefreshable = this.providerRouter
+              .list()
+              .some(
+                d =>
+                  d instanceof DirectDriver &&
+                  (d.vendor === 'ollama' || Boolean(d.checkLoopbackAttestation)),
+              );
+            if (hasRefreshable) {
+              const changed = await refreshOllamaDriversLocality(this.providerRouter).catch(() => false);
+              if (changed) {
+                check = this.preflight({ matterId, providerId: input.providerId });
+              }
+            }
+          }
           if (check.code === 'requested_provider_blocked') {
             throw new PrivacyViolationError(`Model "${input.providerId}" cannot be used. ${check.reason}`);
           }
           if (check.code === 'matter_not_permitted') throw new PrivacyViolationError(check.reason ?? check.code);
           if (check.code === 'requested_provider_unknown') throw new Error(check.reason);
+          if (check.code === 'ready' && check.selected && this.providerRouter && check.effectiveLocality !== 'standard') {
+            const selectedDriver = this.providerRouter.get(check.selected.id);
+            if (selectedDriver instanceof DirectDriver && selectedDriver.capabilities.locality === 'local') {
+              try {
+                await verifyDriverLocality(selectedDriver, check.effectiveLocality);
+              } catch (verifyErr) {
+                if (verifyErr instanceof PrivacyViolationError) {
+                  this.providerRouter.register(selectedDriver.withVerifiedLocality('cloud'));
+                }
+                throw verifyErr;
+              }
+            }
+          }
         }
 
         let run: ProcessRunRecord;
@@ -3527,7 +3560,8 @@ export class ProcessRunner {
 
       // Central Runner Invariant: EVERY finding citing an unconfirmed Clock MUST carry
       // `evidence.unconfirmedClocks` metadata AND explicit "confirm this date" guidance
-      // in `summary` so no LawPack branch can ever drop date confirmation warnings.
+      // in `summary` so no LawPack branch can ever drop date confirmation or slash-date
+      // ambiguity warnings (M8).
       const citedUnconfirmedClocks = resolvedClockIds
         .map(id => clocksById.get(id))
         .filter(
@@ -3536,23 +3570,68 @@ export class ProcessRunner {
             c.metadata?.['dateConfirmed'] !== true &&
             (c.metadata?.['dateConfirmed'] === false ||
               c.metadata?.['dateSource'] === 'document_text' ||
-              c.metadata?.['requiresDateConfirmation'] === true),
+              c.metadata?.['requiresDateConfirmation'] === true ||
+              c.metadata?.['dateAmbiguous'] === true),
         )
-        .map(c => ({
-          id: c.id,
-          deadline: c.computedDeadline,
-          triggerEvent: c.triggerEvent,
-          severity: c.consequenceSeverity,
-          confirmationPrompt: 'Confirm this date',
-        }));
+        .map(c => {
+          const ambiguous = c.metadata?.['dateAmbiguous'] === true;
+          const ambiguousRawDate =
+            typeof c.metadata?.['ambiguousRawDate'] === 'string' ? c.metadata['ambiguousRawDate'] : undefined;
+          const ambiguousDateCandidates = Array.isArray(c.metadata?.['ambiguousDateCandidates'])
+            ? c.metadata['ambiguousDateCandidates'].filter((v): v is string => typeof v === 'string')
+            : undefined;
+          const ambiguityWarning =
+            typeof c.metadata?.['dateAmbiguityWarning'] === 'string'
+              ? c.metadata['dateAmbiguityWarning']
+              : undefined;
+          return {
+            id: c.id,
+            deadline: c.computedDeadline,
+            triggerEvent: c.triggerEvent,
+            severity: c.consequenceSeverity,
+            confirmationPrompt: 'Confirm this date',
+            ...(ambiguous ? { ambiguous: true } : {}),
+            ...(ambiguousRawDate ? { ambiguousRawDate } : {}),
+            ...(ambiguousDateCandidates?.length ? { ambiguousDateCandidates } : {}),
+            ...(ambiguityWarning ? { ambiguityWarning } : {}),
+          };
+        });
 
+      const ambiguousCited = citedUnconfirmedClocks.filter(c => c.ambiguous === true);
+      let finalStatus = check.status;
+      let finalPassed = check.passed;
       let finalSummary = check.summary;
       let finalEvidence = check.evidence ? { ...check.evidence } : undefined;
+      const existingAmbiguous = Array.isArray(finalEvidence?.['ambiguousDates'])
+        ? (finalEvidence['ambiguousDates'] as unknown[])
+        : [];
+      if (existingAmbiguous.length > 0 && finalStatus === 'pass') {
+        finalStatus = 'warn';
+        finalPassed = false;
+      }
       if (citedUnconfirmedClocks.length > 0) {
+        const mergedAmbiguous =
+          existingAmbiguous.length > 0 || ambiguousCited.length > 0
+            ? [...existingAmbiguous, ...ambiguousCited]
+            : [];
         finalEvidence = {
           ...(finalEvidence ?? {}),
           unconfirmedClocks: citedUnconfirmedClocks,
+          ...(mergedAmbiguous.length > 0 ? { ambiguousDates: mergedAmbiguous } : {}),
         };
+        if (ambiguousCited.length > 0) {
+          // Never emit a clean PASS when a cited clock relies on an unconfirmed ambiguous slash date (M8).
+          if (finalStatus === 'pass') {
+            finalStatus = 'warn';
+            finalPassed = false;
+          }
+          const missingWarnings = ambiguousCited
+            .map(c => c.ambiguityWarning ?? `Ambiguous numeric slash date (${c.ambiguousRawDate ?? c.deadline}) — confirm this date manually.`)
+            .filter(w => !finalSummary.includes(w));
+          if (missingWarnings.length > 0) {
+            finalSummary = `${finalSummary.trim()} ${missingWarnings.join(' ')}`;
+          }
+        }
         if (!CONFIRM_DATE_RE.test(finalSummary)) {
           const datesList = citedUnconfirmedClocks.map(c => c.deadline).join(', ');
           const suffix =
@@ -3579,7 +3658,7 @@ export class ProcessRunner {
         // Verifiers put the cited facts first. The finding keeps the complete list.
         factIds: check.factIds.slice(0, MAX_POSITION_FACT_IDS),
         normIds: resolvedNormIds,
-        status: check.status === 'pass' ? 'satisfied' : check.status === 'fail' ? 'breached' : 'active',
+        status: finalStatus === 'pass' ? 'satisfied' : finalStatus === 'fail' ? 'breached' : 'active',
         severity,
       });
       positionIds.push(position.id);
@@ -3590,8 +3669,8 @@ export class ProcessRunner {
           verifierName: verifier.name,
           severity,
           blocking: verifier.blocking,
-          passed: check.passed,
-          status: check.status,
+          passed: finalPassed,
+          status: finalStatus,
           title: check.title,
           summary: finalSummary,
           factIds: check.factIds,
@@ -4128,6 +4207,16 @@ export class ProcessRunner {
     let pauseReason: GatePauseReason | undefined;
     let pauseRationale: string | undefined;
 
+    const unconfirmedAmbiguousClocks = run.clockIds
+      .map(id => this.kernel.getClock(id))
+      .filter(
+        (c): c is Clock =>
+          c !== null &&
+          c.status !== 'superseded' &&
+          c.metadata?.['dateAmbiguous'] === true &&
+          c.metadata?.['dateConfirmed'] !== true,
+      );
+
     if (forceGate) {
       pauseReason = 'forced_gate';
     } else if (evidence.tamperedDrafts.length > 0) {
@@ -4142,6 +4231,9 @@ export class ProcessRunner {
     } else if (evidence.ingestionIssues.length > 0) {
       pauseReason = 'incomplete_evidence';
       pauseRationale = `Incomplete source ingestion (${evidence.ingestionIssues.map(i => `${i.path}:${i.kind}`).join(', ')}); L3 auto-execution blocked.`;
+    } else if (unconfirmedAmbiguousClocks.length > 0) {
+      pauseReason = 'verifier_policy_failed';
+      pauseRationale = `Ambiguous numeric slash date(s) require explicit per-clock human confirmation (${unconfirmedAmbiguousClocks.map(c => `${c.id}=${String(c.metadata?.['ambiguousRawDate'] ?? c.computedDeadline)}`).join(', ')}); L3 auto-execution blocked.`;
     } else if (vaultAutonomyCeiling !== 'L3') {
       pauseReason = 'autonomy_ceiling_below_L3';
     } else if (!verifierPolicyPassed) {
@@ -4354,10 +4446,16 @@ export class ProcessRunner {
           throw new Error('Decision "edit" on a finding requires editedSummary.');
         }
         if (clock) {
-          correctedDeadline = parseDateToIso(input.correctedDeadline ?? '') ?? undefined;
-          if (!correctedDeadline) {
+          const parsedCorrection = parseDateWithAmbiguity(input.correctedDeadline ?? '');
+          if (!parsedCorrection) {
             throw new Error('Decision "edit" on a Clock requires correctedDeadline as a valid date (YYYY-MM-DD).');
           }
+          if (parsedCorrection.ambiguous) {
+            throw new Error(
+              `Corrected deadline "${input.correctedDeadline}" is an ambiguous numeric slash date (could be ${parsedCorrection.candidates[0]} or ${parsedCorrection.candidates[1]}). Enter an unambiguous date in YYYY-MM-DD format.`,
+            );
+          }
+          correctedDeadline = parsedCorrection.iso;
           if (correctedDeadline === clock.computedDeadline) {
             throw new Error(`The corrected date is the same as the current date (${correctedDeadline}). Confirm it instead.`);
           }
@@ -4459,6 +4557,7 @@ export class ProcessRunner {
               ? {
                   dateConfirmedByActorId: actor.id,
                   dateConfirmedAt: now,
+                  ...(meta['dateAmbiguous'] === true ? { dateAmbiguityResolved: true } : {}),
                   ...(sourceSha ? { confirmedSourceSha256: sourceSha } : {}),
                 }
               : { dateRejected: true }),

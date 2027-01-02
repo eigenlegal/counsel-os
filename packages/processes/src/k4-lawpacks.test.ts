@@ -1101,7 +1101,11 @@ describe('K4/K5 Compiled Processes (audit.company, deal.commercial, audit.person
     expect(parseDateToIso('2027-03-01')).toBe('2027-03-01');
     expect(parseDateToIso('March 1, 2027')).toBe('2027-03-01');
     expect(parseDateToIso('15th of October, 2027')).toBe('2027-10-15');
-    expect(parseDateToIso('03/01/2027')).toBe('2027-03-01');
+    expect(parseDateToIso('03/15/2027')).toBe('2027-03-15');
+    expect(parseDateToIso('15/03/2027')).toBe('2027-03-15');
+    // M8: ambiguous numeric slash date 03/01/2027 (Jan 3 vs Mar 1) resolves conservatively to earlier date and can be rejected strictly
+    expect(parseDateToIso('03/01/2027')).toBe('2027-01-03');
+    expect(parseDateToIso('03/01/2027', { rejectAmbiguous: true })).toBeNull();
     expect(parseDateToIso('2027-02-30')).toBeNull();
 
     const cit = { factId: 'f1', sourceUri: 'm/a.md', quote: 'two months prior notice' };

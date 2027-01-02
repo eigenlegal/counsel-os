@@ -75,3 +75,29 @@ describe('H4: counsel-os vault create', () => {
     ).toBe(0);
   }, 30_000);
 });
+
+describe('M2: counsel-os providers attest | attestations | revoke', () => {
+  test('attests, lists, and revokes custom loopback gateways on this machine while rejecting non-loopback URLs', () => {
+    const bad = cli('providers', 'attest', 'https://api.openai.com/v1');
+    expect(bad.code).toBe(2);
+    expect(bad.stderr).toMatch(/loopback/i);
+
+    const added = cli('providers', 'attest', 'http://127.0.0.1:11435/', '--json');
+    expect(added.code).toBe(0);
+    expect(JSON.parse(added.stdout).baseURL).toBe('http://127.0.0.1:11435');
+
+    const listed = cli('providers', 'attestations', '--json');
+    expect(listed.code).toBe(0);
+    expect(JSON.parse(listed.stdout)).toEqual([
+      expect.objectContaining({ baseURL: 'http://127.0.0.1:11435' }),
+    ]);
+
+    const revoked = cli('providers', 'revoke', 'http://127.0.0.1:11435', '--json');
+    expect(revoked.code).toBe(0);
+    expect(JSON.parse(revoked.stdout)).toMatchObject({ revoked: true });
+
+    const after = cli('providers', 'attestations', '--json');
+    expect(after.code).toBe(0);
+    expect(JSON.parse(after.stdout)).toEqual([]);
+  }, 30_000);
+});

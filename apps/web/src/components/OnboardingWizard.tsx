@@ -14,7 +14,13 @@ import {
   Sparkles,
   Upload,
 } from 'lucide-react';
-import type { LiveModelsResult, MatterLocality, ProviderCapabilityReport, VendorModel } from '@counsel-os/contracts';
+import type {
+  LiveModelsResult,
+  MatterLocality,
+  ProviderCapabilityReport,
+  VendorModel,
+} from '@counsel-os/contracts';
+import { isLoopbackEndpointAttested, isLoopbackUrl } from './loopback';
 import type { CounselClient } from '../client';
 import { PlaybookImportFlow, type PlaybookProviderOption } from './PlaybookImportFlow';
 import {
@@ -33,6 +39,7 @@ import { buildPracticeMarkdown, PRACTICE_TEMPLATES, SIDE_CHOICES } from './pract
 interface OnboardingWizardProps {
   client: CounselClient;
   probeReports: ProviderCapabilityReport[];
+  attestedLoopbackUrls?: string[];
   providers?: PlaybookProviderOption[];
   defaultProviderId?: string | null;
   secretStorage: 'keychain' | 'libsecret' | 'file';
@@ -103,6 +110,7 @@ const ALLOWED_DROP_EXTS = new Set(['.docx', '.pdf', '.md', '.txt']);
 export function OnboardingWizard({
   client,
   probeReports,
+  attestedLoopbackUrls = [],
   providers = [],
   defaultProviderId = null,
   secretStorage,
@@ -154,6 +162,8 @@ export function OnboardingWizard({
   const [entAccessKey, setEntAccessKey] = useState('');
   const [entSecretKey, setEntSecretKey] = useState('');
   const [entProject, setEntProject] = useState('');
+  const [entAttestLocalOnly, setEntAttestLocalOnly] = useState(false);
+  const [entAttestTouched, setEntAttestTouched] = useState(false);
 
   // Step 2: Practice profile
   const [step2Mode, setStep2Mode] = useState<'templates' | 'redlines'>('templates');
@@ -336,28 +346,43 @@ export function OnboardingWizard({
       if (entKey.trim()) topLevelKey = entKey.trim();
     }
 
+    const isLoopbackEntGateway =
+      entVendor === 'openai-compatible' && Boolean(entBaseUrl.trim()) && isLoopbackUrl(entBaseUrl.trim());
+    const sendEntAttest = isLoopbackEntGateway && (entAttestTouched || entAttestLocalOnly);
+
     try {
-      const testRes = await client.call<{ verified: boolean; mode: string; locality: string }>('providers.test', {
+      const testRes = await client.call<{
+        verified: boolean;
+        mode: string;
+        locality: string;
+        localityReason?: string;
+      }>('providers.test', {
         id: fullId,
         ...(topLevelKey ? { apiKey: topLevelKey } : {}),
         ...(entBaseUrl.trim() ? { baseURL: entBaseUrl.trim() } : {}),
         ...(Object.keys(extra).length > 0 ? { extra } : {}),
         ...(Object.keys(secrets).length > 0 ? { secrets } : {}),
+        ...(sendEntAttest ? { attestLocalOnly: entAttestLocalOnly } : {}),
       });
-      const res = await client.call<{ id: string; locality: string }>('providers.configure', {
+      const res = await client.call<{ id: string; locality: string; localityReason?: string }>('providers.configure', {
         id: fullId,
         ...(topLevelKey ? { apiKey: topLevelKey } : {}),
         ...(entBaseUrl.trim() ? { baseURL: entBaseUrl.trim() } : {}),
         ...(Object.keys(extra).length > 0 ? { extra } : {}),
         ...(Object.keys(secrets).length > 0 ? { secrets } : {}),
+        ...(sendEntAttest ? { attestLocalOnly: entAttestLocalOnly } : {}),
         makeDefault: true,
       });
+      setEntAttestTouched(false);
       const isLoc = res.locality === 'local';
       if (isLoc) {
         setConnectedLocalInWizard(true);
         setFirstMatterLocalOnly(true);
       }
-      setConnectedSummary(testRes.verified ? res.id : `${res.id} (saved, not live-verified)`);
+      const reasonNote = res.localityReason ?? testRes.localityReason;
+      setConnectedSummary(
+        `${testRes.verified ? res.id : `${res.id} (saved, not live-verified)`}${reasonNote ? ` — ${reasonNote}` : ''}`,
+      );
       await onProviderConnected(res.id, isLoc);
       setStep(2);
     } catch (err) {
@@ -737,6 +762,7 @@ export function OnboardingWizard({
                     onValueChange={v => {
                       setEntVendor(v as typeof entVendor);
                       setEntModel('');
+                      setEntAttestLocalOnly(false);
                       setEntError('');
                     }}
                     options={[
@@ -818,24 +844,66 @@ export function OnboardingWizard({
                 )}
 
                 {entVendor === 'openai-compatible' && (
-                  <div style={{ display: 'flex', gap: 8 }}>
-                    <input
-                      aria-label="Gateway Base URL"
-                      className="ui-input"
-                      style={{ flex: 1 }}
-                      placeholder="Gateway Base URL (https://... or http://127.0.0.1:...)"
-                      value={entBaseUrl}
-                      onChange={e => setEntBaseUrl(e.target.value)}
-                    />
-                    <input
-                      aria-label="Gateway API Key"
-                      className="ui-input"
-                      style={{ flex: 1 }}
-                      type="password"
-                      placeholder="API Key (optional for loopback)"
-                      value={entKey}
-                      onChange={e => setEntKey(e.target.value)}
-                    />
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                    <div style={{ display: 'flex', gap: 8 }}>
+                      <input
+                        aria-label="Gateway Base URL"
+                        className="ui-input"
+                        style={{ flex: 1 }}
+                        placeholder="Gateway Base URL (https://... or http://127.0.0.1:...)"
+                        value={entBaseUrl}
+                        onChange={e => {
+                          const nextUrl = e.target.value;
+                          setEntBaseUrl(nextUrl);
+                          setEntAttestLocalOnly(
+                            isLoopbackEndpointAttested(entVendor, nextUrl, attestedLoopbackUrls),
+                          );
+                          setEntAttestTouched(false);
+                        }}
+                      />
+                      <input
+                        aria-label="Gateway API Key"
+                        className="ui-input"
+                        style={{ flex: 1 }}
+                        type="password"
+                        placeholder="API Key (optional for loopback)"
+                        value={entKey}
+                        onChange={e => setEntKey(e.target.value)}
+                      />
+                    </div>
+                    {entBaseUrl.trim() && isLoopbackUrl(entBaseUrl.trim()) && (
+                      <label
+                        style={{
+                          display: 'flex',
+                          alignItems: 'flex-start',
+                          gap: 8,
+                          padding: '8px 10px',
+                          borderRadius: 8,
+                          border: '1px solid var(--border)',
+                          fontSize: 12.5,
+                          cursor: 'pointer',
+                        }}
+                      >
+                        <input
+                          type="checkbox"
+                          aria-label="Attest local-only loopback gateway"
+                          checked={entAttestLocalOnly}
+                          onChange={e => {
+                            setEntAttestLocalOnly(e.target.checked);
+                            setEntAttestTouched(true);
+                          }}
+                          style={{ marginTop: 2 }}
+                        />
+                        <span>
+                          <strong>Attest this local endpoint stays on this computer</strong> (allow for{' '}
+                          <em>Local Only</em> matters)
+                          <div className="muted" style={{ fontSize: 11.5, marginTop: 2 }}>
+                            Stored on this computer only (never inside vault files). Check only if this
+                            loopback gateway runs models locally without forwarding to cloud APIs.
+                          </div>
+                        </span>
+                      </label>
+                    )}
                   </div>
                 )}
 
