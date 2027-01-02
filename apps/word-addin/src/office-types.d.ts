@@ -6,9 +6,14 @@ declare global {
         platform?: string;
       }>;
       HostType?: { Word?: string };
+      context?: {
+        requirements?: {
+          isSetSupported?: (name: string, minVersion?: string) => boolean;
+        };
+      };
     };
     Word?: {
-      ChangeTrackingMode: {
+      ChangeTrackingMode?: {
         off: string;
         trackAll: string;
         trackMineOnly: string;
@@ -29,6 +34,7 @@ export interface WordRangeLike {
   text: string;
   load(properties: string | string[]): WordRangeLike;
   select(): void;
+  expandTo?(targetRange: WordRangeLike): WordRangeLike;
   insertText(text: string, insertLocation: string): WordRangeLike;
   insertOoxml(ooxml: string, insertLocation: string): WordRangeLike;
   insertComment?(text: string): unknown;

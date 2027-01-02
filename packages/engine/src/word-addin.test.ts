@@ -81,6 +81,12 @@ describe('runWordCheckDocument (deterministic mechanical QA)', () => {
     expect(report.findings.some(f => f.type === 'missing_exhibit')).toBe(true);
     expect(report.findings.some(f => f.type === 'unused_definition')).toBe(true);
     expect(report.brackets.map(b => b.text)).toEqual(['[30]', '[EFFECTIVE DATE]']);
+    // B4: every mechanical QA finding must have a real verbatim anchorQuote from the document (never f.message)
+    for (const f of report.findings) {
+      expect(f.anchorQuote).toBeTruthy();
+      expect(f.anchorQuote).not.toBe(f.message);
+      expect(draft).toContain(f.anchorQuote!);
+    }
   });
 
   test('runs cleanly on extracted text from the synthetic Sample Mutual NDA .docx fixture', () => {
@@ -289,6 +295,124 @@ describe('word.anonymizePlan & word.fillTemplatePlan', () => {
     expect(originals).toContain('12-3456789');
     expect(originals).toContain('$250,000');
     expect(plan.items.every(i => i.occurrences >= 1)).toBe(true);
+    // B8: anonymizePlan must warn about tracked deletions, unscanned regions, and deterministic-only personal names
+    const warnText = plan.warnings.join(' ');
+    expect(warnText).toMatch(/Not safe to share.*tracked changes/i);
+    expect(warnText).toMatch(/headers, footers, comments/i);
+    expect(warnText).toMatch(/personal names/i);
+  });
+
+  test('B7 & B5 & B8: anonymizePlan never crosses sentence boundaries or suffixes, unifies entity variants to one label, and uses token-bounded counts', async () => {
+    const modelDriver = makeDriver('ollama/qwen3:14b', 'local', [
+      JSON.stringify({
+        entities: [{ original: 'Ann', category: 'person' }],
+      }),
+    ]);
+    engine = new CounselEngine({
+      workspaceRoot: tmp,
+      drivers: [modelDriver],
+      defaultProviderId: 'ollama/qwen3:14b',
+    });
+    const matter = engine.createMatter({
+      title: 'Entity Boundary Matter',
+      locality: 'local_only',
+    });
+
+    const contract = [
+      'Agreement between Acme Holdings Inc. and Northwind Cloud LLC. Acme Holdings, Inc. shall pay all fees.',
+      'Dana Roe is the project lead. Ann will announce the annual Annex review.',
+    ].join('\n');
+
+    // Deterministic-only pass (useModel: false)
+    const detPlan = await runWordAnonymizePlan(engine, {
+      matterId: matter.id,
+      text: contract,
+      useModel: false,
+    });
+
+    const orgItems = detPlan.items.filter(i => i.category === 'organization');
+    const orgOriginals = orgItems.map(i => i.original);
+    // Must NOT merge across the sentence boundary ("Northwind Cloud LLC. Acme Holdings, Inc.")
+    expect(orgOriginals).toContain('Northwind Cloud LLC');
+    expect(orgOriginals).toContain('Acme Holdings Inc.');
+    expect(orgOriginals).toContain('Acme Holdings, Inc.');
+    expect(orgOriginals.some(o => o.includes('LLC.') || (o.includes('Northwind') && o.includes('Acme')))).toBe(false);
+
+    // "Acme Holdings Inc." and "Acme Holdings, Inc." MUST share the exact same [PARTY X] label
+    const acmeNoComma = orgItems.find(i => i.original === 'Acme Holdings Inc.');
+    const acmeWithComma = orgItems.find(i => i.original === 'Acme Holdings, Inc.');
+    const northwind = orgItems.find(i => i.original === 'Northwind Cloud LLC');
+    expect(acmeNoComma?.replacement).toBeTruthy();
+    expect(acmeNoComma?.replacement).toBe(acmeWithComma?.replacement);
+    expect(northwind?.replacement).not.toBe(acmeNoComma?.replacement);
+
+    // Without model, personal name "Dana Roe" is not detected AND warning explicitly discloses this
+    expect(detPlan.items.some(i => i.original === 'Dana Roe')).toBe(false);
+    expect(detPlan.warnings.some(w => /personal names/i.test(w))).toBe(true);
+
+    // With model returning "Ann", token-bounded preview count MUST be 1 (excluding announce/annual/Annex)
+    const modelPlan = await runWordAnonymizePlan(engine, {
+      matterId: matter.id,
+      text: contract,
+      useModel: true,
+    });
+    const annItem = modelPlan.items.find(i => i.original === 'Ann');
+    expect(annItem?.occurrences).toBe(1);
+  });
+
+  test('B6: fillTemplatePlan uses exact normalized keys only and never guesses unrelated fields or party roles via regex', async () => {
+    engine = new CounselEngine({ workspaceRoot: tmp, drivers: [] });
+    const matter = engine.createMatter({
+      title: 'Strict Fill Matter',
+      counterparty: 'Northwind Cloud LLC',
+      locality: 'local_only',
+    });
+    const existingMd = engine.workspace.readText(`matters/${matter.id}/matter.md`);
+    engine.workspace.writeText(
+      `matters/${matter.id}/matter.md`,
+      existingMd.replace(
+        /^---\n/,
+        '---\nclient: Acme Holdings Inc.\ngoverning_law: Delaware\neffective_date: March 1, 2027\n',
+      ),
+    );
+
+    const template = [
+      'Parties: [CLIENT] and [COUNTERPARTY] as of [EFFECTIVE DATE] under [GOVERNING LAW].',
+      'Bad-regex traps: [VENDOR ADDRESS], [PROVIDER NOTICE EMAIL], [COMPANY SIGNATORY TITLE],',
+      '[CUSTOMER STATE OF INCORPORATION], [STATEMENT OF WORK NUMBER], [STATE OF INCORPORATION],',
+      '[RECEIVING PARTY], and [LICENSOR].',
+    ].join('\n');
+
+    const plan = await runWordFillTemplatePlan(engine, {
+      matterId: matter.id,
+      text: template,
+      useModel: false,
+    });
+
+    const byPlaceholder = new Map(plan.items.map(i => [i.placeholder, i]));
+    // Exact keys still resolve cleanly
+    expect(byPlaceholder.get('[CLIENT]')?.proposedValue).toBe('Acme Holdings Inc.');
+    expect(byPlaceholder.get('[COUNTERPARTY]')?.proposedValue).toBe('Northwind Cloud LLC');
+    expect(byPlaceholder.get('[EFFECTIVE DATE]')?.proposedValue).toBe('March 1, 2027');
+    expect(byPlaceholder.get('[GOVERNING LAW]')?.proposedValue).toBe('Delaware');
+
+    // Every unrelated compound placeholder and role-attribution placeholder MUST remain unresolved!
+    for (const mustStayUnresolved of [
+      '[VENDOR ADDRESS]',
+      '[PROVIDER NOTICE EMAIL]',
+      '[COMPANY SIGNATORY TITLE]',
+      '[CUSTOMER STATE OF INCORPORATION]',
+      '[STATEMENT OF WORK NUMBER]',
+      '[STATE OF INCORPORATION]',
+      '[RECEIVING PARTY]',
+      '[LICENSOR]',
+    ]) {
+      const item = byPlaceholder.get(mustStayUnresolved);
+      expect(item).toBeDefined();
+      expect(item?.status).toBe('unresolved');
+      expect(item?.proposedValue).toBeNull();
+      expect(item?.approved).toBe(false);
+    }
   });
 
   test('fillTemplatePlan resolves brackets from matter.md, term sheet, and model while leaving missing facts unresolved and blocking cross-matter paths', async () => {

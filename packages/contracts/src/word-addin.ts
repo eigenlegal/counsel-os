@@ -103,6 +103,7 @@ export const WordQaFinding = z.object({
   message: z.string(),
   detail: z.string(),
   locations: z.array(z.string()),
+  anchorQuote: z.string().optional(),
 });
 export type WordQaFinding = z.infer<typeof WordQaFinding>;
 
@@ -172,6 +173,7 @@ export const WordFillTemplateItem = z.object({
   section: z.string(),
   context: z.string(),
   index: z.number().int().nonnegative(),
+  occurrences: z.number().int().positive().default(1),
   proposedValue: z.string().nullable(),
   status: z.enum(['resolved', 'unresolved']),
   confidence: z.enum(['high', 'medium', 'low', 'none']),

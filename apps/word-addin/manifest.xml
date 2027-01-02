@@ -21,6 +21,11 @@
   <Hosts>
     <Host Name="Document" />
   </Hosts>
+  <Requirements>
+    <Sets DefaultMinVersion="1.5">
+      <Set Name="WordApi" MinVersion="1.5" />
+    </Sets>
+  </Requirements>
   <DefaultSettings>
     <SourceLocation DefaultValue="https://127.0.0.1:7432/word-addin/taskpane.html" />
   </DefaultSettings>

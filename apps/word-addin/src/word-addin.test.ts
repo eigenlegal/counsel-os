@@ -148,10 +148,11 @@ describe('Mock Office.js WordHostBridge & OOXML tracked changes', () => {
     expect(ooxml).toContain('w:author="Counsel &lt;OS&gt;"');
   });
 
-  test('manifest.xml is valid loopback-only Office Add-in XML and renders custom loopback ports cleanly', () => {
+  test('manifest.xml is valid loopback-only Office Add-in XML with WordApi 1.5 requirement and renders custom loopback ports cleanly', () => {
     const raw = readFileSync(join(import.meta.dir, '..', 'manifest.xml'), 'utf8');
     expect(raw).toContain('<OfficeApp');
     expect(raw).toContain('<Host Name="Document" />');
+    expect(raw).toContain('<Set Name="WordApi" MinVersion="1.5" />');
     expect(raw).toContain('https://127.0.0.1:7432/word-addin/taskpane.html');
     expect(raw).not.toContain('http://0.0.0.0');
 
@@ -159,5 +160,11 @@ describe('Mock Office.js WordHostBridge & OOXML tracked changes', () => {
     expect(rendered).toContain('https://127.0.0.1:8443/word-addin/taskpane.html');
     expect(rendered).toContain('https://localhost:8443');
     expect(rendered).not.toContain(':7432');
+
+    // Verify docs/word-addin.md discloses Office.js CDN and Anonymize tracked-deletion/unscanned warnings
+    const docs = readFileSync(join(import.meta.dir, '..', '..', '..', 'docs', 'word-addin.md'), 'utf8');
+    expect(docs).toContain('appsforoffice.microsoft.com/lib/1/hosted/office.js');
+    expect(docs).toMatch(/Not safe to share externally until all tracked changes are accepted/i);
+    expect(docs).toMatch(/headers, footers, margin comments/i);
   });
 });

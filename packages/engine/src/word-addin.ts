@@ -115,19 +115,67 @@ function snippetAroundIndex(text: string, index: number, length: number): string
   return `${pre}${text.slice(from, to).replace(/\s+/g, ' ').trim()}${post}`;
 }
 
-function countOccurrences(haystack: string, needle: string): { count: number; firstIndex: number } {
-  if (!needle) return { count: 0, firstIndex: -1 };
-  let count = 0;
-  let firstIndex = -1;
+const WORD_CHAR_RE = /[A-Za-z0-9_]/;
+
+/**
+ * Checks whether a match at `[index, index + length)` sits on clean token
+ * boundaries (word characters at the start/end of the needle cannot be
+ * immediately adjacent to another word character).
+ */
+export function hasTokenBoundaries(haystack: string, index: number, length: number): boolean {
+  if (index < 0 || length <= 0 || index + length > haystack.length) return false;
+  const first = haystack[index]!;
+  const last = haystack[index + length - 1]!;
+  if (WORD_CHAR_RE.test(first) && index > 0 && WORD_CHAR_RE.test(haystack[index - 1]!)) {
+    return false;
+  }
+  if (
+    WORD_CHAR_RE.test(last) &&
+    index + length < haystack.length &&
+    WORD_CHAR_RE.test(haystack[index + length]!)
+  ) {
+    return false;
+  }
+  return true;
+}
+
+/**
+ * Case-sensitive, token-bounded occurrence finder shared by Anonymize and Fill
+ * Template previews so preview counts match live Word batch-apply counts.
+ */
+export function findTokenBoundedMatches(haystack: string, needle: string): number[] {
+  if (!needle) return [];
+  const indices: number[] = [];
   let pos = 0;
   while (pos <= haystack.length - needle.length) {
     const idx = haystack.indexOf(needle, pos);
     if (idx === -1) break;
-    if (firstIndex === -1) firstIndex = idx;
-    count += 1;
-    pos = idx + needle.length;
+    if (hasTokenBoundaries(haystack, idx, needle.length)) {
+      indices.push(idx);
+      pos = idx + needle.length;
+    } else {
+      pos = idx + 1;
+    }
   }
-  return { count, firstIndex };
+  return indices;
+}
+
+function countOccurrences(haystack: string, needle: string): { count: number; firstIndex: number } {
+  const matches = findTokenBoundedMatches(haystack, needle);
+  return { count: matches.length, firstIndex: matches[0] ?? -1 };
+}
+
+function replaceTokenBounded(haystack: string, needle: string, replacement: string): { text: string; count: number; firstIndex: number } {
+  const matches = findTokenBoundedMatches(haystack, needle);
+  if (matches.length === 0) return { text: haystack, count: 0, firstIndex: -1 };
+  let out = '';
+  let cursor = 0;
+  for (const idx of matches) {
+    out += haystack.slice(cursor, idx) + replacement;
+    cursor = idx + needle.length;
+  }
+  out += haystack.slice(cursor);
+  return { text: out, count: matches.length, firstIndex: matches[0]! };
 }
 
 function normalizeWordInputText(text: string, paragraphs?: string[]): { text: string; paragraphs: string[] } {
@@ -306,6 +354,70 @@ export interface WordCheckDocumentInput {
   documentName?: string;
 }
 
+function extractQaAnchorQuote(
+  finding: { type: string; message: string; detail: string; locations: string[] },
+  blocks: readonly string[],
+  fullText: string,
+): string | undefined {
+  // Resolve the verbatim paragraph/block referenced by checkText's first location (e.g. "line 2")
+  let block: string | undefined;
+  for (const loc of finding.locations) {
+    const m = /^(?:line|¶)\s+(\d+)$/i.exec(loc.trim());
+    if (m?.[1]) {
+      const idx = Number(m[1]) - 1;
+      if (idx >= 0 && idx < blocks.length && blocks[idx]?.trim()) {
+        block = blocks[idx]!.trim();
+        break;
+      }
+    }
+  }
+
+  // Fallback: locate the first block containing the referenced token
+  const tokenCandidates: string[] = [];
+  if (finding.type === 'undefined_reference') {
+    if (/\bArticle\b/i.test(finding.message)) tokenCandidates.push(`Article ${finding.detail}`);
+    if (/\bSection\b/i.test(finding.message)) tokenCandidates.push(`Section ${finding.detail}`);
+  }
+  if (finding.type === 'party_name_drift') {
+    const quoted = /"([^"]+)"/.exec(finding.message);
+    if (quoted?.[1]) tokenCandidates.push(quoted[1]);
+  }
+  if (finding.detail.trim()) tokenCandidates.push(finding.detail.trim());
+
+  if (!block) {
+    for (const tok of tokenCandidates) {
+      const low = tok.toLowerCase();
+      const found = blocks.find(b => b.toLowerCase().includes(low));
+      if (found) {
+        block = found.trim();
+        break;
+      }
+    }
+  }
+
+  if (!block) return undefined;
+
+  // Prefer the exact sentence containing the offending token if that sentence is unique in the document;
+  // otherwise anchor on the full verbatim paragraph block.
+  const sentences = block
+    .split(/(?<=[.!?])\s+/)
+    .map(s => s.trim())
+    .filter(Boolean);
+  for (const tok of tokenCandidates) {
+    const low = tok.toLowerCase();
+    const sent = sentences.find(s => s.toLowerCase().includes(low));
+    if (sent && verifyQuoteAgainstText(sent, fullText).grounded) {
+      const { count } = countOccurrences(fullText, sent);
+      if (count === 1) return sent;
+    }
+  }
+
+  if (verifyQuoteAgainstText(block, fullText).grounded) {
+    return block;
+  }
+  return undefined;
+}
+
 /**
  * 100% deterministic mechanical contract QA powered by `@counsel-os/documents`
  * (`checkText` + `scanTextBrackets`). Zero LLM calls and zero cloud egress.
@@ -314,6 +426,10 @@ export function runWordCheckDocument(input: WordCheckDocumentInput): WordCheckDo
   const { text, paragraphs } = normalizeWordInputText(input.text, input.paragraphs);
   const docName = input.documentName?.trim() || 'Active Word Document.docx';
   const qaInput = paragraphs.length > 0 ? paragraphs.join('\n') : text;
+  const blocks = qaInput
+    .split(/\r?\n/)
+    .map(l => l.trim())
+    .filter(Boolean);
   const report = checkText(qaInput, 'text', docName);
   const brackets = scanTextBrackets(qaInput, docName, false);
 
@@ -325,13 +441,17 @@ export function runWordCheckDocument(input: WordCheckDocumentInput): WordCheckDo
       total: report.summary.total,
       brackets: brackets.count,
     },
-    findings: report.findings.map(f => ({
-      type: f.type,
-      severity: f.severity,
-      message: f.message,
-      detail: f.detail,
-      locations: f.locations,
-    })),
+    findings: report.findings.map(f => {
+      const anchorQuote = extractQaAnchorQuote(f, blocks, qaInput);
+      return {
+        type: f.type,
+        severity: f.severity,
+        message: f.message,
+        detail: f.detail,
+        locations: f.locations,
+        ...(anchorQuote ? { anchorQuote } : {}),
+      };
+    }),
     brackets: brackets.items.map(b => ({
       text: b.text,
       inner: b.inner,
@@ -724,8 +844,10 @@ const STREET_ADDRESS_RE =
   /\b\d{1,6}\s+[A-Z][A-Za-z0-9.'-]+(?:\s+[A-Z][A-Za-z0-9.'-]+){0,4}\s+(?:Street|St\.|Avenue|Ave\.|Boulevard|Blvd\.|Road|Rd\.|Drive|Dr\.|Lane|Ln\.|Way|Parkway|Pkwy\.|Plaza|Suite|Ste\.|Floor)\b(?:[,\s]+(?:Suite|Ste\.|Floor|Unit|#)\s*[A-Za-z0-9-]+)?(?:,\s*[A-Z][A-Za-z.\s]+,\s*[A-Z]{2}\s+\d{5}(?:-\d{4})?)?/g;
 const CURRENCY_AMOUNT_RE =
   /(?:USD|EUR|GBP)\s*[\d,]+(?:\.\d{1,2})?(?:\s*(?:million|thousand))?|(?:[$€£])\s*[\d,]+(?:\.\d{1,2})?(?:\s*(?:million|thousand))?/gi;
+// Legal entity pattern: strictly horizontal whitespace, never crosses periods/newlines,
+// and never swallows an earlier corporate suffix into a later entity.
 const LEGAL_ENTITY_RE =
-  /\b([A-Z][A-Za-z0-9&'.-]*(?:\s+[A-Z][A-Za-z0-9&'.-]*){0,4}),?\s+(Inc\.|LLC|L\.L\.C\.|Ltd\.|Corp\.|Corporation|L\.P\.|LLP|GmbH|S\.A\.)(?=\s|[,;.)\]"']|$)/g;
+  /\b((?!Inc\b|LLC\b|Ltd\b|Corp\b|Corporation\b|LLP\b|GmbH\b|PLC\b)[A-Z][A-Za-z0-9&'-]*(?:[ \t]+(?:&|(?!Inc\b|LLC\b|Ltd\b|Corp\b|Corporation\b|LLP\b|GmbH\b|PLC\b)[A-Z][A-Za-z0-9&'-]*)){0,5})(,[ \t]*|[ \t]+)(Inc\.|Inc\b|L\.L\.C\.|LLC\b|Ltd\.|Ltd\b|Corp\.|Corp\b|Corporation\b|L\.P\.|LLP\b|GmbH\b|S\.A\.|PLC\b)(?=[ \t,;.)\]"':?!\n]|$)/g;
 
 const ANON_ENTITY_LEADING_STOP = new Set([
   'between',
@@ -738,7 +860,40 @@ const ANON_ENTITY_LEADING_STOP = new Set([
   'this',
   'whereas',
   'agreement',
+  'in',
+  'to',
+  'on',
+  'at',
+  'from',
+  'or',
+  'as',
+  'if',
+  'that',
+  'where',
+  'such',
 ]);
+
+function canonicalizeEntityForLabel(category: WordAnonymizeCategory, original: string): string {
+  const trimmed = original.trim();
+  if (category === 'organization') {
+    return trimmed
+      .toLowerCase()
+      .replace(/[.,]/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim()
+      .replace(/\bl\s+l\s+c\b/g, 'llc')
+      .replace(/\bl\s+p\b/g, 'lp')
+      .replace(/\bs\s+a\b/g, 'sa')
+      .replace(/\bincorporated\b/g, 'inc')
+      .replace(/\bcorporation\b/g, 'corp')
+      .replace(/\blimited\b/g, 'ltd');
+  }
+  if (category === 'phone') {
+    const digits = trimmed.replace(/\D+/g, '');
+    return digits.length >= 7 ? digits : trimmed.toLowerCase();
+  }
+  return trimmed.toLowerCase().replace(/\s+/g, ' ');
+}
 
 function detectDeterministicAnonymizeCandidates(
   text: string,
@@ -760,7 +915,7 @@ function detectDeterministicAnonymizeCandidates(
   // Explicit matter frontmatter party names (client / counterparty) if present verbatim in Word text
   for (const field of ['counterparty', 'client', 'party', 'company', 'vendor', 'customer']) {
     const val = matterFrontmatter[field];
-    if (typeof val === 'string' && val.trim().length >= 3 && text.includes(val.trim())) {
+    if (typeof val === 'string' && val.trim().length >= 3 && countOccurrences(text, val.trim()).count > 0) {
       out.push({ original: val.trim(), category: 'organization', source: 'deterministic' });
     }
   }
@@ -781,14 +936,16 @@ function detectDeterministicAnonymizeCandidates(
   LEGAL_ENTITY_RE.lastIndex = 0;
   let m: RegExpExecArray | null;
   while ((m = LEGAL_ENTITY_RE.exec(text)) !== null) {
-    const full = m[0]?.trim();
-    if (!full) continue;
-    const words = full.split(/\s+/);
-    while (words.length > 2 && ANON_ENTITY_LEADING_STOP.has(words[0]!.toLowerCase())) {
-      words.shift();
+    const rawPrefix = m[1] ?? '';
+    const sep = m[2] ?? ' ';
+    const suffix = m[3] ?? '';
+    const prefixWords = rawPrefix.split(/[ \t]+/).filter(Boolean);
+    while (prefixWords.length > 0 && ANON_ENTITY_LEADING_STOP.has(prefixWords[0]!.toLowerCase())) {
+      prefixWords.shift();
     }
-    const candidate = words.join(' ').trim();
-    if (candidate.length >= 5 && text.includes(candidate)) {
+    if (prefixWords.length === 0) continue;
+    const candidate = `${prefixWords.join(' ')}${sep}${suffix}`.trim();
+    if (candidate.length >= 5 && countOccurrences(text, candidate).count > 0) {
       out.push({ original: candidate, category: 'organization', source: 'deterministic' });
     }
   }
@@ -911,8 +1068,8 @@ export async function runWordAnonymizePlan(
     usedProviderId = driver.id;
   }
 
-  // Deterministically verify verbatim presence, deduplicate, and order longest-first
-  // so replacements never corrupt longer entity spans.
+  // Deterministically verify verbatim token-bounded presence, deduplicate exact variants,
+  // and order longest-first so replacements never corrupt longer entity spans.
   const dedup = new Map<string, RawAnonCandidate>();
   for (const c of candidates) {
     const clean = c.original.trim();
@@ -921,7 +1078,7 @@ export async function runWordAnonymizePlan(
     if (clean.startsWith('[') && clean.endsWith(']')) continue;
     const { count } = countOccurrences(normalizedText, clean);
     if (count <= 0) continue;
-    const key = clean.toLowerCase();
+    const key = clean;
     const existing = dedup.get(key);
     if (!existing) {
       dedup.set(key, { ...c, original: clean });
@@ -934,24 +1091,56 @@ export async function runWordAnonymizePlan(
     (a, b) => b.original.length - a.original.length || a.original.localeCompare(b.original),
   );
 
+  // Assign a single consistent label across punctuation/suffix variants of the same entity
+  // (e.g., "Acme Holdings Inc." and "Acme Holdings, Inc." both receive "[PARTY A]"),
+  // and count occurrences sequentially in apply order so preview counts match live apply counts.
   const categoryCounters = new Map<WordAnonymizeCategory, number>();
+  const assignedLabels = new Map<string, string>();
   const items: WordAnonymizeItem[] = [];
-  for (let i = 0; i < ordered.length; i++) {
-    const entry = ordered[i]!;
-    const { count, firstIndex } = countOccurrences(normalizedText, entry.original);
-    if (count <= 0) continue;
-    const nextIdx = (categoryCounters.get(entry.category) ?? 0) + 1;
-    categoryCounters.set(entry.category, nextIdx);
+  let remainingText = normalizedText;
+
+  for (const entry of ordered) {
+    const sim = replaceTokenBounded(remainingText, entry.original, '\u0000');
+    if (sim.count <= 0) continue;
+    const sample = countOccurrences(normalizedText, entry.original);
+    remainingText = sim.text;
+
+    const canonicalKey = `${entry.category}:${canonicalizeEntityForLabel(entry.category, entry.original)}`;
+    let replacement = assignedLabels.get(canonicalKey);
+    if (!replacement) {
+      const nextIdx = (categoryCounters.get(entry.category) ?? 0) + 1;
+      categoryCounters.set(entry.category, nextIdx);
+      replacement = formatAnonPlaceholder(entry.category, nextIdx);
+      assignedLabels.set(canonicalKey, replacement);
+    }
+
     items.push({
-      id: `anon-${i + 1}`,
+      id: `anon-${items.length + 1}`,
       original: entry.original,
-      replacement: formatAnonPlaceholder(entry.category, nextIdx),
+      replacement,
       category: entry.category,
-      occurrences: count,
-      sampleContext: snippetAroundIndex(normalizedText, firstIndex, entry.original.length),
+      occurrences: sim.count,
+      sampleContext: snippetAroundIndex(
+        normalizedText,
+        sample.firstIndex >= 0 ? sample.firstIndex : sim.firstIndex,
+        entry.original.length,
+      ),
       source: entry.source,
       approved: true,
     });
+  }
+
+  // Always disclose anonymization safety boundaries explicitly.
+  ctx.warnings.push(
+    'Not safe to share externally until all tracked changes are accepted: applying with Track Changes ON keeps original names/PII in the file as tracked deletions.',
+  );
+  ctx.warnings.push(
+    'Scan reads Word body paragraphs only — headers, footers, comments, footnotes, text boxes, existing tracked changes, and document properties/metadata are not scanned.',
+  );
+  if (!usedModel) {
+    ctx.warnings.push(
+      'Local deterministic scan does not detect personal names or project codenames. Enable AI model enhancement or review manually before sharing.',
+    );
   }
 
   return WordAnonymizePlanResult.parse({
@@ -981,68 +1170,78 @@ const RawFillTemplateModelSchema = z.object({
     .default([]),
 });
 
+function normalizePlaceholderKey(raw: string): string {
+  return raw
+    .trim()
+    .replace(/^\[|\]$/g, '')
+    .replace(/^(?:insert|enter|specify|fill\s+in|add)\s+/i, '')
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '_')
+    .replace(/^_|_$/g, '');
+}
+
+/**
+ * Small exact-match alias table for unambiguous non-role frontmatter fields only.
+ * Never performs substring matching or party-role attribution (e.g., never guesses
+ * whether "licensor" or "receiving party" is the client or counterparty).
+ */
+const EXACT_PLACEHOLDER_ALIASES: Readonly<Record<string, readonly string[]>> = {
+  counterparty_name: ['counterparty'],
+  client_name: ['client'],
+  governing_law_jurisdiction: ['governing_law'],
+  agreement_date: ['effective_date'],
+  execution_date: ['effective_date'],
+  date_of_agreement: ['effective_date'],
+  invoice_payment_terms: ['payment_terms'],
+};
+
 function deterministicResolvePlaceholder(
   inner: string,
   matterFrontmatter: Record<string, unknown>,
   overrides: Record<string, string>,
 ): { value: string; source: string; confidence: 'high' | 'medium' } | null {
-  const normKey = inner
-    .toLowerCase()
-    .replace(/^(?:insert|enter|specify|fill\s+in|add)\s+/i, '')
-    .replace(/[^a-z0-9]+/g, '_')
-    .replace(/^_|_$/g, '');
+  const normKey = normalizePlaceholderKey(inner);
+  if (!normKey) return null;
 
-  // Explicit lawyer-supplied overrides take top priority
+  // Explicit lawyer-supplied overrides take top priority (exact key match)
   for (const [k, v] of Object.entries(overrides)) {
     const cleanVal = v.trim();
     if (!cleanVal) continue;
-    const ok = k
-      .toLowerCase()
-      .replace(/^\[|\]$/g, '')
-      .replace(/[^a-z0-9]+/g, '_')
-      .replace(/^_|_$/g, '');
-    if (k.toLowerCase() === `[${inner.toLowerCase()}]` || k.toLowerCase() === inner.toLowerCase() || ok === normKey) {
+    const ok = normalizePlaceholderKey(k);
+    if (
+      k.toLowerCase() === `[${inner.toLowerCase()}]` ||
+      k.toLowerCase() === inner.toLowerCase() ||
+      (ok && ok === normKey)
+    ) {
       return { value: cleanVal, source: 'User override', confidence: 'high' };
     }
   }
 
-  const readStr = (...keys: string[]): string | null => {
-    for (const key of keys) {
-      const val = matterFrontmatter[key];
-      if (typeof val === 'string' && val.trim()) return val.trim();
+  // Build normalized exact frontmatter lookup map
+  const frontmatterByNormKey = new Map<string, { rawKey: string; value: string }>();
+  for (const [rawKey, rawVal] of Object.entries(matterFrontmatter)) {
+    if (typeof rawVal !== 'string' || !rawVal.trim()) continue;
+    const nk = normalizePlaceholderKey(rawKey);
+    if (nk && !frontmatterByNormKey.has(nk)) {
+      frontmatterByNormKey.set(nk, { rawKey, value: rawVal.trim() });
     }
-    return null;
-  };
-
-  if (/(?:counterparty|vendor|supplier|provider|receiving_party|party_b)/.test(normKey)) {
-    const v = readStr('counterparty', 'vendor', 'party_b');
-    if (v) return { value: v, source: 'matter.md (counterparty)', confidence: 'high' };
-  }
-  if (/(?:client|customer|company|disclosing_party|party_a|buyer|licensor)/.test(normKey)) {
-    const v = readStr('client', 'customer', 'company', 'party_a');
-    if (v) return { value: v, source: 'matter.md (client)', confidence: 'high' };
-  }
-  if (/(?:governing_law|jurisdiction|state_of_incorporation|state)/.test(normKey)) {
-    const v = readStr('governing_law', 'jurisdiction', 'state');
-    if (v) return { value: v, source: 'matter.md (governing_law)', confidence: 'high' };
-  }
-  if (/(?:effective_date|agreement_date|date_of_agreement|execution_date)/.test(normKey)) {
-    const v = readStr('effective_date', 'date', 'execution_date');
-    if (v) return { value: v, source: 'matter.md (effective_date)', confidence: 'high' };
-  }
-  if (/(?:payment_terms|net_days|invoice_terms)/.test(normKey)) {
-    const v = readStr('payment_terms');
-    if (v) return { value: v, source: 'matter.md (payment_terms)', confidence: 'high' };
-  }
-  if (/(?:notice_address|address)/.test(normKey)) {
-    const v = readStr('address', 'notice_address');
-    if (v) return { value: v, source: 'matter.md (address)', confidence: 'medium' };
   }
 
-  // Exact frontmatter key match
-  const exact = matterFrontmatter[normKey];
-  if (typeof exact === 'string' && exact.trim()) {
-    return { value: exact.trim(), source: `matter.md (${normKey})`, confidence: 'high' };
+  // 1. Exact normalized frontmatter key match
+  const exact = frontmatterByNormKey.get(normKey);
+  if (exact) {
+    return { value: exact.value, source: `matter.md (${exact.rawKey})`, confidence: 'high' };
+  }
+
+  // 2. Small exact-match non-role alias lookup
+  const aliasTargets = EXACT_PLACEHOLDER_ALIASES[normKey];
+  if (aliasTargets) {
+    for (const targetKey of aliasTargets) {
+      const hit = frontmatterByNormKey.get(targetKey);
+      if (hit) {
+        return { value: hit.value, source: `matter.md (${hit.rawKey})`, confidence: 'high' };
+      }
+    }
   }
 
   return null;
@@ -1142,6 +1341,7 @@ export async function runWordFillTemplatePlan(
   for (const item of uniquePlaceholders.values()) {
     idxCounter += 1;
     const det = deterministicResolvePlaceholder(item.inner, ctx.matterFrontmatter, overrides);
+    const occurrences = Math.max(1, countOccurrences(normalizedText, item.text).count);
     draftItems.set(item.text, {
       id: `fill-${idxCounter}`,
       placeholder: item.text,
@@ -1149,6 +1349,7 @@ export async function runWordFillTemplatePlan(
       section: item.section,
       context: item.context,
       index: item.index,
+      occurrences,
       proposedValue: det ? det.value : null,
       status: det ? 'resolved' : 'unresolved',
       confidence: det ? det.confidence : 'none',

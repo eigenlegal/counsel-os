@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   BookOpen,
@@ -129,6 +129,19 @@ export function App({ bridge: providedBridge }: AppProps) {
   const [fillPlan, setFillPlan] = useState<WordFillTemplatePlanResult | null>(null);
   const [fillItems, setFillItems] = useState<WordFillTemplateItem[]>([]);
 
+  const prevMatterIdRef = useRef<string>('');
+  const clearActionResults = useCallback(() => {
+    setReviewResult(null);
+    setExplainResult(null);
+    setFallbackResult(null);
+    setQaResult(null);
+    setAnonPlan(null);
+    setAnonItems([]);
+    setFillPlan(null);
+    setFillItems([]);
+    setStatusMessage(null);
+  }, []);
+
   const selectedProvider = useMemo(
     () => providers.find(p => p.id === selectedProviderId) ?? null,
     [providers, selectedProviderId],
@@ -232,11 +245,15 @@ export function App({ bridge: providedBridge }: AppProps) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // Re-fetch authoritative live matter policy whenever active matter changes
+  // Clear stale results and re-fetch authoritative live matter policy whenever active matter changes
   useEffect(() => {
+    if (prevMatterIdRef.current && prevMatterIdRef.current !== selectedMatterId) {
+      clearActionResults();
+    }
+    prevMatterIdRef.current = selectedMatterId;
     if (!client) return;
     void refreshMatterPolicy(client, selectedMatterId, workspaceInfo?.workspaceLocality ?? 'local_only');
-  }, [client, selectedMatterId, workspaceInfo?.workspaceLocality, refreshMatterPolicy]);
+  }, [client, selectedMatterId, workspaceInfo?.workspaceLocality, refreshMatterPolicy, clearActionResults]);
 
   const handleDisconnect = async () => {
     try {
@@ -245,9 +262,9 @@ export function App({ bridge: providedBridge }: AppProps) {
       /* ignore if admin token or already revoked */
     }
     clearSessionConnection();
+    clearActionResults();
     setClient(null);
     setTokenInput('');
-    setStatusMessage(null);
   };
 
   const runAction = async (fn: () => Promise<void>) => {
@@ -372,12 +389,25 @@ export function App({ bridge: providedBridge }: AppProps) {
           find: i.original,
           replace: i.replacement,
           approved: i.approved,
+          expectedOccurrences: i.occurrences,
         })),
         { trackChanges: true },
       );
+      if (report.error) {
+        setStatusMessage({ tone: 'danger', text: report.error });
+        return;
+      }
+      const mismatchNote =
+        report.mismatchCount > 0
+          ? ` ${report.mismatchCount} item(s) skipped due to count mismatch — re-scan before applying.`
+          : '';
+      const trackedReminder =
+        report.appliedCount > 0 && report.trackedChangesEnabled
+          ? ' Not safe to share until you Accept All Changes and clear document metadata.'
+          : '';
       setStatusMessage({
-        tone: report.appliedCount > 0 ? 'ok' : 'warn',
-        text: `Applied ${report.appliedCount} anonymization replacement(s) with Track Changes ${report.trackedChangesEnabled ? 'ON' : 'off'} (${report.skippedCount} skipped).`,
+        tone: report.mismatchCount > 0 || report.appliedCount === 0 ? 'warn' : 'ok',
+        text: `Applied ${report.appliedCount} anonymization replacement(s) with Track Changes ${report.trackedChangesEnabled ? 'ON' : 'off'} (${report.skippedCount} skipped).${mismatchNote}${trackedReminder}`,
       });
     });
 
@@ -414,12 +444,21 @@ export function App({ bridge: providedBridge }: AppProps) {
           find: i.placeholder,
           replace: (i.proposedValue ?? '').trim(),
           approved: i.approved && Boolean((i.proposedValue ?? '').trim()),
+          expectedOccurrences: i.occurrences,
         })),
         { trackChanges: true },
       );
+      if (report.error) {
+        setStatusMessage({ tone: 'danger', text: report.error });
+        return;
+      }
+      const mismatchNote =
+        report.mismatchCount > 0
+          ? ` ${report.mismatchCount} item(s) skipped due to count mismatch — re-scan before applying.`
+          : '';
       setStatusMessage({
-        tone: report.appliedCount > 0 ? 'ok' : 'warn',
-        text: `Filled ${report.appliedCount} template placeholder(s) with Track Changes ${report.trackedChangesEnabled ? 'ON' : 'off'} (${report.skippedCount} skipped).`,
+        tone: report.mismatchCount > 0 || report.appliedCount === 0 ? 'warn' : 'ok',
+        text: `Filled ${report.appliedCount} template placeholder(s) with Track Changes ${report.trackedChangesEnabled ? 'ON' : 'off'} (${report.skippedCount} skipped).${mismatchNote}`,
       });
     });
 
@@ -751,7 +790,12 @@ export function App({ bridge: providedBridge }: AppProps) {
                     <div className="actions-row">
                       <button
                         className="ui-btn ui-btn-secondary ui-btn-sm"
-                        disabled={busy || !f.clauseQuote}
+                        disabled={busy || !f.clauseQuote || !f.grounding.grounded}
+                        title={
+                          f.grounding.grounded
+                            ? 'Select this passage in Word'
+                            : 'Quote could not be verified verbatim in the document'
+                        }
                         onClick={() =>
                           void runAction(async () => {
                             const loc = await bridge.locateText(f.clauseQuote);
@@ -764,7 +808,12 @@ export function App({ bridge: providedBridge }: AppProps) {
                       {f.proposedReplacement && (
                         <button
                           className="ui-btn ui-btn-primary ui-btn-sm"
-                          disabled={busy}
+                          disabled={busy || !f.grounding.grounded}
+                          title={
+                            f.grounding.grounded
+                              ? 'Apply this replacement with Track Changes enabled'
+                              : 'Disabled: quote could not be verified verbatim in the document'
+                          }
                           onClick={() =>
                             void runAction(async () => {
                               const res = await bridge.applyTrackedEdit({
@@ -783,7 +832,12 @@ export function App({ bridge: providedBridge }: AppProps) {
                       {f.commentText && (
                         <button
                           className="ui-btn ui-btn-secondary ui-btn-sm"
-                          disabled={busy}
+                          disabled={busy || !f.grounding.grounded}
+                          title={
+                            f.grounding.grounded
+                              ? 'Insert an anchored margin comment without editing text'
+                              : 'Disabled: quote could not be verified verbatim in the document'
+                          }
                           onClick={() =>
                             void runAction(async () => {
                               const res = await bridge.insertComment(f.clauseQuote, f.commentText!);
@@ -914,7 +968,12 @@ export function App({ bridge: providedBridge }: AppProps) {
                 <div className="actions-row">
                   <button
                     className="ui-btn ui-btn-primary ui-btn-sm"
-                    disabled={busy}
+                    disabled={busy || !fallbackResult.grounding.grounded}
+                    title={
+                      fallbackResult.grounding.grounded
+                        ? 'Insert fallback clause with Track Changes enabled'
+                        : 'Disabled: target anchor could not be verified verbatim in the document'
+                    }
                     onClick={() =>
                       void runAction(async () => {
                         const res = await bridge.applyTrackedEdit({
@@ -931,7 +990,12 @@ export function App({ bridge: providedBridge }: AppProps) {
                   </button>
                   <button
                     className="ui-btn ui-btn-secondary ui-btn-sm"
-                    disabled={busy}
+                    disabled={busy || !fallbackResult.grounding.grounded}
+                    title={
+                      fallbackResult.grounding.grounded
+                        ? 'Insert an anchored margin comment'
+                        : 'Disabled: target anchor could not be verified verbatim in the document'
+                    }
                     onClick={() =>
                       void runAction(async () => {
                         const res = await bridge.insertComment(
@@ -1000,11 +1064,33 @@ export function App({ bridge: providedBridge }: AppProps) {
                     <div className="actions-row">
                       <button
                         className="ui-btn ui-btn-secondary ui-btn-sm"
-                        disabled={busy}
+                        disabled={busy || !f.anchorQuote}
+                        title={
+                          f.anchorQuote
+                            ? 'Locate this QA passage in Word'
+                            : 'No unique verbatim anchor available for this finding'
+                        }
+                        onClick={() =>
+                          void runAction(async () => {
+                            const loc = await bridge.locateText(f.anchorQuote ?? '');
+                            setStatusMessage({ tone: loc.found ? 'info' : 'warn', text: loc.message });
+                          })
+                        }
+                      >
+                        <Search size={12} /> Locate
+                      </button>
+                      <button
+                        className="ui-btn ui-btn-secondary ui-btn-sm"
+                        disabled={busy || !f.anchorQuote}
+                        title={
+                          f.anchorQuote
+                            ? 'Insert an anchored Word margin comment on the affected passage'
+                            : 'No verbatim document anchor available for this finding'
+                        }
                         onClick={() =>
                           void runAction(async () => {
                             const res = await bridge.insertComment(
-                              f.message,
+                              f.anchorQuote ?? '',
                               `[Counsel OS QA · ${f.severity.toUpperCase()}] ${f.message}: ${f.detail}`,
                             );
                             setStatusMessage({ tone: res.applied ? 'ok' : 'warn', text: res.message });
@@ -1052,8 +1138,14 @@ export function App({ bridge: providedBridge }: AppProps) {
             <div className="card">
               <span className="card-title">Anonymize PII, Party Names & Dates</span>
               <span className="muted">
-                Scans for emails, phone numbers, addresses, IDs, dates, and legal entities. Nothing changes in Word until you inspect and approve.
+                Scans Word body paragraphs for emails, phone numbers, addresses, IDs, dates, and legal entities. Nothing changes in Word until you inspect and approve.
               </span>
+              <div className="banner warn" role="note" data-testid="anonymize-safety-warning">
+                <AlertTriangle size={14} style={{ flexShrink: 0, marginTop: 1 }} />
+                <span>
+                  <strong>Not safe to share until tracked changes are accepted:</strong> applying with Track Changes ON keeps original names/PII in the file as tracked deletions. Scan covers <strong>body paragraphs only</strong> (not headers, footers, comments, footnotes, text boxes, existing tracked changes, or document properties/metadata). Without AI model enhancement, personal names and codenames are not detected automatically.
+                </span>
+              </div>
               <label style={{ display: 'flex', alignItems: 'center', gap: 7, fontSize: 12 }}>
                 <input
                   type="checkbox"
@@ -1087,6 +1179,12 @@ export function App({ bridge: providedBridge }: AppProps) {
                     {anonPlan.usedModel ? `Hybrid (${anonPlan.providerId})` : 'Local Deterministic'}
                   </span>
                 </div>
+                {anonPlan.warnings.length > 0 && (
+                  <div className="banner warn">
+                    <AlertTriangle size={14} style={{ flexShrink: 0, marginTop: 1 }} />
+                    <span>{anonPlan.warnings.join(' ')}</span>
+                  </div>
+                )}
                 {anonItems.length === 0 ? (
                   <div className="muted">No sensitive entities detected in the current scope.</div>
                 ) : (
