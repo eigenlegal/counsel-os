@@ -77,10 +77,23 @@ export interface PdfStruckOrRedactedItem {
   text: string;
 }
 
+export interface PdfPageOffset {
+  /** 1-based PDF page number. */
+  page: number;
+  /** Inclusive character offset in the extracted text where this page begins. */
+  start: number;
+  /** Exclusive character offset in the extracted text where this page ends. */
+  end: number;
+}
+
 export interface PdfVerificationExtraction {
   document: ExtractedDocument;
   /** Extracted PDF text with text spatially covered by StrikeOut or Redact annotations excluded. */
   cleanText: string | null;
+  /** Authoritative 1-based page character ranges into `cleanText`. */
+  cleanPageOffsets?: PdfPageOffset[];
+  /** Per-page clean text prior to invisible-character stripping (used to preserve exact offsets). */
+  cleanPages?: Array<{ page: number; text: string }>;
   /** Text items removed from `cleanText` because a StrikeOut or Redact annotation overlapped them. */
   struckOrRedactedItems: PdfStruckOrRedactedItem[];
   /** Distinct non-Link/Popup annotation subtypes observed in the PDF. */
@@ -692,6 +705,8 @@ async function extractPdfInternal(bytes: Uint8Array): Promise<PdfVerificationExt
       hasText = false,
       hasCleanText = false;
     const sections: ExtractedDocument['extraction']['sections'] = [],
+      cleanPageOffsets: PdfPageOffset[] = [],
+      cleanPages: Array<{ page: number; text: string }> = [],
       missing: number[] = [],
       annotatedPages: number[] = [],
       signaturePages: number[] = [],
@@ -1111,7 +1126,10 @@ async function extractPdfInternal(bytes: Uint8Array): Promise<PdfVerificationExt
       const start = body.length;
       body += `Page ${n}\n${text}\n\n`;
       if (cleanPageText) {
+        const cleanStart = cleanBody.length;
         cleanBody += `Page ${n}\n${cleanPageText}\n\n`;
+        cleanPageOffsets.push({ page: n, start: cleanStart, end: cleanBody.length });
+        cleanPages.push({ page: n, text: cleanPageText });
       }
       sections.push({ label: `Page ${n}`, start, end: body.length });
       if (body.length > 1_000_000)
@@ -1182,6 +1200,8 @@ async function extractPdfInternal(bytes: Uint8Array): Promise<PdfVerificationExt
     return {
       document,
       cleanText: hasCleanText ? cleanBody : null,
+      cleanPageOffsets: hasCleanText ? cleanPageOffsets : [],
+      cleanPages: hasCleanText ? cleanPages : [],
       struckOrRedactedItems,
       annotationSubtypes: [...annotationSubtypes].sort(),
       hasSignatureFields,
@@ -1215,6 +1235,8 @@ export interface PdfModelText {
   text: string | null;
   textStatus: ExtractedDocument['textStatus'];
   notes: string[];
+  /** Authoritative 1-based page character offsets into `text`. */
+  pageOffsets: PdfPageOffset[];
   /** Removed text, grouped by reason. It has no document text, so it is safe to show to a model. */
   removed: Array<{ reason: string; count: number; pages: number[] }>;
   /** One sentence that describes `removed`, or `null` when nothing was removed. */
@@ -1229,8 +1251,29 @@ export interface PdfModelText {
 export async function extractPdfForModel(bytes: Uint8Array): Promise<PdfModelText> {
   if (!bytes.length || bytes.length > 25_000_000)
     throw new ImportFailure('Choose a nonempty document of 25 MB or less.');
-  const { document, cleanText, struckOrRedactedItems } = await extractPdfInternal(bytes);
-  const visible = cleanText === null ? null : stripInvisibleFormatCharsForVerification(cleanText);
+  const { document, cleanText, cleanPages, struckOrRedactedItems } = await extractPdfInternal(bytes);
+
+  let finalText: string | null = null;
+  let suspiciousCount = 0;
+  const pageOffsets: PdfPageOffset[] = [];
+
+  if (cleanText !== null) {
+    if (cleanPages && cleanPages.length > 0) {
+      let built = '';
+      for (const cp of cleanPages) {
+        const sanitized = stripInvisibleFormatCharsForVerification(cp.text);
+        suspiciousCount += sanitized.suspiciousCount;
+        const start = built.length;
+        built += `Page ${cp.page}\n${sanitized.cleanText}\n\n`;
+        pageOffsets.push({ page: cp.page, start, end: built.length });
+      }
+      finalText = built;
+    } else {
+      const sanitized = stripInvisibleFormatCharsForVerification(cleanText);
+      finalText = sanitized.cleanText;
+      suspiciousCount = sanitized.suspiciousCount;
+    }
+  }
 
   const byReason = new Map<string, { count: number; pages: Set<number> }>();
   for (const item of struckOrRedactedItems) {
@@ -1240,14 +1283,15 @@ export async function extractPdfForModel(bytes: Uint8Array): Promise<PdfModelTex
     byReason.set(item.subtype, group);
   }
   const removed = [...byReason].map(([reason, g]) => ({ reason, count: g.count, pages: [...g.pages] }));
-  if (visible && visible.suspiciousCount > 0) {
-    removed.push({ reason: 'InvisibleCharacters', count: visible.suspiciousCount, pages: [] });
+  if (finalText !== null && suspiciousCount > 0) {
+    removed.push({ reason: 'InvisibleCharacters', count: suspiciousCount, pages: [] });
   }
 
   return {
-    text: visible?.cleanText ?? null,
-    textStatus: visible === null ? 'unavailable' : removed.length > 0 ? 'partial' : document.textStatus,
+    text: finalText,
+    textStatus: finalText === null ? 'unavailable' : removed.length > 0 ? 'partial' : document.textStatus,
     notes: document.extraction.notes,
+    pageOffsets,
     removed,
     suspiciousContentWarning:
       removed.length === 0

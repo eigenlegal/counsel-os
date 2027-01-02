@@ -22,6 +22,7 @@ import {
   Settings2,
   Sparkles,
   Square,
+  Table2,
   Upload,
 } from 'lucide-react';
 import type {
@@ -54,7 +55,7 @@ import {
 } from './components/ui/primitives';
 import { escapeUntrustedText } from '@counsel-os/contracts/external-url';
 import { ExternalLink as ConfirmedLink } from './components/ExternalLink';
-import { MarkdownContent, RedlinePreview } from './components/RichText';
+import { findQuoteRangeInPreview, MarkdownContent, RedlinePreview } from './components/RichText';
 import { InlineLegalCard } from './components/InlineCards';
 import { ModelBenchmarks } from './components/ModelBenchmarks';
 import { OnboardingWizard } from './components/OnboardingWizard';
@@ -63,6 +64,7 @@ import { LineDiffPreview } from './components/DiffPreview';
 import { PlaybookImportFlow, type PlaybookProviderOption } from './components/PlaybookImportFlow';
 import { VaultSwitcher } from './components/VaultSwitcher';
 import { ProcessProofPanel } from './components/ProcessProofPanel';
+import { TabularReviewPanel } from './components/TabularReviewPanel';
 import { buildPracticeMarkdown, PRACTICE_TEMPLATES, type PracticeTemplate } from './components/practiceTemplates';
 import {
   adjustVoiceSessionForManualEdit,
@@ -412,7 +414,14 @@ export function App({ client }: { client: CounselClient }) {
   const [vaultRegistry, setVaultRegistry] = useState<VaultRegistry | null>(null);
   const [secretStorage, setSecretStorage] = useState<'keychain' | 'libsecret' | 'file'>('keychain');
   const [surface, setSurface] = useState<ActiveSurface>('matter');
+  const [matterView, setMatterView] = useState<'chat' | 'tabular'>('chat');
   const [studioOpen, setStudioOpen] = useState(false);
+  const [studioHighlight, setStudioHighlight] = useState<{
+    path: string;
+    quote: string;
+    location?: string;
+    nonce: number;
+  } | null>(null);
 
   const [matters, setMatters] = useState<MatterSummary[]>([]);
   const [activeMatterId, setActiveMatterId] = useState<string | null>(null);
@@ -1536,13 +1545,23 @@ export function App({ client }: { client: CounselClient }) {
     }
   }
 
-  async function loadDocumentPreview(path: string) {
+  async function loadDocumentPreview(path: string, opts?: { highlightQuote?: string | null; location?: string }) {
     const seq = ++docPreviewSeqRef.current;
     qaSeqRef.current += 1;
     const matterId = activeMatterIdRef.current;
     setSelectedDocPath(path);
     setStudioOpen(true);
     setQaSummary('');
+    if (opts?.highlightQuote?.trim()) {
+      setStudioHighlight(prev => ({
+        path,
+        quote: opts.highlightQuote!.trim(),
+        ...(opts.location ? { location: opts.location } : {}),
+        nonce: (prev?.nonce ?? 0) + 1,
+      }));
+    } else {
+      setStudioHighlight(null);
+    }
     try {
       const extracted = await client.call<{ body: string | null }>('documents.extract', { path });
       if (seq !== docPreviewSeqRef.current || activeMatterIdRef.current !== matterId) return;
@@ -2087,7 +2106,9 @@ export function App({ client }: { client: CounselClient }) {
           f.kind === 'file' &&
           !f.path.endsWith('/matter.md') &&
           !f.path.endsWith('/obligations.json') &&
-          !f.path.endsWith('/provenance.json'),
+          !f.path.endsWith('/provenance.json') &&
+          !/\/tables\/[^/]+\.json$/i.test(f.path) &&
+          !/\/kernel\//i.test(f.path),
       ),
     [matterFiles],
   );
@@ -2445,6 +2466,29 @@ export function App({ client }: { client: CounselClient }) {
                             { value: 'advisory', label: 'Read-Only' },
                           ]}
                         />
+                        <div className="matter-mode-switch" role="tablist" aria-label="Matter view">
+                          <button
+                            type="button"
+                            role="tab"
+                            aria-selected={matterView === 'chat'}
+                            className={`matter-mode-btn ${matterView === 'chat' ? 'active' : ''}`}
+                            onClick={() => setMatterView('chat')}
+                          >
+                            <MessageSquare size={12} />
+                            Chat
+                          </button>
+                          <button
+                            type="button"
+                            role="tab"
+                            aria-selected={matterView === 'tabular'}
+                            className={`matter-mode-btn ${matterView === 'tabular' ? 'active' : ''}`}
+                            onClick={() => setMatterView('tabular')}
+                          >
+                            <Table2 size={12} />
+                            Tabular Review
+                          </button>
+                        </div>
+
                         <Button
                           size="sm"
                           variant="secondary"
@@ -2457,7 +2501,7 @@ export function App({ client }: { client: CounselClient }) {
                       </>
                     )}
 
-                    {threads.length > 1 && (
+                    {(surface !== 'matter' || matterView === 'chat') && threads.length > 1 && (
                       <SelectField
                         aria-label="Conversation thread"
                         value={activeThreadId ?? threads[0]!.id}
@@ -2472,31 +2516,64 @@ export function App({ client }: { client: CounselClient }) {
                       />
                     )}
 
-                    <Button
-                      size="sm"
-                      onClick={async () => {
-                        stopVoiceIfActive(true);
-                        setDraft('');
-                        setActionError(null);
-                        try {
-                          const created = await client.call<ThreadSummary>('threads.create', {
-                            title: 'New conversation',
-                            ...(surface === 'matter' && activeMatterId ? { matterId: activeMatterId } : {}),
-                          });
-                          setThreads(prev => [created, ...prev]);
-                          activeThreadIdRef.current = created.id;
-                          setActiveThreadId(created.id);
-                          setChatItems([]);
-                        } catch (err) {
-                          setActionError(err instanceof Error ? err.message : String(err));
-                        }
-                      }}
-                    >
-                      <Plus size={13} /> New Chat
-                    </Button>
+                    {(surface !== 'matter' || matterView === 'chat') && (
+                      <Button
+                        size="sm"
+                        onClick={async () => {
+                          stopVoiceIfActive(true);
+                          setDraft('');
+                          setActionError(null);
+                          try {
+                            const created = await client.call<ThreadSummary>('threads.create', {
+                              title: 'New conversation',
+                              ...(surface === 'matter' && activeMatterId ? { matterId: activeMatterId } : {}),
+                            });
+                            setThreads(prev => [created, ...prev]);
+                            activeThreadIdRef.current = created.id;
+                            setActiveThreadId(created.id);
+                            setChatItems([]);
+                          } catch (err) {
+                            setActionError(err instanceof Error ? err.message : String(err));
+                          }
+                        }}
+                      >
+                        <Plus size={13} /> New Chat
+                      </Button>
+                    )}
                   </div>
                 </div>
 
+                {surface === 'matter' && (
+                  <input
+                    ref={fileInputRef}
+                    type="file"
+                    multiple
+                    accept=".docx,.pdf,.md,.txt,.png,.jpg,.jpeg,.webp"
+                    style={{ display: 'none' }}
+                    onChange={e => {
+                      void handleUploadFiles(e.target.files);
+                      e.target.value = '';
+                    }}
+                  />
+                )}
+
+                {surface === 'matter' && activeMatter && matterView === 'tabular' ? (
+                  <TabularReviewPanel
+                    client={client}
+                    matterId={activeMatter.id}
+                    matterTitle={activeMatter.title}
+                    matterLocality={activeMatter.locality}
+                    matterFiles={matterFiles}
+                    selectedProviderId={selectedProvider || null}
+                    matterBlockedByNoAllowedModel={matterBlockedByNoAllowedModel}
+                    onJumpToPassage={(docPath, quote, location) =>
+                      void loadDocumentPreview(docPath, { highlightQuote: quote, location })
+                    }
+                    onUploadClick={() => fileInputRef.current?.click()}
+                    onOpenModelSettings={() => setSurface('models')}
+                  />
+                ) : (
+                  <>
                 <div
                   ref={messagesScrollRef}
                   className="messages"
@@ -2860,21 +2937,9 @@ export function App({ client }: { client: CounselClient }) {
                     <div className="composer-bar">
                       <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
                         {surface === 'matter' && (
-                          <>
-                            <input
-                              ref={fileInputRef}
-                              type="file"
-                              accept=".docx,.pdf,.md,.txt,.png,.jpg,.jpeg,.webp"
-                              style={{ display: 'none' }}
-                              onChange={e => {
-                                void handleUploadFiles(e.target.files);
-                                e.target.value = '';
-                              }}
-                            />
-                            <Button size="sm" onClick={() => fileInputRef.current?.click()}>
-                              <Paperclip size={13} /> Attach Document
-                            </Button>
-                          </>
+                          <Button size="sm" onClick={() => fileInputRef.current?.click()}>
+                            <Paperclip size={13} /> Attach Document
+                          </Button>
                         )}
                         {window.counselDesktop?.voiceStart && (
                           <Button
@@ -2922,6 +2987,8 @@ export function App({ client }: { client: CounselClient }) {
                     </div>
                   </form>
                 </div>
+                  </>
+                )}
               </>
             )}
 
@@ -4595,7 +4662,30 @@ export function App({ client }: { client: CounselClient }) {
                         {qaSummary}
                       </Card>
                     )}
-                    <RedlinePreview text={docPreview} />
+                    {studioHighlight && studioHighlight.path === selectedDocPath && (() => {
+                      const located = Boolean(findQuoteRangeInPreview(docPreview, studioHighlight.quote));
+                      return (
+                        <div className={`studio-highlight-bar ${located ? '' : 'is-unmatched'}`}>
+                          <span>
+                            {located
+                              ? `Highlighted citation${studioHighlight.location ? ` · ${studioHighlight.location}` : ''}`
+                              : `Passage not located in preview${studioHighlight.location ? ` · ${studioHighlight.location}` : ''}`}
+                          </span>
+                          <Button size="sm" variant="ghost" onClick={() => setStudioHighlight(null)}>
+                            Clear
+                          </Button>
+                        </div>
+                      );
+                    })()}
+                    <RedlinePreview
+                      text={docPreview}
+                      highlightQuote={
+                        studioHighlight && studioHighlight.path === selectedDocPath
+                          ? studioHighlight.quote
+                          : null
+                      }
+                      highlightNonce={studioHighlight?.nonce ?? 0}
+                    />
                   </>
                 )}
               </div>

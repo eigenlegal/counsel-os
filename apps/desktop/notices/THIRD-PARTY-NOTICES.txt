@@ -8088,7 +8088,7 @@ Index of all bundled third-party npm packages:
   - xdg-app-paths@5.1.0 (MIT) [daemon]
   - xdg-portable@7.3.0 (MIT) [daemon]
   - zod-to-json-schema@3.25.2 (ISC) [daemon]
-  - zod@4.6.7 (MIT) [daemon, desktop]
+  - zod@4.6.7 (MIT) [daemon, desktop, web]
 
 Verbatim License, Copyright & Notice Texts:
 
@@ -16212,7 +16212,7 @@ ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF
 OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 
 ================================================================================
-zod@4.6.7 (MIT) [daemon, desktop]
+zod@4.6.7 (MIT) [daemon, desktop, web]
 ================================================================================
 
 --- LICENSE ---

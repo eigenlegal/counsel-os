@@ -11,7 +11,7 @@
     },
     "apps/cli": {
       "name": "@counsel-os/cli",
-      "version": "2.0.0-alpha.0",
+      "version": "2.0.0",
       "bin": {
         "counsel-os": "./src/index.ts",
       },
@@ -30,7 +30,7 @@
     },
     "apps/daemon": {
       "name": "@counsel-os/daemon",
-      "version": "2.0.0-alpha.0",
+      "version": "2.0.0",
       "dependencies": {
         "@counsel-os/connectors": "workspace:*",
         "@counsel-os/contracts": "workspace:*",
@@ -47,7 +47,7 @@
     },
     "apps/desktop": {
       "name": "@counsel-os/desktop",
-      "version": "2.0.0-alpha.0",
+      "version": "2.0.0",
       "devDependencies": {
         "@counsel-os/contracts": "workspace:*",
         "@counsel-os/platform": "workspace:*",
@@ -57,7 +57,7 @@
     },
     "apps/web": {
       "name": "@counsel-os/web",
-      "version": "2.0.0-alpha.0",
+      "version": "2.0.0",
       "dependencies": {
         "@counsel-os/contracts": "workspace:*",
         "@radix-ui/react-collapsible": "^1.1.3",
@@ -85,7 +85,7 @@
     },
     "packages/connectors": {
       "name": "@counsel-os/connectors",
-      "version": "2.0.0-alpha.0",
+      "version": "2.0.0",
       "dependencies": {
         "@counsel-os/contracts": "workspace:*",
         "@counsel-os/documents": "workspace:*",
@@ -99,14 +99,14 @@
     },
     "packages/contracts": {
       "name": "@counsel-os/contracts",
-      "version": "2.0.0-alpha.0",
+      "version": "2.0.0",
       "dependencies": {
         "zod": "^4.4.3",
       },
     },
     "packages/documents": {
       "name": "@counsel-os/documents",
-      "version": "2.0.0-alpha.0",
+      "version": "2.0.0",
       "dependencies": {
         "@counsel-os/contracts": "workspace:*",
         "@xmldom/xmldom": "0.9.12",
@@ -117,11 +117,12 @@
     },
     "packages/engine": {
       "name": "@counsel-os/engine",
-      "version": "2.0.0-alpha.0",
+      "version": "2.0.0",
       "dependencies": {
         "@counsel-os/connectors": "workspace:*",
         "@counsel-os/contracts": "workspace:*",
         "@counsel-os/documents": "workspace:*",
+        "@counsel-os/kernel": "workspace:*",
         "@counsel-os/methodology": "workspace:*",
         "@counsel-os/providers": "workspace:*",
         "@counsel-os/storage": "workspace:*",
@@ -130,7 +131,7 @@
     },
     "packages/kernel": {
       "name": "@counsel-os/kernel",
-      "version": "2.0.0-alpha.0",
+      "version": "2.0.0",
       "dependencies": {
         "@counsel-os/contracts": "workspace:*",
         "@counsel-os/platform": "workspace:*",
@@ -140,7 +141,7 @@
     },
     "packages/mcp-server": {
       "name": "@counsel-os/mcp-server",
-      "version": "2.0.0-alpha.0",
+      "version": "2.0.0",
       "dependencies": {
         "@counsel-os/connectors": "workspace:*",
         "@counsel-os/contracts": "workspace:*",
@@ -155,14 +156,14 @@
     },
     "packages/methodology": {
       "name": "@counsel-os/methodology",
-      "version": "2.0.0-alpha.0",
+      "version": "2.0.0",
       "dependencies": {
         "@counsel-os/contracts": "workspace:*",
       },
     },
     "packages/platform": {
       "name": "@counsel-os/platform",
-      "version": "2.0.0-alpha.0",
+      "version": "2.0.0",
       "dependencies": {
         "@counsel-os/contracts": "workspace:*",
         "zod": "^4.4.3",
@@ -170,7 +171,7 @@
     },
     "packages/processes": {
       "name": "@counsel-os/processes",
-      "version": "2.0.0-alpha.0",
+      "version": "2.0.0",
       "dependencies": {
         "@counsel-os/connectors": "workspace:*",
         "@counsel-os/contracts": "workspace:*",
@@ -185,7 +186,7 @@
     },
     "packages/providers": {
       "name": "@counsel-os/providers",
-      "version": "2.0.0-alpha.0",
+      "version": "2.0.0",
       "dependencies": {
         "@ai-sdk/amazon-bedrock": "5.0.72",
         "@ai-sdk/anthropic": "^4.0.44",
@@ -208,7 +209,7 @@
     },
     "packages/storage": {
       "name": "@counsel-os/storage",
-      "version": "2.0.0-alpha.0",
+      "version": "2.0.0",
       "dependencies": {
         "@counsel-os/contracts": "workspace:*",
         "@counsel-os/documents": "workspace:*",

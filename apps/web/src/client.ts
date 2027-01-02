@@ -395,6 +395,26 @@ export class CounselClient {
     return { blob: await res.blob(), fileName };
   }
 
+  async exportTableFile(
+    matterId: string,
+    tableId: string,
+    format: 'csv' | 'xlsx',
+  ): Promise<{ blob: Blob; fileName: string }> {
+    const qs = new URLSearchParams({ matterId, tableId, format });
+    const res = await fetch(`${this.conn.url}/tables/export?${qs.toString()}`, {
+      headers: { Authorization: `Bearer ${this.conn.token}` },
+      signal: AbortSignal.timeout(60_000),
+    });
+    if (!res.ok) {
+      const err = (await res.json().catch(() => ({}))) as { error?: string };
+      throw new Error(err.error ?? `Table export failed (${res.status})`);
+    }
+    const cd = res.headers.get('content-disposition') ?? '';
+    const match = /filename="([^"]+)"/i.exec(cd);
+    const fileName = match?.[1] ?? `tabular-review.${format}`;
+    return { blob: await res.blob(), fileName };
+  }
+
   listProcesses<T = unknown>(params?: { matterId?: string; processId?: string; status?: string }): Promise<T> {
     return this.call<T>('process.list', params ?? {});
   }

@@ -18,6 +18,12 @@ import {
   PrivacyViolationError,
   ReasoningEffort,
   RpcRequest,
+  TABULAR_REVIEW_PRESETS,
+  TabularColumnFormat,
+  TabularExportFormat,
+  TabularId,
+  TabularReviewStatus,
+  TabularRunMode,
   TaskId,
   VaultActorIdentity,
   VaultId,
@@ -59,12 +65,15 @@ import {
   diffRounds,
   extractDocument,
   extractImage,
+  exportTabularReviewToCsv,
+  exportTabularReviewToXlsx,
   isImageName,
   openDocx,
   redlineOutputName,
   renderClientBriefPdf,
   scanDocxBrackets,
   scanTextBrackets,
+  tabularExportFileName,
 } from '@counsel-os/documents';
 import {
   addCustomEvalCase,
@@ -93,11 +102,13 @@ import {
   loadEvalSuite,
   loadLastEvalRun,
   loadSampleRedlinesIntoSession,
+  preflightTabularRun,
   recordGeneratedRedlineSnapshot,
   removeFileFromPlaybookSession,
   resolveMatterPolicyLive,
   runEvalSuite,
   runPlaybookExtraction,
+  runTabularReviewExtraction,
   sentDocApprovalSourceContext,
   sessionReferencesMatter,
 } from '@counsel-os/engine';
@@ -121,7 +132,9 @@ import {
   adaptMatterProvenanceToActs,
   adaptPortfolioLedgerToPrimitives,
   classifyApprovalTaskClass,
+  computeTabularCellSha256,
   inferApprovalOutcome,
+  summarizeTabularTable,
   sweepDocketAsClocks,
 } from '@counsel-os/kernel';
 import {
@@ -192,16 +205,23 @@ import {
   StateDb,
   WorkspaceConflictError,
   WorkspaceStore,
+  createMatterTable,
+  deleteMatterTable,
   exportVaultZip,
   ledgerPathForMatter,
+  listMatterTables,
   queryPortfolio,
   readMatterLedger,
+  readMatterTable,
   recordExecutedContract,
   recordProvenanceReceipt,
+  saveMatterTable,
   stricterLocality,
   updateContractStatus,
+  updateMatterTable,
   updateObligationStatus,
   verifyMatterProvenance,
+  withTabularTableLock,
 } from '@counsel-os/storage';
 
 export const DAEMON_VERSION = '2.0.0';
@@ -687,6 +707,15 @@ async function getValidCloudAccessToken(
   }
 }
 
+interface ActiveTabularRunEntry {
+  runId: string;
+  matterId: string;
+  tableId: string;
+  ac: AbortController;
+  completed: number;
+  total: number;
+}
+
 export async function dispatchRpc(
   req: z.infer<typeof RpcRequest>,
   ctx: {
@@ -700,6 +729,7 @@ export async function dispatchRpc(
     activeBatches: Map<string, AbortController>;
     activeEvalRuns: Map<string, AbortController>;
     activePlaybookImports?: Map<string, AbortController>;
+    activeTabularRuns?: Map<string, ActiveTabularRunEntry>;
     broadcast: (notif: { event: string; payload: unknown }) => void;
     getBaseUrl: () => string;
     secrets: SecretStore;
@@ -744,6 +774,13 @@ export async function dispatchRpc(
       });
     })();
   const activePlaybookImports = ctx.activePlaybookImports ?? new Map<string, AbortController>();
+  const activeTabularRuns = ctx.activeTabularRuns ?? new Map<string, ActiveTabularRunEntry>();
+  const findActiveTabularRun = (matterId: string, tableId: string): ActiveTabularRunEntry | null => {
+    for (const entry of activeTabularRuns.values()) {
+      if (entry.matterId === matterId && entry.tableId === tableId) return entry;
+    }
+    return null;
+  };
   const effectiveEnv = envForVault(env, vaultState);
   const ok = (result: unknown): RpcResponse => ({ id: req.id, ok: true, result });
   const fail = (code: string, message: string): RpcResponse => ({ id: req.id, ok: false, code, message });
@@ -757,11 +794,12 @@ export async function dispatchRpc(
   ): Promise<void> => {
     engine.setWorkspaceLocality(saved.defaultLocality);
 
-    // Playbook imports and law packs call drivers directly, outside engine.activeRuns. Stop them here.
+    // Playbook imports, tabular reviews, and law packs call drivers directly, outside engine.activeRuns. Stop them here.
     if (stricterLocality(saved.defaultLocality, prevLocality) !== prevLocality) {
       const reason = `vault privacy tightened to ${saved.defaultLocality}`;
       for (const ac of activePlaybookImports.values()) ac.abort(new Error(reason));
       activePlaybookImports.clear();
+      for (const entry of activeTabularRuns.values()) entry.ac.abort(new Error(reason));
       processRunner.abortRuns({ reason });
     }
 
@@ -777,6 +815,7 @@ export async function dispatchRpc(
       for (const ac of active.values()) ac.abort(new Error(reason));
       active.clear();
     }
+    for (const entry of activeTabularRuns.values()) entry.ac.abort(new Error(reason));
 
     const nextEffectiveEnv = envForVault(env, vaultState);
     const rebuilt = loadPersistedRuntimeConfig(secrets, env, vaultState, engine.workspace.root);
@@ -1183,6 +1222,11 @@ export async function dispatchRpc(
           for (const [sid, ac] of activePlaybookImports.entries()) {
             if (sessionReferencesMatter(engine.workspace, sid, input.id)) {
               ac.abort(new Error(`matter policy updated to ${updated.locality}`));
+            }
+          }
+          for (const entry of activeTabularRuns.values()) {
+            if (entry.matterId === input.id) {
+              entry.ac.abort(new Error(`matter policy updated to ${updated.locality}`));
             }
           }
         }
@@ -3899,6 +3943,610 @@ export async function dispatchRpc(
         return ok(result);
       }
 
+      case 'tables.list': {
+        const { matterId } = z.object({ matterId: TabularId }).parse(req.params);
+        if (!engine.db.getMatter(matterId)) return fail('not_found', `Unknown matter: ${matterId}`);
+        return ok({
+          tables: listMatterTables(engine.workspace, matterId),
+          presets: TABULAR_REVIEW_PRESETS,
+        });
+      }
+
+      case 'tables.get': {
+        const { matterId, tableId } = z
+          .object({ matterId: TabularId, tableId: TabularId })
+          .parse(req.params);
+        if (!engine.db.getMatter(matterId)) return fail('not_found', `Unknown matter: ${matterId}`);
+        const table = readMatterTable(engine.workspace, matterId, tableId);
+        if (!table) return fail('not_found', `Tabular review table not found: ${tableId}`);
+        const active = findActiveTabularRun(matterId, tableId);
+        return ok({
+          table,
+          summary: summarizeTabularTable(table),
+          activeRun: active
+            ? { runId: active.runId, completed: active.completed, total: active.total }
+            : null,
+        });
+      }
+
+      case 'tables.create': {
+        const input = z
+          .object({
+            matterId: TabularId,
+            title: z.string().trim().min(1).max(200),
+            presetId: z.string().trim().max(80).optional(),
+            columns: z
+              .array(
+                z.object({
+                  id: TabularId.optional(),
+                  label: z.string().trim().min(1).max(120),
+                  prompt: z.string().trim().min(1).max(1200),
+                  outputFormat: TabularColumnFormat.optional(),
+                  presetKey: z.string().trim().max(80).optional(),
+                }),
+              )
+              .max(40)
+              .optional(),
+            docPaths: z.array(z.string().trim().min(1).max(600)).max(200).default([]),
+          })
+          .parse(req.params);
+        if (!engine.db.getMatter(input.matterId)) return fail('not_found', `Unknown matter: ${input.matterId}`);
+        const created = createMatterTable(engine.workspace, input);
+        broadcast({
+          event: 'table.updated',
+          payload: { matterId: input.matterId, tableId: created.table.id, summary: summarizeTabularTable(created.table) },
+        });
+        return ok({ table: created.table, path: created.path, summary: summarizeTabularTable(created.table) });
+      }
+
+      case 'tables.update': {
+        const input = z
+          .object({
+            matterId: TabularId,
+            tableId: TabularId,
+            title: z.string().trim().min(1).max(200).optional(),
+            columns: z
+              .array(
+                z.object({
+                  id: TabularId.optional(),
+                  label: z.string().trim().min(1).max(120),
+                  prompt: z.string().trim().min(1).max(1200),
+                  outputFormat: TabularColumnFormat.optional(),
+                  presetKey: z.string().trim().max(80).optional(),
+                }),
+              )
+              .min(1)
+              .max(40)
+              .optional(),
+            docPaths: z.array(z.string().trim().min(1).max(600)).max(200).optional(),
+          })
+          .parse(req.params);
+        if (!engine.db.getMatter(input.matterId)) return fail('not_found', `Unknown matter: ${input.matterId}`);
+        const updated = await withTabularTableLock(engine.workspace, input.matterId, input.tableId, () =>
+          updateMatterTable(engine.workspace, input.matterId, input.tableId, {
+            title: input.title,
+            columns: input.columns,
+            docPaths: input.docPaths,
+          }),
+        );
+        broadcast({
+          event: 'table.updated',
+          payload: { matterId: input.matterId, tableId: updated.table.id, summary: summarizeTabularTable(updated.table) },
+        });
+        return ok({ table: updated.table, path: updated.path, summary: summarizeTabularTable(updated.table) });
+      }
+
+      case 'tables.delete': {
+        const { matterId, tableId } = z
+          .object({ matterId: TabularId, tableId: TabularId })
+          .parse(req.params);
+        for (const [rid, entry] of activeTabularRuns.entries()) {
+          if (entry.matterId === matterId && entry.tableId === tableId) {
+            entry.ac.abort(new Error('Tabular review table deleted'));
+            activeTabularRuns.delete(rid);
+          }
+        }
+        const deleted = await withTabularTableLock(engine.workspace, matterId, tableId, () =>
+          deleteMatterTable(engine.workspace, matterId, tableId),
+        );
+        if (deleted) {
+          broadcast({ event: 'table.deleted', payload: { matterId, tableId } });
+        }
+        return ok({ deleted });
+      }
+
+      case 'tables.run': {
+        const input = z
+          .object({
+            matterId: TabularId,
+            tableId: TabularId,
+            mode: TabularRunMode.default('all'),
+            cells: z
+              .array(z.object({ docPath: z.string().min(1), columnId: TabularId }))
+              .max(500)
+              .optional(),
+            providerId: z.string().trim().min(1).optional(),
+            reasoningEffort: ReasoningEffort.optional(),
+            concurrency: z.number().int().min(1).max(8).optional(),
+          })
+          .parse(req.params);
+
+        // Reject starting a second concurrent run on the same table.
+        if (findActiveTabularRun(input.matterId, input.tableId)) {
+          return fail(
+            'conflict',
+            'A tabular review run is already active for this table. Cancel or wait for it to finish before starting another run.',
+          );
+        }
+
+        const runId = randomUUID();
+        const ac = new AbortController();
+        const runEntry: ActiveTabularRunEntry = {
+          runId,
+          matterId: input.matterId,
+          tableId: input.tableId,
+          ac,
+          completed: 0,
+          total: 0,
+        };
+        activeTabularRuns.set(runId, runEntry);
+
+        // Pre-validate matter policy (fail-closed Local Only / Enterprise Cloud Only),
+        // provider locality (M2), and document paths synchronously BEFORE launching workers.
+        let preflight: Awaited<ReturnType<typeof preflightTabularRun>>;
+        try {
+          preflight = await preflightTabularRun(engine, input);
+        } catch (err) {
+          activeTabularRuns.delete(runId);
+          throw err;
+        }
+
+        if (preflight.targets.length === 0) {
+          activeTabularRuns.delete(runId);
+          return ok({
+            runId,
+            total: 0,
+            providerId: preflight.driver.id,
+            policyLocality: preflight.policyLocality,
+          });
+        }
+
+        runEntry.total = preflight.targets.length;
+
+        broadcast({
+          event: 'table.started',
+          payload: {
+            runId,
+            matterId: input.matterId,
+            tableId: input.tableId,
+            total: preflight.targets.length,
+            providerId: preflight.driver.id,
+            policyLocality: preflight.policyLocality,
+          },
+        });
+
+        void (async () => {
+          try {
+            const res = await runTabularReviewExtraction(engine, {
+              ...input,
+              signal: ac.signal,
+              onCellComplete(ev) {
+                runEntry.completed = ev.completed;
+                runEntry.total = ev.total;
+                broadcast({
+                  event: 'table.progress',
+                  payload: {
+                    runId,
+                    matterId: input.matterId,
+                    tableId: input.tableId,
+                    docPath: ev.docPath,
+                    columnId: ev.columnId,
+                    cell: ev.cell,
+                    completed: ev.completed,
+                    total: ev.total,
+                    summary: summarizeTabularTable(ev.table),
+                  },
+                });
+              },
+            });
+            broadcast({
+              event: 'table.finished',
+              payload: {
+                runId,
+                matterId: input.matterId,
+                tableId: input.tableId,
+                status: res.cancelled || res.deleted ? 'cancelled' : 'completed',
+                deleted: res.deleted,
+                completed: res.completed,
+                total: res.total,
+                ...(res.table ? { table: res.table, summary: summarizeTabularTable(res.table) } : {}),
+              },
+            });
+          } catch (err) {
+            broadcast({
+              event: 'table.finished',
+              payload: {
+                runId,
+                matterId: input.matterId,
+                tableId: input.tableId,
+                status: 'failed',
+                error: err instanceof Error ? err.message : String(err),
+              },
+            });
+          } finally {
+            activeTabularRuns.delete(runId);
+          }
+        })();
+
+        return ok({
+          runId,
+          total: preflight.targets.length,
+          providerId: preflight.driver.id,
+          policyLocality: preflight.policyLocality,
+        });
+      }
+
+      case 'tables.cancel': {
+        const { runId } = z.object({ runId: z.string().min(1) }).parse(req.params);
+        const entry = activeTabularRuns.get(runId);
+        if (!entry || entry.ac.signal.aborted) return ok({ cancelled: false });
+        entry.ac.abort(new Error('Tabular review run cancelled by user.'));
+        return ok({ cancelled: true });
+      }
+
+      case 'tables.reviewCell': {
+        const input = z
+          .object({
+            matterId: TabularId,
+            tableId: TabularId,
+            docPath: z.string().trim().min(1),
+            columnId: TabularId,
+            reviewStatus: TabularReviewStatus,
+            reviewNote: z.string().max(1000).optional(),
+            disengagementCategory: DisengagementCategory.optional(),
+          })
+          .parse(req.params);
+
+        return withTabularTableLock(engine.workspace, input.matterId, input.tableId, () => {
+          const table = readMatterTable(engine.workspace, input.matterId, input.tableId);
+          if (!table) return fail('not_found', `Tabular review table not found: ${input.tableId}`);
+          const row = table.rows.find(r => r.docPath === input.docPath);
+          if (!row) return fail('not_found', `Document row not found: ${input.docPath}`);
+          const cell = row.cells[input.columnId];
+          if (!cell) return fail('not_found', `Cell not found for column: ${input.columnId}`);
+
+          const runActive = Boolean(findActiveTabularRun(input.matterId, input.tableId));
+          if (cell.verificationStatus === 'running') {
+            if (runActive) {
+              return fail('conflict', 'Cannot review a cell while extraction is currently running.');
+            }
+            if (input.reviewStatus === 'reviewed') {
+              return fail(
+                'invalid_state',
+                'Cannot mark an interrupted cell as reviewed. Re-run extraction first.',
+              );
+            }
+          }
+          if (
+            input.reviewStatus === 'reviewed' &&
+            (cell.verificationStatus === 'pending' || cell.verificationStatus === 'error')
+          ) {
+            return fail(
+              'invalid_state',
+              `Cannot mark a ${cell.verificationStatus} cell as reviewed. Run extraction first.`,
+            );
+          }
+
+          const actor = vaultActorRef();
+          const now = new Date().toISOString();
+          cell.reviewStatus = input.reviewStatus;
+          if (input.reviewNote !== undefined) {
+            cell.reviewNote = input.reviewNote.trim() || undefined;
+          }
+          cell.reviewedAt = input.reviewStatus === 'unreviewed' ? undefined : now;
+          cell.reviewedBy = input.reviewStatus === 'unreviewed' ? undefined : actor.name;
+          cell.priorReview = undefined;
+          if (input.reviewStatus === 'unreviewed') {
+            cell.judgmentId = undefined;
+          }
+          if (input.reviewStatus !== 'reviewed' && row.rowReviewStatus === 'reviewed') {
+            row.rowReviewStatus = 'unreviewed';
+            row.rowReviewedAt = undefined;
+          }
+
+          let judgmentId: string | undefined;
+          if (input.reviewStatus === 'reviewed' || input.reviewStatus === 'flagged') {
+            const effectiveStatus =
+              cell.verificationStatus === 'running' && cell.preRunVerificationStatus
+                ? cell.preRunVerificationStatus
+                : cell.verificationStatus;
+            const receiptHash = computeTabularCellSha256(row.docPath, {
+              ...cell,
+              verificationStatus: effectiveStatus,
+            });
+            const judgment = kernel.recordJudgment({
+              proposalId: `table:${table.id}:${row.docLabel}:${cell.columnId}`,
+              matterId: input.matterId,
+              taskClass: 'tabular.review',
+              verifierResults: [
+                {
+                  verifier: 'kernel.tabular.grounding',
+                  passed: cell.verificationStatus === 'green',
+                  severity: cell.verificationStatus === 'green' ? 'info' : 'warning',
+                  message:
+                    cell.grounding?.reason ??
+                    `Cell verification status: ${cell.verificationStatus} (${cell.grounding?.groundedCount ?? 0}/${cell.grounding?.checkedCount ?? 0} quotes grounded)`,
+                },
+              ],
+              decidedByActorId: actor.id,
+              autonomyLevel: vaultAutonomyLevel(),
+              outcome: input.reviewStatus === 'reviewed' ? 'accepted_as_is' : 'rejected',
+              ...(input.reviewStatus === 'flagged'
+                ? { disengagementCategory: input.disengagementCategory ?? 'factual_error' }
+                : {}),
+              ...(cell.reviewNote ? { diffSummary: cell.reviewNote } : {}),
+              artifactPath: row.docPath,
+              receiptHash,
+            });
+            judgmentId = judgment.id;
+            cell.judgmentId = judgment.id;
+            broadcast({ event: 'kernel.judgment.recorded', payload: judgment });
+          }
+
+          const saved = saveMatterTable(engine.workspace, table);
+          const summary = summarizeTabularTable(saved.table);
+          broadcast({
+            event: 'table.updated',
+            payload: { matterId: input.matterId, tableId: saved.table.id, summary },
+          });
+          return ok({ table: saved.table, cell, judgmentId, summary });
+        });
+      }
+
+      case 'tables.reviewRow': {
+        const input = z
+          .object({
+            matterId: TabularId,
+            tableId: TabularId,
+            docPath: z.string().trim().min(1),
+            reviewStatus: TabularReviewStatus,
+            applyToCells: z.boolean().default(true),
+            reviewNote: z.string().max(1000).optional(),
+            disengagementCategory: DisengagementCategory.optional(),
+          })
+          .parse(req.params);
+
+        return withTabularTableLock(engine.workspace, input.matterId, input.tableId, () => {
+          const table = readMatterTable(engine.workspace, input.matterId, input.tableId);
+          if (!table) return fail('not_found', `Tabular review table not found: ${input.tableId}`);
+          const row = table.rows.find(r => r.docPath === input.docPath);
+          if (!row) return fail('not_found', `Document row not found: ${input.docPath}`);
+
+          const isReviewable = (status: string) =>
+            status === 'green' || status === 'needs_review' || status === 'not_found';
+
+          const anyRunning = table.columns.some(
+            col => row.cells[col.id]?.verificationStatus === 'running',
+          );
+          const runActive = Boolean(findActiveTabularRun(input.matterId, input.tableId));
+          if (anyRunning && runActive) {
+            return fail('conflict', 'Cannot review row while cells are currently running.');
+          }
+
+          const actor = vaultActorRef();
+          const now = new Date().toISOString();
+          const judgmentIds: string[] = [];
+          const skippedColumnIds: string[] = [];
+
+          if (input.reviewStatus === 'unreviewed') {
+            row.rowReviewStatus = 'unreviewed';
+            row.rowReviewedAt = undefined;
+            if (input.applyToCells) {
+              for (const col of table.columns) {
+                const cell = row.cells[col.id];
+                if (!cell) continue;
+                cell.reviewStatus = 'unreviewed';
+                cell.reviewedAt = undefined;
+                cell.reviewedBy = undefined;
+                cell.judgmentId = undefined;
+                cell.priorReview = undefined;
+              }
+            }
+          } else if (input.reviewStatus === 'reviewed') {
+            const toReviewColIds: string[] = [];
+            const alreadyReviewedColIds: string[] = [];
+            for (const col of table.columns) {
+              const cell = row.cells[col.id];
+              if (!cell || !isReviewable(cell.verificationStatus)) {
+                skippedColumnIds.push(col.id);
+                continue;
+              }
+              if (cell.reviewStatus === 'flagged') {
+                skippedColumnIds.push(col.id);
+                continue;
+              }
+              if (cell.reviewStatus === 'reviewed') {
+                alreadyReviewedColIds.push(col.id);
+                continue;
+              }
+              toReviewColIds.push(col.id);
+            }
+
+            if (toReviewColIds.length === 0 && (alreadyReviewedColIds.length === 0 || skippedColumnIds.length > 0)) {
+              return fail(
+                'invalid_state',
+                'Cannot mark row as reviewed: no extracted cells are eligible (pending, running, error, and flagged cells cannot be marked reviewed).',
+              );
+            }
+
+            for (const colId of toReviewColIds) {
+              const cell = row.cells[colId]!;
+              if (input.applyToCells) {
+                cell.reviewStatus = 'reviewed';
+                if (input.reviewNote !== undefined) {
+                  cell.reviewNote = input.reviewNote.trim() || undefined;
+                }
+                cell.reviewedAt = now;
+                cell.reviewedBy = actor.name;
+                cell.priorReview = undefined;
+              }
+              const receiptHash = computeTabularCellSha256(row.docPath, cell);
+              const judgment = kernel.recordJudgment({
+                proposalId: `table:${table.id}:${row.docLabel}:${cell.columnId}`,
+                matterId: input.matterId,
+                taskClass: 'tabular.review',
+                verifierResults: [
+                  {
+                    verifier: 'kernel.tabular.grounding',
+                    passed: cell.verificationStatus === 'green',
+                    severity: cell.verificationStatus === 'green' ? 'info' : 'warning',
+                    message:
+                      cell.grounding?.reason ??
+                      `Cell verification status: ${cell.verificationStatus} (${cell.grounding?.groundedCount ?? 0}/${cell.grounding?.checkedCount ?? 0} quotes grounded)`,
+                  },
+                ],
+                decidedByActorId: actor.id,
+                autonomyLevel: vaultAutonomyLevel(),
+                outcome: 'accepted_as_is',
+                ...(cell.reviewNote ? { diffSummary: cell.reviewNote } : {}),
+                artifactPath: row.docPath,
+                receiptHash,
+              });
+              judgmentIds.push(judgment.id);
+              cell.judgmentId = judgment.id;
+              broadcast({ event: 'kernel.judgment.recorded', payload: judgment });
+            }
+
+            // Only mark row-level status as `reviewed` when every column in the row is reviewed.
+            if (skippedColumnIds.length === 0) {
+              row.rowReviewStatus = 'reviewed';
+              if (!row.rowReviewedAt || toReviewColIds.length > 0) {
+                row.rowReviewedAt = now;
+              }
+            } else {
+              row.rowReviewStatus = 'unreviewed';
+              row.rowReviewedAt = undefined;
+            }
+          } else {
+            // flagged
+            const toFlagColIds: string[] = [];
+            const alreadyFlaggedColIds: string[] = [];
+            for (const col of table.columns) {
+              const cell = row.cells[col.id];
+              if (!cell || cell.verificationStatus === 'pending' || (cell.verificationStatus === 'running' && runActive)) {
+                skippedColumnIds.push(col.id);
+                continue;
+              }
+              if (cell.reviewStatus === 'flagged' && input.reviewNote === undefined) {
+                alreadyFlaggedColIds.push(col.id);
+                continue;
+              }
+              toFlagColIds.push(col.id);
+            }
+
+            if (toFlagColIds.length === 0 && alreadyFlaggedColIds.length === 0) {
+              return fail(
+                'invalid_state',
+                'Cannot flag row: no extracted cells are available to flag.',
+              );
+            }
+
+            for (const colId of toFlagColIds) {
+              const cell = row.cells[colId]!;
+              if (input.applyToCells) {
+                cell.reviewStatus = 'flagged';
+                if (input.reviewNote !== undefined) {
+                  cell.reviewNote = input.reviewNote.trim() || undefined;
+                }
+                cell.reviewedAt = now;
+                cell.reviewedBy = actor.name;
+                cell.priorReview = undefined;
+              }
+              const effectiveStatus =
+                cell.verificationStatus === 'running' && cell.preRunVerificationStatus
+                  ? cell.preRunVerificationStatus
+                  : cell.verificationStatus;
+              const receiptHash = computeTabularCellSha256(row.docPath, {
+                ...cell,
+                verificationStatus: effectiveStatus,
+              });
+              const judgment = kernel.recordJudgment({
+                proposalId: `table:${table.id}:${row.docLabel}:${cell.columnId}`,
+                matterId: input.matterId,
+                taskClass: 'tabular.review',
+                verifierResults: [
+                  {
+                    verifier: 'kernel.tabular.grounding',
+                    passed: effectiveStatus === 'green',
+                    severity: effectiveStatus === 'green' ? 'info' : 'warning',
+                    message:
+                      cell.grounding?.reason ??
+                      `Cell verification status: ${effectiveStatus} (${cell.grounding?.groundedCount ?? 0}/${cell.grounding?.checkedCount ?? 0} quotes grounded)`,
+                  },
+                ],
+                decidedByActorId: actor.id,
+                autonomyLevel: vaultAutonomyLevel(),
+                outcome: 'rejected',
+                disengagementCategory: input.disengagementCategory ?? 'factual_error',
+                ...(cell.reviewNote ? { diffSummary: cell.reviewNote } : {}),
+                artifactPath: row.docPath,
+                receiptHash,
+              });
+              judgmentIds.push(judgment.id);
+              cell.judgmentId = judgment.id;
+              broadcast({ event: 'kernel.judgment.recorded', payload: judgment });
+            }
+
+            row.rowReviewStatus = 'flagged';
+            if (!row.rowReviewedAt || toFlagColIds.length > 0) {
+              row.rowReviewedAt = now;
+            }
+          }
+
+          const saved = saveMatterTable(engine.workspace, table);
+          const summary = summarizeTabularTable(saved.table);
+          broadcast({
+            event: 'table.updated',
+            payload: { matterId: input.matterId, tableId: saved.table.id, summary },
+          });
+          return ok({ table: saved.table, row, judgmentIds, skippedColumnIds, summary });
+        });
+      }
+
+      case 'tables.export': {
+        const input = z
+          .object({
+            matterId: TabularId,
+            tableId: TabularId,
+            format: TabularExportFormat,
+          })
+          .parse(req.params);
+        const table = readMatterTable(engine.workspace, input.matterId, input.tableId);
+        if (!table) return fail('not_found', `Tabular review table not found: ${input.tableId}`);
+        const fileName = tabularExportFileName(table, input.format);
+        if (input.format === 'csv') {
+          const csv = exportTabularReviewToCsv(table);
+          const bytes = new TextEncoder().encode(csv);
+          return ok({
+            fileName,
+            mediaType: 'text/csv; charset=utf-8',
+            contentBase64: Buffer.from(bytes).toString('base64'),
+            byteLength: bytes.byteLength,
+            rowCount: table.rows.length,
+            columnCount: table.columns.length,
+          });
+        }
+        const bytes = exportTabularReviewToXlsx(table);
+        return ok({
+          fileName,
+          mediaType: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+          contentBase64: Buffer.from(bytes).toString('base64'),
+          byteLength: bytes.byteLength,
+          rowCount: table.rows.length,
+          columnCount: table.columns.length,
+        });
+      }
+
       default:
         return fail('not_implemented', `RPC method not implemented: ${req.method}`);
     }
@@ -3927,6 +4575,7 @@ export async function startDaemon(opts: DaemonOptions): Promise<RunningDaemon> {
   const activeBatches = new Map<string, AbortController>();
   const activeEvalRuns = new Map<string, AbortController>();
   const activePlaybookImports = new Map<string, AbortController>();
+  const activeTabularRuns = new Map<string, ActiveTabularRunEntry>();
   const allowNullOrigin = opts.allowNullOrigin === true;
 
   // Bind engine WITHOUT reconciling runs yet until the port bind succeeds (H6).
@@ -4171,6 +4820,7 @@ export async function startDaemon(opts: DaemonOptions): Promise<RunningDaemon> {
             activeBatches,
             activeEvalRuns,
             activePlaybookImports,
+            activeTabularRuns,
             broadcast,
             getBaseUrl: () => `http://127.0.0.1:${srv.port}`,
             secrets,
@@ -4308,6 +4958,53 @@ export async function startDaemon(opts: DaemonOptions): Promise<RunningDaemon> {
           return Response.json({ path: relPath, bytes: buf.byteLength }, { headers: cors });
         }
 
+        if (url.pathname === '/tables/export' && req.method === 'GET') {
+          if (!authOk(req)) return Response.json({ error: 'unauthorized' }, { status: 401, headers: cors });
+          const matterId = url.searchParams.get('matterId');
+          const tableId = url.searchParams.get('tableId');
+          const rawFormat = url.searchParams.get('format') ?? 'csv';
+          const parsedFormat = TabularExportFormat.safeParse(rawFormat);
+          if (!matterId || !tableId || !parsedFormat.success) {
+            return Response.json(
+              { error: 'matterId, tableId, and format (csv|xlsx) are required' },
+              { status: 400, headers: cors },
+            );
+          }
+          try {
+            const table = readMatterTable(engine.workspace, matterId, tableId);
+            if (!table) {
+              return Response.json({ error: 'tabular review table not found' }, { status: 404, headers: cors });
+            }
+            const fileName = tabularExportFileName(table, parsedFormat.data);
+            if (parsedFormat.data === 'csv') {
+              const csv = exportTabularReviewToCsv(table);
+              const bytes = new TextEncoder().encode(csv);
+              return new Response(new Uint8Array(bytes), {
+                headers: {
+                  ...cors,
+                  'Content-Type': 'text/csv; charset=utf-8',
+                  'Content-Disposition': contentDispositionHeader(fileName),
+                  'X-Content-Type-Options': 'nosniff',
+                },
+              });
+            }
+            const bytes = exportTabularReviewToXlsx(table);
+            return new Response(new Uint8Array(bytes), {
+              headers: {
+                ...cors,
+                'Content-Type': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+                'Content-Disposition': contentDispositionHeader(fileName),
+                'X-Content-Type-Options': 'nosniff',
+              },
+            });
+          } catch (err) {
+            return Response.json(
+              { error: err instanceof Error ? err.message : 'export failed' },
+              { status: 400, headers: cors },
+            );
+          }
+        }
+
         if (url.pathname === '/files/download' && req.method === 'GET') {
           if (!authOk(req)) return Response.json({ error: 'unauthorized' }, { status: 401, headers: cors });
           const path = url.searchParams.get('path');
@@ -4438,6 +5135,7 @@ export async function startDaemon(opts: DaemonOptions): Promise<RunningDaemon> {
             activeBatches,
             activeEvalRuns,
             activePlaybookImports,
+            activeTabularRuns,
             broadcast,
             getBaseUrl: () => `http://127.0.0.1:${server.port}`,
             secrets,
@@ -4541,6 +5239,8 @@ export async function startDaemon(opts: DaemonOptions): Promise<RunningDaemon> {
       activeEvalRuns.clear();
       for (const ac of activePlaybookImports.values()) ac.abort(new Error('daemon stopping'));
       activePlaybookImports.clear();
+      for (const entry of activeTabularRuns.values()) entry.ac.abort(new Error('daemon stopping'));
+      activeTabularRuns.clear();
       processRunner.abortRuns({ reason: 'daemon stopping' });
       await mcpManager.closeAll();
       for (const ws of sockets) ws.close();

@@ -96,6 +96,16 @@ export const RPC_METHODS = [
   'playbook.importCancel',
   'playbook.importCreateSlip',
   'playbook.importDiscard',
+  'tables.list',
+  'tables.get',
+  'tables.create',
+  'tables.update',
+  'tables.delete',
+  'tables.run',
+  'tables.cancel',
+  'tables.reviewCell',
+  'tables.reviewRow',
+  'tables.export',
 ] as const;
 
 export const RpcMethod = z.enum(RPC_METHODS);
