@@ -346,13 +346,13 @@ export function resolveEvalTarget(
 }
 
 /** Shows each case with its live locality, so the UI lock is correct after a policy change. */
-function presentEvalSuite(engine: CounselEngine, suite: EvalSuite): EvalSuite {
+function presentEvalSuite(engine: CounselEngine, suite: EvalSuite, kernel?: KernelStore | null): EvalSuite {
   const wsLocality = engine.getWorkspaceLocality();
   return {
     ...suite,
     cases: suite.cases.map(c => ({
       ...c,
-      locality: resolveLiveCaseLocality(c, engine.workspace, engine.db, wsLocality),
+      locality: resolveLiveCaseLocality(c, engine.workspace, engine.db, wsLocality, kernel),
     })),
   };
 }
@@ -777,7 +777,7 @@ export async function dispatchRpc(
   };
   const broadcastSuite = (suite: EvalSuite): void => {
     const { practiceOutdated } = loadEvalSuite(engine.workspace);
-    broadcast({ event: 'eval.suite.updated', payload: { suite: presentEvalSuite(engine, suite), practiceOutdated } });
+    broadcast({ event: 'eval.suite.updated', payload: { suite: presentEvalSuite(engine, suite, kernel), practiceOutdated } });
   };
   const vaultActorRef = () => actorRefFromVaultManifest(vaultState.manifest);
   const vaultAutonomyLevel = (): z.infer<typeof DisengagementAutonomyLevel> =>
@@ -1469,13 +1469,30 @@ export async function dispatchRpc(
               },
             });
             // Tighten parent thread locality across ALL child runs (including failed/cancelled)
-            // BEFORE appending the batch summary event to the parent thread (H1).
+            // BEFORE appending the batch summary event to the parent thread (H1), and record every
+            // child thread ID so usage evals propagate all child source matters & files (P1-L).
             let batchLocality: MatterLocality = engine.db.strictestThreadLocality(input.parentThreadId);
+            const childThreadIds: string[] = [];
+            const seenChildThreads = new Set<string>();
+            let missingChildThread = false;
             for (const r of results) {
+              const childThreadId = r.threadId ?? (r.runId ? engine.db.getRun(r.runId)?.threadId : undefined);
+              if (childThreadId) {
+                batchLocality = stricterLocality(batchLocality, engine.db.strictestThreadLocality(childThreadId));
+                if (!seenChildThreads.has(childThreadId)) {
+                  seenChildThreads.add(childThreadId);
+                  childThreadIds.push(childThreadId);
+                }
+              } else if (r.output !== null && r.output !== undefined) {
+                missingChildThread = true;
+              }
               if (r.runId) {
                 const childRun = engine.db.getRun(r.runId);
                 batchLocality = stricterLocality(batchLocality, childRun ? childRun.policyLocality : 'local_only');
               }
+            }
+            if (missingChildThread) {
+              batchLocality = 'local_only';
             }
             engine.db.tightenThreadLocality(input.parentThreadId, batchLocality);
             const summaryText =
@@ -1486,7 +1503,7 @@ export async function dispatchRpc(
             engine.db.appendEvent(
               input.parentThreadId,
               'assistant',
-              { content: summaryText, batchId },
+              { content: summaryText, batchId, childThreadIds },
               undefined,
               batchLocality,
             );
@@ -1556,7 +1573,7 @@ export async function dispatchRpc(
         const loaded = loadEvalSuite(engine.workspace);
         if (loaded.suite) {
           return ok({
-            suite: presentEvalSuite(engine, loaded.suite),
+            suite: presentEvalSuite(engine, loaded.suite, kernel),
             practiceOutdated: loaded.practiceOutdated,
             settings: loadEvalSettings(engine.workspace),
           });
@@ -1569,7 +1586,7 @@ export async function dispatchRpc(
         });
         const { modelCasesAdded: _m, restoredCount: _r, ...suite } = generated;
         return ok({
-          suite: presentEvalSuite(engine, suite),
+          suite: presentEvalSuite(engine, suite, kernel),
           practiceOutdated: false,
           settings: loadEvalSettings(engine.workspace),
         });
@@ -1610,7 +1627,7 @@ export async function dispatchRpc(
         });
         const { modelCasesAdded, restoredCount, ...suite } = generated;
         broadcastSuite(suite);
-        return ok({ suite: presentEvalSuite(engine, suite), practiceOutdated: false, modelCasesAdded, restoredCount });
+        return ok({ suite: presentEvalSuite(engine, suite, kernel), practiceOutdated: false, modelCasesAdded, restoredCount });
       }
 
       case 'evals.lastRun': {
@@ -1684,6 +1701,7 @@ export async function dispatchRpc(
               targets: [...targets.values()],
               workspace: engine.workspace,
               db: engine.db,
+              kernel,
               workspaceLocality: () => engine.getWorkspaceLocality(),
               caseIds: input.caseIds,
               perCaseTimeoutMs: input.perCaseTimeoutMs,
@@ -1732,7 +1750,7 @@ export async function dispatchRpc(
           evalCase,
         });
         broadcastSuite(suite);
-        return ok({ suite: presentEvalSuite(engine, suite) });
+        return ok({ suite: presentEvalSuite(engine, suite, kernel) });
       }
 
       case 'evals.syncFromUsage': {
@@ -1744,7 +1762,7 @@ export async function dispatchRpc(
         });
         if (synced.changed) broadcastSuite(synced.suite);
         return ok({
-          suite: presentEvalSuite(engine, synced.suite),
+          suite: presentEvalSuite(engine, synced.suite, kernel),
           practiceOutdated: loadEvalSuite(engine.workspace).practiceOutdated,
           added: synced.added,
           skippedNoEvidence: synced.skippedNoEvidence,
@@ -1774,7 +1792,7 @@ export async function dispatchRpc(
               );
         if (!suite) return fail('not_found', `unknown benchmark case: ${caseId}`);
         broadcastSuite(suite);
-        return ok({ suite: presentEvalSuite(engine, suite) });
+        return ok({ suite: presentEvalSuite(engine, suite, kernel) });
       }
 
       case 'approvals.list': {
@@ -3779,7 +3797,7 @@ export async function startDaemon(opts: DaemonOptions): Promise<RunningDaemon> {
         const { practiceOutdated } = loadEvalSuite(engine.workspace);
         send({
           event: 'eval.suite.updated',
-          payload: { suite: presentEvalSuite(engine, synced.suite), practiceOutdated },
+          payload: { suite: presentEvalSuite(engine, synced.suite, kernel), practiceOutdated },
         });
       }
     } catch (err) {

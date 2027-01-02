@@ -18,7 +18,7 @@ import {
   resolvePracticePathLocality,
   resolveSourcePathLocality,
 } from './locality';
-import { analyzeSentDocDelta } from './rounds';
+import { analyzeSentDocDelta, resolveRedlineSnapshotSources } from './rounds';
 
 /** Newest captured corrections that stay in the suite. Edited and disabled cases do not count. */
 export const MAX_DISENGAGEMENT_CASES = 20;
@@ -366,6 +366,130 @@ interface Correction {
 const bodyOf = (path: string | undefined, text: string): string =>
   path && extname(path).toLowerCase() === '.md' ? parseFrontmatter(text).body : text;
 
+function resolveApprovalSlipSources(
+  db: StateDb,
+  workspace: WorkspaceStore,
+  slip: NonNullable<ReturnType<StateDb['getApprovalEvidence']>>,
+  wsLocality: MatterLocality,
+  opts: { rejected: boolean; extraMatterIds?: readonly string[] },
+): CaseSources {
+  const { approval, baseContent } = slip;
+  const extraSources = slip.sourceContext;
+  if (!approval.targetPath) {
+    return resolveCaseSources({
+      db,
+      workspace,
+      wsLocality,
+      threadId: approval.threadId,
+      requireThread: true,
+      matterIds: [...(opts.extraMatterIds ?? []), ...(extraSources?.matterIds ?? [])],
+      paths: [...(extraSources?.paths ?? [])],
+      ...(extraSources?.floor ? { floor: extraSources.floor } : {}),
+    });
+  }
+  const targetInfo = workspace.classifyPath(approval.targetPath);
+  const rejectedNewFile = opts.rejected && baseContent === null && !workspace.exists(approval.targetPath);
+  const targetFloor: MatterLocality = rejectedNewFile
+    ? targetInfo.kind === 'practice'
+      ? resolvePracticePathLocality(workspace, approval.targetPath, wsLocality)
+      : targetInfo.kind === 'counterparty'
+        ? resolveCounterpartyLocality(workspace, db, approval.targetPath, wsLocality)
+        : 'local_only'
+    : wsLocality;
+  const mergedFloor = stricterLocality(targetFloor, extraSources?.floor ?? 'standard');
+  return resolveCaseSources({
+    db,
+    workspace,
+    wsLocality,
+    threadId: approval.threadId,
+    requireThread: true,
+    matterIds: [...(opts.extraMatterIds ?? []), ...(extraSources?.matterIds ?? [])],
+    paths: [...(rejectedNewFile ? [] : [approval.targetPath]), ...(extraSources?.paths ?? [])],
+    floor: mergedFloor,
+  });
+}
+
+/**
+ * Re-resolves live origin provenance for a usage-derived EvalCase so cases captured before
+ * a provenance fix (e.g. a legacy `runs.batch` summary in the parent thread) cannot retain a stale
+ * weaker locality until a manual Refresh from Usage.
+ */
+export function resolveUsageOriginLiveSources(
+  db: StateDb,
+  workspace: WorkspaceStore,
+  originId: string,
+  wsLocality: MatterLocality,
+  kernel?: UsageKernelSource | null,
+): CaseSources | null {
+  if (originId.startsWith('run:')) {
+    const runId = originId.slice('run:'.length);
+    const run = db.getRun(runId);
+    if (!run) return null;
+    return resolveCaseSources({
+      db,
+      workspace,
+      wsLocality,
+      threadId: run.threadId,
+      requireThread: true,
+      floor: run.policyLocality,
+    });
+  }
+  if (originId.startsWith('approval:')) {
+    const approvalId = originId.slice('approval:'.length);
+    const slip = db.getApprovalEvidence(approvalId);
+    if (!slip) return null;
+    return resolveApprovalSlipSources(db, workspace, slip, wsLocality, { rejected: false });
+  }
+  if (originId.startsWith('judgment:')) {
+    if (!kernel) return null;
+    const judgmentId = originId.slice('judgment:'.length);
+    const judgment = kernel.getJudgment(judgmentId);
+    if (!judgment) return null;
+    const judgmentMatters = judgment.matterId ? [judgment.matterId] : [];
+    const slip = db.getApprovalEvidence(judgment.proposalId);
+    if (slip) {
+      return resolveApprovalSlipSources(db, workspace, slip, wsLocality, {
+        rejected: judgment.outcome === 'rejected',
+        extraMatterIds: judgmentMatters,
+      });
+    }
+    if (judgment.taskClass === 'redline' && judgment.artifactPath) {
+      return resolveRedlineSnapshotSources({
+        workspace,
+        db,
+        artifactPath: judgment.artifactPath,
+        wsLocality,
+        matterIds: judgmentMatters,
+      });
+    }
+    if (judgment.artifactPath) {
+      const act =
+        judgment.outcome === 'edited'
+          ? kernel.listActs({ matterId: judgment.matterId }).find(a => a.disengagementRef === judgment.id)
+          : undefined;
+      const draftPath = act?.artifactPaths[0];
+      const artifactPaths = [
+        judgment.artifactPath,
+        ...(draftPath && draftPath !== judgment.artifactPath ? [draftPath] : []),
+      ];
+      return resolveCaseSources({
+        db,
+        workspace,
+        wsLocality,
+        matterIds: judgmentMatters,
+        paths: artifactPaths,
+        processRun: {
+          matterId: judgment.matterId,
+          runId: judgment.runId,
+          proposalId: judgment.proposalId,
+          artifactPaths,
+        },
+      });
+    }
+  }
+  return null;
+}
+
 /** Reads the lawyer's correction behind a judgment. Returns `null` when its text is not available. */
 function readCorrection(
   db: StateDb,
@@ -387,25 +511,9 @@ function readCorrection(
       ? changedLines(bodyOf(approval.targetPath, baseContent ?? ''), proposed)
       : changedLines(proposed, bodyOf(approval.targetPath, finalContent ?? ''));
     const targetInfo = workspace.classifyPath(approval.targetPath);
-    const rejectedNewFile = rejected && baseContent === null && !workspace.exists(approval.targetPath);
-    const targetFloor: MatterLocality = rejectedNewFile
-      ? targetInfo.kind === 'practice'
-        ? resolvePracticePathLocality(workspace, approval.targetPath, wsLocality)
-        : targetInfo.kind === 'counterparty'
-          ? resolveCounterpartyLocality(workspace, db, approval.targetPath, wsLocality)
-          : 'local_only'
-      : wsLocality;
-    const extraSources = slip.sourceContext;
-    const mergedFloor = stricterLocality(targetFloor, extraSources?.floor ?? 'standard');
-    const sources = resolveCaseSources({
-      db,
-      workspace,
-      wsLocality,
-      threadId: approval.threadId,
-      requireThread: true,
-      matterIds: [...judgmentMatters, ...(extraSources?.matterIds ?? [])],
-      paths: [...(rejectedNewFile ? [] : [approval.targetPath]), ...(extraSources?.paths ?? [])],
-      floor: mergedFloor,
+    const sources = resolveApprovalSlipSources(db, workspace, slip, wsLocality, {
+      rejected,
+      extraMatterIds: judgmentMatters,
     });
     return {
       rejectedText: rejected ? change.added : change.removed,
@@ -703,17 +811,7 @@ function buildAcceptedSlipCase(
   if (added.length < 30) return null;
   const checks = buildGroundedChecks(added, added);
   if (checks.length < 2) return null;
-  const extraSources = slip.sourceContext;
-  const sources = resolveCaseSources({
-    db,
-    workspace,
-    wsLocality,
-    threadId: slip.approval.threadId,
-    requireThread: true,
-    matterIds: extraSources?.matterIds ?? [],
-    paths: [targetPath, ...(extraSources?.paths ?? [])],
-    ...(extraSources?.floor ? { floor: extraSources.floor } : {}),
-  });
+  const sources = resolveApprovalSlipSources(db, workspace, slip, wsLocality, { rejected: false });
   return buildUsageCase(
     db,
     workspace,

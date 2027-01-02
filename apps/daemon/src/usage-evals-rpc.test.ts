@@ -595,4 +595,170 @@ describe('Daemon usage evals: auto-capture, multi-model targets, and privacy', (
     expect(report.results.map(r => r.status)).toEqual(['skipped_privacy', 'skipped_privacy']);
     expect(checkDriver.recordedRequests).toHaveLength(0);
   });
+
+  for (const mode of ['direct-read', 'batch'] as const) {
+    for (const decision of ['edit', 'reject', 'approve'] as const) {
+      test(`PRIVACY (P1-L): runs.batch summary propagates child thread source matters (${mode} / ${decision})`, async () => {
+        const CANARY = 'SYNTHETIC-BATCH-BETA';
+        const { engine } = daemon;
+        const alpha = engine.createMatter({ title: 'Alpha Batch', locality: 'standard' });
+        const beta = engine.createMatter({ title: 'Beta Batch', locality: 'standard' });
+        const betaDoc = `matters/${beta.id}/originals/b.md`;
+        engine.workspace.writeText(
+          betaDoc,
+          `Liability is capped at nine (9) months of fees with the ${CANARY} supercap.`,
+        );
+        const mk = (script: ConstructorParameters<typeof FakeDriver>[0]) =>
+          new FakeDriver(script, { id: 'fake/cloud', capabilities: { locality: 'cloud', auth: 'apikey' } });
+
+        const parent = engine.createThread({ title: 'Parent', matterId: alpha.id });
+        engine.router.register(
+          mk([
+            {
+              toolCalls: [{ id: 'c1', name: 'document_read', input: { path: betaDoc } }],
+              finalText: `YELLOW. Cap is nine (9) months of fees with the ${CANARY} supercap.`,
+            },
+          ]),
+        );
+
+        if (mode === 'batch') {
+          const started = await rpc('runs.batch', {
+            parentThreadId: parent.id,
+            expectedMatterId: alpha.id,
+            providerId: 'fake/cloud',
+            items: [{ label: 'b.md', prompt: `Use document_read to read "${betaDoc}" and triage it.`, task: 'review' }],
+          });
+          expect(started.ok).toBe(true);
+          await waitFor(async () => engine.db.listEvents(parent.id).some(e => e.type === 'assistant'));
+          const batchEvent = engine.db.listEvents(parent.id).find(e => e.type === 'assistant')!;
+          const batchPayload = batchEvent.payload as { batchId?: string; childThreadIds?: string[] };
+          expect(batchPayload.batchId).toBeTruthy();
+          expect(batchPayload.childThreadIds).toHaveLength(1);
+        } else {
+          for await (const _ of engine.runTurn({ threadId: parent.id, message: 'Read the beta document.', task: 'review' })) {
+            /* consume */
+          }
+        }
+
+        const parentAssistantText = JSON.stringify(engine.db.listEvents(parent.id).filter(e => e.type === 'assistant'));
+        expect(parentAssistantText).toContain(CANARY);
+
+        // Next parent turn proposes a Practice update containing the child text.
+        engine.router.register(
+          mk([
+            {
+              toolCalls: [
+                {
+                  id: 'c2',
+                  name: 'propose_update',
+                  input: {
+                    path: 'practice/library/caps.md',
+                    content: `- Section 9 liability is capped at nine (9) months of fees with the ${CANARY} supercap.\n`,
+                    rationale: 'From batch',
+                    expectedVersion: null,
+                  },
+                },
+              ],
+              finalText: 'Proposed.',
+            },
+          ]),
+        );
+        for await (const ev of engine.runTurn({
+          threadId: parent.id,
+          message: 'Propose a Practice update from the triage result.',
+          task: 'draft',
+        })) {
+          if (ev.type === 'tool_result') expect(ev.isError ?? false).toBe(false);
+        }
+
+        const approval = engine.db.listApprovals().find(a => a.threadId === parent.id)!;
+        const decided = await rpc<{ judgment: { id: string } }>(
+          'approvals.decide',
+          decision === 'edit'
+            ? {
+                id: approval.id,
+                decision: 'approve',
+                editedContent: '- Section 9 liability is capped at twelve (12) months of fees under California law.\n',
+              }
+            : { id: approval.id, decision },
+        );
+        expect(decided.ok).toBe(true);
+        await rpc('evals.syncFromUsage');
+
+        const targetOrigins = new Set([`judgment:${decided.result!.judgment.id}`, `approval:${approval.id}`]);
+        const captured = (await usage()).find(c => c.originId && targetOrigins.has(c.originId))!;
+        expect(captured).toBeDefined();
+        expect(captured.sourceMatterIds?.sort()).toEqual([alpha.id, beta.id].sort());
+        expect(captured.locality).toBe('standard');
+
+        // Lock beta -> UI suite immediately shows local_only and cloud benchmark sends zero requests.
+        await rpc('matters.updatePolicy', { id: beta.id, locality: 'local_only' });
+        const afterLock = (await usage()).find(c => c.id === captured.id)!;
+        expect(afterLock.locality).toBe('local_only');
+
+        const checkDriver = mk([{ text: 'x'.repeat(60) }]);
+        engine.router.register(checkDriver);
+        const report = await benchmark({ targets: [{ providerId: 'fake/cloud' }], caseIds: [captured.id] });
+        expect(report.results.map(r => r.status)).toEqual(['skipped_privacy']);
+        expect(checkDriver.recordedRequests).toHaveLength(0);
+        expect(JSON.stringify(checkDriver.recordedRequests)).not.toContain(CANARY);
+      });
+    }
+  }
+
+  test('PRIVACY (P1-L): legacy batch summary without childThreadIds and stale pre-fix suite case fail closed without Refresh', async () => {
+    const CANARY = 'SYNTHETIC-LEGACY-BATCH-BETA';
+    const { engine } = daemon;
+    const alpha = engine.createMatter({ title: 'Alpha Legacy Batch', locality: 'standard' });
+    const parent = engine.createThread({ title: 'Legacy Batch Parent', matterId: alpha.id });
+
+    // Simulate a pre-fix DB containing a runs.batch summary with batchId but NO childThreadIds and NO runId.
+    engine.db.appendEvent(
+      parent.id,
+      'assistant',
+      { content: `Batch Triage (1 items):\n• b.md [completed]: Cap is nine (9) months with ${CANARY}.`, batchId: 'legacy-batch-1' },
+      undefined,
+      'standard',
+    );
+    const approval = engine.db.createApproval({
+      threadId: parent.id,
+      kind: 'practice_update',
+      targetPath: 'practice/library/legacy-batch.md',
+      rationale: 'From legacy batch',
+      proposedContent: `- Liability is capped at nine (9) months with ${CANARY}.\n`,
+      expectedVersion: null,
+    });
+    const decided = await rpc<{ judgment: { id: string } }>('approvals.decide', {
+      id: approval.id,
+      decision: 'approve',
+      editedContent: '- Liability is capped at twelve (12) months under California law.\n',
+    });
+    expect(decided.ok).toBe(true);
+    const originId = `judgment:${decided.result!.judgment.id}`;
+    const captured = await waitFor(async () => (await usage()).find(c => c.originId === originId));
+    expect(captured.locality).toBe('local_only');
+
+    // Now simulate a stale suite.json captured BEFORE this fix (locality: standard, sourceMatterIds: [alpha.id]).
+    const rawSuite = JSON.parse(engine.workspace.readText('evals/suite.json')) as EvalSuite;
+    const tamperedSuite: EvalSuite = {
+      ...rawSuite,
+      cases: rawSuite.cases.map(c =>
+        c.id === captured.id ? { ...c, locality: 'standard', sourceMatterIds: [alpha.id] } : c,
+      ),
+    };
+    engine.workspace.writeText('evals/suite.json', JSON.stringify(tamperedSuite, null, 2));
+
+    // WITHOUT calling evals.syncFromUsage, both evals.suite and evals.run must fail closed to local_only.
+    const liveCase = (await usage()).find(c => c.id === captured.id)!;
+    expect(liveCase.locality).toBe('local_only');
+
+    const checkDriver = new FakeDriver([{ text: 'x'.repeat(60) }], {
+      id: 'fake/cloud',
+      capabilities: { locality: 'cloud', auth: 'apikey' },
+    });
+    engine.router.register(checkDriver);
+    const report = await benchmark({ targets: [{ providerId: 'fake/cloud' }], caseIds: [captured.id] });
+    expect(report.results.map(r => r.status)).toEqual(['skipped_privacy']);
+    expect(checkDriver.recordedRequests).toHaveLength(0);
+  });
 });

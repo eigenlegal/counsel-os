@@ -19,7 +19,7 @@ import {
   type StateDb,
   type WorkspaceStore,
 } from '@counsel-os/storage';
-import { resolveCaseSources } from './case-sources';
+import { resolveCaseSources, type CaseSources } from './case-sources';
 import { EVAL_SUITE_PATH, generateEvalSuite, loadEvalSuite, resolvePracticeLocality } from './evals';
 import { resolveMatterPolicyLive, resolveSourcePathLocality } from './locality';
 
@@ -744,6 +744,34 @@ function collectSnapshotChain(
     matterIds: [...matterIds],
     incomplete,
   };
+}
+
+/**
+ * Lightweight provenance check for a saved redline judgment without re-parsing `.docx` bytes.
+ * Walks the snapshot chain and resolves all contributing threads with fail-closed rules.
+ */
+export function resolveRedlineSnapshotSources(opts: {
+  workspace: WorkspaceStore;
+  db: StateDb;
+  artifactPath: string;
+  wsLocality: MatterLocality;
+  matterIds?: readonly string[];
+}): CaseSources {
+  const { workspace, db, wsLocality } = opts;
+  const manifest = loadSnapshotManifest(workspace);
+  const chain = collectSnapshotChain(workspace, manifest, opts.artifactPath, null);
+  const floor: MatterLocality =
+    !chain.incomplete && chain.threadIds.length > 0 ? wsLocality : 'local_only';
+  return resolveCaseSources({
+    db,
+    workspace,
+    wsLocality,
+    ...(chain.threadIds.length > 0 ? { threadIds: chain.threadIds } : { threadId: null }),
+    requireThread: true,
+    matterIds: [...chain.matterIds, ...(opts.matterIds ?? [])],
+    paths: [opts.artifactPath, ...chain.paths],
+    floor,
+  });
 }
 
 export function analyzeSentDocDelta(opts: {

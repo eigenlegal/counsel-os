@@ -173,10 +173,25 @@ export function resolveCaseSources(input: ResolveCaseSourcesInput): CaseSources 
     floor = 'local_only';
   }
 
-  for (const threadId of uniqueThreadIds) {
+  const threadQueue: string[] = [...uniqueThreadIds];
+  const visitedThreadIds = new Set<string>(uniqueThreadIds);
+  const enqueueThread = (rawId: unknown): boolean => {
+    if (typeof rawId !== 'string') return false;
+    const trimmed = rawId.trim();
+    if (!trimmed) return false;
+    if (!visitedThreadIds.has(trimmed)) {
+      visitedThreadIds.add(trimmed);
+      threadQueue.push(trimmed);
+    }
+    return true;
+  };
+
+  for (let qi = 0; qi < threadQueue.length; qi++) {
+    const threadId = threadQueue[qi]!;
+    const isChildThread = !uniqueThreadIds.has(threadId);
     const thread = db.getThread(threadId);
     if (!thread) {
-      if (input.requireThread) floor = 'local_only';
+      if (input.requireThread || isChildThread) floor = 'local_only';
       continue;
     }
 
@@ -184,7 +199,7 @@ export function resolveCaseSources(input: ResolveCaseSourcesInput): CaseSources 
     if (thread.matterId) matterIds.add(foldSegment(thread.matterId));
 
     const events = db.listEvents(threadId);
-    if (input.requireThread && events.length === 0) {
+    if ((input.requireThread || isChildThread) && events.length === 0) {
       // A thread with zero recorded events (e.g. an external MCP session or unlogged thread)
       // cannot prove which matters or files were read -> fail closed to local_only.
       floor = 'local_only';
@@ -198,6 +213,28 @@ export function resolveCaseSources(input: ResolveCaseSourcesInput): CaseSources 
 
     for (const ev of events) {
       if (ev.runId) seenRunIds.add(ev.runId);
+
+      if (ev.type === 'assistant' && !ev.runId) {
+        const payload = ev.payload as { batchId?: unknown; childThreadIds?: unknown } | null;
+        if (
+          payload &&
+          typeof payload.batchId === 'string' &&
+          payload.batchId.trim().length > 0 &&
+          Array.isArray(payload.childThreadIds) &&
+          payload.childThreadIds.length > 0
+        ) {
+          for (const rawChildId of payload.childThreadIds) {
+            if (!enqueueThread(rawChildId)) {
+              floor = 'local_only';
+            }
+          }
+        } else {
+          // Assistant output without a runId (e.g. a legacy runs.batch summary with no childThreadIds,
+          // or untracked injected assistant text) cannot prove which matters it read -> fail closed.
+          floor = 'local_only';
+        }
+        continue;
+      }
 
       if (ev.type === 'prompt_context') {
         hasAnyPromptContext = true;
