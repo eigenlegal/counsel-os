@@ -280,6 +280,9 @@ export async function runCli(argv: string[]): Promise<number> {
         rationale: { type: 'string' },
         'acknowledge-drift': { type: 'boolean' },
         port: { type: 'string' },
+        'word-addin-dist': { type: 'string' },
+        'tls-cert': { type: 'string' },
+        'tls-key': { type: 'string' },
         provider: { type: 'string' },
         providers: { type: 'string' },
         'use-model': { type: 'boolean' },
@@ -1049,12 +1052,25 @@ export async function runCli(argv: string[]): Promise<number> {
       token = await readInitialTokenFromStdin();
     }
     const envWebDist = process.env['COUNSEL_OS_WEB_DIST'];
+    const wordAddinDist = values['word-addin-dist'] ?? process.env['COUNSEL_OS_WORD_ADDIN_DIST'];
+    const tlsCertPath = values['tls-cert'] ?? process.env['COUNSEL_OS_TLS_CERT'];
+    const tlsKeyPath = values['tls-key'] ?? process.env['COUNSEL_OS_TLS_KEY'];
+    if ((tlsCertPath && !tlsKeyPath) || (!tlsCertPath && tlsKeyPath)) {
+      console.error('Both --tls-cert and --tls-key must be specified together.');
+      return 2;
+    }
+    const tls =
+      tlsCertPath && tlsKeyPath
+        ? { cert: readFileSync(tlsCertPath, 'utf8'), key: readFileSync(tlsKeyPath, 'utf8') }
+        : undefined;
     const daemon = await startDaemon({
       workspaceRoot,
       port,
       writeStateFile: true,
       ...(token ? { token } : {}),
       ...(envWebDist ? { webDistDir: envWebDist } : {}),
+      ...(wordAddinDist ? { wordAddinDistDir: wordAddinDist } : {}),
+      ...(tls ? { tls } : {}),
       ...(values.fake ? { drivers: [new FakeDriver([{ text: 'Counsel OS daemon running in fake mode.' }])] } : {}),
     });
     console.log(`COUNSEL_DAEMON_READY ${JSON.stringify({ port: daemon.port, url: daemon.url, wsUrl: daemon.wsUrl })}`);

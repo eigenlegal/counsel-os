@@ -1,0 +1,88 @@
+<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<OfficeApp
+  xmlns="http://schemas.microsoft.com/office/appforoffice/1.1"
+  xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+  xmlns:bt="http://schemas.microsoft.com/office/officeappbasictypes/1.0"
+  xmlns:ov="http://schemas.microsoft.com/office/taskpaneappversionoverrides"
+  xsi:type="TaskPaneApp">
+  <Id>8e7d6c5b-4a3f-4e2d-9c1b-7f6e5d4c3b2a</Id>
+  <Version>2.0.0.0</Version>
+  <ProviderName>Eigen Software LLC</ProviderName>
+  <DefaultLocale>en-US</DefaultLocale>
+  <DisplayName DefaultValue="Counsel OS" />
+  <Description DefaultValue="Local-first legal review, tracked redlines, clause fallbacks, mechanical QA, anonymization, and template fill connected strictly to your loopback Counsel OS daemon." />
+  <IconUrl DefaultValue="https://127.0.0.1:7432/word-addin/assets/icon-32.png" />
+  <HighResolutionIconUrl DefaultValue="https://127.0.0.1:7432/word-addin/assets/icon-64.png" />
+  <SupportUrl DefaultValue="https://127.0.0.1:7432/word-addin/taskpane.html" />
+  <AppDomains>
+    <AppDomain>https://127.0.0.1:7432</AppDomain>
+    <AppDomain>https://localhost:7432</AppDomain>
+  </AppDomains>
+  <Hosts>
+    <Host Name="Document" />
+  </Hosts>
+  <DefaultSettings>
+    <SourceLocation DefaultValue="https://127.0.0.1:7432/word-addin/taskpane.html" />
+  </DefaultSettings>
+  <Permissions>ReadWriteDocument</Permissions>
+  <VersionOverrides xmlns="http://schemas.microsoft.com/office/taskpaneappversionoverrides" xsi:type="VersionOverridesV1_0">
+    <Hosts>
+      <Host xsi:type="Document">
+        <DesktopFormFactor>
+          <GetStarted>
+            <Title resid="GetStarted.Title" />
+            <Description resid="GetStarted.Description" />
+            <LearnMoreUrl resid="Taskpane.Url" />
+          </GetStarted>
+          <ExtensionPoint xsi:type="PrimaryCommandSurface">
+            <OfficeTab id="TabHome">
+              <Group id="CounselOs.Group">
+                <Label resid="Group.Label" />
+                <Icon>
+                  <bt:Image size="16" resid="Icon.16x16" />
+                  <bt:Image size="32" resid="Icon.32x32" />
+                  <bt:Image size="80" resid="Icon.80x80" />
+                </Icon>
+                <Control xsi:type="Button" id="CounselOs.OpenTaskpaneButton">
+                  <Label resid="OpenButton.Label" />
+                  <Supertip>
+                    <Title resid="OpenButton.Label" />
+                    <Description resid="OpenButton.Tooltip" />
+                  </Supertip>
+                  <Icon>
+                    <bt:Image size="16" resid="Icon.16x16" />
+                    <bt:Image size="32" resid="Icon.32x32" />
+                    <bt:Image size="80" resid="Icon.80x80" />
+                  </Icon>
+                  <Action xsi:type="ShowTaskpane">
+                    <TaskpaneId>CounselOs.Taskpane</TaskpaneId>
+                    <SourceLocation resid="Taskpane.Url" />
+                  </Action>
+                </Control>
+              </Group>
+            </OfficeTab>
+          </ExtensionPoint>
+        </DesktopFormFactor>
+      </Host>
+    </Hosts>
+    <Resources>
+      <bt:Images>
+        <bt:Image id="Icon.16x16" DefaultValue="https://127.0.0.1:7432/word-addin/assets/icon-16.png" />
+        <bt:Image id="Icon.32x32" DefaultValue="https://127.0.0.1:7432/word-addin/assets/icon-32.png" />
+        <bt:Image id="Icon.80x80" DefaultValue="https://127.0.0.1:7432/word-addin/assets/icon-80.png" />
+      </bt:Images>
+      <bt:Urls>
+        <bt:Url id="Taskpane.Url" DefaultValue="https://127.0.0.1:7432/word-addin/taskpane.html" />
+      </bt:Urls>
+      <bt:ShortStrings>
+        <bt:String id="GetStarted.Title" DefaultValue="Counsel OS Local Word Add-in" />
+        <bt:String id="Group.Label" DefaultValue="Counsel OS" />
+        <bt:String id="OpenButton.Label" DefaultValue="Open Counsel OS" />
+      </bt:ShortStrings>
+      <bt:LongStrings>
+        <bt:String id="GetStarted.Description" DefaultValue="Review clauses against your playbook, insert native tracked redlines, run local mechanical QA, anonymize PII, and fill templates — with zero cloud relay." />
+        <bt:String id="OpenButton.Tooltip" DefaultValue="Open the local Counsel OS task pane connected to 127.0.0.1." />
+      </bt:LongStrings>
+    </Resources>
+  </VersionOverrides>
+</OfficeApp>
