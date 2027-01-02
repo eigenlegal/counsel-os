@@ -4,6 +4,7 @@ export * from './tools';
 export * from './engine';
 export * from './evals';
 export * from './usage-evals';
+export * from './tabular-runner';
 export * from './rounds';
 export * from './intake';
 export * from './playbook-import';

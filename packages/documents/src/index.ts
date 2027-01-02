@@ -13,3 +13,4 @@ export * from './pdf-resources';
 export * from './sample-nda';
 export * from './sample-redlines';
 export * from './zip';
+export * from './spreadsheet';
