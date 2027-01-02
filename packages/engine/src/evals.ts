@@ -31,7 +31,12 @@ import {
   resolvePracticePathLocality,
   resolveSourcePathLocality,
 } from './locality';
-import { selectUsageCases, synthesizeUsageEvalCases, type UsageKernelSource } from './usage-evals';
+import {
+  resolveUsageOriginLiveSources,
+  selectUsageCases,
+  synthesizeUsageEvalCases,
+  type UsageKernelSource,
+} from './usage-evals';
 
 export const EVAL_SUITE_PATH = 'evals/suite.json';
 export const EVAL_SUITE_BACKUP_PATH = 'evals/suite.json.bak';
@@ -1101,7 +1106,15 @@ function mergeUsageCases(
     .filter(c => isUsageEvalSource(c.source))
     .map(c => {
       const match = c.originId ? freshByOrigin.get(c.originId) : undefined;
-      return match ? { ...c, locality: stricterLocality(c.locality, match.locality) } : c;
+      if (!match) return c;
+      const mergedMatterIds = [...new Set([...(c.sourceMatterIds ?? []), ...(match.sourceMatterIds ?? [])])];
+      const mergedPaths = [...new Set([...(c.sourcePaths ?? []), ...(match.sourcePaths ?? [])])];
+      return {
+        ...c,
+        locality: stricterLocality(c.locality, match.locality),
+        ...(mergedMatterIds.length > 0 ? { sourceMatterIds: mergedMatterIds } : {}),
+        ...(mergedPaths.length > 0 ? { sourcePaths: mergedPaths } : {}),
+      };
     });
   const known = new Set(saved.flatMap(c => (c.originId ? [c.id, c.originId] : [c.id])));
   const additions = fresh.filter(
@@ -1366,6 +1379,8 @@ export interface RunEvalSuiteOptions {
   targets?: EvalTarget[];
   workspace: WorkspaceStore;
   db: StateDb;
+  /** Optional Disengagement Ledger for live origin provenance checks on saved usage cases before dispatch. */
+  kernel?: UsageKernelSource | null;
   /** Pass a function when the vault policy can change during the run. It is read before each dispatch. */
   workspaceLocality?: MatterLocality | (() => MatterLocality);
   caseIds?: string[];
@@ -1392,6 +1407,7 @@ export function resolveLiveCaseLocality(
   workspace: WorkspaceStore,
   db: StateDb,
   wsLocality: MatterLocality,
+  kernel?: UsageKernelSource | null,
 ): MatterLocality {
   // A usage case without a source matter cannot follow a later policy change -> fail closed.
   const fromUsage = isUsageEvalSource(evalCase.source) || evalCase.originId !== undefined;
@@ -1421,6 +1437,22 @@ export function resolveLiveCaseLocality(
   }
   for (const path of evalCase.sourcePaths ?? []) {
     loc = stricterLocality(loc, resolveSourcePathLocality(workspace, db, path, wsLocality));
+  }
+  if (evalCase.originId) {
+    try {
+      const liveOrigin = resolveUsageOriginLiveSources(db, workspace, evalCase.originId, wsLocality, kernel);
+      if (liveOrigin) {
+        loc = stricterLocality(loc, liveOrigin.floor);
+        for (const mid of liveOrigin.matterIds) {
+          loc = stricterLocality(loc, resolveMatterPolicyLive(db, workspace, mid, wsLocality).locality);
+        }
+        for (const path of liveOrigin.paths) {
+          loc = stricterLocality(loc, resolveSourcePathLocality(workspace, db, path, wsLocality));
+        }
+      }
+    } catch {
+      return 'local_only';
+    }
   }
   return loc;
 }
@@ -1463,7 +1495,13 @@ export async function runEvalSuite(opts: RunEvalSuiteOptions): Promise<EvalRunRe
 
   const runSingleCase = async (target: ResolvedEvalTarget, evalCase: EvalCase): Promise<EvalCaseRunResult> => {
     const { driver } = target;
-    const effectiveLocality = resolveLiveCaseLocality(evalCase, opts.workspace, opts.db, liveWorkspaceLocality());
+    const effectiveLocality = resolveLiveCaseLocality(
+      evalCase,
+      opts.workspace,
+      opts.db,
+      liveWorkspaceLocality(),
+      opts.kernel,
+    );
     const targetFields = {
       providerId: target.providerId,
       ...(target.modelId ? { modelId: target.modelId } : {}),

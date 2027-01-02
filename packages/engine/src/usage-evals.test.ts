@@ -7,6 +7,7 @@ import { applyRedlines, openDocx } from '@counsel-os/documents';
 import { buildDocx } from '@counsel-os/documents/testing';
 import { createDirectDriver, FakeDriver, type ProviderDriver, type TurnRequest } from '@counsel-os/providers';
 import { sha256Bytes, StateDb, WorkspaceStore } from '@counsel-os/storage';
+import { resolveCaseSources } from './case-sources';
 import { CounselEngine } from './engine';
 import {
   acknowledgeWordEditSnapshot,
@@ -1451,5 +1452,106 @@ describe('usage-derived evals', () => {
     const cyclicDelta = analyzeSentDocDelta({ workspace, db, lawyerFinalPath: r2 });
     expect(cyclicDelta.benchmarkLocality).toBe('local_only');
     expect(cyclicDelta.goldenEvalCase?.locality).toBe('local_only');
+  });
+
+  test('P1-L unit: resolveCaseSources walks childThreadIds (nested, cyclic, missing/empty, legacy) and syncUsageEvals merges newly discovered sources', async () => {
+    addMatter('alpha');
+    addMatter('beta');
+    addMatter('gamma');
+    workspace.writeText('practice/library/special.md', '# Special Rule\n- Cap at 12 months.\n');
+    workspace.writeText('matters/beta/originals/b.md', 'Beta cap is 9 months.');
+    workspace.writeText('matters/gamma/originals/g.md', 'Gamma indemnity is $500,000.');
+
+    // 1. Nested batch childThreadIds propagate grandchild matter + practice path cleanly.
+    const grandChild = db.createThread({ matterId: 'alpha' });
+    const gcRun = db.createRun({ threadId: grandChild.id, providerId: 'fake/cloud', task: 'review', routeReason: 'test', policyLocality: 'standard' });
+    db.appendEvent(grandChild.id, 'prompt_context', { paths: [] }, gcRun.id);
+    db.appendEvent(grandChild.id, 'tool_call', { type: 'tool_call', id: 'g1', name: 'document_read', input: { path: 'matters/gamma/originals/g.md' } }, gcRun.id);
+    db.appendEvent(grandChild.id, 'tool_result', { type: 'tool_result', id: 'g1', name: 'document_read', output: { path: 'matters/gamma/originals/g.md', text: 'Gamma' } }, gcRun.id);
+    db.appendEvent(grandChild.id, 'assistant', { content: 'Gamma summary' }, gcRun.id, 'standard');
+
+    const child = db.createThread({ matterId: 'alpha' });
+    const cRun = db.createRun({ threadId: child.id, providerId: 'fake/cloud', task: 'review', routeReason: 'test', policyLocality: 'standard' });
+    db.appendEvent(child.id, 'prompt_context', { paths: ['practice/library/special.md'] }, cRun.id);
+    db.appendEvent(child.id, 'tool_call', { type: 'tool_call', id: 'b1', name: 'document_read', input: { path: 'matters/beta/originals/b.md' } }, cRun.id);
+    db.appendEvent(child.id, 'tool_result', { type: 'tool_result', id: 'b1', name: 'document_read', output: { path: 'matters/beta/originals/b.md', text: 'Beta' } }, cRun.id);
+    db.appendEvent(child.id, 'assistant', { content: 'Nested batch', batchId: 'b-nested', childThreadIds: [grandChild.id] }, undefined, 'standard');
+
+    const parent = db.createThread({ matterId: 'alpha' });
+    const pRun = db.createRun({ threadId: parent.id, providerId: 'fake/cloud', task: 'review', routeReason: 'test', policyLocality: 'standard' });
+    db.appendEvent(parent.id, 'prompt_context', { paths: [] }, pRun.id);
+    db.appendEvent(parent.id, 'assistant', { content: 'Parent batch', batchId: 'b-parent', childThreadIds: [child.id] }, undefined, 'standard');
+
+    const nested = resolveCaseSources({ db, workspace, wsLocality: 'standard', threadId: parent.id, requireThread: true });
+    expect(nested.floor).toBe('standard');
+    expect(nested.matterIds.sort()).toEqual(['alpha', 'beta', 'gamma']);
+    expect(nested.paths).toContain('practice/library/special.md');
+
+    // 2. Cyclic childThreadIds terminate cleanly without hanging.
+    const cycA = db.createThread({ matterId: 'alpha' });
+    const cycB = db.createThread({ matterId: 'beta' });
+    db.appendEvent(cycA.id, 'assistant', { content: 'A', batchId: 'ba', childThreadIds: [cycB.id] }, undefined, 'standard');
+    db.appendEvent(cycB.id, 'assistant', { content: 'B', batchId: 'bb', childThreadIds: [cycA.id] }, undefined, 'standard');
+    const cyclic = resolveCaseSources({ db, workspace, wsLocality: 'standard', threadId: cycA.id, requireThread: true });
+    expect(cyclic.matterIds.sort()).toEqual(['alpha', 'beta']);
+
+    // 3. Missing child thread, empty child thread, empty childThreadIds, or legacy batch summary -> all fail closed.
+    const missingChildParent = db.createThread({ matterId: 'alpha' });
+    db.appendEvent(missingChildParent.id, 'assistant', { content: 'Missing child', batchId: 'b1', childThreadIds: ['nonexistent-thread'] }, undefined, 'standard');
+    expect(resolveCaseSources({ db, workspace, wsLocality: 'standard', threadId: missingChildParent.id, requireThread: true }).floor).toBe('local_only');
+
+    const emptyChild = db.createThread({ matterId: 'alpha' });
+    const emptyChildParent = db.createThread({ matterId: 'alpha' });
+    db.appendEvent(emptyChildParent.id, 'assistant', { content: 'Empty child', batchId: 'b2', childThreadIds: [emptyChild.id] }, undefined, 'standard');
+    expect(resolveCaseSources({ db, workspace, wsLocality: 'standard', threadId: emptyChildParent.id, requireThread: true }).floor).toBe('local_only');
+
+    const emptyListParent = db.createThread({ matterId: 'alpha' });
+    db.appendEvent(emptyListParent.id, 'assistant', { content: 'Cancelled batch', batchId: 'b3', childThreadIds: [] }, undefined, 'standard');
+    expect(resolveCaseSources({ db, workspace, wsLocality: 'standard', threadId: emptyListParent.id, requireThread: true }).floor).toBe('local_only');
+
+    const legacyParent = db.createThread({ matterId: 'alpha' });
+    db.appendEvent(legacyParent.id, 'assistant', { content: 'Legacy batch', batchId: 'b4' }, undefined, 'standard');
+    expect(resolveCaseSources({ db, workspace, wsLocality: 'standard', threadId: legacyParent.id, requireThread: true }).floor).toBe('local_only');
+
+    // 4. Refresh (syncUsageEvals) unions newly discovered sourceMatterIds onto an existing saved case while keeping edits.
+    const slip = db.createApproval({
+      threadId: parent.id,
+      kind: 'practice_update',
+      targetPath: 'practice/library/cap-merge.md',
+      rationale: 'From nested batch',
+      proposedContent: '- Liability is limited to 6 months of fees under Delaware law.\n',
+      expectedVersion: null,
+    });
+    db.decideApproval(slip.id, 'approve', workspace, {
+      editedContent: '- Liability is limited to 12 months of fees under California law.\n',
+    });
+    const j = judge({ proposalId: slip.id, matterId: 'alpha', taskClass: 'draft', outcome: 'edited' });
+    await sync({ judgmentIds: [j.id] });
+    const saved = usageCases()[0]!;
+    expect(saved.sourceMatterIds?.sort()).toEqual(['alpha', 'beta', 'gamma']);
+
+    // Simulate pre-fix suite.json missing beta/gamma + custom user title + disabled flag.
+    const suite = loadEvalSuite(workspace).suite!;
+    workspace.writeText(
+      'evals/suite.json',
+      JSON.stringify(
+        {
+          ...suite,
+          cases: suite.cases.map(c =>
+            c.id === saved.id
+              ? { ...c, title: 'My custom title', enabled: false, sourceMatterIds: ['alpha'], sourcePaths: [] }
+              : c,
+          ),
+        },
+        null,
+        2,
+      ),
+    );
+    await sync();
+    const refreshed = usageCases().find(c => c.id === saved.id)!;
+    expect(refreshed.title).toBe('My custom title');
+    expect(refreshed.enabled).toBe(false);
+    expect(refreshed.sourceMatterIds?.sort()).toEqual(['alpha', 'beta', 'gamma']);
+    expect(refreshed.sourcePaths).toContain('practice/library/special.md');
   });
 });

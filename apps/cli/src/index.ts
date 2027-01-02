@@ -556,16 +556,19 @@ export async function runCli(argv: string[]): Promise<number> {
           console.error('No providers configured. Run with --fake or configure models in Counsel OS.');
           return 1;
         }
-        const report = await runEvalSuite({
-          suite,
-          drivers: selectedDrivers,
-          workspace: engine.workspace,
-          db: engine.db,
-          workspaceLocality: engine.getWorkspaceLocality(),
-          // M8: --fake never overwrites evals/last-run.json or SQLite scoreboard
-          persistReport: !values.fake,
-          recordToScoreboard: false,
-        });
+        const report = await withKernel(kernel =>
+          runEvalSuite({
+            suite,
+            drivers: selectedDrivers,
+            workspace: engine.workspace,
+            db: engine.db,
+            kernel,
+            workspaceLocality: engine.getWorkspaceLocality(),
+            // M8: --fake never overwrites evals/last-run.json or SQLite scoreboard
+            persistReport: !values.fake,
+            recordToScoreboard: false,
+          }),
+        );
         if (values.json) {
           console.log(JSON.stringify(report, null, 2));
         } else {

@@ -91,6 +91,7 @@ export interface BatchSubtaskInput {
 
 export interface BatchSubtaskResult {
   label: string;
+  threadId?: string;
   runId: string;
   status: 'completed' | 'failed' | 'cancelled';
   output: unknown;
@@ -928,10 +929,18 @@ export class CounselEngine {
               error = ev.message;
             }
           }
-          results[idx] = { label: item.label, runId, status, output, ...(error ? { error } : {}) };
+          results[idx] = {
+            label: item.label,
+            ...(childThreadId ? { threadId: childThreadId } : {}),
+            runId,
+            status,
+            output,
+            ...(error ? { error } : {}),
+          };
         } catch (err) {
           results[idx] = {
             label: item.label,
+            ...(childThreadId ? { threadId: childThreadId } : {}),
             runId,
             status: input.signal?.aborted ? 'cancelled' : 'failed',
             output: null,
