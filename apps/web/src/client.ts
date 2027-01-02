@@ -7,8 +7,8 @@ import type {
   RpcNotification,
   RpcResponse,
   VaultKind,
+  VaultListResponse,
   VaultManifest,
-  VaultRegistry,
 } from '@counsel-os/contracts';
 
 export interface DesktopBridge {
@@ -19,8 +19,20 @@ export interface DesktopBridge {
   copyRichText?: (payload: { text: string; html?: string }) => Promise<{ ok: boolean; error?: string }>;
   chooseWorkspace(): Promise<{ path: string | null }>;
   switchWorkspace(): Promise<{ ok: boolean; canceled?: boolean; workspaceRoot?: string; error?: string }>;
-  listVaults?: () => Promise<VaultRegistry>;
+  listVaults?: () => Promise<VaultListResponse>;
   switchVault?: (vaultId: string) => Promise<{ ok: boolean; workspaceRoot?: string; error?: string }>;
+  removeVault?: (
+    vaultId: string,
+    opts?: { switchToVaultId?: string; confirmPrivacyDowngrade?: boolean },
+  ) => Promise<{
+    ok: boolean;
+    code?: string;
+    downgrades?: string[];
+    removedVaultId?: string;
+    switchedToVaultId?: string;
+    registry?: VaultListResponse;
+    error?: string;
+  }>;
   createVault?: (input: {
     name: string;
     kind: VaultKind;

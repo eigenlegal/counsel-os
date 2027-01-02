@@ -2,7 +2,7 @@ import { afterEach, describe, expect, test } from 'bun:test';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { saveVaultManifest } from '@counsel-os/platform';
+import { memoryStore, saveVaultManifest } from '@counsel-os/platform';
 import { FakeDriver, type ProviderDriver } from '@counsel-os/providers';
 import { startDaemon, type RunningDaemon } from './index';
 
@@ -53,6 +53,7 @@ const cloud = () =>
 
 async function boot(drivers: ProviderDriver[], locality: 'standard' | 'local_only') {
   const root = mkdtempSync(join(tmpdir(), 'counsel-k6-rpc-'));
+  const home = mkdtempSync(join(tmpdir(), 'counsel-k6-rpc-home-'));
   saveVaultManifest(root, {
     version: 1,
     id: 'k6-rpc',
@@ -66,10 +67,17 @@ async function boot(drivers: ProviderDriver[], locality: 'standard' | 'local_onl
     connectors: {},
     mcpServers: [],
   });
-  const daemon = await startDaemon({ workspaceRoot: root, port: 0, drivers });
+  const daemon = await startDaemon({
+    workspaceRoot: root,
+    port: 0,
+    drivers,
+    secrets: memoryStore(),
+    env: { ...process.env, COUNSEL_OS_HOME: home },
+  });
   cleanups.push(async () => {
     await daemon.stop();
     rmSync(root, { recursive: true, force: true });
+    rmSync(home, { recursive: true, force: true });
   });
   const matter = daemon.engine.createMatter({ title: 'Synthetic Deal', locality });
   daemon.engine.workspace.writeText(`matters/${matter.id}/msa.md`, MSA);

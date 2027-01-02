@@ -25,11 +25,13 @@ import {
   VaultKind,
 } from '@counsel-os/contracts';
 import {
+  canonicalVaultPath,
   counselHome,
   createVault,
   ensureUniqueVaultManifest,
   loadVaultManifest,
   loadVaultRegistry,
+  loadVaultRegistryWithStatus,
   registerVault,
   resolveVaultRef,
   sanitizeVaultManifest,
@@ -46,6 +48,7 @@ import {
   isSafeExternalUrl,
   resolveSafeDesktopOpenPath,
 } from './security';
+import { executeDesktopRemoveVault } from './vault-removal';
 
 let mainWindow: BrowserWindow | null = null;
 const openLinkAfterConfirmation = createExternalLinkOpener({
@@ -877,7 +880,15 @@ ipcMain.handle('counsel:switchWorkspace', async event => {
 
 ipcMain.handle('counsel:listVaults', event => {
   assertAuthorizedSender(event);
-  return loadVaultRegistry();
+  return loadVaultRegistryWithStatus();
+});
+
+ipcMain.handle('counsel:removeVault', async (event, rawVaultId: unknown, rawOpts?: unknown) => {
+  assertAuthorizedSender(event);
+  return executeDesktopRemoveVault(rawVaultId, rawOpts, {
+    activeWorkspaceRoot: activeConn?.workspaceRoot ?? null,
+    switchToWorkspacePath,
+  });
 });
 
 ipcMain.handle('counsel:switchVault', async (event, vaultId: unknown) => {
@@ -961,7 +972,7 @@ ipcMain.handle('counsel:createVault', async (event, rawInput: unknown) => {
       ok: true,
       manifest: sanitizeVaultManifest(created.manifest),
       workspaceRoot: created.path,
-      registry: created.registry,
+      registry: loadVaultRegistryWithStatus(),
     };
   } catch (err) {
     if (err instanceof VaultAlreadyExistsError) {
@@ -983,7 +994,7 @@ ipcMain.handle('counsel:createVault', async (event, rawInput: unknown) => {
           openedExisting: true,
           manifest: existingManifest,
           workspaceRoot: err.path,
-          registry: loadVaultRegistry(),
+          registry: loadVaultRegistryWithStatus(),
         };
       }
       return {

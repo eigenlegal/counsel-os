@@ -42,9 +42,11 @@ import {
   loadLoopbackAttestations,
   loadVaultManifest,
   loadVaultRegistry,
+  loadVaultRegistryWithStatus,
   normalizeLoopbackAttestationUrl,
   readKey,
-  resolveVaultRef,
+  removeVaultFromRegistry,
+  resolveVaultRefStrict,
   revokeLoopbackBaseUrl,
   revokeMcpServer,
   sanitizeVaultManifest,
@@ -87,6 +89,7 @@ Usage:
   counsel-os eval run [--vault <id|name> | --workspace <dir>] [--providers <id1,id2>] [--fake] [--json]
   counsel-os vault list [--json]
   counsel-os vault create <name> --path <dir> [--kind company|client|personal] [--principal <text>] [--locality standard|enterprise_only|local_only] [--autonomy L1|L2|L3] [--credential-scope isolated|shared_local_only] [--confirm-privacy-downgrade] [--json]
+  counsel-os vault remove <id|name> [--confirm-privacy-downgrade] [--json]
   counsel-os vault export [--vault <id|name> | --workspace <dir>] [--out <file.zip>] [--json]
   counsel-os providers [--vault <id|name> | --workspace <dir>] [--json]
   counsel-os providers attest <loopback-url> [--json]
@@ -320,8 +323,17 @@ export async function runCli(argv: string[]): Promise<number> {
 
   const resolveSelectedWorkspace = (): { ok: true; root: string } | { ok: false; code: number } => {
     if (values.vault) {
-      const entry = resolveVaultRef(values.vault);
-      if (!entry) {
+      const resolved = resolveVaultRefStrict(values.vault);
+      if (resolved.status === 'ambiguous') {
+        console.error(
+          `Multiple vaults match "${values.vault}". Specify the exact vault id instead:\n` +
+            resolved.matches
+              .map(m => `  ${m.id}  ${m.path}${m.existsOnDisk ? '' : ' [MISSING FOLDER]'}`)
+              .join('\n'),
+        );
+        return { ok: false, code: 1 };
+      }
+      if (resolved.status === 'not_found') {
         const reg = loadVaultRegistry();
         const available = reg.vaults.map(v => `${v.id} (${v.name})`).join(', ');
         console.error(
@@ -329,7 +341,7 @@ export async function runCli(argv: string[]): Promise<number> {
         );
         return { ok: false, code: 1 };
       }
-      return { ok: true, root: resolve(entry.path) };
+      return { ok: true, root: resolve(resolved.entry.path) };
     }
     return { ok: true, root: resolve(values.workspace ?? defaultWorkspaceDir()) };
   };
@@ -342,7 +354,7 @@ export async function runCli(argv: string[]): Promise<number> {
   if (cmd === 'vault') {
     const sub = rest[0] ?? 'list';
     if (sub === 'list') {
-      const reg = loadVaultRegistry();
+      const reg = loadVaultRegistryWithStatus();
       if (values.json) {
         console.log(JSON.stringify(reg, null, 2));
       } else if (reg.vaults.length === 0) {
@@ -350,10 +362,59 @@ export async function runCli(argv: string[]): Promise<number> {
       } else {
         for (const v of reg.vaults) {
           const mark = reg.activeVaultId === v.id ? '*' : ' ';
+          const missingTag = v.existsOnDisk ? '' : ' [MISSING FOLDER]';
           console.log(
-            `${mark} ${v.id.padEnd(20)} [${v.kind.toUpperCase().padEnd(8)}] [${v.defaultLocality.padEnd(15)}] [${v.autonomyCeiling}] ${v.name} — ${v.path}`,
+            `${mark} ${v.id.padEnd(20)} [${v.kind.toUpperCase().padEnd(8)}] [${v.defaultLocality.padEnd(15)}] [${v.autonomyCeiling}] ${v.name}${missingTag} — ${v.path}`,
           );
         }
+      }
+      return 0;
+    }
+
+    if (sub === 'remove' || sub === 'forget') {
+      const ref = rest.slice(1).join(' ').trim();
+      if (!ref) {
+        console.error('vault remove requires a vault id or name: counsel-os vault remove <id|name>');
+        return 2;
+      }
+      const resolved = resolveVaultRefStrict(ref);
+      if (resolved.status === 'ambiguous') {
+        console.error(
+          `Multiple vaults match the name "${ref}". Specify the exact vault id instead:\n` +
+            resolved.matches
+              .map(m => `  ${m.id}  ${m.path}${m.existsOnDisk ? '' : ' [MISSING FOLDER]'}`)
+              .join('\n'),
+        );
+        return 1;
+      }
+      if (resolved.status === 'not_found') {
+        console.error(`Vault "${ref}" was not found in the vault registry.`);
+        return 1;
+      }
+      const entry = resolved.entry;
+      const reg = loadVaultRegistry();
+      if (reg.activeVaultId && reg.activeVaultId.toLowerCase() === entry.id.toLowerCase()) {
+        console.error(
+          `Cannot remove active vault "${entry.name}" (${entry.id}). Switch to another vault first.`,
+        );
+        return 1;
+      }
+      try {
+        removeVaultFromRegistry(entry.id, {
+          confirmPrivacyDowngrade: Boolean(values['confirm-privacy-downgrade']),
+        });
+      } catch (err) {
+        if (err instanceof VaultPrivacyDowngradeError) {
+          console.error(err.message);
+          console.error('Re-run with --confirm-privacy-downgrade to confirm removing this vault entry.');
+          return 1;
+        }
+        throw err;
+      }
+      if (values.json) {
+        console.log(JSON.stringify({ removedVaultId: entry.id, registry: loadVaultRegistryWithStatus() }, null, 2));
+      } else {
+        console.log(`Removed vault "${entry.name}" (${entry.id}) from vault registry. Files on disk were not modified.`);
       }
       return 0;
     }
@@ -453,7 +514,7 @@ export async function runCli(argv: string[]): Promise<number> {
       return 0;
     }
 
-    console.error(`Unknown vault subcommand: ${sub}. Use "list", "create", or "export".`);
+    console.error(`Unknown vault subcommand: ${sub}. Use "list", "create", "remove", or "export".`);
     return 2;
   }
 

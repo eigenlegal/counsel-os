@@ -126,6 +126,22 @@ export const VaultRegistry = z.object({
 });
 export type VaultRegistry = z.infer<typeof VaultRegistry>;
 
+/**
+ * Live `vault.list` entry with a runtime `existsOnDisk` check.
+ * `existsOnDisk` is computed on read and never persisted into `vaults.json`.
+ */
+export const VaultListEntry = VaultRegistryEntry.extend({
+  existsOnDisk: z.boolean(),
+});
+export type VaultListEntry = z.infer<typeof VaultListEntry>;
+
+export const VaultListResponse = z.object({
+  version: z.literal(1).default(1),
+  activeVaultId: z.string().optional(),
+  vaults: z.array(VaultListEntry).default([]),
+});
+export type VaultListResponse = z.infer<typeof VaultListResponse>;
+
 export const VaultExportEntry = z.object({
   path: z.string(),
   sha256: z.string(),

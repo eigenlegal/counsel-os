@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { applyRedlines, createSampleMutualNdaDocx, openDocx } from '@counsel-os/documents';
 import { buildEngineTools } from '@counsel-os/engine';
-import { saveVaultManifest } from '@counsel-os/platform';
+import { memoryStore, saveVaultManifest } from '@counsel-os/platform';
 import { recordExecutedContract } from '@counsel-os/storage';
 import { dispatchRpc, startDaemon, type RunningDaemon } from './index';
 
@@ -26,10 +26,14 @@ async function rpc<T = unknown>(
 
 describe('Daemon K2 Kernel RPCs & Disengagement Hooks', () => {
   let root: string;
+  let home: string;
+  let env: NodeJS.ProcessEnv;
   let daemon: RunningDaemon;
 
   beforeEach(async () => {
     root = mkdtempSync(join(tmpdir(), 'counsel-v2-daemon-kernel-'));
+    home = mkdtempSync(join(tmpdir(), 'counsel-v2-daemon-kernel-home-'));
+    env = { ...process.env, COUNSEL_OS_HOME: home };
     saveVaultManifest(root, {
       version: 1,
       id: 'synth-co',
@@ -47,12 +51,13 @@ describe('Daemon K2 Kernel RPCs & Disengagement Hooks', () => {
       connectors: {},
       mcpServers: [],
     });
-    daemon = await startDaemon({ workspaceRoot: root, port: 0 });
+    daemon = await startDaemon({ workspaceRoot: root, port: 0, secrets: memoryStore(), env });
   });
 
   afterEach(async () => {
     await daemon.stop();
     rmSync(root, { recursive: true, force: true });
+    rmSync(home, { recursive: true, force: true });
   });
 
   test('hooks Review Slip approvals (accepted_as_is, edited, rejected) into Disengagement Ledger and exposes kernel.* RPCs', async () => {
@@ -286,7 +291,7 @@ describe('Daemon K2 Kernel RPCs & Disengagement Hooks', () => {
       mkdirSync(join(corruptRoot, 'kernel'), { recursive: true });
       writeFileSync(join(corruptRoot, 'kernel/actors.json'), '{ bad');
 
-      const d = await startDaemon({ workspaceRoot: corruptRoot, port: 0 });
+      const d = await startDaemon({ workspaceRoot: corruptRoot, port: 0, secrets: memoryStore(), env });
       try {
         // Corrupt file must NOT be overwritten
         expect(readFileSync(join(corruptRoot, 'kernel/actors.json'), 'utf8')).toBe('{ bad');
@@ -332,7 +337,7 @@ describe('Daemon K2 Kernel RPCs & Disengagement Hooks', () => {
             broadcast: () => {},
             getBaseUrl: () => d.url,
             secrets: { get: () => null, set() {}, delete() {}, where: () => 'memory' } as never,
-            env: { ...process.env },
+            env,
             vaultState,
           },
         )) as { ok: boolean; result?: { kernelWarning?: string } };
@@ -357,7 +362,7 @@ describe('Daemon K2 Kernel RPCs & Disengagement Hooks', () => {
             broadcast: () => {},
             getBaseUrl: () => d.url,
             secrets: { get: () => null, set() {}, delete() {}, where: () => 'memory' } as never,
-            env: { ...process.env },
+            env,
             vaultState,
           },
         )) as { ok: boolean };

@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { VaultKind } from '@counsel-os/contracts';
 import { buildDocx } from '@counsel-os/documents/testing';
-import { saveVaultManifest } from '@counsel-os/platform';
+import { memoryStore, saveVaultManifest } from '@counsel-os/platform';
 import {
   citeDocumentQuote,
   createStubSemanticExtractor,
@@ -31,7 +31,7 @@ async function rpc<T = unknown>(
   return (await res.json()) as { ok: boolean; result?: T; code?: string; message?: string };
 }
 
-const activeDaemons: Array<{ daemon: RunningDaemon; root: string }> = [];
+const activeDaemons: Array<{ daemon: RunningDaemon; root: string; home: string }> = [];
 
 async function bootIsolatedVaultDaemon(opts: {
   id: string;
@@ -41,6 +41,7 @@ async function bootIsolatedVaultDaemon(opts: {
   semanticExtractor?: SemanticExtractor;
 }): Promise<{ daemon: RunningDaemon; root: string }> {
   const root = mkdtempSync(join(tmpdir(), `counsel-k4-rpc-${opts.kind}-`));
+  const home = mkdtempSync(join(tmpdir(), `counsel-k4-rpc-home-${opts.kind}-`));
   saveVaultManifest(root, {
     version: 1,
     id: opts.id,
@@ -57,9 +58,11 @@ async function bootIsolatedVaultDaemon(opts: {
   const daemon = await startDaemon({
     workspaceRoot: root,
     port: 0,
+    secrets: memoryStore(),
+    env: { ...process.env, COUNSEL_OS_HOME: home },
     semanticExtractor: opts.semanticExtractor,
   });
-  activeDaemons.push({ daemon, root });
+  activeDaemons.push({ daemon, root, home });
   return { daemon, root };
 }
 
@@ -68,6 +71,7 @@ afterEach(async () => {
     const entry = activeDaemons.pop()!;
     await entry.daemon.stop();
     rmSync(entry.root, { recursive: true, force: true });
+    rmSync(entry.home, { recursive: true, force: true });
   }
 });
 

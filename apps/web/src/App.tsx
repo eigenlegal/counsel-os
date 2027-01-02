@@ -34,8 +34,8 @@ import type {
   MatterLocality,
   ProviderCapabilityReport,
   ReasoningEffort,
+  VaultListResponse,
   VaultManifest,
-  VaultRegistry,
 } from '@counsel-os/contracts';
 import { isCustomLoopbackEndpoint, isLoopbackEndpointAttested } from './components/loopback';
 import { CounselClient, type ConnectionStatus } from './client';
@@ -411,7 +411,7 @@ export function App({ client }: { client: CounselClient }) {
 
   const [workspaceRoot, setWorkspaceRoot] = useState<string>(client.conn.workspaceRoot ?? '');
   const [vaultManifest, setVaultManifest] = useState<VaultManifest | null>(null);
-  const [vaultRegistry, setVaultRegistry] = useState<VaultRegistry | null>(null);
+  const [vaultRegistry, setVaultRegistry] = useState<VaultListResponse | null>(null);
   const [secretStorage, setSecretStorage] = useState<'keychain' | 'libsecret' | 'file'>('keychain');
   const [surface, setSurface] = useState<ActiveSurface>('matter');
   const [matterView, setMatterView] = useState<'chat' | 'tabular'>('chat');
@@ -694,7 +694,7 @@ export function App({ client }: { client: CounselClient }) {
     try {
       const reg = window.counselDesktop?.listVaults
         ? await window.counselDesktop.listVaults()
-        : await client.call<VaultRegistry>('vault.list');
+        : await client.call<VaultListResponse>('vault.list');
       setVaultRegistry(reg);
     } catch {
       /* non-fatal */
@@ -1036,6 +1036,13 @@ export function App({ client }: { client: CounselClient }) {
         const vu = notif.payload as { manifest?: VaultManifest };
         if (vu?.manifest) {
           setVaultManifest(vu.manifest);
+          void refreshVaultRegistry();
+        }
+      } else if (notif.event === 'vault.registry.updated') {
+        const nextReg = notif.payload as VaultListResponse | null;
+        if (nextReg && Array.isArray(nextReg.vaults)) {
+          setVaultRegistry(nextReg);
+        } else {
           void refreshVaultRegistry();
         }
       } else if (notif.event === 'matter.wordEdited') {

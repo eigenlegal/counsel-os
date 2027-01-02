@@ -9,6 +9,7 @@ import {
   createVault,
   ensureUniqueVaultManifest,
   findMcpApproval,
+  inspectVaultRemovalPrivacy,
   isLoopbackBaseUrlAttested,
   loadLoopbackAttestations,
   loadMcpApprovals,
@@ -19,6 +20,7 @@ import {
   mcpServerConfigHash,
   normalizeLoopbackAttestationUrl,
   registerVault,
+  removeVaultFromRegistry,
   revokeLoopbackBaseUrl,
   revokeMcpServer,
   updateVaultManifest,
@@ -94,6 +96,84 @@ describe('H4: a missing or weaker vault.json does not lower the privacy policy',
 
     createVault({ ...input, confirmPrivacyDowngrade: true }, env);
     expect(loadVaultManifest(root, { env }).manifest.defaultLocality).toBe('standard');
+  });
+
+  test('forgetting a vault refuses to drop the H4 privacy floor when vault.json is weaker, missing, or unmounted', () => {
+    const manifest = strictVault();
+
+    // 1. Weakened .counsel/vault.json on disk (synced-folder case): refuse without confirmation
+    writeDisk({ defaultLocality: 'standard', credentialScope: 'shared_local_only', autonomyCeiling: 'L3' });
+    const weakCheck = inspectVaultRemovalPrivacy(loadVaultRegistry(env).vaults[0]!);
+    expect(weakCheck.reason).toBe('manifest_weaker');
+    expect(weakCheck.downgrades).toEqual([
+      'defaultLocality: local_only → standard',
+      'credentialScope: isolated → shared_local_only',
+      'autonomyCeiling: L1 → L3',
+    ]);
+    expect(() => removeVaultFromRegistry(manifest.id, { env })).toThrow(VaultPrivacyDowngradeError);
+    // Registry floor stays intact and loadVaultManifest still enforces local_only
+    expect(loadVaultRegistry(env).vaults).toHaveLength(1);
+    expect(loadVaultManifest(root, { env }).manifest.defaultLocality).toBe('local_only');
+
+    // 2. Deleted .counsel/vault.json on an existing folder: refuse without confirmation
+    rmSync(vaultManifestPath(root));
+    const missingManifestCheck = inspectVaultRemovalPrivacy(loadVaultRegistry(env).vaults[0]!);
+    expect(missingManifestCheck.reason).toBe('manifest_missing');
+    expect(missingManifestCheck.downgrades).toContain('defaultLocality: local_only → standard');
+    expect(() => removeVaultFromRegistry(manifest.id, { env })).toThrow(VaultPrivacyDowngradeError);
+    expect(loadVaultRegistry(env).vaults).toHaveLength(1);
+
+    // 3. Explicit confirmation allows removing the entry (files on disk remain untouched)
+    expect(removeVaultFromRegistry(manifest.id, { env, confirmPrivacyDowngrade: true })).toBe(true);
+    expect(loadVaultRegistry(env).vaults).toHaveLength(0);
+    expect(existsSync(root)).toBe(true);
+  });
+
+  test('forgetting an intact strict vault succeeds without downgrade confirmation, while a missing strict folder requires confirmation', () => {
+    // Intact strict vault on disk: vault.json already enforces local_only + isolated + L1
+    const intactDir = join(tmp, 'intact-strict');
+    const intact = createVault(
+      {
+        path: intactDir,
+        name: 'Intact Strict',
+        defaultLocality: 'local_only',
+        credentialScope: 'isolated',
+        autonomyCeiling: 'L1',
+      },
+      env,
+    );
+    expect(removeVaultFromRegistry(intact.manifest.id, { env })).toBe(true);
+    expect(loadVaultManifest(intactDir, { env }).manifest.defaultLocality).toBe('local_only');
+
+    // Missing strict folder (could be an unmounted drive): refuses until confirmed
+    const unmountedDir = join(tmp, 'unmounted-strict');
+    const unmounted = createVault(
+      {
+        path: unmountedDir,
+        name: 'Unmounted Strict',
+        defaultLocality: 'local_only',
+        credentialScope: 'isolated',
+      },
+      env,
+    );
+    rmSync(unmountedDir, { recursive: true, force: true });
+    expect(() => removeVaultFromRegistry(unmounted.manifest.id, { env })).toThrow(VaultPrivacyDowngradeError);
+    expect(removeVaultFromRegistry(unmounted.manifest.id, { env, confirmPrivacyDowngrade: true })).toBe(true);
+
+    // Missing unprivileged folder (standard + shared_local_only + L2): removes without downgrade confirmation
+    const plainDir = join(tmp, 'missing-plain');
+    const plain = createVault(
+      {
+        path: plainDir,
+        name: 'Missing Plain',
+        defaultLocality: 'standard',
+        credentialScope: 'shared_local_only',
+        autonomyCeiling: 'L2',
+      },
+      env,
+    );
+    rmSync(plainDir, { recursive: true, force: true });
+    expect(removeVaultFromRegistry(plain.manifest.id, { env })).toBe(true);
   });
 });
 

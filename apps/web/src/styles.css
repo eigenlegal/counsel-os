@@ -788,17 +788,43 @@ body,
   display: flex;
   flex-direction: column;
   gap: 4px;
-  max-height: 200px;
+  max-height: 220px;
   overflow-y: auto;
+}
+.vault-list-entry {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.vault-list-row {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  border-radius: var(--radius-sm);
+  border: 1px solid transparent;
+  transition: background-color 120ms ease, border-color 120ms ease;
+}
+.vault-list-row:hover {
+  background: var(--surface-subtle);
+  border-color: var(--border);
+}
+.vault-list-row.active {
+  background: var(--forest-soft);
+  border-color: var(--forest-border);
+}
+.vault-list-row.missing {
+  background: var(--surface-subtle);
+  border-color: var(--border);
 }
 .vault-list-item {
   display: flex;
   align-items: center;
   gap: 7px;
-  width: 100%;
+  flex: 1;
+  min-width: 0;
   padding: 7px 8px;
   border-radius: var(--radius-sm);
-  border: 1px solid transparent;
+  border: none;
   background: transparent;
   color: var(--ink);
   font-family: inherit;
@@ -806,25 +832,91 @@ body,
   cursor: pointer;
   text-align: left;
 }
-.vault-list-item:hover:not(:disabled) {
-  background: var(--surface-subtle);
-  border-color: var(--border);
-}
-.vault-list-item.active {
-  background: var(--forest-soft);
-  border-color: var(--forest-border);
-}
 .vault-list-item:disabled {
-  opacity: 0.65;
+  opacity: 0.7;
   cursor: default;
 }
-.vault-list-item-name {
+.vault-list-item.missing {
+  opacity: 0.85;
+}
+.vault-list-item-main {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
   flex: 1;
   min-width: 0;
+}
+.vault-list-item-name {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
   font-weight: 500;
+}
+.vault-list-item-path {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 10.5px;
+  color: var(--muted);
+  font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+}
+.vault-missing-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  width: fit-content;
+  font-size: 10.5px;
+  font-weight: 600;
+  color: var(--danger);
+  line-height: 1.2;
+}
+.vault-remove-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  margin-right: 4px;
+  border-radius: var(--radius-sm);
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: color 120ms ease, background-color 120ms ease, border-color 120ms ease;
+}
+.vault-remove-btn:hover:not(:disabled),
+.vault-remove-btn:focus-visible {
+  color: var(--danger);
+  background: var(--danger-soft);
+  border-color: var(--danger-border);
+  outline: none;
+}
+.vault-remove-btn-missing {
+  color: var(--danger);
+}
+.vault-remove-btn:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+.vault-remove-confirm {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 9px;
+  border-radius: var(--radius-sm);
+  background: var(--danger-soft);
+  border: 1px solid var(--danger-border);
+}
+.vault-remove-confirm-text {
+  font-size: 11.5px;
+  line-height: 1.35;
+  color: var(--ink);
+}
+.vault-remove-confirm-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
 }
 .vault-list-lock {
   color: var(--forest);

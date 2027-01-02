@@ -139,6 +139,7 @@ import {
 } from '@counsel-os/kernel';
 import {
   attestLoopbackBaseUrl,
+  canonicalVaultPath,
   counselHome,
   createVault,
   createVaultSecretStore,
@@ -153,9 +154,11 @@ import {
   isVaultRegistered,
   loadVaultManifest,
   loadVaultRegistry,
+  loadVaultRegistryWithStatus,
   openSecretStore,
   readKey,
   registerVault,
+  removeVaultFromRegistry,
   revokeLoopbackBaseUrl,
   revokeMcpServer,
   stricterVaultPolicy,
@@ -911,7 +914,7 @@ export async function dispatchRpc(
         });
 
       case 'vault.list':
-        return ok(loadVaultRegistry(env));
+        return ok(loadVaultRegistryWithStatus(env));
 
       case 'vault.create': {
         const input = z
@@ -934,7 +937,7 @@ export async function dispatchRpc(
           return ok({
             manifest: sanitizeVaultManifest(created.manifest),
             path: created.path,
-            registry: created.registry,
+            registry: loadVaultRegistryWithStatus(env),
           });
         } catch (err) {
           if (err instanceof VaultAlreadyExistsError) {
@@ -945,6 +948,52 @@ export async function dispatchRpc(
           }
           throw err;
         }
+      }
+
+      case 'vault.remove': {
+        const input = z
+          .object({
+            vaultId: VaultId,
+            confirmPrivacyDowngrade: z.boolean().optional(),
+          })
+          .parse(req.params);
+        const reg = loadVaultRegistry(env);
+        const target = reg.vaults.find(v => v.id.toLowerCase() === input.vaultId.toLowerCase());
+        if (!target) {
+          return fail('vault_not_found', `Vault "${input.vaultId}" was not found in the vault registry.`);
+        }
+        const isCurrentDaemonVault =
+          target.id.toLowerCase() === vaultState.manifest.id.toLowerCase() ||
+          canonicalVaultPath(target.path) === canonicalVaultPath(engine.workspace.root);
+        const isRegistryActiveVault =
+          Boolean(reg.activeVaultId) && reg.activeVaultId!.toLowerCase() === target.id.toLowerCase();
+        if (isCurrentDaemonVault || isRegistryActiveVault) {
+          return fail(
+            'vault_active',
+            'Cannot remove the currently active vault. Switch to another vault first before removing this one.',
+          );
+        }
+        let removed: boolean;
+        try {
+          removed = removeVaultFromRegistry(target.id, {
+            env,
+            confirmPrivacyDowngrade: input.confirmPrivacyDowngrade,
+          });
+        } catch (err) {
+          if (err instanceof VaultPrivacyDowngradeError) {
+            return fail('privacy_downgrade_requires_confirmation', err.message);
+          }
+          throw err;
+        }
+        if (!removed) {
+          return fail('vault_not_found', `Vault "${input.vaultId}" was not found in the vault registry.`);
+        }
+        const updatedRegistry = loadVaultRegistryWithStatus(env);
+        broadcast({ event: 'vault.registry.updated', payload: updatedRegistry });
+        return ok({
+          removedVaultId: target.id,
+          registry: updatedRegistry,
+        });
       }
 
       case 'vault.update': {

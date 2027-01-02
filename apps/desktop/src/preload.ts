@@ -10,6 +10,8 @@ contextBridge.exposeInMainWorld('counselDesktop', {
   switchWorkspace: () => ipcRenderer.invoke('counsel:switchWorkspace'),
   listVaults: () => ipcRenderer.invoke('counsel:listVaults'),
   switchVault: (vaultId: string) => ipcRenderer.invoke('counsel:switchVault', vaultId),
+  removeVault: (vaultId: string, opts?: { switchToVaultId?: string; confirmPrivacyDowngrade?: boolean }) =>
+    ipcRenderer.invoke('counsel:removeVault', vaultId, opts),
   createVault: (input: {
     name: string;
     kind: 'company' | 'client' | 'personal';

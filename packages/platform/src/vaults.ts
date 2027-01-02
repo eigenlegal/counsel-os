@@ -22,6 +22,8 @@ import {
   VaultRegistry,
   VaultRegistryEntry,
   type VaultActorIdentity,
+  type VaultListEntry,
+  type VaultListResponse,
 } from '@counsel-os/contracts';
 import { writeFileAtomic } from './atomic-write';
 import { counselHome } from './home';
@@ -129,8 +131,11 @@ export class VaultPrivacyDowngradeError extends Error {
   readonly code = 'PRIVACY_DOWNGRADE_REQUIRES_CONFIRMATION' as const;
   readonly downgrades: string[];
 
-  constructor(downgrades: string[]) {
-    super(`This change makes the vault privacy policy weaker (${downgrades.join('; ')}). Confirm the change to continue.`);
+  constructor(downgrades: string[], message?: string) {
+    super(
+      message ??
+        `This change makes the vault privacy policy weaker (${downgrades.join('; ')}). Confirm the change to continue.`,
+    );
     this.name = 'VaultPrivacyDowngradeError';
     this.downgrades = downgrades;
   }
@@ -597,6 +602,35 @@ export function loadVaultRegistry(env: NodeJS.ProcessEnv = process.env): VaultRe
   };
 }
 
+/**
+ * Checks whether a registered vault directory currently exists on disk.
+ * Uses `statSync` so symlinks to deleted targets and non-directory files return `false`.
+ */
+export function vaultPathExistsOnDisk(dirPath: string): boolean {
+  try {
+    return statSync(resolve(dirPath)).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Loads `<counselHome>/vaults.json` and annotates each vault with a live
+ * `existsOnDisk` boolean. The check is computed at read time and never written
+ * back into `vaults.json`.
+ */
+export function loadVaultRegistryWithStatus(env: NodeJS.ProcessEnv = process.env): VaultListResponse {
+  const reg = loadVaultRegistry(env);
+  return {
+    version: reg.version,
+    ...(reg.activeVaultId ? { activeVaultId: reg.activeVaultId } : {}),
+    vaults: reg.vaults.map(v => ({
+      ...v,
+      existsOnDisk: vaultPathExistsOnDisk(v.path),
+    })),
+  };
+}
+
 /** Atomically writes `<counselHome>/vaults.json` at mode 0600 inside a 0700 directory. */
 export function saveVaultRegistry(registry: VaultRegistry, env: NodeJS.ProcessEnv = process.env): void {
   const parsed = VaultRegistry.parse(registry);
@@ -834,6 +868,150 @@ export function createVault(
 }
 
 /**
+ * Policy that `loadVaultManifest` falls back to when `.counsel/vault.json` is missing
+ * and no registry row enforces a stricter H4 floor on this machine.
+ */
+const UNREGISTERED_FALLBACK_POLICY: VaultPrivacyPolicy = {
+  defaultLocality: 'standard',
+  credentialScope: 'shared_local_only',
+  autonomyCeiling: 'L2',
+};
+
+export interface VaultRemovalPrivacyCheck {
+  existsOnDisk: boolean;
+  manifestExists: boolean;
+  downgrades: string[];
+  reason?: 'manifest_weaker' | 'manifest_missing' | 'folder_missing';
+}
+
+/**
+ * Pure, read-only H4 privacy-floor check before removing a vault entry from `vaults.json`.
+ *
+ * - Existing folder with valid/corrupt `.counsel/vault.json`: compares the recorded registry floor
+ *   against the policy that `loadVaultManifest` would enforce without a registry row.
+ * - Existing folder with missing `.counsel/vault.json`: compares against `UNREGISTERED_FALLBACK_POLICY`.
+ * - Missing folder (deleted or unmounted drive): cannot verify `.counsel/vault.json`, so compares
+ *   against `UNREGISTERED_FALLBACK_POLICY` so strict (`local_only` / `enterprise_only` / `isolated` / `L1`)
+ *   floors are never silently dropped while a drive is unmounted.
+ */
+export function inspectVaultRemovalPrivacy(entry: VaultRegistryEntry): VaultRemovalPrivacyCheck {
+  const existsOnDisk = vaultPathExistsOnDisk(entry.path);
+  if (!existsOnDisk) {
+    const downgrades = listPrivacyDowngrades(entry, UNREGISTERED_FALLBACK_POLICY);
+    return {
+      existsOnDisk: false,
+      manifestExists: false,
+      downgrades,
+      ...(downgrades.length > 0 ? { reason: 'folder_missing' as const } : {}),
+    };
+  }
+
+  const canonical = canonicalDirPath(entry.path);
+  const file = vaultManifestPath(canonical);
+  if (!existsSync(file)) {
+    const downgrades = listPrivacyDowngrades(entry, UNREGISTERED_FALLBACK_POLICY);
+    return {
+      existsOnDisk: true,
+      manifestExists: false,
+      downgrades,
+      ...(downgrades.length > 0 ? { reason: 'manifest_missing' as const } : {}),
+    };
+  }
+
+  let onDiskPolicy: VaultPrivacyPolicy;
+  try {
+    const raw = JSON.parse(readFileSync(file, 'utf8')) as unknown;
+    const parsed = VaultManifest.safeParse(raw);
+    if (parsed.success) {
+      onDiskPolicy = {
+        defaultLocality: parsed.data.defaultLocality,
+        credentialScope: parsed.data.credentialScope,
+        autonomyCeiling: parsed.data.autonomyCeiling,
+      };
+    } else {
+      // Matches `readVaultManifest`'s fail-closed partial recovery when a manifest is corrupt.
+      const obj = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : {};
+      onDiskPolicy = {
+        defaultLocality: MatterLocality.safeParse(obj['defaultLocality']).success
+          ? (obj['defaultLocality'] as MatterLocality)
+          : 'local_only',
+        autonomyCeiling: AutonomyCeiling.safeParse(obj['autonomyCeiling']).success
+          ? (obj['autonomyCeiling'] as AutonomyCeiling)
+          : 'L1',
+        credentialScope: CredentialScope.safeParse(obj['credentialScope']).success
+          ? (obj['credentialScope'] as CredentialScope)
+          : 'isolated',
+      };
+    }
+  } catch {
+    // Unparseable JSON fails closed to maximum strictness in `readVaultManifest`.
+    onDiskPolicy = {
+      defaultLocality: 'local_only',
+      credentialScope: 'isolated',
+      autonomyCeiling: 'L1',
+    };
+  }
+
+  const downgrades = listPrivacyDowngrades(entry, onDiskPolicy);
+  return {
+    existsOnDisk: true,
+    manifestExists: true,
+    downgrades,
+    ...(downgrades.length > 0 ? { reason: 'manifest_weaker' as const } : {}),
+  };
+}
+
+/**
+ * Throws `VaultPrivacyDowngradeError` when removing `entry` from `vaults.json` would
+ * drop (or leave unverified on an unmounted/missing folder) a stricter H4 privacy floor
+ * without explicit user confirmation.
+ */
+export function assertVaultRemovalPrivacy(
+  entry: VaultRegistryEntry,
+  opts: { confirmPrivacyDowngrade?: boolean } = {},
+): VaultRemovalPrivacyCheck {
+  const check = inspectVaultRemovalPrivacy(entry);
+  if (check.downgrades.length > 0 && !opts.confirmPrivacyDowngrade) {
+    const detail = check.downgrades.join('; ');
+    let message: string;
+    if (check.reason === 'manifest_weaker') {
+      message = `Forgetting "${entry.name}" drops the privacy policy recorded on this machine because .counsel/vault.json on disk is weaker (${detail}). Confirm the privacy downgrade to continue.`;
+    } else if (check.reason === 'manifest_missing') {
+      message = `Forgetting "${entry.name}" drops the privacy policy recorded on this machine because .counsel/vault.json is missing (${detail}). Confirm the privacy downgrade to continue.`;
+    } else {
+      message = `The folder for "${entry.name}" is missing (or on an unmounted drive), so Counsel OS cannot verify .counsel/vault.json. Removing it drops the recorded privacy floor (${detail}) if the folder returns later. Confirm to remove it anyway.`;
+    }
+    throw new VaultPrivacyDowngradeError(check.downgrades, message);
+  }
+  return check;
+}
+
+export type VaultRefResolution =
+  | { status: 'found'; entry: VaultListEntry }
+  | { status: 'not_found' }
+  | { status: 'ambiguous'; matches: VaultListEntry[] };
+
+/**
+ * Resolves a `<id|name>` reference with ambiguity detection.
+ * Matches exact id (case-insensitive) first; if no id matches, checks all
+ * case-insensitive name matches and returns `ambiguous` when multiple vaults share a name.
+ */
+export function resolveVaultRefStrict(
+  ref: string,
+  env: NodeJS.ProcessEnv = process.env,
+): VaultRefResolution {
+  const needle = ref.trim().toLowerCase();
+  if (!needle) return { status: 'not_found' };
+  const reg = loadVaultRegistryWithStatus(env);
+  const byId = reg.vaults.find(v => v.id.toLowerCase() === needle);
+  if (byId) return { status: 'found', entry: byId };
+  const byName = reg.vaults.filter(v => v.name.toLowerCase() === needle);
+  if (byName.length === 1) return { status: 'found', entry: byName[0]! };
+  if (byName.length > 1) return { status: 'ambiguous', matches: byName };
+  return { status: 'not_found' };
+}
+
+/**
  * Resolves a `--vault <id|name>` reference against `<counselHome>/vaults.json`.
  * Matches exact id (case-insensitive) first, then exact name (case-insensitive).
  */
@@ -848,14 +1026,38 @@ export function resolveVaultRef(ref: string, env: NodeJS.ProcessEnv = process.en
   return null;
 }
 
-export function removeVaultFromRegistry(vaultId: string, env: NodeJS.ProcessEnv = process.env): boolean {
+export interface RemoveVaultOptions {
+  env?: NodeJS.ProcessEnv;
+  /** Set only after the user confirmed dropping the recorded H4 privacy floor. */
+  confirmPrivacyDowngrade?: boolean;
+}
+
+/**
+ * Removes a vault entry from `<counselHome>/vaults.json` ONLY.
+ * Never deletes or modifies any files in the vault folder on disk.
+ *
+ * H4 invariant: refuses with `VaultPrivacyDowngradeError` when removing the registry row
+ * would drop a stricter recorded privacy floor (because `.counsel/vault.json` is weaker,
+ * missing, or on an unmounted/missing folder) unless `confirmPrivacyDowngrade` is true.
+ */
+export function removeVaultFromRegistry(
+  vaultId: string,
+  opts: RemoveVaultOptions = {},
+): boolean {
+  const env = opts.env ?? process.env;
+  const needle = vaultId.trim().toLowerCase();
+  if (!needle) return false;
   const reg = loadVaultRegistry(env);
-  const nextVaults = reg.vaults.filter(v => v.id !== vaultId);
-  if (nextVaults.length === reg.vaults.length) return false;
+  const target = reg.vaults.find(v => v.id.toLowerCase() === needle);
+  if (!target) return false;
+
+  assertVaultRemovalPrivacy(target, { confirmPrivacyDowngrade: opts.confirmPrivacyDowngrade });
+
+  const nextVaults = reg.vaults.filter(v => v.id.toLowerCase() !== needle);
   saveVaultRegistry(
     {
       version: 1,
-      ...(reg.activeVaultId && reg.activeVaultId !== vaultId ? { activeVaultId: reg.activeVaultId } : {}),
+      ...(reg.activeVaultId && reg.activeVaultId.toLowerCase() !== needle ? { activeVaultId: reg.activeVaultId } : {}),
       vaults: nextVaults,
     },
     env,

@@ -10,9 +10,10 @@ import type {
 } from '@counsel-os/contracts';
 import { createSampleMutualNdaDocx, extractPdfForModel, readZipArchive } from '@counsel-os/documents';
 import { selectTabularRunTargets } from '@counsel-os/engine';
+import { memoryStore } from '@counsel-os/platform';
 import { readMatterTable, saveMatterTable } from '@counsel-os/storage';
 import type { ProviderDriver, TurnRequest } from '@counsel-os/providers';
-import { startDaemon, type RunningDaemon } from './index';
+import { startDaemon as rawStartDaemon, type DaemonOptions, type RunningDaemon } from './index';
 
 const tempDirs: string[] = [];
 const daemons: RunningDaemon[] = [];
@@ -21,6 +22,15 @@ function mkTempDir(prefix: string): string {
   const dir = mkdtempSync(join(tmpdir(), prefix));
   tempDirs.push(dir);
   return dir;
+}
+
+function startDaemon(opts: DaemonOptions): Promise<RunningDaemon> {
+  const home = mkTempDir('counsel-tabular-home-');
+  return rawStartDaemon({
+    ...opts,
+    secrets: opts.secrets ?? memoryStore(),
+    env: { ...process.env, COUNSEL_OS_HOME: home, ...(opts.env ?? {}) },
+  });
 }
 
 afterEach(async () => {

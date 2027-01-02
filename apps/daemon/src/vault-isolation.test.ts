@@ -1047,4 +1047,195 @@ describe('K1 Sovereign Multi-Vault Isolation (daemon)', () => {
       }
     }
   });
+
+  test('vault.list includes live existsOnDisk and vault.remove forgets entries without deleting files or removing active vault', async () => {
+    const activeDir = join(tmp, 'active-vault');
+    const inactiveDir = join(tmp, 'inactive-vault');
+    const missingDir = join(tmp, 'missing-vault');
+
+    const activeVault = createVault({ path: activeDir, name: 'Active Co', kind: 'company', setActive: true }, env);
+    const inactiveVault = createVault({ path: inactiveDir, name: 'Archive Co', kind: 'client' }, env);
+    const missingVault = createVault({ path: missingDir, name: 'Stale Synth', kind: 'company' }, env);
+
+    const sentinelPath = join(inactiveDir, 'important-note.md');
+    writeFileSync(sentinelPath, 'Synthetic file must remain on disk after forgetting vault.\n', 'utf8');
+    rmSync(missingDir, { recursive: true, force: true });
+
+    const d = await startDaemon({
+      workspaceRoot: activeDir,
+      secrets: memoryStore(),
+      env,
+      registerInRegistry: true,
+    });
+    try {
+      const listed = await callRpc<{
+        activeVaultId?: string;
+        vaults: Array<{ id: string; name: string; existsOnDisk: boolean }>;
+      }>(d.url, d.token, 'vault.list');
+      expect(listed.ok).toBe(true);
+      const byId = new Map(listed.result!.vaults.map(v => [v.id, v]));
+      expect(byId.get(activeVault.manifest.id)?.existsOnDisk).toBe(true);
+      expect(byId.get(inactiveVault.manifest.id)?.existsOnDisk).toBe(true);
+      expect(byId.get(missingVault.manifest.id)?.existsOnDisk).toBe(false);
+
+      // Refuses to remove the currently active vault
+      const removeActive = await callRpc(d.url, d.token, 'vault.remove', {
+        vaultId: activeVault.manifest.id,
+      });
+      expect(removeActive.ok).toBe(false);
+      expect(removeActive.code).toBe('vault_active');
+
+      // Missing isolated vault requires explicit privacy-downgrade confirmation (unmounted drive protection)
+      const removeMissingBlocked = await callRpc(d.url, d.token, 'vault.remove', {
+        vaultId: missingVault.manifest.id,
+      });
+      expect(removeMissingBlocked.ok).toBe(false);
+      expect(removeMissingBlocked.code).toBe('privacy_downgrade_requires_confirmation');
+
+      // Removes missing vault entry cleanly once confirmed
+      const removeMissing = await callRpc<{
+        removedVaultId: string;
+        registry: { vaults: Array<{ id: string; existsOnDisk: boolean }> };
+      }>(d.url, d.token, 'vault.remove', {
+        vaultId: missingVault.manifest.id,
+        confirmPrivacyDowngrade: true,
+      });
+      expect(removeMissing.ok).toBe(true);
+      expect(removeMissing.result?.removedVaultId).toBe(missingVault.manifest.id);
+      expect(removeMissing.result?.registry.vaults.map(v => v.id)).not.toContain(missingVault.manifest.id);
+
+      // Forgets existing non-active vault with intact manifest from vaults.json ONLY (never deletes files on disk!)
+      const removeInactive = await callRpc<{
+        removedVaultId: string;
+        registry: { vaults: Array<{ id: string; existsOnDisk: boolean }> };
+      }>(d.url, d.token, 'vault.remove', {
+        vaultId: inactiveVault.manifest.id,
+      });
+      expect(removeInactive.ok).toBe(true);
+      expect(removeInactive.result?.registry.vaults.map(v => v.id)).toEqual([activeVault.manifest.id]);
+      expect(existsSync(inactiveDir)).toBe(true);
+      expect(existsSync(sentinelPath)).toBe(true);
+      expect(readFileSync(sentinelPath, 'utf8')).toContain('must remain on disk');
+
+      // Unknown vault returns vault_not_found
+      const removeUnknown = await callRpc(d.url, d.token, 'vault.remove', {
+        vaultId: 'does-not-exist-vault',
+      });
+      expect(removeUnknown.ok).toBe(false);
+      expect(removeUnknown.code).toBe('vault_not_found');
+    } finally {
+      await d.stop();
+    }
+  });
+
+  test('H4 regression: daemon vault.remove refuses to silently drop the privacy floor when vault.json on disk is weaker', async () => {
+    const dirA = join(tmp, 'daemon-h4-a');
+    const dirF = join(tmp, 'daemon-h4-f');
+
+    createVault({ path: dirA, name: 'Vault A', kind: 'company', setActive: true }, env);
+    const vaultF = createVault(
+      {
+        path: dirF,
+        name: 'Vault F',
+        kind: 'client',
+        defaultLocality: 'local_only',
+        credentialScope: 'isolated',
+      },
+      env,
+    );
+
+    // Simulate synced-folder tamper weakening F/.counsel/vault.json on disk
+    const manifestPathF = join(dirF, '.counsel', 'vault.json');
+    const rawF = JSON.parse(readFileSync(manifestPathF, 'utf8')) as Record<string, unknown>;
+    rawF['defaultLocality'] = 'standard';
+    rawF['credentialScope'] = 'shared_local_only';
+    writeFileSync(manifestPathF, JSON.stringify(rawF, null, 2), 'utf8');
+
+    const dA = await startDaemon({
+      workspaceRoot: dirA,
+      secrets: memoryStore(),
+      env,
+      registerInRegistry: true,
+    });
+    try {
+      const blocked = await callRpc(dA.url, dA.token, 'vault.remove', {
+        vaultId: vaultF.manifest.id,
+      });
+      expect(blocked.ok).toBe(false);
+      expect(blocked.code).toBe('privacy_downgrade_requires_confirmation');
+      expect(blocked.message).toContain('defaultLocality: local_only → standard');
+      expect(blocked.message).toContain('credentialScope: isolated → shared_local_only');
+    } finally {
+      await dA.stop();
+    }
+
+    // Starting daemon on F still enforces the H4 local_only floor because removal was refused
+    const dF = await startDaemon({
+      workspaceRoot: dirF,
+      secrets: memoryStore(),
+      env,
+      registerInRegistry: false,
+    });
+    try {
+      expect(dF.engine.getWorkspaceLocality()).toBe('local_only');
+    } finally {
+      await dF.stop();
+    }
+
+    // Confirmed downgrade from daemon on A removes F cleanly
+    const dA2 = await startDaemon({
+      workspaceRoot: dirA,
+      secrets: memoryStore(),
+      env,
+      registerInRegistry: true,
+    });
+    try {
+      const confirmed = await callRpc(dA2.url, dA2.token, 'vault.remove', {
+        vaultId: vaultF.manifest.id,
+        confirmPrivacyDowngrade: true,
+      });
+      expect(confirmed.ok).toBe(true);
+      expect(loadVaultRegistry(env).vaults.some(v => v.id === vaultF.manifest.id)).toBe(false);
+    } finally {
+      await dA2.stop();
+    }
+  });
+
+  test('daemon vault.remove refuses removing reg.activeVaultId even when a different vault daemon receives the RPC', async () => {
+    const dirA = join(tmp, 'multi-daemon-a');
+    const dirB = join(tmp, 'multi-daemon-b');
+
+    createVault({ path: dirA, name: 'Daemon A Vault', kind: 'company' }, env);
+    const vaultB = createVault({ path: dirB, name: 'Daemon B Active Vault', kind: 'client', setActive: true }, env);
+
+    // Start daemon on A without overriding reg.activeVaultId (so activeVaultId stays B)
+    const dA = await startDaemon({
+      workspaceRoot: dirA,
+      secrets: memoryStore(),
+      env,
+      registerInRegistry: false,
+    });
+    try {
+      expect(loadVaultRegistry(env).activeVaultId).toBe(vaultB.manifest.id);
+
+      const rmExact = await callRpc(dA.url, dA.token, 'vault.remove', {
+        vaultId: vaultB.manifest.id,
+      });
+      expect(rmExact.ok).toBe(false);
+      expect(rmExact.code).toBe('vault_active');
+
+      const rmUpper = await callRpc(dA.url, dA.token, 'vault.remove', {
+        vaultId: vaultB.manifest.id.toUpperCase(),
+      });
+      expect(rmUpper.ok).toBe(false);
+      expect(rmUpper.code).toBe('vault_active');
+
+      // B row and activeVaultId remain intact in vaults.json
+      const regAfter = loadVaultRegistry(env);
+      expect(regAfter.activeVaultId).toBe(vaultB.manifest.id);
+      expect(regAfter.vaults.some(v => v.id === vaultB.manifest.id)).toBe(true);
+    } finally {
+      await dA.stop();
+    }
+  });
 });

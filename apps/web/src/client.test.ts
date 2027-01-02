@@ -9,20 +9,26 @@ import { FakeDriver } from '@counsel-os/providers';
 import { CounselClient } from './client';
 
 let root: string;
+let home: string;
+let env: NodeJS.ProcessEnv;
 let daemon: RunningDaemon;
 
 beforeEach(async () => {
   root = mkdtempSync(join(tmpdir(), 'counsel-v2-web-client-'));
+  home = mkdtempSync(join(tmpdir(), 'counsel-v2-web-client-home-'));
+  env = { ...process.env, COUNSEL_OS_HOME: home };
   daemon = await startDaemon({
     workspaceRoot: root,
     drivers: [new FakeDriver([{ text: 'Live answer over CounselClient.' }])],
     secrets: memoryStore(),
+    env,
   });
 });
 
 afterEach(async () => {
   await daemon.stop();
   rmSync(root, { recursive: true, force: true });
+  rmSync(home, { recursive: true, force: true });
 });
 
 describe('@counsel-os/web CounselClient', () => {
@@ -119,6 +125,7 @@ describe('@counsel-os/web CounselClient', () => {
       workspaceRoot: slowRoot,
       drivers: [],
       secrets: memoryStore(),
+      env,
       semanticExtractor: {
         id: 'stub/slow',
         kind: 'stub',
@@ -178,6 +185,7 @@ describe('@counsel-os/web CounselClient', () => {
       token,
       drivers: [new FakeDriver([{ text: 'Recovered!' }])],
       secrets: memoryStore(),
+      env,
     });
 
     const reconnected = await new Promise<boolean>(resolve => {
